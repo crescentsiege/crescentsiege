@@ -141,6 +141,81 @@ pub struct TargetObject {
     pub name: String,
 }
 
+/// HUD-052A (Q-2433): what the target bar shows a frame for.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    Monster,
+    Npc,
+    Player,
+    Object,
+}
+
+/// HUD-052A (Q-2433): `hud.target.frame`, the frames of the target bar; the numbers index `frames` from 0.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TargetFrame {
+    pub frames: Vec<String>,
+    pub object: u8,
+    pub npc: u8,
+    pub monster: u8,
+    pub unranked: u8,
+    pub king: Option<u8>,
+    #[serde(default)]
+    pub players: Vec<TargetPlayerFrame>,
+    #[serde(default)]
+    pub plain_zones: Vec<u16>,
+    pub mark: Option<String>,
+    #[serde(default)]
+    pub bars: Vec<TargetFrameBar>,
+    pub cover: Option<String>,
+    #[serde(default)]
+    pub cover_for: Vec<TargetKind>,
+}
+
+/// HUD-052A (Q-2433): the frame of a player whose rank mark is one of `marks`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TargetPlayerFrame {
+    pub marks: Vec<u16>,
+    pub frame: u8,
+}
+
+/// HUD-052A (Q-2433): the progress control that takes the target's hp for the frames and kinds named (empty: all).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TargetFrameBar {
+    #[serde(default)]
+    pub frames: Vec<u8>,
+    #[serde(default, rename = "for")]
+    pub kinds: Vec<TargetKind>,
+    pub bar: String,
+}
+
+impl TargetFrame {
+    /// The bar row for `frame` and `kind`: the first whose lists hold them (an empty list holds all).
+    #[must_use]
+    pub fn bar(&self, frame: u8, kind: TargetKind) -> Option<&TargetFrameBar> {
+        self.bars.iter().find(|row| {
+            (row.frames.is_empty() || row.frames.contains(&frame))
+                && (row.kinds.is_empty() || row.kinds.contains(&kind))
+        })
+    }
+
+    /// The frame of a player: `object` in a plain zone, `king` for a king, else the first `players` row holding the
+    /// rank mark, else `unranked`.
+    #[must_use]
+    pub fn player(&self, zone: Option<u16>, king: bool, mark: u16) -> u8 {
+        if zone.is_some_and(|zone| self.plain_zones.contains(&zone)) {
+            return self.object;
+        }
+        if king && let Some(frame) = self.king {
+            return frame;
+        }
+        self.players
+            .iter()
+            .find(|row| mark != 0 && row.marks.contains(&mark))
+            .map_or(self.unranked, |row| row.frame)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RingGround {
@@ -986,6 +1061,18 @@ fields! {
     target_objects: Vec<TargetObject>, "hud.target.objects", array(record(&[
         ("kind", uint16()), ("name", V::StringId),
     ], &[("nation", uint8())]), 64), empty(), "Object event kinds and their target bar names.";
+    target_frame: Option<TargetFrame>, "hud.target.frame", crate::engine::profile_fields::optional(record(&[
+        ("frames", V::list(control(), 1, 32)), ("object", uint8()), ("npc", uint8()), ("monster", uint8()),
+        ("unranked", uint8()),
+    ], &[
+        ("king", uint8()),
+        ("players", array(record(&[("marks", V::list(uint16(), 1, MAX_LIST)), ("frame", uint8())], &[]), 16)),
+        ("plain_zones", array(uint16(), 256)), ("mark", control()),
+        ("bars", array(record(&[("bar", control())], &[
+            ("frames", array(uint8(), 32)), ("for", array(V::enumeration(TARGET_KINDS), 4)),
+        ]), 16)),
+        ("cover", control()), ("cover_for", array(V::enumeration(TARGET_KINDS), 4)),
+    ])), P::Unset, "Target bar frames and bars by what is selected (HUD-052A).";
     target_marker_classes: Vec<MarkerClass>, "hud.target.marker_classes", V::list(record(&[
         ("width", positive()), ("height", positive()), ("lift", nonnegative()),
     ], &[("ring_ground", V::enumeration(&["vertex", "centre"]))]), 1, 256),
@@ -1134,25 +1221,65 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
     Ok(())
 }
 
-fn mark(term: &str) -> bool {
-    matches!(
-        term,
-        "friend"
-            | "blocked"
-            | "own_clan"
-            | "allied_clan"
-            | "clan_battle_opponent"
-            | "clan_war"
-            | "reported"
-            | "event"
-            | "hostile"
-            | "party"
-            | "in_party"
-            | "party_leader"
-            | "recruiting"
-    ) || term.split_once(':').is_some_and(|(prefix, suffix)| {
-        matches!(prefix, "clan_duty" | "title") && suffix.parse::<u16>().is_ok()
-    })
+/// HUD-011's marks that rules (HUD-012), `hud.plate.ranked` and a chat channel's `requires` (HUD-100) may name:
+/// specs/2F's (CSC-010), specs/2G's (WKC-031, WKC-065 and WKC-060's `hostile`) and specs/2E's (NQP-068). With
+/// [`HUD_NUMBERED_MARKS`] it is the one list the profile check and the client take the mark names from (Q-2483).
+pub const HUD_MARKS: &[&str] = &[
+    "friend",
+    "blocked",
+    "own_clan",
+    "allied_clan",
+    "clan_battle_opponent",
+    "clan_war",
+    "reported",
+    "event",
+    "hostile",
+    "party",
+    "in_party",
+    "party_leader",
+    "recruiting",
+];
+
+/// HUD-011's numbered marks, written `<prefix>:<n>` with n a u16: `clan_duty:<n>` (CSC-010) and `title:<n>`
+/// (WKC-031).
+pub const HUD_NUMBERED_MARKS: &[&str] = &["clan_duty", "title"];
+
+/// Whether `term` is a mark of HUD-011: a name of [`HUD_MARKS`], or a prefix of [`HUD_NUMBERED_MARKS`] with a u16.
+pub fn hud_mark(term: &str) -> bool {
+    HUD_MARKS.contains(&term)
+        || term.split_once(':').is_some_and(|(prefix, suffix)| {
+            HUD_NUMBERED_MARKS.contains(&prefix) && suffix.parse::<u16>().is_ok()
+        })
+}
+
+/// HLP-020's states, the terms of a button's `show_when` (`in_party` and `party_leader` since Q-1840; the gait and
+/// the party button terms since Q-2057), besides `nation:<n>` with n a u8. The profile check and the client take
+/// their names from this list (Q-2483).
+pub const SHOW_WHEN_STATES: &[&str] = &[
+    "sitting",
+    "standing",
+    "helper_ready",
+    "helper_locked",
+    "in_party",
+    "party_leader",
+    "never",
+    "running",
+    "walking",
+    "party_invite_shown",
+    "party_button_shown",
+];
+
+/// Whether `term` is a state of HLP-020: a name of [`SHOW_WHEN_STATES`] or `nation:<n>`.
+pub fn show_when_state(term: &str) -> bool {
+    SHOW_WHEN_STATES.contains(&term)
+        || term
+            .strip_prefix("nation:")
+            .is_some_and(|nation| nation.parse::<u8>().is_ok())
+}
+
+/// Whether `term` may be a chat channel's `requires` (HUD-100, Q-2483): a mark of HUD-011 or a state of HLP-020.
+pub fn channel_requirement(term: &str) -> bool {
+    hud_mark(term) || show_when_state(term)
 }
 
 pub(crate) fn colour_condition(expression: &str) -> bool {
@@ -1163,32 +1290,11 @@ fn condition_term(term: &str) -> bool {
     let term = term.trim();
     let term = term.strip_prefix('!').unwrap_or(term).trim();
     RELATIONS.contains(&term)
-        || mark(term)
+        || hud_mark(term)
         || matches!(term, "true" | "gm" | "kind:player" | "kind:npc" | "kind:monster")
         || term
             .strip_prefix("own_nation:")
             .is_some_and(|nation| nation.parse::<u8>().is_ok())
-}
-
-/// HLP-020's `show_when` terms (`in_party` and `party_leader` since Q-1840; the gait and the party button terms
-/// since Q-2057).
-fn visible_when(term: &str) -> bool {
-    matches!(
-        term,
-        "sitting"
-            | "standing"
-            | "helper_ready"
-            | "helper_locked"
-            | "in_party"
-            | "party_leader"
-            | "never"
-            | "running"
-            | "walking"
-            | "party_invite_shown"
-            | "party_button_shown"
-    ) || term
-        .strip_prefix("nation:")
-        .is_some_and(|nation| nation.parse::<u8>().is_ok())
 }
 
 fn valid_argument(action: Action, arg: Option<&ActionArgument>) -> bool {
@@ -1242,7 +1348,7 @@ pub(super) fn validate(profile: &Profile, source: &dyn ProfileSource, problems: 
         }
     }
     for (i, rule) in plate_ranked(profile).iter().enumerate() {
-        if !mark(rule) {
+        if !hud_mark(rule) {
             invalid(&format!("plate.ranked[{i}]"), "unknown HUD mark");
         }
     }
@@ -1261,8 +1367,15 @@ pub(super) fn validate(profile: &Profile, source: &dyn ProfileSource, problems: 
         if !names.insert(row.name.as_str()) {
             invalid(&format!("chat.channels[{i}].name"), "duplicate channel name");
         }
-        if row.requires.as_deref().is_some_and(|requires| !mark(requires)) {
-            invalid(&format!("chat.channels[{i}].requires"), "unknown HUD mark");
+        if row
+            .requires
+            .as_deref()
+            .is_some_and(|requires| !channel_requirement(requires))
+        {
+            invalid(
+                &format!("chat.channels[{i}].requires"),
+                "unknown HUD mark or state",
+            );
         }
         if row.receive.iter().any(|kind| {
             !CHAT_PROTOCOL_CHANNELS.contains(&kind.as_str())
@@ -1323,7 +1436,7 @@ pub(super) fn validate(profile: &Profile, source: &dyn ProfileSource, problems: 
                 "confirmation is available on server actions",
             );
         }
-        if !row.show_when.iter().all(|term| visible_when(term)) {
+        if !row.show_when.iter().all(|term| show_when_state(term)) {
             invalid(&format!("{path}.show_when"), "unknown button condition");
         }
     }
@@ -1336,13 +1449,61 @@ pub(super) fn validate(profile: &Profile, source: &dyn ProfileSource, problems: 
                 "invalid or missing argument for this action",
             );
         }
-        if !row.show_when.iter().all(|term| visible_when(term)) {
+        if !row.show_when.iter().all(|term| show_when_state(term)) {
             invalid(&format!("{path}.show_when"), "unknown button condition");
         }
     }
     validate_taskbar(profile, &mut invalid);
     validate_info_tabs(profile, &mut invalid);
+    validate_target_frame(profile, &mut invalid);
     validate_effects(profile, source, problems);
+}
+
+/// HUD-052A (Q-2433): the kinds `bars.for` and `cover_for` name.
+const TARGET_KINDS: &[&str] = &["monster", "npc", "player", "object"];
+
+/// HUD-052A (Q-2433): every frame number indexes `frames`, the frames are distinct control paths, and the mark, the
+/// cover and each bar are control paths.
+fn validate_target_frame(profile: &Profile, invalid: &mut impl FnMut(&str, &str)) {
+    let Some(frame) = target_frame(profile) else {
+        return;
+    };
+    let key = "target.frame";
+    let count = frame.frames.len();
+    let mut seen = BTreeSet::new();
+    for (i, control) in frame.frames.iter().enumerate() {
+        if !control_path(control) || !seen.insert(control.as_str()) {
+            invalid(&format!("{key}.frames[{i}]"), "invalid or repeated control path");
+        }
+    }
+    let mut numbers = vec![
+        ("object".to_owned(), frame.object),
+        ("npc".to_owned(), frame.npc),
+        ("monster".to_owned(), frame.monster),
+        ("unranked".to_owned(), frame.unranked),
+    ];
+    numbers.extend(frame.king.map(|king| ("king".to_owned(), king)));
+    for (i, row) in frame.players.iter().enumerate() {
+        numbers.push((format!("players[{i}].frame"), row.frame));
+    }
+    for (i, row) in frame.bars.iter().enumerate() {
+        for (j, number) in row.frames.iter().enumerate() {
+            numbers.push((format!("bars[{i}].frames[{j}]"), *number));
+        }
+        if !control_path(&row.bar) {
+            invalid(&format!("{key}.bars[{i}].bar"), "invalid control path");
+        }
+    }
+    for (path, number) in numbers {
+        if usize::from(number) >= count {
+            invalid(&format!("{key}.{path}"), "no such frame");
+        }
+    }
+    for (name, control) in [("mark", &frame.mark), ("cover", &frame.cover)] {
+        if control.as_deref().is_some_and(|path| !control_path(path)) {
+            invalid(&format!("{key}.{name}"), "invalid control path");
+        }
+    }
 }
 
 /// A non-empty control path (HUD-031A, HUD-109).
@@ -1521,6 +1682,62 @@ mod tests {
         }
         let unknown = load("{control='btn_00',action='none',show_when='party_disband_shown'}").unwrap_err();
         assert!(unknown.contains("unknown button condition"), "{unknown}");
+    }
+
+    // HUD-100 (Q-2483): a chat channel's `requires` takes any mark of HUD-011, from the shared list, or a state of
+    // HLP-020; anything else, a negated or a combined term is refused.
+    #[test]
+    fn hud_100_q_2483_requires_takes_every_mark_and_every_button_state() {
+        let channel = |requires: &str| {
+            let source = MemorySource::new()
+                .with(
+                    MANIFEST_ID,
+                    "name='hud-fixture'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['hud']",
+                )
+                .with(
+                    super::FILE,
+                    format!("chat.channels=[{{name='clan',send='clan',requires='{requires}'}}]"),
+                );
+            Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap())
+                .map_err(|error| error.to_string())
+        };
+        let numbered = super::HUD_NUMBERED_MARKS.iter().flat_map(|prefix| {
+            [
+                format!("{prefix}:0"),
+                format!("{prefix}:100"),
+                format!("{prefix}:65535"),
+            ]
+        });
+        let accepted = super::HUD_MARKS
+            .iter()
+            .chain(super::SHOW_WHEN_STATES)
+            .map(|term| (*term).to_owned())
+            .chain(numbered)
+            .chain(["nation:2".to_owned()]);
+        for term in accepted {
+            assert!(super::channel_requirement(&term), "{term}");
+            let loaded = channel(&term);
+            assert!(loaded.is_ok(), "{term}: {:?}", loaded.err());
+        }
+        for term in [
+            "clan",
+            "in_clan",
+            "!own_clan",
+            "own_clan&party",
+            "clan_duty:x",
+            "clan_duty:65536",
+            "title:",
+            "nation:256",
+            "gm",
+            "me:in_party",
+        ] {
+            assert!(!super::channel_requirement(term), "{term}");
+            let error = channel(term).unwrap_err();
+            assert!(
+                error.contains("chat.channels[0].requires") && error.contains("unknown HUD mark or state"),
+                "{term}: {error}"
+            );
+        }
     }
 
     // HUD-118 (Q-2057): `input` takes the name of an INP-030 action, in the task bar and the command list; a missing,

@@ -454,6 +454,78 @@ impl FrontRuntime {
             && views::list(&self.content.profile, "fam.helper.events").any(|key| key == event)
     }
 
+    /// FAM-032A (Q-2416): the model inputs for the own familiar's model in the area `fam.model_area` names on the
+    /// familiar page that shows: the model the world gives the familiar (its entity's look, scale and equipment), or,
+    /// before its entity is known, its companion kind's template's look and scale. It stands facing the camera turned
+    /// by `iwn.preview.turn`, with no control to turn it, framed and lit as IWN-023's other area models. None without a
+    /// familiar out, a matching worn familiar item or a shown model area.
+    pub fn familiar_character_preview(&self) -> Option<crate::items::preview::PreviewRequest> {
+        use cs_profile::engine::{
+            companion_tables::COMPANION_KINDS, familiar_profile::MODEL_PAGES, items_ui::InventoryPreview,
+            npcs::NPC_TEMPLATES,
+        };
+        use cs_world::{items::outfit::WornWear, looks::LookSource};
+
+        if self.screen() != Screen::World {
+            return None;
+        }
+        let hud = self.hud.as_ref()?;
+        let bindings = &hud.windows.m13;
+        let familiars = &hud.items.familiars;
+        let pet = familiars.own()?;
+        let options = Options::from_profile(&self.content.profile);
+        let data = data(
+            &self.content,
+            &self.options.language,
+            &hud.items.player,
+            &hud.items.rows,
+            &options,
+        );
+        let rect = MODEL_PAGES.iter().find_map(|&page| {
+            let window = bindings
+                .id(&self.ui.windows, page)
+                .and_then(|id| self.ui.windows.window(id))
+                .filter(|window| window.visible())?;
+            let area = views::model_area(&hud.items.core, &data, pet, (&window.tree, bindings), page)?;
+            Some(window.tree.node(area)?.rect)
+        })?;
+        let settings = InventoryPreview::from_profile(&self.content.profile)?;
+        let entity = familiars.own.and_then(|id| self.world_entities()?.get(id));
+        let (source, equipment) = if let Some(entity) = entity {
+            (entity.look_source(None), entity.outfit.equipment.clone())
+        } else {
+            let template = self
+                .content
+                .tables
+                .get(COMPANION_KINDS)?
+                .get(u32::from(pet.kind))
+                .and_then(|row| views::number(row, "template"))?;
+            let row = self.content.tables.get(NPC_TEMPLATES)?.get(template)?;
+            let scale = match row.get("scale") {
+                Some(cs_formats::table::Value::F32(scale)) => scale,
+                _ => 1.0,
+            };
+            (
+                LookSource::Npc {
+                    template_look: views::number(row, "look"),
+                    scale,
+                },
+                Vec::new(),
+            )
+        };
+        Some(crate::items::preview::PreviewRequest {
+            rect,
+            angle: settings.turn.to_radians(),
+            dressing: crate::items::preview::Dressing {
+                source,
+                equipment,
+                cloak: None,
+                wear: WornWear::Unknown,
+            },
+            portrait: None,
+        })
+    }
+
     pub(crate) fn refresh_familiars(&mut self) {
         let filter = (
             self.current_setting("familiar.loot_stackable")

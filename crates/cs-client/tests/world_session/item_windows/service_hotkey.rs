@@ -1875,3 +1875,286 @@ fn map_210_q2281_a_service_window_opens_from_a_hiding_menu() {
         .count();
     assert_eq!(closes, 0);
 }
+
+/// IWN-089A (Q-2414): the fixture service's run: three frames the layout has, then a fourth it lacks.
+const RUN: &str = "run = { frames = ['group_img_load_0', 'group_img_load_1', 'group_img_load_2', 'group_img_load_3'], \
+                   group = 'group_fx', cover = 'img_cover' }";
+const RUN_COVER: &str = "icons/test-run-cover.ktx2";
+/// The frames the layout has and the pictures each holds.
+const RUN_FRAMES: [u8; 3] = [2, 2, 1];
+
+fn run_picture(frame: usize, picture: u8) -> String {
+    format!("icons/test-run-{frame}-{picture}.ktx2")
+}
+
+fn run_pictures(frame: usize) -> impl Iterator<Item = String> {
+    (0..RUN_FRAMES.get(frame).copied().unwrap_or(0)).map(move |picture| run_picture(frame, picture))
+}
+
+/// IWN-089A: adds `group_fx` to the service layout, holding `img_cover` and the frames `group_img_load_0` to `_2`, each
+/// a group of pictures. The layout authors all of them shown.
+fn run_layout(content: &mut FrontContent) {
+    let rect = "[90,0,108,50]";
+    let image = |texture: &str| format!("kind='image'\ntexture='{texture}'\nuv=[0,0,1,1]");
+    let mut controls = node("root.children", "group_fx", rect, "kind='window'");
+    controls += &node("root.children.children", "img_cover", rect, &image(RUN_COVER));
+    for (frame, &pictures) in RUN_FRAMES.iter().enumerate() {
+        controls += &node(
+            "root.children.children",
+            &format!("group_img_load_{frame}"),
+            rect,
+            "kind='window'",
+        );
+        for picture in 0..pictures {
+            controls += &node(
+                "root.children.children.children",
+                &format!("img_{picture}"),
+                rect,
+                &image(&run_picture(frame, picture)),
+            );
+        }
+    }
+    let children = layout_source("[0,0,160,170]", &controls).root.children;
+    content
+        .layouts
+        .get_mut(&format!("ui/{SERVICE}-test.cslayout"))
+        .unwrap()
+        .root
+        .children
+        .extend(children);
+}
+
+fn start_run(script: WorldScript) -> (FrontRuntime, FrameLoop, Recording) {
+    // Without a roulette, `btn_ok` performs.
+    let settings = SETTINGS.replace("roulette = { '100' = [100, 501, 502] }", RUN);
+    let (mut front, mut clock, log) = start_shaped(script, false, &settings, "0.016666667", run_layout);
+    run_until(&mut front, &mut clock, |front| {
+        front
+            .ui
+            .windows
+            .named_window(SERVICE)
+            .and_then(|id| front.ui.windows.window(id))
+            .is_some_and(|window| window.accepts_input())
+    });
+    (front, clock, log)
+}
+
+fn run_visible(front: &FrontRuntime, path: &str) -> bool {
+    let tree = window_tree(front, SERVICE);
+    let node = tree.find(path.split('/'));
+    assert!(node.is_some(), "the layout lacks {path}");
+    tree.is_visible(node.unwrap())
+}
+
+fn run_frame(front: &FrontRuntime, frame: usize) -> bool {
+    run_visible(front, &format!("group_fx/group_img_load_{frame}"))
+}
+
+fn run_frames_shown(front: &FrontRuntime) -> Vec<usize> {
+    (0..RUN_FRAMES.len())
+        .filter(|&frame| run_frame(front, frame))
+        .collect()
+}
+
+fn enabled(front: &FrontRuntime, id: &str) -> bool {
+    !window_tree(front, SERVICE)
+        .node(control(front, SERVICE, id))
+        .unwrap()
+        .disabled
+}
+
+fn assets_drawn(front: &mut FrontRuntime) -> Vec<String> {
+    draw(front)
+        .quads
+        .iter()
+        .filter_map(|quad| quad.texture.asset_id().map(str::to_owned))
+        .collect()
+}
+
+fn legacy_shown(front: &FrontRuntime) -> bool {
+    [
+        "img_cover_01",
+        "img_cover_02",
+        "img_s_load_0",
+        "img_s_load_1",
+        "img_f_load_0",
+    ]
+    .iter()
+    .any(|id| visible(front, SERVICE, id))
+}
+
+/// Runs frames until the pending reply is handled (`btn_cancel` is enabled again once no request or run holds the
+/// window), checking that the group and cover show while it waits and no frame does.
+fn wait_for_reply(front: &mut FrontRuntime, clock: &mut FrameLoop, what: &str) {
+    let mut waited = 0;
+    while !enabled(front, "btn_cancel") && run_frames_shown(front).is_empty() {
+        assert!(
+            run_visible(front, "group_fx"),
+            "{what}: the group shows while waiting"
+        );
+        assert!(
+            run_visible(front, "group_fx/img_cover"),
+            "{what}: the cover shows while waiting"
+        );
+        assert!(!legacy_shown(front), "{what}");
+        waited += 1;
+        assert!(waited < 30, "{what}: no reply");
+        clock.run(front);
+    }
+}
+
+// IWN-089A (Q-2414): with a `run`, a perform reply whose outcome has an animation plays the run's frames, a success and
+// a failure alike: one frame shown at a time, in order, each for one `iwn.service_frame` (0.1 s, six frames at 60 Hz),
+// the missing fourth skipped; the group and cover show from sending until the run ends, when all hide and the result
+// shows. The lock lasts as long as the run, with no cover steps after it. IWN-089's covers and frame rows stay hidden.
+#[test]
+fn iwn_089a_q2414_run_plays_its_frames_in_order_for_both_outcomes() {
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                1250,
+                0,
+                100,
+                vec![(at(BAG, 0), stack(100, 5)), (at(BAG, 1), stack(501, 6))],
+            ),
+        )
+        .at(
+            0,
+            ServerMessage::ServiceOpen {
+                npc: NPC,
+                service: SERVICE_ID,
+            },
+        )
+        .on_send(
+            service_request(0, ServiceAction::Perform),
+            [(0, service_result(0, ServiceAction::Perform, ItemCode::Ok, 1))],
+        )
+        .on_send(
+            service_request(1, ServiceAction::Perform),
+            [(0, service_result(1, ServiceAction::Perform, ItemCode::Ok, 2))],
+        );
+    let (mut front, mut clock, log) = start_run(script);
+    // Outside a run the group and every frame are hidden, though the layout authors them shown.
+    assert!(!run_visible(&front, "group_fx"));
+    assert!(!run_visible(&front, "group_fx/img_cover"));
+    assert!(run_frames_shown(&front).is_empty());
+    assert!(!assets_drawn(&mut front).contains(&RUN_COVER.to_owned()));
+    let result_rect = window_tree(&front, SERVICE)
+        .node(control(&front, SERVICE, "result"))
+        .unwrap()
+        .rect;
+    for (seq, outcome) in [(0_u16, "success"), (1, "failure")] {
+        click_at(&mut front, &mut clock, SERVICE, "text_gold", MouseButton::Left);
+        stage(&mut front, &mut clock);
+        click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+        assert_eq!(
+            item_messages(&log).last(),
+            Some(&service_request(seq, ServiceAction::Perform)),
+            "{outcome}"
+        );
+        wait_for_reply(&mut front, &mut clock, outcome);
+        for step in 0..RUN_FRAMES.len() * 6 {
+            let frame = step / 6;
+            assert_eq!(run_frames_shown(&front), [frame], "{outcome} step {step}");
+            assert!(run_visible(&front, "group_fx"), "{outcome} step {step}");
+            assert!(run_visible(&front, "group_fx/img_cover"), "{outcome} step {step}");
+            assert!(!legacy_shown(&front), "{outcome} step {step}");
+            assert!(!enabled(&front, "btn_cancel"), "{outcome} step {step}: locked");
+            let drawn = assets_drawn(&mut front);
+            assert!(drawn.contains(&RUN_COVER.to_owned()), "{outcome} step {step}");
+            for other in 0..RUN_FRAMES.len() {
+                for picture in run_pictures(other) {
+                    assert_eq!(
+                        drawn.contains(&picture),
+                        other == frame,
+                        "{outcome} step {step}: {picture}"
+                    );
+                }
+            }
+            clock.run(&mut front);
+        }
+        // The run, and the lock with it, ends with its last frame: everything hides and the result shows.
+        assert!(enabled(&front, "btn_cancel"), "{outcome}: unlocked");
+        for _ in 0..12 {
+            assert!(run_frames_shown(&front).is_empty(), "{outcome}");
+            assert!(!run_visible(&front, "group_fx"), "{outcome}");
+            assert!(!run_visible(&front, "group_fx/img_cover"), "{outcome}");
+            assert!(!legacy_shown(&front), "{outcome}");
+            assert_eq!(
+                roulette_icon(&mut front, result_rect).as_deref(),
+                Some("icons/test-material-b.ktx2"),
+                "{outcome}"
+            );
+            clock.run(&mut front);
+        }
+    }
+}
+
+// IWN-089A (Q-2414): any reply other than a perform whose outcome has an animation hides the group and cover at once
+// and plays no frame: a preview (whose outcome has one), a refusal, and an outcome without one.
+#[test]
+fn iwn_089a_q2414_a_preview_a_refusal_and_a_plain_outcome_play_no_run() {
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                1250,
+                0,
+                100,
+                vec![(at(BAG, 0), stack(100, 5)), (at(BAG, 1), stack(501, 6))],
+            ),
+        )
+        .at(
+            0,
+            ServerMessage::ServiceOpen {
+                npc: NPC,
+                service: SERVICE_ID,
+            },
+        )
+        .on_send(
+            service_request(0, ServiceAction::Preview),
+            [(0, service_result(0, ServiceAction::Preview, ItemCode::Ok, 1))],
+        )
+        .on_send(
+            service_request(1, ServiceAction::Perform),
+            [(0, service_result(1, ServiceAction::Perform, ItemCode::Failed, 0))],
+        )
+        .on_send(
+            service_request(2, ServiceAction::Perform),
+            [(0, service_result(2, ServiceAction::Perform, ItemCode::Ok, 3))],
+        );
+    let (mut front, mut clock, log) = start_run(script);
+    for (seq, action, button, reply) in [
+        (0_u16, ServiceAction::Preview, "btn_review", "preview"),
+        (1, ServiceAction::Perform, "btn_ok", "refusal"),
+        (2, ServiceAction::Perform, "btn_ok", "no animation"),
+    ] {
+        // A preview keeps the staging; Cancel resets it.
+        click_at(&mut front, &mut clock, SERVICE, "btn_cancel", MouseButton::Left);
+        stage(&mut front, &mut clock);
+        click_at(&mut front, &mut clock, SERVICE, button, MouseButton::Left);
+        assert_eq!(
+            item_messages(&log).last(),
+            Some(&service_request(seq, action)),
+            "{reply}"
+        );
+        wait_for_reply(&mut front, &mut clock, reply);
+        for step in 0..24 {
+            assert!(enabled(&front, "btn_cancel"), "{reply} step {step}");
+            assert!(run_frames_shown(&front).is_empty(), "{reply} step {step}");
+            assert!(!run_visible(&front, "group_fx"), "{reply} step {step}");
+            assert!(!run_visible(&front, "group_fx/img_cover"), "{reply} step {step}");
+            assert!(!legacy_shown(&front), "{reply} step {step}");
+            let drawn = assets_drawn(&mut front);
+            assert!(
+                (0..RUN_FRAMES.len())
+                    .flat_map(run_pictures)
+                    .chain([RUN_COVER.to_owned()])
+                    .all(|asset| !drawn.contains(&asset)),
+                "{reply} step {step}: {drawn:?}"
+            );
+            clock.run(&mut front);
+        }
+    }
+}

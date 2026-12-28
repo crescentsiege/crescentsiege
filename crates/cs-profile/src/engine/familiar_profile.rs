@@ -155,6 +155,18 @@ pub fn state_text_effects(profile: &Profile) -> Vec<StateTextEffect> {
     read(profile, "fam.state.text_effects").unwrap_or_default()
 }
 
+/// FAM-032A (Q-2416): the familiar pages that may show the familiar's model.
+pub const MODEL_PAGES: &[&str] = &["familiar_state", "familiar_items"];
+
+/// FAM-032A (Q-2416): the area of `window` (`familiar_state` or `familiar_items`) in which the own familiar's model
+/// stands, from `fam.model_area`; none by default.
+pub fn model_area<'a>(profile: &'a Profile, window: &str) -> Option<&'a str> {
+    match field(profile.get("fam.model_area")?, window)? {
+        ProfileValue::Str(area) if !area.is_empty() => Some(area),
+        _ => None,
+    }
+}
+
 pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
     let windows = record(
         &[],
@@ -261,6 +273,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ),
             EMPTY,
             "Text effects for named controls on the familiar state page, in priority order.",
+        ),
+        Entry::binding(
+            "fam.model_area",
+            map(V::enumeration(MODEL_PAGES), CONTROL, MODEL_PAGES.len() as u32),
+            fields([]),
+            "Area of the familiar state or items page in which the own familiar's model stands (FAM-032A).",
         ),
         Entry::binding(
             "fam.bar.count_effect",
@@ -623,6 +641,17 @@ pub(crate) fn validate(profile: &Profile, source: &dyn ProfileSource, problems: 
                     .any(|path| !matches!(path, ProfileValue::Str(path) if control_path(path)))
             {
                 invalid("fam.windows", format!("{name}: invalid search path"));
+            }
+        }
+    }
+    // FAM-032A (Q-2416): each page names one area by its control path.
+    if let Some(ProfileValue::Record(pages)) = profile.get("fam.model_area") {
+        for (page, area) in pages {
+            if !matches!(area, ProfileValue::Str(path) if control_path(path)) {
+                invalid(
+                    "fam.model_area",
+                    format!("{page}: expected an area's control path"),
+                );
             }
         }
     }

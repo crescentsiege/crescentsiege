@@ -893,6 +893,7 @@ mod tests {
             recruiting: false,
             running: None,
             party_invite_shown: false,
+            marks: Default::default(),
         }
     }
 
@@ -984,6 +985,137 @@ mod tests {
             chat.set_party_available(true);
             assert!(sent(chat.send(party, false, "inside", in_party)), "{requires:?}");
         }
+    }
+
+    /// A local player for whom the `requires` term `term`, a mark of HUD-011 or a state of HLP-020, is `on`; None when
+    /// no state of the local player makes it so. A term the shared lists do not name panics.
+    fn holding(term: &str, on: bool) -> Option<Player> {
+        use crate::hud::OwnMarks;
+        let base = player();
+        let marks = |marks: OwnMarks| Player { marks, ..base };
+        let none = OwnMarks::default();
+        let clan = OwnMarks { clan: 7, ..none };
+        Some(match term {
+            "own_clan" => marks(if on { clan } else { none }),
+            "allied_clan" => marks(OwnMarks {
+                alliance: if on { 3 } else { 0 },
+                ..clan
+            }),
+            "friend" => marks(OwnMarks { friend: on, ..none }),
+            "blocked" => marks(OwnMarks { blocked: on, ..none }),
+            "clan_war" => marks(OwnMarks { clan_war: on, ..clan }),
+            "clan_battle_opponent" => marks(OwnMarks {
+                clan_battle_opponent: on,
+                ..clan
+            }),
+            "reported" => marks(OwnMarks { reported: on, ..none }),
+            "event" => marks(OwnMarks { event: on, ..none }),
+            "hostile" | "never" => return (!on).then_some(base),
+            "party" => Player { party: on, ..base },
+            "in_party" => Player { in_party: on, ..base },
+            "party_leader" => Player {
+                party_leader: on,
+                ..base
+            },
+            "recruiting" => Player {
+                recruiting: on,
+                ..base
+            },
+            "sitting" => Player { sitting: on, ..base },
+            "standing" => Player { sitting: !on, ..base },
+            "helper_ready" => Player {
+                helper_ready: on,
+                ..base
+            },
+            "helper_locked" => Player {
+                helper_ready: !on,
+                ..base
+            },
+            "running" => Player {
+                running: Some(on),
+                ..base
+            },
+            "walking" => Player {
+                running: Some(!on),
+                ..base
+            },
+            "party_invite_shown" => Player {
+                party_invite_shown: on,
+                ..base
+            },
+            "party_button_shown" => Player {
+                party_invite_shown: !on,
+                ..base
+            },
+            _ => {
+                let (prefix, value) = term
+                    .split_once(':')
+                    .unwrap_or_else(|| panic!("unknown term {term}"));
+                let value: u16 = value.parse().unwrap();
+                let other = value.wrapping_add(1);
+                match prefix {
+                    "clan_duty" => {
+                        let duty = if on { value } else { other % 256 };
+                        marks(OwnMarks {
+                            duty: u8::try_from(duty).ok()?,
+                            ..clan
+                        })
+                    }
+                    "title" => marks(OwnMarks {
+                        title: if on { value } else { other },
+                        ..none
+                    }),
+                    "nation" => Player {
+                        nation: u8::try_from(if on { value } else { other % 256 }).unwrap(),
+                        ..base
+                    },
+                    _ => panic!("unknown term {term}"),
+                }
+            }
+        })
+    }
+
+    /// HUD-100, HUD-115 (Q-2483): every term the profile check takes in a channel's `requires`, each mark of HUD-011
+    /// and each state of HLP-020 in the shared lists, sends a line on that channel while it holds for the local player
+    /// and none while it does not. Only `hostile` (WAR-006: never towards oneself), `never` and a duty above 255 never
+    /// hold.
+    #[test]
+    fn hud_100_q_2483_every_accepted_requires_term_sends_only_while_it_holds() {
+        let numbered = hud::HUD_NUMBERED_MARKS
+            .iter()
+            .flat_map(|prefix| ["0", "1", "100", "300"].map(|value| format!("{prefix}:{value}")));
+        let terms: Vec<String> = hud::HUD_MARKS
+            .iter()
+            .chain(hud::SHOW_WHEN_STATES)
+            .map(|term| (*term).to_owned())
+            .chain(numbered)
+            .chain(["nation:2".to_owned()])
+            .collect();
+        let mut never = Vec::new();
+        for term in &terms {
+            let profile = fixture(&format!(
+                "chat.channels=[{{name='guarded',send='clan',requires='{term}'}}]"
+            ));
+            let mut chat = Chat::new(&profile);
+            chat.set_party_available(true);
+            let channel = chat.channel("guarded").unwrap();
+            let mut sent = |text: &str, player: Player| {
+                matches!(
+                    chat.send(channel, false, text, player),
+                    Some(Intent::Send(ClientMessage::ChatSend {
+                        channel: Wire::Clan,
+                        ..
+                    }))
+                )
+            };
+            let off = holding(term, false).unwrap_or_else(|| panic!("{term}: no state where it fails"));
+            assert!(!sent("off", off), "{term}: sent while it fails");
+            match holding(term, true) {
+                Some(on) => assert!(sent("on", on), "{term}: not sent while it holds"),
+                None => never.push(term.as_str()),
+            }
+        }
+        assert_eq!(never, ["hostile", "never", "clan_duty:300"]);
     }
 
     #[test]

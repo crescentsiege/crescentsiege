@@ -1,0 +1,548 @@
+//! Server timing of a cast, measured on the test clock (specs/47 SKS-030, SKS-034, SKS-036,
+//! SKS-038; specs/43 WLD-080): for each message the caster gets, the tick it is queued in and its
+//! time from the request's arrival. Nothing here changes a timing: the tests pin what the server
+//! does now, and print each timeline (`-- --nocapture`).
+//!
+//! The zone handles a request when it arrives, part-way into a tick (`RequestOffset`); what it
+//! sends then is at 0 ms. What a tick sends is at that tick's boundary: k ticks after the
+//! request's tick, k × 50 ms − the offset.
+
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// The arrival of every request below, 17 ms after its tick's boundary.
+const OFFSET_MS: u64 = 17;
+const TICK_MS: u64 = 50;
+
+/// Every message the zone queued for `bot` before a `TargetHp` round trip on `barrier`.
+async fn drain(bot: &mut Bot, barrier: EntityId) -> Vec<ServerMessage> {
+    bot.target_hp(barrier).unwrap();
+    timeout(WATCHDOG, async {
+        let mut seen = Vec::new();
+        loop {
+            let message = bot.recv_without_social_notices().await.unwrap();
+            if matches!(&message, ServerMessage::TargetHp(reply) if reply.id == barrier) {
+                return seen;
+            }
+            seen.push(message);
+        }
+    })
+    .await
+    .expect("drain did not receive its TargetHp reply")
+}
+
+/// One line of a timeline: the tick after the request's (0 = while the request was handled), the
+/// time from the request's arrival, and the message.
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    tick: u64,
+    ms: u64,
+    what: String,
+}
+
+/// A label for the messages a timeline keeps: a cast's own, the caster's vitals, landings, hp
+/// pushes (not `barrier`'s reply), item results and strikes.
+fn label(message: &ServerMessage, barrier: EntityId) -> Option<String> {
+    Some(match message {
+        ServerMessage::SkillCastStart(start) => {
+            format!(
+                "SkillCastStart skill {} cast_time {}",
+                start.skill, start.cast_time
+            )
+        }
+        ServerMessage::SkillFire(fire) => format!(
+            "SkillFire skill {} landing {:.3}{}",
+            fire.skill,
+            fire.landing,
+            if fire.seq.is_some() { " (seq)" } else { "" }
+        ),
+        ServerMessage::SelfStats(stats) => format!("SelfStats mp {}", stats.mp),
+        ServerMessage::SkillEffect(effect) => format!(
+            "SkillEffect skill {} hits {} hp {:?}",
+            effect.skill,
+            effect.entries.len(),
+            effect.entries.iter().map(|hit| hit.hp).collect::<Vec<_>>()
+        ),
+        ServerMessage::TargetHp(hp) if hp.id != barrier => format!("TargetHp {} change {}", hp.id, hp.change),
+        ServerMessage::ItemResult(item) => format!("ItemResult {:?}", item.code),
+        ServerMessage::AttackResult(_) => "AttackResult".to_owned(),
+        ServerMessage::SkillFailed(failed) => format!("SkillFailed skill {} {:?}", failed.skill, failed.code),
+        ServerMessage::SkillInterrupted(stop) => format!("SkillInterrupted {:?}", stop.reason),
+        _ => return None,
+    })
+}
+
+/// Steps `ticks` ticks one at a time and lists what the caster got before the first and after
+/// each, timed from a request that arrived `offset_ms` into tick 0.
+async fn timeline(a: &mut Arena, ticks: u64, offset_ms: u64) -> Vec<Line> {
+    let barrier = a.passive;
+    let mut lines = Vec::new();
+    for tick in 0..=ticks {
+        if tick > 0 {
+            a.tick(1).await;
+        }
+        let ms = (tick * TICK_MS).saturating_sub(offset_ms);
+        for message in drain(&mut a.caster, barrier).await {
+            if let Some(what) = label(&message, barrier) {
+                lines.push(Line { tick, ms, what });
+            }
+        }
+    }
+    lines
+}
+
+fn print(name: &str, lines: &[Line]) {
+    eprintln!("timeline {name}:");
+    for line in lines {
+        eprintln!("  tick +{:>3}  {:>5} ms  {}", line.tick, line.ms, line.what);
+    }
+}
+
+/// The (tick, message prefix) pairs of `lines` that start with one of `kinds`.
+fn ticks_of(lines: &[Line], kinds: &[&str]) -> Vec<(u64, String)> {
+    lines
+        .iter()
+        .filter(|line| kinds.iter().any(|kind| line.what.starts_with(kind)))
+        .map(|line| {
+            (
+                line.tick,
+                line.what.split(' ').next().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+const TIMING_RULES: &str = "rules.skill_timing = function(caster, skill)
+    if skill.id == 400 then
+        return {cast_time = skill.cast_time, cooldown = 0, fire_delay = 0.2}
+    end
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown}
+end
+local derive = rules.derive_stats
+rules.derive_stats = function(c)
+    local stats = derive(c)
+    stats.attack_reach = 3
+    local right = c.equipment.right_hand
+    if right and right.id == 9001 then stats.attack_interval = 2 end
+    if right and right.id == 9004 then stats.attack_interval = 0.5 end
+    return stats
+end
+";
+
+/// Skill 400: a mage's area spell at a monster, 1 s cast time and (by `skill_timing`) a 0.2 s
+/// `fire_delay`, 10 mp, flying at 10 m/s, harming every enemy within 2 m of the target.
+/// Skill 401: a bow's instant shot (kind 77), 5 mp, flying at 20 m/s. Skill 402: the automatic
+/// skill of weapon kind 79, 1 s cast time (a 1.5 s interval with the 0.5 s gap).
+const TIMING_SKILLS: &str = "
+[[row]]
+id = 400
+name = \"test.timing_area\"
+aim = \"target\"
+affects = \"enemies\"
+range = 10
+cast_time = 1
+mp_cost = 10
+flight_speed = 10
+
+[[row]]
+id = 401
+name = \"test.timing_bow\"
+aim = \"target\"
+affects = \"enemies\"
+range = 10
+mp_cost = 5
+flight_speed = 20
+weapon = [77]
+
+[[row]]
+id = 402
+name = \"test.timing_auto_slow\"
+aim = \"target\"
+affects = \"enemies\"
+range = 5
+cast_time = 1
+";
+
+/// The arena's skill settings with a second `auto_attack` row: weapon kind 79 casts skill 402.
+const TIMING_SETTINGS: &str = "range_target_radius = true
+background_max = 2
+miss_resets_cooldown = true
+global_cooldown = 0
+auto_attack_gap = 0.5
+auto_attack = [{weapon_kinds = [77], classes = [1], skill = 34}, {weapon_kinds = [79], classes = [1], skill = 402}]
+";
+
+const TIMING_EFFECTS: &str = "
+[[row]]
+skill = 400
+order = 0
+kind = \"spell\"
+hit_mode = \"always\"
+amount = -5
+radius = 2
+
+[[row]]
+skill = 401
+order = 0
+kind = \"spell\"
+hit_mode = \"always\"
+amount = -5
+";
+
+/// The arena's items with 9001 a weapon of kind 78 (2 s strike interval by [`TIMING_RULES`]) and
+/// 9004 one of kind 78 too (0.5 s); 9005 stays the kind 77 bow of the `auto_attack` row, and
+/// 9002 is a kind 79 weapon (skill 402's row).
+fn timing_items() -> String {
+    ITEMS
+        .replace(
+            "id = 9002\nname = 'test.dead_item_spell'\nuse_dead = true\nuse_skill = 21\nuse_consume = 1\n",
+            "id = 9002\nname = 'test.dead_item_spell'\ncategory = 'weapon'\nkind = 79\nslots = [0]\n",
+        )
+        .replace(
+            "id = 9001\nname = 'test.reagent'\n",
+            "id = 9001\nname = 'test.reagent'\ncategory = 'weapon'\nkind = 78\nslots = [0]\n",
+        )
+        .replace(
+            "id = 9004\nname = 'test.ground_item'\nuse_skill = 32\nuse_consume = 1\n",
+            "id = 9004\nname = 'test.ground_item'\ncategory = 'weapon'\nkind = 78\nslots = [0]\n",
+        )
+}
+
+/// The caster arena with the timing skills, items and rules, `TargetHp` pushes on, and `skill_34`
+/// added to the automatic skill's row.
+async fn timing_arena(skill_34: &str) -> Arena {
+    let skills = format!(
+        "{}\n{}\n{TIMING_SKILLS}",
+        include_str!("../../zone/skills_cast.toml").replace(
+            "name = \"test.auto\"\n",
+            &format!("name = \"test.auto\"\n{skill_34}")
+        ),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{TIMING_EFFECTS}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let items = timing_items();
+    let files = [
+        (
+            "profile/profile.toml",
+            "name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '3.0'\n[parts]\nvalues = ['looks', 'interest', 'skills', 'npc', 'combat']",
+        ),
+        ("profile/combat.toml", "target_hp_push = true"),
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+        ("tables/items.toml", items.as_str()),
+        ("profile/skills.toml", TIMING_SETTINGS),
+    ];
+    let extras = ArenaExtras {
+        rules: TIMING_RULES,
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    Arena::configured(1, true, false, false, None, extras).await
+}
+
+/// Moves the bag item at `index` (serial `serial`) to the right hand; `seq` answers it.
+fn wield(a: &Arena, index: u16, serial: u64, seq: u16) {
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq,
+            from: Pos { area: 1, index },
+            to: Pos { area: 0, index: 0 },
+            serial,
+            count: 0,
+        })
+        .unwrap();
+}
+
+/// Two more monsters of the target's template within the area: at 1 m and at 1.5 m of it.
+async fn crowd(a: &Arena) -> [EntityId; 2] {
+    let mut copies = [0; 2];
+    for (copy, at) in copies.iter_mut().zip([[11.0, 0.0, 4.0], [10.0, 0.0, 5.5]]) {
+        let Reply::Spawned(id) = a.command(Command::SpawnCopy { template: 1, at }).await else {
+            unreachable!()
+        };
+        a.command(Command::MoveNpc(id, at)).await;
+        *copy = id;
+    }
+    copies
+}
+
+/// SKS-030, SKS-034, SKS-036, SKS-038 (Q-2367, Q-2373, Q-2390, Q-2184): a mage's area spell at a
+/// monster with two more beside it, from standing (4 m from the target) and from walking (a run
+/// report to 6.5 m, then a `stop` report waiting with the `SkillCast`, 3.5 m from the target).
+/// Arriving 17 ms into tick 0: the request is checked and `SkillCastStart` sent at once (0 ms);
+/// the fire is due 1 s × 1 + 0.2 s later, on the first boundary at or after 1.217 s, tick 25
+/// (1233 ms): the mana is taken there, `SkillFire` then the caster's `SelfStats` (mp 50 → 40).
+/// The landing is 4 m ÷ 10 m/s = 0.4 s after a fire on a boundary: tick 33 (1633 ms), where
+/// `SkillEffect` (three hits) and the three `TargetHp` pushes go out together. From walking the
+/// waiting `stop` is applied before the cast (ARCH-082), the start is the same, and the shorter
+/// 0.35 s flight lands on tick 32 (1583 ms). The server's own share over the data's 1.6 s (1.55 s)
+/// is the 33 ms of the fire's boundary; the landing adds no rounding of its own from a boundary.
+#[tokio::test]
+async fn sks_030_036_038_late_damage_area_spell_timeline() {
+    let _timed = Timed::start("sks_late_damage_area");
+    for walking in [false, true] {
+        let mut a = timing_arena("").await;
+        let copies = crowd(&a).await;
+        if walking {
+            a.caster
+                .move_input(walk([6.5, 0.0, 4.0], 1, MoveMode::Run))
+                .unwrap();
+            a.tick(1).await;
+            drain(&mut a.caster, a.passive).await;
+            a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+                .await;
+            a.caster
+                .move_input(walk([6.5, 0.0, 4.0], 2, MoveMode::Stop))
+                .unwrap();
+        } else {
+            a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+                .await;
+        }
+        a.caster.skill_cast(request(400, Some(a.npc), None)).unwrap();
+        let lines = timeline(&mut a, 36, OFFSET_MS).await;
+        print(
+            if walking {
+                "area from walking"
+            } else {
+                "area from standing"
+            },
+            &lines,
+        );
+        let landing = if walking { 32 } else { 33 };
+        assert_eq!(
+            ticks_of(
+                &lines,
+                &[
+                    "SkillCastStart",
+                    "SkillFire",
+                    "SelfStats",
+                    "SkillEffect",
+                    "TargetHp"
+                ]
+            ),
+            [
+                (0, "SkillCastStart".to_owned()),
+                (25, "SkillFire".to_owned()),
+                (25, "SelfStats".to_owned()),
+                (landing, "SkillEffect".to_owned()),
+                (landing, "TargetHp".to_owned()),
+                (landing, "TargetHp".to_owned()),
+                (landing, "TargetHp".to_owned()),
+            ],
+            "walking {walking}: {lines:#?}"
+        );
+        let effect = lines
+            .iter()
+            .find(|line| line.what.starts_with("SkillEffect"))
+            .unwrap();
+        assert!(effect.what.contains("hits 3"), "{effect:?}");
+        let fire = lines
+            .iter()
+            .find(|line| line.what.starts_with("SkillFire"))
+            .unwrap();
+        assert_eq!(fire.ms, 1233);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.what == "SelfStats mp 40" && line.tick == 25)
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.what.starts_with("TargetHp"))
+                .count(),
+            copies.len() + 1
+        );
+        a.server.shutdown().await.unwrap();
+    }
+}
+
+/// SKS-031, SKS-036, SKS-038 (Q-2373, Q-2184), WLD-080: a bow user puts the bow (kind 77) in the
+/// right hand and shoots the instant skill 401 at the monster 4 m away, both requests arriving
+/// 17 ms into tick 0. Without auto-attack, and with auto-attack on with the 0.5 s weapon (a
+/// strike interval running: the strike on the `AttackStart`'s tick, the requests 3 ticks
+/// later), the server answers both at once (0 ms): the wield's `SelfStats` and `ItemResult`, then `SkillFire` with its `seq`
+/// and the caster's `SelfStats` (mp 50 → 45); the 0.2 s flight lands on the first boundary at or
+/// after 17 ms + 0.2 s, tick 5 (233 ms), with `SkillEffect` and the `TargetHp` push. A running
+/// interval delays nothing: the bow's first automatic shot (skill 34) comes when the 0.5 s
+/// weapon's swing is due by the 0.5 s automatic interval, from that swing. When the automatic
+/// skill has a 0.5 s cast time of its own and is casting, the instant shot is refused `busy`
+/// (SKS-031 step 4, Q-2466: neither held for the cast's end nor cutting it) and the client has to
+/// ask again.
+#[tokio::test]
+async fn sks_036_038_wld_080_late_damage_bow_weapon_change_and_instant_shot() {
+    let _timed = Timed::start("sks_late_damage_bow");
+    // No interval running.
+    let mut a = timing_arena("").await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    let sent = Instant::now();
+    wield(&a, 4, 14, 90);
+    a.caster.skill_cast(request(401, Some(a.npc), None)).unwrap();
+    let lines = timeline(&mut a, 6, OFFSET_MS).await;
+    eprintln!(
+        "bow: wall clock from the requests to the tick-0 replies, in process: {:?}",
+        sent.elapsed()
+    );
+    print("bow, no interval", &lines);
+    // The wield's own `SelfStats` (the worn weapon's stats) comes before its `ItemResult`.
+    let shot = [
+        (0, "SelfStats".to_owned()),
+        (0, "ItemResult".to_owned()),
+        (0, "SkillFire".to_owned()),
+        (0, "SelfStats".to_owned()),
+        (5, "SkillEffect".to_owned()),
+        (5, "TargetHp".to_owned()),
+    ];
+    let kinds = [
+        "ItemResult",
+        "SkillFire",
+        "SelfStats",
+        "SkillEffect",
+        "TargetHp",
+        "SkillFailed",
+    ];
+    assert_eq!(ticks_of(&lines, &kinds), shot, "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.what == "SkillFire skill 401 landing 0.233 (seq)")
+    );
+    a.server.shutdown().await.unwrap();
+
+    // A strike interval running: the 0.5 s weapon 9004 swings on the AttackStart's tick.
+    let mut a = timing_arena("").await;
+    wield(&a, 3, 13, 91);
+    item_ok(&mut a.caster, 91).await;
+    a.caster.attack_start(a.npc).unwrap();
+    let lines = timeline(&mut a, 3, 0).await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    wield(&a, 4, 14, 92);
+    a.caster.skill_cast(request(401, Some(a.npc), None)).unwrap();
+    let after = timeline(&mut a, 12, OFFSET_MS).await;
+    print("bow, strike interval running: before the change", &lines);
+    print("bow, strike interval running: from the change", &after);
+    let kinds = [
+        "ItemResult",
+        "SkillFire skill 401",
+        "SelfStats",
+        "SkillEffect skill 401",
+        "TargetHp",
+        "SkillFailed",
+    ];
+    assert_eq!(ticks_of(&after, &kinds), shot, "{after:#?}");
+    // The strike came on the tick after the AttackStart; the bow's first automatic shot comes 10
+    // ticks (0.5 s) after it.
+    let strike = lines
+        .iter()
+        .find(|line| line.what == "AttackResult")
+        .map(|line| line.tick);
+    assert_eq!(strike, Some(1), "{lines:#?}");
+    let automatic = after
+        .iter()
+        .find(|line| line.what.starts_with("SkillFire skill 34"))
+        .map(|line| line.tick + 3);
+    assert_eq!(automatic, Some(11), "{after:#?}");
+    a.server.shutdown().await.unwrap();
+
+    // The automatic skill casting (0.5 s) when the instant shot is asked for.
+    let mut a = timing_arena("cast_time = 0.5\n").await;
+    wield(&a, 4, 14, 93);
+    item_ok(&mut a.caster, 93).await;
+    a.caster.attack_start(a.npc).unwrap();
+    let before = timeline(&mut a, 3, 0).await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    a.caster.skill_cast(request(401, Some(a.npc), None)).unwrap();
+    let busy = timeline(&mut a, 12, OFFSET_MS).await;
+    print("bow, automatic cast casting: before the shot", &before);
+    print("bow, automatic cast casting: from the shot", &busy);
+    assert_eq!(
+        busy.first().map(|line| (line.tick, line.what.as_str())),
+        Some((0, "SkillFailed skill 401 Busy")),
+        "{busy:#?}"
+    );
+    // Q-2466: the refused shot is not kept for later, and the automatic cast is not cut: it fires
+    // 0.5 s after the `AttackStart`, 7 ticks after the shot's request.
+    assert!(
+        !busy
+            .iter()
+            .any(|line| line.what.starts_with("SkillFire skill 401")
+                || line.what.starts_with("SkillInterrupted")),
+        "{busy:#?}"
+    );
+    assert_eq!(
+        busy.iter()
+            .find(|line| line.what.starts_with("SkillFire skill 34"))
+            .map(|line| line.tick),
+        Some(7),
+        "{busy:#?}"
+    );
+    a.server.shutdown().await.unwrap();
+}
+
+/// WLD-080, SKS-039 (Q-2463): a change of weapons with a strike interval running never starts the
+/// new weapon's interval at the change. Swinging on tick S (the `AttackStart`'s next tick for a
+/// strike, its own for an automatic cast), the change on tick C = S + 5: a basic strike is next due
+/// at S + the interval of the weapon worn then (WLD-080's "since its last swing"), so 2 s → 0.5 s
+/// swings on S + 10 (not C + 10) and 0.5 s → 2 s on S + 40 (not C + 40); 0.5 s weapon → bow
+/// (0.5 s automatic interval) on S + 10 and bow → 2 s weapon on S + 40 likewise. Between two
+/// automatic weapons the next cast falls due one interval of the worn weapon after the last one
+/// started: bow (0.5 s) → kind 79 (1.5 s) starts skill 402 on S + 30 (the old chain gave S + 10);
+/// kind 79 → bow is due on S + 10, but skill 402, casting since S for 1 s, goes on and holds the
+/// main slot until it fires on S + 20, where the bow shoots (SKS-031 step 4, SKS-034 Q-2390; the
+/// old chain gave S + 30). With the change on S + 25, after that fire, the bow's S + 10 has passed
+/// and it shoots at once, on the next tick, S + 26 (the old chain gave S + 30).
+#[tokio::test]
+async fn wld_080_sks_039_a_weapon_change_keeps_the_running_strike_interval() {
+    let _timed = Timed::start("wld_080_weapon_change_interval");
+    // (first weapon's bag index and serial, second's, the change's tick after the first swing's
+    // timeline began, ticks from the first swing to the next).
+    let cases = [
+        ((0, 10), (3, 13), 5, 10),
+        ((3, 13), (0, 10), 5, 40),
+        ((3, 13), (4, 14), 5, 10),
+        ((4, 14), (0, 10), 5, 40),
+        ((4, 14), (1, 11), 5, 30),
+        ((1, 11), (4, 14), 5, 20),
+        ((1, 11), (4, 14), 25, 26),
+    ];
+    for (first, second, change, next) in cases {
+        let mut a = timing_arena("").await;
+        a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+        wield(&a, first.0, first.1, 94);
+        item_ok(&mut a.caster, 94).await;
+        a.caster.attack_start(a.npc).unwrap();
+        let swings = |lines: &[Line]| -> Vec<u64> {
+            lines
+                .iter()
+                .filter(|line| {
+                    line.what == "AttackResult"
+                        || line.what.starts_with("SkillFire skill 34")
+                        || line.what.starts_with("SkillCastStart skill 402")
+                })
+                .map(|line| line.tick)
+                .collect()
+        };
+        let before = timeline(&mut a, change, 0).await;
+        let first_swing = swings(&before).first().copied().expect("a first swing");
+        // The first weapon goes back to the second's bag place.
+        wield(&a, second.0, second.1, 95);
+        let after = timeline(&mut a, 45, 0).await;
+        print(&format!("weapon change {first:?} -> {second:?}: before"), &before);
+        print(&format!("weapon change {first:?} -> {second:?}: after"), &after);
+        let next_swing = swings(&after).first().map(|tick| tick + change);
+        assert_eq!(
+            next_swing.map(|tick| tick - first_swing),
+            Some(next),
+            "{first:?} -> {second:?}: {before:#?} {after:#?}"
+        );
+        a.server.shutdown().await.unwrap();
+    }
+}

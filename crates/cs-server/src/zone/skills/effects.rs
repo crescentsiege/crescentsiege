@@ -30,6 +30,12 @@ use super::{
 
 const RECIPIENTS_MAX: usize = 256;
 
+/// Whether `effect` lands on an area: a radius above 0, unless the ground cast met an enemy and
+/// lands on it alone (SKS-038, Q-2464).
+fn area(flight: &Flight, effect: &SkillEffect<'_>) -> bool {
+    effect.radius > 0.0 && flight.first_hit.is_none()
+}
+
 struct Entry {
     target: EntityId,
     before: Vitals,
@@ -93,9 +99,14 @@ struct Landing {
 
 impl Zone {
     pub(super) async fn apply_effects(&mut self, flight: Flight, fired_now: bool) {
+        // SKS-036 (Q-2465): costs held for the landing are checked and taken first.
+        let Some(landing_paid) = self.take_landing_cost(&flight).await else {
+            return;
+        };
         // SKS-039 (Q-2436): a shot whose target was lost lands where the target last was and
         // hits nothing.
         if flight.cast.lost_target {
+            self.send_landing_vitals(flight.cast.caster, landing_paid);
             self.send_skill_effect(flight.cast, false, &[]);
             return;
         }
@@ -163,6 +174,7 @@ impl Zone {
         if landing.took_hold {
             self.take_on_effect_mp(&flight).await;
         }
+        self.send_landing_vitals(caster, landing_paid);
         self.send_skill_effect(flight.cast, false, &entries);
         replies.send();
         for list in landing.choices {
@@ -232,6 +244,44 @@ impl Zone {
         if let Ok(true) = self.pay_skill_cost(flight.cast.caster, cost, None).await
             && let Some(player) = self.residents.get(&flight.cast.caster)
         {
+            player.send_vitals(None);
+        }
+    }
+
+    /// SKS-036 `skill_cost.at_landing` (Q-2465): the costs a cast with a flight held for its
+    /// landing are checked again and taken from the caster; `Some(true)` when a player's hp or mp
+    /// changed, whose vitals the caller sends just before the `SkillEffect`. A caster gone or dead
+    /// by then pays nothing and the landing goes on. One who can no longer pay gets `SkillFailed`
+    /// with the check's code, the cast's `SkillEffect` goes out with no entries, and `None` ends
+    /// the landing there, with no effect.
+    async fn take_landing_cost(&mut self, flight: &Flight) -> Option<bool> {
+        let Some(cost) = flight.landing_cost else {
+            return Some(false);
+        };
+        let caster = flight.cast.caster;
+        let payable = match self.entity_ref(caster).filter(|entity| entity.alive()) {
+            None => return Some(false),
+            Some(source) => self.cost_payable(&source, &cost, None),
+        };
+        let paid = match payable {
+            Ok(()) => {
+                self.pay_skill_cost(caster, cost, flight.cast.input.item_place)
+                    .await
+            }
+            Err(code) => Err(code.into()),
+        };
+        match paid {
+            Ok(paid) => Some(paid),
+            Err(failure) => {
+                self.skill_failed(caster, flight.cast.input, Some(flight.cast.id), failure);
+                self.send_skill_effect(flight.cast, false, &[]);
+                None
+            }
+        }
+    }
+
+    fn send_landing_vitals(&self, caster: EntityId, paid: bool) {
+        if paid && let Some(player) = self.residents.get(&caster) {
             player.send_vitals(None);
         }
     }
@@ -382,7 +432,7 @@ impl Zone {
                         Some(Ok(hit)) => result = hit,
                         Some(Err(code)) => {
                             result = SkillHitResult::Refused;
-                            if effect.radius == 0.0 {
+                            if !area(flight, &effect) {
                                 landing.failure.get_or_insert(code);
                             }
                         }
@@ -683,7 +733,7 @@ impl Zone {
         {
             self.clear_statuses(target);
         }
-        if self.apply_status(target, status, effect.radius > 0.0) {
+        if self.apply_status(target, status, area(flight, effect)) {
             if immune && schedule.is_some_and(|schedule| schedule.change < 0) {
                 Ok(SkillHitResult::Immune)
             } else {
@@ -770,7 +820,7 @@ impl Zone {
                 else {
                     continue;
                 };
-                if !self.apply_status(target, incoming, effect.radius > 0.0) {
+                if !self.apply_status(target, incoming, area(flight, effect)) {
                     return Err(SkillCode::Already);
                 }
             }
@@ -956,6 +1006,11 @@ impl Zone {
             }
             Some(entity)
         };
+        // SKS-038 (Q-2464): a ground cast that met an enemy lands on it alone, as on a cast's
+        // target, and searches no area.
+        if let Some(id) = flight.first_hit {
+            return acceptable(id).map(|_| id).into_iter().collect();
+        }
         if effect.radius == 0.0 {
             if affects == Affects::Owner {
                 return self

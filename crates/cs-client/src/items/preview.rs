@@ -45,6 +45,8 @@ pub const TEXTURE: &str = "@inventory-preview";
 pub const CLOAK_TEXTURE: &str = "@cloak-preview";
 
 pub const ITEM_TEXTURE: &str = "@item-preview";
+/// FAM-032A (Q-2416): the own familiar's model in an area of a familiar page.
+pub const FAMILIAR_TEXTURE: &str = "@familiar-preview";
 
 /// How the UI shows an area model's own target: its colour is premultiplied, so it composites ONE/INVSRCALPHA and
 /// shows as the model drawn straight over the window, its blended parts included (IWN-023, Q-2033).
@@ -176,6 +178,9 @@ pub(crate) struct Renderer {
     /// The world's animation bindings (ENT-056), read for an area model's `idle` clip; made at the first load.
     bindings: Option<Bindings>,
     log: pool::LoadLog,
+    /// FAM-032A (Q-2416): the model is a companion's, not the player's, so the player's form never frames it
+    /// (IWN-023's `fit_form`).
+    companion: bool,
 }
 
 #[derive(Debug)]
@@ -491,6 +496,15 @@ impl Renderer {
         }
     }
 
+    /// FAM-032A (Q-2416): the familiar pages' renderer: framed by IWN-023 with `fit`, whatever the player's form, and
+    /// its clip advancing by the frame time as it draws, as the other area models do.
+    pub(crate) fn companion() -> Self {
+        Self {
+            companion: true,
+            ..Self::default()
+        }
+    }
+
     /// IWN-023 (Q-2040): one frame's update of the inventory preview's clock: restarts at world entry, a zone change
     /// and a change of form; adds the frame time while the inventory window is open in the world. Nothing for the
     /// other area models.
@@ -562,10 +576,12 @@ impl Renderer {
             return Ok(None);
         }
         let settings = InventoryPreview::from_profile(&front.content.profile).ok_or("missing iwn.preview")?;
-        // IXC-025 uses the live player's form for fit_form even when the portrait shows another look.
-        let non_siege_form = front
-            .player_preview_form()
-            .is_some_and(|row| row.get("siege") == Some(Value::Bool(false)));
+        // IXC-025 uses the live player's form for fit_form even when the portrait shows another look; a companion's
+        // model (FAM-032A) is not the player's.
+        let non_siege_form = !self.companion
+            && front
+                .player_preview_form()
+                .is_some_and(|row| row.get("siege") == Some(Value::Bool(false)));
         let catalog = front.content.item_preview_catalog();
         if !self.update_model(&front.content.profile, catalog, assets, dressing, portrait)? {
             return Ok(None);

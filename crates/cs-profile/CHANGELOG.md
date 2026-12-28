@@ -4,6 +4,10 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- A chat channel's `requires` (`hud.chat.channels`) takes any HUD-011 mark or an HLP-020 state; anything else is
+  refused with "unknown HUD mark or state" (HUD-100, Q-2483). The marks and the states are now one public list shared
+  with the client: new `hud::{HUD_MARKS, HUD_NUMBERED_MARKS, hud_mark, SHOW_WHEN_STATES, show_when_state,
+  channel_requirement}`.
 - Profile API 3.0: `clans.window` in `profile/social.toml` (optional, default unset: the clan pages alone) =
   `{ rows, tabs, class_pictures, online_text, last_text, notice, note }` shows the clan in the window `clan_window`
   in place of the `clan` and `clan_alt` pages (CSC-025, Q-2425): `rows` 1 to 32 `{ group, select, duty, name, level,
@@ -53,6 +57,32 @@ Format and public-interface changes (ARCH-012).
   `taskbar_control` (arg a control path); no other action table takes them. New `hud::Action::TaskbarState`,
   `hud::Action::TaskbarControl`, `TaskbarRule`, `RulePlace`, `RuleEdge`, `TaskbarStateRow`. Defaults keep the
   stretched bar.
+- Profile API 3.0: `iwn.services.<key>.run` (`{ frames, group, cover }`, `frames` 1 to 64 control paths, `group` and
+  `cover` optional control paths; absent by default) in `profile/ui/items.toml`: one run of frames that a perform reply
+  plays for a success and a failure alike, in place of the covers and frame rows (IWN-089A, Q-2414). New
+  `ServiceRun` and field `Service::run`, so code building `Service` with a struct literal must set it. The run's
+  controls bind as optional controls of the service's window.
+- Profile API 3.0: `fam.model_area` (`{ familiar_state, familiar_items }` each an area's control path, default `{}`)
+  in `profile/ui/companions.toml`: the area of a familiar page in which the own familiar's model stands (FAM-032A,
+  Q-2416). A named area is a required binding of its page, and `img_familiar` is then optional on the state page.
+  New `familiar_profile::model_area` and `familiar_profile::MODEL_PAGES`.
+- Profile API 3.0: `nqp.npc_names` (`{ <window>: <text control> }`, at most 32, default `{}`) in
+  `profile/ui/quests_party.toml`: the text of each window that shows the name of the NPC that opened it (NQP-020A,
+  Q-2420). Each value must be a control path.
+- Profile API 3.0: `wkc.report.votes` (`"rows"` or `"selected"`, default `"rows"`) in `profile/wkc.toml`: with
+  `"selected"`, `text_agree0` and `text_opposite0` show the selected report's votes, and `report_check` binds only
+  `text_user{n}` for its rows (WKC-081A, Q-2421).
+- `cloak_palette` binds `edit_r`, `edit_g`, `edit_b` (entries) and `apply` (a button) as optional controls: a colour
+  by numbers (WKC-108A, Q-2422).
+- Profile API 3.0: `friends.count_text` (a string ID, unset by default) in `profile/social.toml`: the count of
+  friends, with `{count}` and `{max}`, written into the friends page's `str_num`, which binds as an optional control
+  while the text is set (CSC-110A, Q-2424).
+- Profile API 3.0: `hud.target.frame` (`{ frames, object, npc, monster, unranked, king, players, plain_zones, mark,
+  bars, cover, cover_for }`, unset by default) in `profile/hud.toml`: the target bar's frames by what is selected,
+  a bar control for each, the rank mark's area and a cover (HUD-052A, Q-2433). Set, it binds the frames, bars and
+  cover and makes `pro_target` optional. New `hud::TargetFrame`, `TargetPlayerFrame`, `TargetFrameBar`,
+  `TargetKind` and `hud::target_frame`. Declare the client table `target_frames` (`template` u32 key, `frame` u8, at
+  most 65,536 rows).
 - Profile API 3.0: `info.groups` (`{ name, strings }`, default `[]`) and `info.tabs` (at most 8 `{ button, groups =
   [] }`, default `[]`) in `profile/hud.toml`: the information box's line groups and tabs (HUD-109, Q-2401). New
   `InfoGroup`, `InfoTab`, `SYSTEM_GROUP`.

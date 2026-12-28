@@ -403,10 +403,11 @@ bag_buttons = [{control='btn_bag_a',area='extra_a'},{control='btn_bag_b',area='e
         fixture_tables(content);
         fixture_layouts(content);
         npc_windows::configure(content);
-        shape(content);
         if with_service_hotkeys {
             service_hotkey::configure(content);
         }
+        // After the service fixture, so that `shape` can add to its layouts too (IWN-089A).
+        shape(content);
         if allow_drop {
             // Register the pending engine #9 profile key only in this fixture.
             let mut schema = profile_schema().unwrap();

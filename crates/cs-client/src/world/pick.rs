@@ -130,8 +130,9 @@ fn model_hits(geometry: PickGeometry<'_>, ray: Ray, precise: bool) -> PickHits {
         .and_then(|part| part_hit(part, 0, geometry.palette, geometry.model, ray))
         .map(|hit| hit.point);
     let has_collision = geometry.collision.is_some();
-    let broad = if has_collision { collision } else { bounds };
-    let detail = if precise && !base_only && broad.is_some() {
+    // INP-051 step 2 (Q-2476): the broad test is the bounding box for every character, a base-only body that step 1
+    // missed included, so the narrow test follows it.
+    let detail = if precise && bounds.is_some() {
         if geometry.lod < 2 {
             geometry
                 .parts
@@ -328,16 +329,10 @@ pub(crate) fn character(
                 }
             }
             Mode::Coarse => {
-                // INP-052 (Q-1782): collision parts only, except that an NPC or monster without one (CHR-050) is
-                // tested against its bounding box (CHR-004), and a linked entity against its object, as in INP-051;
-                // players stay collision-part only.
-                let has_collision = model.is_some_and(|hit| hit.has_collision);
-                let point = if entity.kind == Kind::Player {
-                    collision
-                } else if entity.zone_object.is_some() {
+                // INP-052 (Q-2476): every character, player, NPC or monster, is tested against its bounding box
+                // (CHR-004), whether or not its look has a collision part, and a linked entity against its object.
+                let point = if entity.zone_object.is_some() {
                     linked
-                } else if has_collision {
-                    collision
                 } else {
                     bounds
                 };
@@ -346,16 +341,22 @@ pub(crate) fn character(
                 }
             }
             Mode::Precise => {
-                let body = model.and_then(|hit| if hit.has_collision { collision } else { bounds });
+                // INP-051: step 1 tests a base-only body against its collision part (or its box without one), and
+                // its first hit wins; step 2 tests every candidate, one step 1 missed included, against its bounding
+                // box (Q-2476).
+                if model.is_some_and(|hit| hit.base_only)
+                    && entity.zone_object.is_none()
+                    && let Some(point) =
+                        model.and_then(|hit| if hit.has_collision { collision } else { bounds })
+                {
+                    return Some(pick(point));
+                }
                 let broad = if entity.zone_object.is_some() {
                     linked
                 } else {
-                    body
+                    bounds
                 };
                 if let Some(point) = broad {
-                    if model.is_some_and(|hit| hit.base_only) && entity.zone_object.is_none() {
-                        return Some(pick(point));
-                    }
                     let narrow = linked.or_else(|| model.and_then(|hit| hit.detail));
                     hits.push((pick(point), narrow));
                 }
@@ -4280,6 +4281,10 @@ mod audit_tests {
         characters: bool,
         /// Whether the characters have a collision part (CHR-050); without one only their bounds are hit.
         collision: bool,
+        /// Whether the ray misses the collision part while it hits the bounding box (Q-2476).
+        misses_collision: bool,
+        /// Whether the characters are drawn by their base body only (INP-051 step 1).
+        base_only: bool,
         object: Option<EventObjectHit>,
     }
 
@@ -4287,6 +4292,8 @@ mod audit_tests {
         Picks {
             characters: true,
             collision: true,
+            misses_collision: false,
+            base_only: false,
             object: None,
         }
     }
@@ -4297,9 +4304,9 @@ mod audit_tests {
             (self.characters || !entity.kind.is_character()).then_some(PickHits {
                 bounds: Some(point),
                 has_collision: self.collision,
-                collision: self.collision.then_some(point),
+                collision: (self.collision && !self.misses_collision).then_some(point),
                 detail: Some(point),
-                base_only: false,
+                base_only: self.base_only,
             })
         }
 
@@ -4674,10 +4681,135 @@ mod audit_tests {
         assert_eq!(effects.messages, [ClientMessage::Interact { target: MONSTER }]);
     }
 
-    /// INP-052 (Q-1782): players stay collision-part only, so a right press on a selected player whose look has no
-    /// collision part opens no player menu, while one with a collision part does.
+    /// INP-052 (Q-2476): the coarse pick tests a character against its bounding box even when its look has a
+    /// collision part, so a right press that misses the part but hits the box still finds the NPC or player.
     #[test]
-    fn inp_052_a_right_press_tests_players_against_their_collision_part_only() {
+    fn inp_052_q2476_a_right_press_tests_the_box_not_the_collision_part() {
+        for kind in [EntityKind::Npc, EntityKind::Player] {
+            let (content, mut world) = fixture(&[], &[]);
+            spawn(&mut world, &content, MONSTER, kind, Vec3::new(0.0, 0.0, 2.0));
+            world.select(Some(Selection::Entity(MONSTER)), &mut Effects::default());
+            let mut controls = controls(&content, "orbit");
+            let mut box_only = Picks {
+                misses_collision: true,
+                ..everything()
+            };
+            let (effects, _) = Frame {
+                content: &content,
+                world: &mut world,
+                controls: &mut controls,
+            }
+            .run(&mut box_only, 0.05, routed(RIGHT, NONE), false);
+            if kind == EntityKind::Npc {
+                assert_eq!(effects.messages, [ClientMessage::Interact { target: MONSTER }]);
+            } else {
+                assert_eq!(effects.window, Some("player_menu"));
+            }
+        }
+    }
+
+    /// INP-051 step 2 (Q-2476): the precise pick's broad test is the bounding box even when the look has a collision
+    /// part, so a left press that misses the part but hits the box selects the character.
+    #[test]
+    fn inp_051_q2476_a_left_press_tests_the_box_not_the_collision_part() {
+        for kind in [EntityKind::Monster, EntityKind::Player] {
+            let (content, mut world) = fixture(&[], &[]);
+            spawn(&mut world, &content, MONSTER, kind, IN_REACH);
+            let mut controls = controls(&content, "orbit");
+            let mut box_only = Picks {
+                misses_collision: true,
+                ..everything()
+            };
+            let (effects, _) = Frame {
+                content: &content,
+                world: &mut world,
+                controls: &mut controls,
+            }
+            .run(&mut box_only, 0.05, routed(LEFT, NONE), false);
+            assert_eq!(
+                effects.messages,
+                [ClientMessage::Target {
+                    target: Some(MONSTER)
+                }],
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// INP-051 (Q-2476): a body drawn base-only whose collision part step 1 misses is still a candidate of step 2,
+    /// which tests every candidate against its bounding box, so a left press on its box selects it.
+    #[test]
+    fn inp_051_q2476_a_base_only_body_that_step_1_misses_is_found_by_its_box() {
+        for kind in [EntityKind::Monster, EntityKind::Player] {
+            let (content, mut world) = fixture(&[], &[]);
+            spawn(&mut world, &content, MONSTER, kind, IN_REACH);
+            let mut controls = controls(&content, "orbit");
+            let mut base_body = Picks {
+                misses_collision: true,
+                base_only: true,
+                ..everything()
+            };
+            let (effects, _) = Frame {
+                content: &content,
+                world: &mut world,
+                controls: &mut controls,
+            }
+            .run(&mut base_body, 0.05, routed(LEFT, NONE), false);
+            assert_eq!(
+                effects.messages,
+                [ClientMessage::Target {
+                    target: Some(MONSTER)
+                }],
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// INP-051 step 2 (Q-2476): the narrow test of the drawn triangles runs wherever the bounding box is hit, for a
+    /// body drawn base-only too, whether or not the ray meets the collision part: here it misses the part.
+    #[test]
+    fn inp_051_q2476_the_narrow_test_follows_the_bounding_box() {
+        use cs_formats::character::part::PartPrimitive;
+
+        let part = |x: f32| {
+            let mut part = PartData::new(Vec::new());
+            part.lods[0] = Some(vec![PartPrimitive::new(
+                vec![[x - 1.0, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 2.0, 0.0]],
+                vec![[0; 4]; 3],
+                vec![[0.0; 4]; 3],
+                0,
+            )]);
+            part
+        };
+        let drawn = part(0.0);
+        let collision = part(10.0);
+        for base_only in [false, true] {
+            let hits = model_hits(
+                PickGeometry {
+                    local_bounds: Aabb::new(Vec3::new(-1.0, 0.0, -0.5), Vec3::new(1.0, 2.0, 0.5)),
+                    model: Mat4::IDENTITY,
+                    lod: 0,
+                    base_only,
+                    collision: Some(&collision),
+                    parts: vec![&drawn],
+                    palette: &[],
+                },
+                RAY,
+                true,
+            );
+            assert!(hits.bounds.is_some() && hits.collision.is_none());
+            assert!(
+                hits.detail
+                    .is_some_and(|point| point.distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-5),
+                "base only: {base_only}, {hits:?}"
+            );
+        }
+    }
+
+    /// INP-052 (Q-2476, in place of Q-1782): players are tested against their bounding box too, so a right press on
+    /// a selected player opens the player menu whether or not the look has a collision part.
+    #[test]
+    fn inp_052_q2476_a_right_press_finds_a_player_by_its_bounding_box() {
         for collision in [false, true] {
             let (content, mut world) = fixture(&[], &[]);
             spawn(
@@ -4699,11 +4831,7 @@ mod audit_tests {
                 controls: &mut controls,
             }
             .run(&mut scene, 0.05, routed(RIGHT, NONE), false);
-            assert_eq!(
-                effects.window,
-                collision.then_some("player_menu"),
-                "collision part: {collision}"
-            );
+            assert_eq!(effects.window, Some("player_menu"), "collision part: {collision}");
         }
     }
 
@@ -4851,8 +4979,7 @@ mod audit_tests {
         let mut controls = controls(&content, "orbit");
         let mut ground = Picks {
             characters: false,
-            collision: true,
-            object: None,
+            ..everything()
         };
         let e = MovementKeys {
             auto_run: true,
@@ -4905,6 +5032,8 @@ mod audit_tests {
         Picks {
             characters: false,
             collision: true,
+            misses_collision: false,
+            base_only: false,
             object: Some(EventObjectHit {
                 point: Vec3::new(0.0, 0.8, 20.0),
                 object: EventObject {

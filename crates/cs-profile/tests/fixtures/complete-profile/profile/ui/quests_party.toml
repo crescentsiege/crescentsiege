@@ -2,6 +2,7 @@
 [nqp]
 windows = {}
 intro = ""
+npc_names = { treasury = "str_npcname" }
 
 [nqp.npc]
 ignore_types = []

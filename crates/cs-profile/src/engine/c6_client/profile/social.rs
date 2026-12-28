@@ -521,6 +521,14 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         ProfileValue::Unset,
         "Notice title.",
     ))?;
+    // CSC-110A (Q-2424): with `{count}` (friends listed) and `{max}` (`friends.max`), into the friends page's
+    // optional `str_num` after every change of the list; unset writes nothing.
+    schema.register(binding(
+        "friends.count_text",
+        optional(ValueType::StringId),
+        ProfileValue::Unset,
+        "Count text.",
+    ))?;
     schema.register(binding(
         "alliances.count_text",
         optional(ValueType::StringId),

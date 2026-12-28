@@ -263,6 +263,55 @@ row!(HotkeyLayout {
     page: String, group: Option<String>,
 });
 
+/// IWN-089A (Q-2414): one run of frames that a perform reply plays for a success and a failure alike. `frames` are
+/// controls of any kind in order (a group is one frame, with all it holds); without a `/` they are looked up in `group`
+/// when it is set. `cover` shows with `group` from sending until the run ends.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ServiceRun {
+    pub frames: Vec<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub cover: Option<String>,
+}
+
+impl ServiceRun {
+    /// IWN-089A: the binding path of `control`, a frame or the cover: in `group` when it is set and `control` names no
+    /// path of its own.
+    pub fn in_group(&self, control: &str) -> Option<String> {
+        let group = self.group.as_deref().filter(|group| !group.is_empty())?;
+        (!control.contains('/')).then(|| format!("{group}/{control}"))
+    }
+
+    /// IWN-089A: the binding path of each frame, in order.
+    pub fn frame_paths(&self) -> Vec<String> {
+        self.frames
+            .iter()
+            .map(|frame| self.in_group(frame).unwrap_or_else(|| frame.clone()))
+            .collect()
+    }
+
+    /// IWN-089A: the paths the cover may be found at: as given, then in `group`.
+    pub fn cover_paths(&self) -> Vec<String> {
+        self.cover
+            .iter()
+            .filter(|cover| !cover.is_empty())
+            .flat_map(|cover| std::iter::once(cover.clone()).chain(self.in_group(cover)))
+            .collect()
+    }
+
+    /// IWN-089A: every control path the run may bind: its group, the cover's paths and the frames'.
+    pub fn controls(&self) -> Vec<String> {
+        self.group
+            .iter()
+            .filter(|group| !group.is_empty())
+            .cloned()
+            .chain(self.cover_paths())
+            .chain(self.frame_paths())
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ServicePrompts {
     pub idle: Option<String>,
@@ -288,6 +337,9 @@ pub struct Service {
     pub confirm_at: ConfirmAt,
     /// IWN-088 (Q-2021): the nation whose message-box layout a `window` box is drawn from; absent, the player's.
     pub confirm_layout_nation: Option<u8>,
+    /// IWN-089A (Q-2414): one run of frames for both outcomes in place of IWN-089's covers and frame rows; absent,
+    /// IWN-089 unchanged.
+    pub run: Option<ServiceRun>,
 }
 
 impl Default for Service {
@@ -306,6 +358,7 @@ impl Default for Service {
             final_name: false,
             confirm_at: ConfirmAt::Screen,
             confirm_layout_nation: None,
+            run: None,
         }
     }
 }
@@ -430,6 +483,14 @@ fn services() -> V {
                 ("final_name", V::Bool),
                 ("confirm_at", ConfirmAt::schema()),
                 ("confirm_layout_nation", V::Int { min: 0, max: 255 }),
+                // IWN-089A (Q-2414): 1 to 64 frames, the group that holds them and a cover, both optional.
+                (
+                    "run",
+                    record(
+                        &[("frames", V::list(CONTROL, 1, 64))],
+                        &[("group", CONTROL), ("cover", CONTROL)],
+                    ),
+                ),
             ],
         ),
         256,

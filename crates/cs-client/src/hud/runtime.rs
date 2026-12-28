@@ -313,6 +313,34 @@ impl FrontRuntime {
         }
     }
 
+    /// HUD-052A (Q-2433): a ranked player's mark texture at the top left of the shown frame's mark area, at the
+    /// texture's own size, drawn with the target bar.
+    pub(in crate::front) fn target_mark_overlay(&self) -> Option<(cs_ui::NodeId, cs_ui::draw::UiQuad)> {
+        use cs_ui::draw::{UiQuad, UiTexture};
+        let (window, area, asset) = self.hud.as_ref()?.target_mark()?;
+        let window = self.ui.windows.window(window)?;
+        if !window.visible() || !window.tree.is_visible(area) {
+            return None;
+        }
+        let root = window.tree.root()?;
+        let [left, top, ..] = window.tree.node(area)?.rect.map(|edge| edge as f32);
+        let [width, height] = self.content.image_sizes.size_of(asset)?.map(|size| size as f32);
+        let scale = window.tree.scale().factor() as f32;
+        Some((
+            root,
+            UiQuad {
+                texture: UiTexture::MappedAsset {
+                    id: asset.to_owned(),
+                    angle: 0.0,
+                },
+                rect: [left, top, left + width * scale, top + height * scale],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                colour: u32::MAX,
+                filter: window.tree.scale().filter(),
+            },
+        ))
+    }
+
     pub(in crate::front) fn draw_hud(&mut self, list: &mut UiDrawList) {
         // World labels are prepended separately. Keep the board and its icons below the window stack.
         self.stack_stall_board();
@@ -321,6 +349,7 @@ impl FrontRuntime {
         self.mail_icon_overlay(&mut party_overlay);
         self.cloak_shop_overlay(&mut party_overlay);
         party_overlay.extend(self.map_vote_overlay());
+        party_overlay.extend(self.target_mark_overlay());
         let symbol_preview = self.symbol_preview_overlay();
         let area_models: Vec<_> = self
             .cloak_shop_model()
@@ -772,10 +801,8 @@ impl FrontRuntime {
     pub(crate) fn hud_player(&self) -> Player {
         use crate::session::messages::state_bits;
         let mover = self.world_controls.as_ref().map(|controls| &controls.mover);
-        let state = self
-            .world_entities()
-            .and_then(|store| store.own_entity())
-            .map_or(0, |entity| entity.state);
+        let own = self.world_entities().and_then(|store| store.own_entity());
+        let state = own.map_or(0, |entity| entity.state);
         let in_party = state & state_bits::IN_PARTY != 0;
         let party_leader = state & state_bits::PARTY_LEADER != 0;
         // HLP-020 (Q-2057): a selected player outside the leader's party shows the invite button.
@@ -803,6 +830,32 @@ impl FrontRuntime {
             still: mover.is_none_or(|mover| mover.mode == cs_world::movement::Mode::Stopped),
             running: mover.map(|mover| mover.running),
             party_invite_shown: !in_party || (party_leader && outsider().is_some()),
+            marks: self.own_marks(own),
+        }
+    }
+
+    /// HUD-011's marks taken for the local player (CSC-010, Q-2483): the clan marks from the own record, the title
+    /// and the report flag from the own standing (WKC-031), `event` from the last `EventMarks` (WKC-065), and the
+    /// relation marks tested on the own entity as on any other.
+    fn own_marks(&self, own: Option<&Entity>) -> crate::hud::OwnMarks {
+        let (clan, alliance, duty) = self.clan_own_record();
+        let relation = |name| {
+            own.zip(self.hud.as_ref())
+                .is_some_and(|(own, hud)| hud.social_plate_mark(own, own, name))
+        };
+        crate::hud::OwnMarks {
+            clan,
+            alliance,
+            duty,
+            title: own
+                .and_then(|own| own.standing)
+                .map_or(0, |standing| standing.title),
+            reported: own.is_some_and(crate::m12::standing::reported),
+            event: own.is_some_and(|own| self.war.marks.player() == Some(own.id)),
+            friend: relation("friend"),
+            blocked: relation("blocked"),
+            clan_war: relation("clan_war"),
+            clan_battle_opponent: relation("clan_battle_opponent"),
         }
     }
 

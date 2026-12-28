@@ -1043,6 +1043,45 @@ fn board_text_input(front: &mut FrontRuntime, clock: &mut FrameLoop, text: &str)
     clock.run(front);
 }
 
+// UIS-023 (Q-2473), BLC-002: the post dialog is a child dialog of the board. With the board `hides_others` it opens
+// over it, in front with focus, while the board stays open; hiding the board hides the dialog too, and it answers
+// nothing (no post goes out).
+#[test]
+fn uis_023_q2473_the_post_dialog_keeps_its_hiding_board_and_hides_with_it() {
+    let script = on(
+        WorldScript::new(OWN),
+        ClientMessage::Emote { action: 42 },
+        vec![board_list(&[(8, 43, "Other seller")])],
+    );
+    let (mut front, mut clock, recording) = movement_session_from(script, &extras_source(), fixture_tables);
+    send_signal(&mut front, &mut clock, 42);
+    assert!(shown(&front, BOARD));
+    let [board, edit] = [BOARD, EDIT].map(|name| front.ui.windows.named_window(name).unwrap());
+    front
+        .ui
+        .windows
+        .add_layout_style(board, layout::WindowStyle::HidesOthers);
+    ui_click(&mut front, &mut clock, BOARD, "btn_register");
+    assert_eq!(box_text(&front), "Post for 13 coins?");
+    answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert!(shown(&front, EDIT));
+    assert!(shown(&front, BOARD), "the board stays under its post dialog");
+    let order: Vec<_> = front.ui.windows.visible().map(|(id, _)| id).collect();
+    let at = |id| order.iter().position(|&shown| shown == id);
+    assert!(at(edit) < at(board));
+    assert_eq!(front.ui.windows.focused(), Some(edit));
+    front.ui.windows.hide(board);
+    frames(&mut front, &mut clock, 3);
+    assert!(!shown(&front, EDIT));
+    named_key(&mut front, &mut clock, KeyCode::Enter, NamedKey::Enter);
+    frames(&mut front, &mut clock, 3);
+    assert!(
+        !sent(&recording)
+            .iter()
+            .any(|message| matches!(message, M::SaleBoardRegister { .. }))
+    );
+}
+
 #[test]
 fn t_blc_02_register_limits_focus_and_refusal_messages() {
     use std::fmt::Write;

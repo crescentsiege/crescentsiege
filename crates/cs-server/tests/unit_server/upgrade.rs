@@ -21,7 +21,7 @@ use cs_server::admin::{self, AdminCommand, AdminContext, account};
 use cs_storage::{CharId, LATEST_SCHEMA_VERSION, StorageError};
 
 use super::upgrade_content::{COAT, LANTERN, POTION, SHIELD, SWORD, fixture_content};
-use super::{Timed, WORLD, World, hello, zone_barrier};
+use super::{Timed, WORLD, World, hello, start_unlocked, unlocked, zone_barrier};
 
 /// What a fixture holds for one character the test plays: its account and that account's
 /// generated password when the fixture kept it, the items it carries as (item, count) in place order, its clan and
@@ -157,13 +157,14 @@ async fn ops_srv_021_a_released_realm_upgrades_in_place_and_its_players_play_on(
 
         // `cs-server migrate`, then `cs-server run`'s own start-up migration.
         let mut out = Vec::new();
-        let report = admin::migrate(&db, None, &mut out).unwrap();
+        let report = unlocked(|| admin::migrate(&db, None, &mut out)).unwrap();
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION, "{name}");
         // `cs-server account password <account>` for the accounts whose passwords were not kept.
         {
             let release = fixture_content().build();
             let config = World::config(&release, |_| ());
-            let ctx = AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite).unwrap();
+            let ctx =
+                unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite)).unwrap();
             for player in players.iter().filter(|player| player.password.is_none()) {
                 let stdin = format!("{OPERATOR_PASSWORD}\n");
                 account::set_password(&ctx, player.account, None, &mut stdin.as_bytes(), &mut out).unwrap();
@@ -295,7 +296,7 @@ async fn arch_093_a_newer_schema_is_refused_by_migrate_and_by_run_and_left_uncha
     let work = tempfile::tempdir().unwrap();
     let db = fs::canonicalize(work.path()).unwrap().join("realm.sqlite");
     let mut out = Vec::new();
-    admin::migrate(&db, None, &mut out).unwrap();
+    unlocked(|| admin::migrate(&db, None, &mut out)).unwrap();
     let future = LATEST_SCHEMA_VERSION + 1;
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -318,7 +319,7 @@ async fn arch_093_a_newer_schema_is_refused_by_migrate_and_by_run_and_left_uncha
     };
     let before = stamp();
 
-    let refused = admin::migrate(&db, None, &mut out).unwrap_err();
+    let refused = unlocked(|| admin::migrate(&db, None, &mut out)).unwrap_err();
     assert!(
         matches!(
             &refused,
@@ -329,7 +330,7 @@ async fn arch_093_a_newer_schema_is_refused_by_migrate_and_by_run_and_left_uncha
     );
     let release = fixture_content().build();
     let config = World::config(&release, |_| ());
-    let start = cs_server::server::Harness::start_on_file(config, &db).await;
+    let start = start_unlocked(&config, &db).await;
     let error = start
         .expect_err("the server must refuse a newer schema")
         .to_string();
@@ -374,26 +375,26 @@ async fn ops_031_a_damaged_database_is_refused_by_migrate_and_by_run_and_left_un
     let work = tempfile::tempdir().unwrap();
     let db = fs::canonicalize(work.path()).unwrap().join("realm.sqlite");
     let mut out = Vec::new();
-    admin::migrate(&db, None, &mut out).unwrap();
+    unlocked(|| admin::migrate(&db, None, &mut out)).unwrap();
     let release = fixture_content().build();
     let config = World::config(&release, |_| ());
     // Healthy: migrate checks it and finds nothing to do, and the server starts on it.
     out.clear();
-    admin::migrate(&db, None, &mut out).unwrap();
-    let healthy = cs_server::server::Harness::start_on_file(config.clone(), &db)
+    unlocked(|| admin::migrate(&db, None, &mut out)).unwrap();
+    let healthy = start_unlocked(&config, &db)
         .await
         .expect("a healthy database starts");
     healthy.shutdown().await.unwrap();
 
     damage_table_root(&db, "characters");
     let before = fs::read(&db).unwrap();
-    let refused = admin::migrate(&db, None, &mut out).unwrap_err();
+    let refused = unlocked(|| admin::migrate(&db, None, &mut out)).unwrap_err();
     assert_eq!(refused.exit_code(), 4, "{refused:?}");
     let message = refused.to_string();
     for part in [db.to_str().unwrap(), "PRAGMA quick_check", "restore from backup"] {
         assert!(message.contains(part), "{part:?} missing from: {message}");
     }
-    let start = cs_server::server::Harness::start_on_file(config, &db).await;
+    let start = start_unlocked(&config, &db).await;
     let Err(cs_server::server::HarnessError::Server(error)) = start else {
         panic!("the server must refuse a damaged database");
     };
@@ -430,7 +431,7 @@ async fn arch_093_offline_admin_commands_refuse_an_older_schema_and_leave_it_unc
         AdminCommand::Restore,
     ] {
         for config in [None, Some(&config)] {
-            let refused = AdminContext::open(&db, config, command).unwrap_err();
+            let refused = unlocked(|| AdminContext::open(&db, config, command)).unwrap_err();
             assert!(
                 matches!(
                     refused,
@@ -449,13 +450,13 @@ async fn arch_093_offline_admin_commands_refuse_an_older_schema_and_leave_it_unc
     }
 
     let mut out = Vec::new();
-    let report = admin::migrate(&db, None, &mut out).unwrap();
+    let report = unlocked(|| admin::migrate(&db, None, &mut out)).unwrap();
     assert_eq!(
         (report.from_version, report.to_version),
         (older, LATEST_SCHEMA_VERSION)
     );
-    AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite).unwrap();
-    AdminContext::open(&db, None, AdminCommand::ReadOnly).unwrap();
+    unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite)).unwrap();
+    unlocked(|| AdminContext::open(&db, None, AdminCommand::ReadOnly)).unwrap();
 }
 
 /// Writes at `db` the schema one version older than this binary's, as the previous release's

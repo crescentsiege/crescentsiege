@@ -10,7 +10,7 @@ use cs_proto::{
 use cs_storage::fold_name;
 use tokio::time::Instant;
 
-use crate::social::{Rooms as Settings, clean, result};
+use crate::social::{Rooms as Settings, clean, named_result};
 
 use super::Zone;
 
@@ -73,22 +73,41 @@ impl Zone {
         };
         let session = player.session.clone();
         use SocialAction as Action;
+        // MSG-053 (Q-2485): an entry and a kick name a character; their `ok` repeats its
+        // stored name.
         let (action, outcome) = match request {
-            Request::Create(request) => (Action::RoomCreate, self.create_room(entity, request, settings)),
-            Request::Enter(request) => (Action::RoomEnter, self.enter_room(entity, request, settings)),
+            Request::Create(request) => (
+                Action::RoomCreate,
+                self.create_room(entity, request, settings).map(|()| None),
+            ),
+            Request::Enter(request) => (
+                Action::RoomEnter,
+                self.enter_room(entity, request, settings).map(Some),
+            ),
             Request::Leave => (
                 Action::RoomLeave,
-                self.leave_room(entity).then_some(()).ok_or(SocialCode::NotMember),
+                self.leave_room(entity)
+                    .then_some(None)
+                    .ok_or(SocialCode::NotMember),
             ),
             Request::Password(password) => (
                 Action::RoomPassword,
-                self.room_password(entity, password, settings),
+                self.room_password(entity, password, settings).map(|()| None),
             ),
-            Request::Kick(name) => (Action::RoomKick, self.room_kick(entity, &name, settings)),
-            Request::Say(text) => (Action::RoomSay, self.room_say(entity, &text, settings)),
+            Request::Kick(name) => (
+                Action::RoomKick,
+                self.room_kick(entity, &name, settings).map(Some),
+            ),
+            Request::Say(text) => (
+                Action::RoomSay,
+                self.room_say(entity, &text, settings).map(|()| None),
+            ),
         };
-        let code = outcome.err().unwrap_or(SocialCode::Ok);
-        let reply = result(action, code, Vec::new());
+        let (code, name) = match outcome {
+            Ok(name) => (SocialCode::Ok, name),
+            Err(code) => (code, None),
+        };
+        let reply = named_result(action, code, name, None, Vec::new());
         if code == SocialCode::Ok && self.rooms.tags_dirty {
             self.clan_after_tag.push((session, reply));
         } else {
@@ -142,12 +161,13 @@ impl Zone {
         Ok(())
     }
 
+    /// The owner's name, when the entry succeeds.
     fn enter_room(
         &mut self,
         entity: EntityId,
         input: RoomEnter,
         settings: &Settings,
-    ) -> Result<(), SocialCode> {
+    ) -> Result<String, SocialCode> {
         let player = self.residents.get(&entity).ok_or(SocialCode::NotFound)?;
         if !player.alive() {
             return Err(SocialCode::Dead);
@@ -192,6 +212,7 @@ impl Zone {
             }
         }
         let name = player.spawn.name.clone();
+        let owner_name = owner.spawn.name.clone();
         if let Some(room) = self.rooms.owners.get_mut(&input.owner) {
             room.members.insert(entity);
         }
@@ -203,7 +224,7 @@ impl Zone {
                 Some(name),
             );
         }
-        Ok(())
+        Ok(owner_name)
     }
 
     fn join_room(&mut self, entity: EntityId, owner: EntityId, sit: bool) {
@@ -342,7 +363,8 @@ impl Zone {
         Ok(())
     }
 
-    fn room_kick(&mut self, entity: EntityId, name: &str, settings: &Settings) -> Result<(), SocialCode> {
+    /// The kicked member's name, when the kick succeeds.
+    fn room_kick(&mut self, entity: EntityId, name: &str, settings: &Settings) -> Result<String, SocialCode> {
         let room = self
             .rooms
             .owners
@@ -366,8 +388,8 @@ impl Zone {
         room.members.remove(&id);
         self.rooms.membership.remove(&id);
         self.clear_room_lock(id);
-        self.room_event(audience, RoomEventKind::Kicked, Some(name));
-        Ok(())
+        self.room_event(audience, RoomEventKind::Kicked, Some(name.clone()));
+        Ok(name)
     }
 
     fn room_say(&self, entity: EntityId, text: &str, settings: &Settings) -> Result<(), SocialCode> {

@@ -113,6 +113,7 @@ impl FrontRuntime {
             _ => return,
         }
         self.render_friends();
+        self.render_friend_count();
         if let Some(hud) = &mut self.hud {
             hud.set_social_plate_marks(
                 self.social.friends.entries.keys().cloned().collect(),
@@ -133,6 +134,27 @@ impl FrontRuntime {
         {
             self.social.friends.refresh = Some(now);
         }
+    }
+
+    /// CSC-110A (Q-2424): after every change of the list, `friends.count_text` with `{count}` (the friends listed) and
+    /// `{max}` (`friends.max`) goes into the page's optional `str_num`; with no text named nothing is written.
+    fn render_friend_count(&mut self) {
+        use cs_formats::strings::format::Value;
+        let Some(id) = self
+            .content
+            .profile
+            .str("friends.count_text")
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let count = self.social.friends.entries.len() as u64;
+        let max = int(&self.content.profile, "friends.max", 50u64);
+        let text = self
+            .social_text()
+            .optional_format(id, &[("count", Value::UInt(count)), ("max", Value::UInt(max))])
+            .unwrap_or_default();
+        self.social_set(PAGE, "str_num", text);
     }
 
     pub(super) fn social_add_friend(&mut self, name: Option<&str>) {
@@ -492,6 +514,74 @@ mod tests {
             .iter()
             .map(|row| (row.text.as_str(), row.colour))
             .collect()
+    }
+
+    /// CSC-110A (Q-2424): a page with `str_num`, and the strings both counts may name.
+    fn count_fixture(config: &str) -> Fixture {
+        let paths: &[&str] = &[
+            FRIENDS,
+            BLOCKED,
+            "scrollbar_list",
+            "Btn_Add",
+            "Btn_Delete",
+            "Btn_Whisper",
+            "Btn_Party",
+            "Btn_Refresh",
+            "Btn_Block",
+            "Btn_Unblock",
+            "str_num",
+        ];
+        Fixture::new(config, &[(PAGE, paths)], |source| {
+            source.insert(
+                "strings/en/social.toml",
+                "\"social.test.count\"='Friends {count} / {max}'\n\"social.friends.count_text\"='Fallback {count}'",
+            );
+        })
+    }
+
+    fn status(name: &str, old_name: Option<&str>, removed: bool) -> Reply {
+        Reply::FriendStatus(p::FriendStatus {
+            name: name.into(),
+            old_name: old_name.map(Into::into),
+            online: true,
+            party: false,
+            removed,
+        })
+    }
+
+    /// CSC-110A (Q-2424): `friends.count_text` is written into `str_num` after each change of the list, with the
+    /// friends listed and `friends.max`; with no text named, `str_num` is neither bound nor written.
+    #[test]
+    fn csc_110a_q2424_count_text_follows_each_add_and_remove() {
+        let friend = |name: &str| p::FriendEntry {
+            name: name.into(),
+            online: true,
+            party: false,
+        };
+        let mut f = count_fixture("friends.count_text='social.test.count'\nfriends.max=40");
+        assert!(f.front.social_control(PAGE, "str_num").is_some());
+        f.front.social_show(PAGE).unwrap();
+        f.reply(Reply::FriendList(p::FriendList {
+            friends: vec![friend("Elm"), friend("Mica")],
+        }));
+        assert_eq!(f.text(PAGE, "str_num"), "Friends 2 / 40");
+        f.reply(status("Ash", None, false));
+        assert_eq!(f.text(PAGE, "str_num"), "Friends 3 / 40");
+        f.reply(status("elm", None, true));
+        assert_eq!(f.text(PAGE, "str_num"), "Friends 2 / 40");
+        f.reply(status("Moss", Some("MICA"), false));
+        assert_eq!(f.text(PAGE, "str_num"), "Friends 2 / 40");
+        f.reply(status("ash", None, true));
+        assert_eq!(f.text(PAGE, "str_num"), "Friends 1 / 40");
+
+        let mut f = count_fixture("friends.max=40");
+        assert!(f.front.social_control(PAGE, "str_num").is_none());
+        f.front.social_show(PAGE).unwrap();
+        f.reply(Reply::FriendList(p::FriendList {
+            friends: vec![friend("Elm"), friend("Mica")],
+        }));
+        f.reply(status("Ash", None, false));
+        assert_eq!(f.text(PAGE, "str_num"), "");
     }
 
     #[test]

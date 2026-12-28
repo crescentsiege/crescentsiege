@@ -7,7 +7,9 @@ use cs_formats::{
     table::{Table, Value},
 };
 
-use super::{AreaKind as AreaRow, CellRole, Rows, Service, ShopBasket, WindowBindings, window_bindings};
+use super::{
+    AreaKind as AreaRow, CellRole, Rows, Service, ServiceRun, ShopBasket, WindowBindings, window_bindings,
+};
 use crate::{
     Profile,
     engine::{
@@ -408,6 +410,18 @@ impl Layouts {
     }
 
     fn expected_kind(&self, window: &str, id: &str) -> Kind {
+        // IWN-089A (Q-2414): a run's frames and group are controls of any kind; its cover is a picture.
+        if self.service(window)
+            && let Some(run) = self
+                .runs(window)
+                .find(|run| run.controls().iter().any(|path| path == id))
+        {
+            return if run.cover_paths().iter().any(|path| path == id) {
+                Kind::Image
+            } else {
+                Kind::Any
+            };
+        }
         let id = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
         let rows = &self.rows;
         if let Some(label) = self.menu_control(window, &id) {
@@ -527,6 +541,8 @@ impl Layouts {
             .contains(&id)
         {
             Requirement::Optional { rule: "IWN-001" }
+        } else if self.service(window) && self.run_controls(window).contains(id) {
+            Requirement::Optional { rule: "IWN-089A" }
         } else if self.service(window)
             && ["img_s_load_", "img_f_load_"]
                 .iter()
@@ -536,6 +552,25 @@ impl Layouts {
         } else {
             Requirement::Required
         }
+    }
+
+    /// IWN-089A (Q-2414): the controls of the `run` of every service shown in `window`, which are all optional: a
+    /// missing frame is skipped without extending the lock.
+    fn run_controls(&self, window: &str) -> BTreeSet<String> {
+        self.runs(window).flat_map(ServiceRun::controls).collect()
+    }
+
+    /// IWN-089A: the `run` rows of the services shown in `window`.
+    fn runs<'a>(&'a self, window: &'a str) -> impl Iterator<Item = &'a ServiceRun> + 'a {
+        self.rows
+            .services
+            .iter()
+            .filter(move |(key, _)| {
+                self.service_windows
+                    .get(*key)
+                    .map_or(window == "item_service", |name| name == window)
+            })
+            .filter_map(|(_, service)| service.run.as_ref())
     }
 
     fn service(&self, window: &str) -> bool {
@@ -612,6 +647,7 @@ impl Layouts {
             for index in 0..=18 {
                 ids.extend([format!("img_s_load_{index}"), format!("img_f_load_{index}")]);
             }
+            ids.extend(self.run_controls(window));
             let mut has_rules = false;
             for (key, service) in &rows.services {
                 if self

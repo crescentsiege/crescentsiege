@@ -2029,6 +2029,213 @@ fn t_mch_02_sub_task_bar_stall_button_opens_the_setup_window() {
     assert_eq!(window_tree(&front, SETUP).focused_entry(), Some(entry));
 }
 
+/// `source(false)` with `stall_setup` and `stall_buy` registered `hides_others` and `hide_on_move`, as MAP-781
+/// registers them (T-MCH-03, Q-2473), and the target bar `never_focus` and `keep_on_hide_all`, as a converted
+/// package's HUD windows are, so targeting the seller hides no window.
+fn hiding_stalls_source() -> MemorySource {
+    let mut source = source(false);
+    let registry = String::from_utf8(source.read(layout::registry::ASSET_ID, 32768).unwrap()).unwrap();
+    let mut entries: toml::Table = registry.parse().unwrap();
+    for (name, styles) in [
+        (SETUP, ["hides_others", "hide_on_move"]),
+        (BUY, ["hides_others", "hide_on_move"]),
+        ("target_bar", ["never_focus", "keep_on_hide_all"]),
+    ] {
+        let entry = entries.get_mut(name).unwrap().as_table_mut().unwrap();
+        entry.insert("styles".into(), styles.to_vec().into());
+    }
+    source.insert(layout::registry::ASSET_ID, toml::to_string(&entries).unwrap());
+    source
+}
+
+/// UIS-023 (Q-2473): `dialog` is shown in front of `owner` with focus, and `owner`, registered `hides_others`, is
+/// still shown under it.
+fn child_over(front: &FrontRuntime, dialog: &str, owner: &str) {
+    let windows = &front.ui.windows;
+    let [dialog_id, owner_id] = [dialog, owner].map(|name| windows.named_window(name).unwrap());
+    assert!(
+        windows
+            .window(owner_id)
+            .unwrap()
+            .has_style(layout::WindowStyle::HidesOthers)
+    );
+    let order: Vec<_> = windows.visible().map(|(_, window)| window.name()).collect();
+    let at = |name| order.iter().position(|shown| *shown == name);
+    assert!(
+        at(owner).is_some(),
+        "{owner} stays shown under {dialog}: {order:?}"
+    );
+    assert!(
+        at(dialog).is_some() && at(dialog) < at(owner),
+        "{dialog} over {owner}: {order:?}"
+    );
+    assert_eq!(
+        windows.focused(),
+        Some(dialog_id),
+        "{dialog} has focus: {order:?}"
+    );
+}
+
+// T-MCH-03 as Q-2473 has it (MCH-020 to MCH-024, UIS-023): with `stall_setup` registered `hides_others` (and
+// `hide_on_move`), putting up a stack goes through the count, the price and the confirmation, each a child dialog of
+// the setup window: in front of it with focus while it stays open, so the stall is never closed; the item goes up
+// and the stall starts.
+#[test]
+fn t_mch_03_q2473_hiding_setup_window_stays_under_its_dialogs_and_the_stall_starts() {
+    let listed = StallOwnPlace {
+        place: 0,
+        at: at(BAG, 0),
+        serial: 100,
+        count: 2,
+        price: 99,
+    };
+    let add = M::StallAdd {
+        seq: 1,
+        place: 0,
+        at: listed.at,
+        serial: 100,
+        count: 2,
+        price: 99,
+    };
+    let start_stall = M::StallStart {
+        seq: 2,
+        title: "Fresh wares".into(),
+    };
+    let mut script = WorldScript::new(OWN).at(1, snapshot(100, 0, 100, vec![(at(BAG, 0), stack(100, 2))]));
+    script = on(script, M::StallOpen { seq: 0 }, stall_opened(0));
+    script = on(
+        script,
+        add.clone(),
+        vec![
+            own_places(StallState::SettingUp, vec![listed.clone()]),
+            ack(1, ItemCode::Ok),
+        ],
+    );
+    script = on(
+        script,
+        start_stall.clone(),
+        vec![
+            own_places(StallState::Open, vec![listed]),
+            sign(OWN, true, 0),
+            ack(2, ItemCode::Ok),
+        ],
+    );
+    let (mut front, mut clock, recording) = start_with_source(script, &hiding_stalls_source());
+    command(&mut front, &mut clock, "stall");
+    assert!(shown(&front, SETUP));
+    drag(&mut front, &mut clock, SETUP, "bag0", "stall0");
+    child_over(&front, "stall_count", SETUP);
+    enter(&mut front, &mut clock, "stall_count", "edit_count", "2");
+    assert!(!shown(&front, "stall_count"));
+    child_over(&front, "stall_price", SETUP);
+    enter(&mut front, &mut clock, "stall_price", "edit_price", "99");
+    assert!(!shown(&front, "stall_price"));
+    child_over(&front, "stall_confirm", SETUP);
+    assert_eq!(
+        value(&front, "stall_confirm", "text_message"),
+        "List 2 Fixture wares at 99 for 198?"
+    );
+    ui_click(&mut front, &mut clock, "stall_confirm", "btn_ok");
+    assert!(!shown(&front, "stall_confirm"));
+    assert!(shown(&front, SETUP));
+    assert_eq!(value(&front, SETUP, "sc0"), "2");
+    enter(&mut front, &mut clock, SETUP, "edit_title", "Fresh wares");
+    ui_click(&mut front, &mut clock, SETUP, "finish");
+    frames(&mut front, &mut clock, 10);
+    assert!(!shown(&front, SETUP));
+    assert_eq!(sent(&recording), [M::StallOpen { seq: 0 }, add, start_stall]);
+}
+
+// T-MCH-03 (Q-2473), MCH-022, MCH-024, UIS-023: a `hides_others` setup window hidden while its price dialog shows
+// hides the dialog with it; the dialog answers nothing (no `StallAdd`), and only the setup window's own close goes
+// out.
+#[test]
+fn t_mch_03_q2473_hiding_the_setup_window_hides_its_dialog_and_adds_nothing() {
+    let mut script = WorldScript::new(OWN).at(1, snapshot(100, 0, 100, vec![(at(BAG, 0), stack(100, 2))]));
+    script = on(script, M::StallOpen { seq: 0 }, stall_opened(0));
+    let (mut front, mut clock, recording) = start_with_source(script, &hiding_stalls_source());
+    command(&mut front, &mut clock, "stall");
+    drag(&mut front, &mut clock, SETUP, "bag0", "stall0");
+    enter(&mut front, &mut clock, "stall_count", "edit_count", "1");
+    child_over(&front, "stall_price", SETUP);
+    let setup = front.ui.windows.named_window(SETUP).unwrap();
+    front.ui.windows.hide(setup);
+    frames(&mut front, &mut clock, 4);
+    assert!(!shown(&front, "stall_price"));
+    assert!(!shown(&front, SETUP));
+    named_key(&mut front, &mut clock, KeyCode::Enter, NamedKey::Enter);
+    frames(&mut front, &mut clock, 4);
+    assert_eq!(sent(&recording), [M::StallOpen { seq: 0 }, M::StallClose]);
+}
+
+// T-MCH-03 and T-MCH-06 as Q-2473 has them (MCH-041, MCH-042, UIS-023): with `stall_buy` registered `hides_others`,
+// buying part of a stack goes through the count and the confirmation, child dialogs of the buying window, which stays
+// open under them; the purchase goes out and nothing leaves the stall. Hiding the buying window while its count
+// dialog shows hides the dialog too: no purchase, one `StallLeave`.
+#[test]
+fn t_mch_06_q2473_hiding_buy_window_stays_under_its_dialogs_for_part_of_a_stack() {
+    let buy = M::StallBuy {
+        seq: 2,
+        owner: OTHER,
+        place: 0,
+        serial: 100,
+        count: 2,
+        price: 20,
+        to: Some(at(BAG, 2)),
+    };
+    let mut script = WorldScript::new(OWN)
+        .at(1, target_spawn(OTHER, EntityKind::Player, 0.0, 1.0, 1, 0))
+        .at(1, sign(OTHER, true, 0))
+        .at(1, snapshot(55, 0, 100, vec![(at(BAG, 2), stack(100, 3))]));
+    script = on(
+        script,
+        M::StallBrowse { seq: 0, owner: OTHER },
+        vec![ack(0, ItemCode::TooFar)],
+    );
+    script = on(
+        script,
+        M::StallBrowse { seq: 1, owner: OTHER },
+        vec![contents(20), ack(1, ItemCode::Ok)],
+    );
+    script = on(script, buy.clone(), vec![ack(2, ItemCode::Ok)]);
+    let (mut front, mut clock, recording) = start_with_source(script, &hiding_stalls_source());
+    browse(&mut front, &mut clock);
+    answer(&mut front, &mut clock, BoxAnswer::Ok);
+    browse(&mut front, &mut clock);
+    assert!(shown(&front, BUY));
+    drag(&mut front, &mut clock, BUY, "stall0", "bag0");
+    child_over(&front, "stall_count", BUY);
+    enter(&mut front, &mut clock, "stall_count", "edit_count", "2");
+    child_over(&front, "stall_confirm", BUY);
+    assert_eq!(
+        value(&front, "stall_confirm", "text_message"),
+        "Buy 2 Fixture wares at 20 for 40?"
+    );
+    ui_click(&mut front, &mut clock, "stall_confirm", "btn_ok");
+    assert!(shown(&front, BUY));
+    assert_eq!(notices(&front, "Bought 2 Fixture wares for 40"), 1);
+    let browses = [
+        M::StallBrowse { seq: 0, owner: OTHER },
+        M::StallBrowse { seq: 1, owner: OTHER },
+    ];
+    assert_eq!(
+        sent(&recording),
+        [browses[0].clone(), browses[1].clone(), buy.clone()]
+    );
+
+    drag(&mut front, &mut clock, BUY, "stall0", "bag0");
+    child_over(&front, "stall_count", BUY);
+    let window = front.ui.windows.named_window(BUY).unwrap();
+    front.ui.windows.hide(window);
+    frames(&mut front, &mut clock, 4);
+    assert!(!shown(&front, "stall_count"));
+    assert!(!shown(&front, BUY));
+    named_key(&mut front, &mut clock, KeyCode::Enter, NamedKey::Enter);
+    frames(&mut front, &mut clock, 4);
+    let [first, second] = browses;
+    assert_eq!(sent(&recording), [first, second, buy, M::StallLeave]);
+}
+
 /// Ground 1.5 m above the height `EnterWorld` sends, so the placement grounds the player there (INP-097).
 #[derive(Debug)]
 struct RaisedWorld;

@@ -73,8 +73,8 @@ use hp_bar::{Vital, VitalLine};
 pub(crate) use plates::{PartyPlate, PlatePose};
 use plates::{PlateFrame, PlateMarks, Plates};
 pub(crate) use plates::{effective_npc_type, npc_type as plate_npc_type};
-pub(crate) use task_bar::Player;
 use task_bar::TaskBar;
+pub(crate) use task_bar::{OwnMarks, Player};
 use windows::{Lookup, Windows, set_text};
 
 /// One localized system information line, with an ARGB colour.

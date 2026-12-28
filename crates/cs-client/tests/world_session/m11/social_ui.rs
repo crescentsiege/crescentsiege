@@ -595,6 +595,41 @@ fn t_csc_09_m11_player_menu_fills_slots_clamps_and_dispatches_to_selected_player
     assert_eq!(front.ui.windows.window(id).unwrap().rect()[3] - t, 80);
 }
 
+/// INP-052 (Q-2476): a right press on the selected player opens the player menu and a second one closes it, though
+/// the player's look has no collision part (as no player look has): the coarse pick finds a player by its bounding box.
+#[test]
+fn inp_052_q2476_a_right_press_toggles_the_player_menu_of_a_player_without_a_collision_part() {
+    use cs_client::world::pick::{PickHits, Selection};
+    use cs_world::movement::Vec3;
+
+    let script = WorldScript::new(OWN).at(0, target_spawn(REMOTE, EntityKind::Player, 2.0, 3.0, 1, 0));
+    let (mut front, mut clock, _) = session(script);
+    let mut picks = PickFixture::default();
+    // Q-2476: the box is hit; there is no collision part to hit.
+    picks.bodies.insert(
+        REMOTE,
+        PickHits {
+            bounds: Some(Vec3::ONE),
+            detail: Some(Vec3::ONE),
+            ..PickHits::default()
+        },
+    );
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 790.0);
+    assert_eq!(front.world_target(), Some(Selection::Entity(REMOTE)));
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Right, 790.0);
+    assert!(
+        shown(&front, "player_menu"),
+        "the first right press opens the menu"
+    );
+    // The cursor moves off the menu, and no window is under it, so that the press reaches the world.
+    front.queue_input(InputEvent::CursorMoved(CursorPosition { x: 100.0, y: 400.0 }));
+    crate::target_step(&mut front, &mut clock, &mut picks);
+    assert!(shown(&front, "player_menu"), "moving the cursor leaves it open");
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Right, 100.0);
+    assert!(!shown(&front, "player_menu"), "the second right press closes it");
+    assert_eq!(front.world_target(), Some(Selection::Entity(REMOTE)));
+}
+
 /// INP-087, INP-078 (Q-1599): starting auto-run keeps the player menu (a `hide_on_move`
 /// window) open; a forward command closes it.
 #[test]

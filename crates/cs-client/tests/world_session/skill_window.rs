@@ -1589,6 +1589,46 @@ fn map_210_q2281_walking_closes_each_npc_menu_and_auto_run_does_not() {
     }
 }
 
+// UIS-023 (Q-2473), NQP-031 (Q-2199), SKC-018: the reset bill is a child dialog of the `hides_others` change menu
+// it opens over: in front of it with focus while the menu stays open; walking hides the menu (`hide_on_move`) and
+// the bill with it, and the bill answers nothing (no perform), while the menu's session ends once.
+#[test]
+fn uis_023_q2473_the_reset_bill_hides_with_its_hiding_menu_and_sends_nothing() {
+    for action in ["skill_reset", "stat_reset"] {
+        let (mut front, mut clock, recording) = walking_menus_session(action);
+        deliver(&mut front, &mut clock, 113);
+        clock.run(&mut front);
+        click(&mut front, &mut clock, "npc_menu_change", "choice");
+        for _ in 0..3 {
+            clock.run(&mut front);
+        }
+        assert!(shown(&front, "reset_bill"), "{action}");
+        let ui = &front.ui.windows;
+        let [menu, bill] = ["npc_menu_change", "reset_bill"].map(|name| ui.named_window(name).unwrap());
+        let order: Vec<_> = ui.visible().map(|(id, _)| id).collect();
+        let at = |id| order.iter().position(|&shown| shown == id);
+        assert!(at(menu).is_some(), "{action}: the menu stays under the bill");
+        assert!(at(bill) < at(menu), "{action}");
+        assert_eq!(ui.focused(), Some(bill), "{action}");
+        walk_key(&mut front, &mut clock, KeyCode::KeyW);
+        clock.run(&mut front);
+        assert!(!shown(&front, "npc_menu_change"), "{action}");
+        assert!(
+            !shown(&front, "reset_bill"),
+            "{action}: the bill hides with its menu"
+        );
+        for _ in 0..3 {
+            clock.run(&mut front);
+        }
+        assert_eq!(menu_closes(&recording), 1, "{action}");
+        assert!(
+            !reset_requests(&recording).contains(&reset_perform(action, 1234)),
+            "{action}: {:?}",
+            reset_requests(&recording)
+        );
+    }
+}
+
 // MAP-210 (Q-2281), NQP-031 (Q-2199), SKC-018: the bill a reset choice of the `hides_others` change menu opens
 // works although opening it hides the menu (UIS-023): the bill stays shown and OK sends the perform with the price
 // shown, and the menu stays under it, its session open (no `NpcWindowClose { menu }`).

@@ -181,6 +181,15 @@ impl Ui<'_, '_> {
         self.visible(name)
     }
 
+    /// UIS-023 (Q-2473): shows `name` as a child dialog of the shown window `owner` and focuses it; false when
+    /// either is missing or `owner` is not shown.
+    pub fn show_over(&mut self, owner: &str, name: &str) -> bool {
+        let (Some(owner), Some(id)) = (self.id(owner), self.id(name)) else {
+            return false;
+        };
+        self.windows.show_child(id, owner, false) && self.visible(name)
+    }
+
     pub fn hide(&mut self, name: &str) {
         if let Some(id) = self.id(name) {
             self.windows.hide(id);
@@ -385,7 +394,9 @@ impl Ui<'_, '_> {
             }
             controls
         };
-        self.show_child(owner, window);
+        if !self.show_child(owner, window) {
+            return None;
+        }
         self.edit(window, entry, start.to_string(), true, max);
         Some(EntryDialog {
             window,
@@ -395,10 +406,14 @@ impl Ui<'_, '_> {
         })
     }
 
-    pub fn show_child(&mut self, owner: WindowId, child: WindowId) {
-        self.windows.show(child, false);
+    /// UIS-023 (Q-2473): opens `child` as a child dialog of `owner` (MCH-022's three dialogs, the count dialog in
+    /// their place): it hides no window, `owner` stays open under it, and it hides with `owner`. False when
+    /// `owner` is not shown.
+    pub fn show_child(&mut self, owner: WindowId, child: WindowId) -> bool {
+        if !self.windows.show_child(child, owner, false) {
+            return false;
+        }
         self.windows.set_exclusive_mouse(child, true);
-        self.windows.focus(child);
         if let Some([l, t, r, b]) = self.windows.window(owner).map(|window| window.rect())
             && let Some([dl, dt, dr, db]) = self.windows.window(child).map(|window| window.rect())
         {
@@ -409,6 +424,7 @@ impl Ui<'_, '_> {
             self.windows
                 .move_to(child, [left as i32, (top as i32).saturating_sub(above)]);
         }
+        true
     }
 }
 

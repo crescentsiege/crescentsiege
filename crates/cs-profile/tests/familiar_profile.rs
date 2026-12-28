@@ -196,3 +196,47 @@ fn q2246_familiar_bar_start_keys_defaults_and_ranges() {
         assert!(load("companions_ui", FILE, contents).is_err(), "{contents}");
     }
 }
+
+// FAM-032A (Q-2416): `fam.model_area` names no area by default; it takes one area per familiar page, and nothing else.
+#[test]
+fn fam_032a_q2416_model_area_defaults_parse_and_validate() {
+    let defaults = load("companions_ui", FILE, "").unwrap();
+    assert_eq!(
+        defaults.get("fam.model_area"),
+        Some(&ProfileValue::Record(Default::default()))
+    );
+    for page in familiar_profile::MODEL_PAGES {
+        assert_eq!(familiar_profile::model_area(&defaults, page), None, "{page}");
+    }
+    let set = load(
+        "companions_ui",
+        FILE,
+        "[fam.model_area]\nfamiliar_state='area_pet'\nfamiliar_items='panel/area_pet'",
+    )
+    .unwrap();
+    assert_eq!(
+        familiar_profile::model_area(&set, "familiar_state"),
+        Some("area_pet")
+    );
+    assert_eq!(
+        familiar_profile::model_area(&set, "familiar_items"),
+        Some("panel/area_pet")
+    );
+    assert_eq!(familiar_profile::model_area(&set, "familiar_skills"), None);
+    let one = load(
+        "companions_ui",
+        FILE,
+        "[fam.model_area]\nfamiliar_items='area_pet'",
+    )
+    .unwrap();
+    assert_eq!(familiar_profile::model_area(&one, "familiar_state"), None);
+    for contents in [
+        "[fam.model_area]\nfamiliar_skills='area_pet'",
+        "[fam.model_area]\nfamiliar_state=''",
+        "[fam.model_area]\nfamiliar_state='panel//area_pet'",
+        "[fam.model_area]\nfamiliar_state=3",
+        "[fam]\nmodel_area='area_pet'",
+    ] {
+        assert!(load("companions_ui", FILE, contents).is_err(), "{contents}");
+    }
+}

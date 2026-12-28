@@ -7,10 +7,14 @@ use cs_proto::{EntityId, ProjectileHit, Role, ServerMessage, SkillEffect, SkillH
 use cs_script::Value;
 use cs_storage::{CharId, CooldownKey};
 
-use crate::zone::{Zone, ZoneSession, npc::combat};
+use crate::{
+    data::skills::{Affects, Aim},
+    zone::{Zone, ZoneSession, npc::combat},
+};
 
 use super::{
     casting::{Cast, ticks_after_fire},
+    checks::Cost,
     distance,
 };
 
@@ -25,6 +29,41 @@ pub(super) struct Flight {
     /// The `mp` cost left to take at landing, once an effect of the cast took hold on its
     /// target (SKS-110 `skill_cost.on_effect`, Q-2375); 0 when it was taken at fire.
     pub(super) mp_on_effect: u32,
+    /// SKS-036 `skill_cost.at_landing` (Q-2465): the costs checked at fire and taken at the
+    /// landing, when it comes; `None` when they were taken at fire.
+    pub(super) landing_cost: Option<Cost>,
+    /// The fire's tick, its moment in it and the flight speed, for the flight time to an entity a
+    /// ground cast meets (SKS-038, Q-2464).
+    pub(super) fired: u64,
+    pub(super) offset: Duration,
+    pub(super) speed: f64,
+    /// SKS-038 (Q-2464, `skills.ground_flight_hits = first`): the enemy a ground cast's projectile
+    /// met; the cast lands on it alone, as on a cast's target, and searches no area.
+    pub(super) first_hit: Option<EntityId>,
+}
+
+/// The ticks after a fire `offset` into its tick at which a flight from `origin` to `point` at
+/// `speed` lands (SKS-038, at most 60 s); 0 without a flight.
+fn flight_ticks(origin: [f32; 3], point: [f32; 3], speed: f64, offset: Duration, hz: u16) -> u64 {
+    if speed > 0.0 {
+        ticks_after_fire(offset, (distance(origin, point) / speed).min(60.0), hz)
+    } else {
+        0
+    }
+}
+
+/// The horizontal distance from `point` to the segment from `from` to `to`.
+fn distance_to_line(from: [f32; 3], to: [f32; 3], point: [f32; 3]) -> f64 {
+    let [ax, az] = [f64::from(from[0]), f64::from(from[2])];
+    let [dx, dz] = [f64::from(to[0]) - ax, f64::from(to[2]) - az];
+    let [px, pz] = [f64::from(point[0]) - ax, f64::from(point[2]) - az];
+    let length = dx * dx + dz * dz;
+    let along = if length > 0.0 {
+        ((px * dx + pz * dz) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (px - along * dx).hypot(pz - along * dz)
 }
 
 impl Flight {
@@ -44,14 +83,7 @@ impl Flight {
         let origin = zone
             .entity_ref(cast.caster)
             .map_or([0.0; 3], |entity| entity.position());
-        let destination = cast.point.or_else(|| {
-            cast.target
-                .and_then(|target| zone.entity_ref(target))
-                .map(|target| target.position())
-        });
-        let delay = destination.filter(|_| speed > 0.0).map_or(0, |point| {
-            ticks_after_fire(offset, (distance(origin, point) / speed).min(60.0), zone.hz)
-        });
+        let delay = zone.flight_delay(&cast, origin, speed, offset);
         // The landing hook resolves aim-centred areas from a point or the skill's
         // table aim. An NPC action can override that aim without changing the row.
         if cast.input.around_self() {
@@ -66,6 +98,11 @@ impl Flight {
             session: player.map(|player| player.session.clone()),
             cooldown,
             mp_on_effect: 0,
+            landing_cost: None,
+            fired: zone.tick,
+            offset,
+            speed,
+            first_hit: None,
         }
     }
 }
@@ -92,18 +129,17 @@ impl Flights {
     }
 
     pub(super) fn landing_tick(&self, flight: &Flight, fire: u64) -> u64 {
-        if self.by_id.len() >= 20_000
-            || self
-                .per_caster
-                .get(&flight.cast.caster)
-                .copied()
-                .unwrap_or_default()
-                >= 16
-        {
+        if self.full(flight.cast.caster) {
             fire
         } else {
             flight.ready
         }
+    }
+
+    /// Whether a cast of `caster` fired now lands at fire: the caster has 16 landings pending, or
+    /// the zone its limit (SKS-038, SKS-130).
+    fn full(&self, caster: EntityId) -> bool {
+        self.by_id.len() >= 20_000 || self.per_caster.get(&caster).copied().unwrap_or_default() >= 16
     }
 
     pub(super) fn insert(&mut self, flight: Flight) {
@@ -131,6 +167,26 @@ impl Flights {
 }
 
 impl Zone {
+    /// The ticks after its fire at which `cast`, fired now from `origin` at `speed`, lands: its aim
+    /// point, else its target's position, at the flight speed (SKS-038); 0 without either.
+    fn flight_delay(&self, cast: &Cast, origin: [f32; 3], speed: f64, offset: Duration) -> u64 {
+        let destination = cast.point.or_else(|| {
+            cast.target
+                .and_then(|target| self.entity_ref(target))
+                .map(|target| target.position())
+        });
+        destination.map_or(0, |point| flight_ticks(origin, point, speed, offset, self.hz))
+    }
+
+    /// SKS-036 (Q-2465): whether `cast`, fired now at `speed`, has a flight: it lands after its
+    /// fire tick, not at fire.
+    pub(super) fn has_flight(&self, cast: &Cast, speed: f64, offset: Duration) -> bool {
+        let origin = self
+            .entity_ref(cast.caster)
+            .map_or([0.0; 3], |entity| entity.position());
+        self.flight_delay(cast, origin, speed, offset) > 0 && !self.flights.full(cast.caster)
+    }
+
     pub(super) async fn tick_flights(&mut self) {
         while let Some(flight) = self.flights.pop_due(self.tick) {
             self.apply_effects(flight, false).await;
@@ -146,8 +202,11 @@ impl Zone {
         }) else {
             return;
         };
+        let first_hit = report
+            .target
+            .and_then(|target| self.ground_first_hit(flight, target));
         let matches = match report.target {
-            Some(target) => Some(target) == flight.cast.target,
+            Some(target) => Some(target) == flight.cast.target || first_hit.is_some(),
             None => flight
                 .cast
                 .point
@@ -155,19 +214,50 @@ impl Zone {
         };
         if matches {
             let early = self.simulation.skills.hit_report_early * f64::from(self.hz);
-            if flight.ready.saturating_sub(self.tick) as f64 > early {
+            // Q-2464: the early test of an entity a ground cast met takes the flight time to it.
+            let due = first_hit.map_or(flight.ready, |(_, due)| due);
+            if due.saturating_sub(self.tick) as f64 > early {
                 return;
             }
         } else if report.target.is_some() {
             return;
         }
-        if let Some(flight) = self.flights.remove(report.cast) {
+        if let Some(mut flight) = self.flights.remove(report.cast) {
             if matches {
+                flight.first_hit = first_hit.map(|(target, _)| target);
                 self.apply_effects(flight, false).await;
             } else {
                 self.send_skill_effect(flight.cast, true, &[]);
             }
         }
+    }
+
+    /// SKS-038 (Q-2464): with `skills.ground_flight_hits = first`, the entity a report for a ground
+    /// cast names lands it on that one alone when the caster may attack it (`enemies`), it is alive
+    /// and it is at most `skills.ground_hit_radius` plus its radius (WLD-080) off the line from the
+    /// caster's position at fire to the aim point; with the tick its flight time from the fire
+    /// gives, at its distance from the fire's origin.
+    fn ground_first_hit(&self, flight: &Flight, target: EntityId) -> Option<(EntityId, u64)> {
+        let settings = &self.simulation.skills;
+        let aim = flight.cast.point.filter(|_| settings.ground_flight_first)?;
+        let skill = self.skill_row(flight.cast.input.skill)?;
+        if flight.cast.input.aim(&skill) != Aim::Ground {
+            return None;
+        }
+        let entity = self.entity_ref(target).filter(|entity| entity.alive())?;
+        if !self.affects(flight.cast.caster, target, Affects::Enemies, Some(&flight.source)) {
+            return None;
+        }
+        let position = entity.position();
+        if distance_to_line(flight.origin, aim, position)
+            > settings.ground_hit_radius + self.skill_target_radius(&entity)
+        {
+            return None;
+        }
+        // Q: the spec counts the entity's distance at fire; the server keeps no position of it
+        // from then, so its distance now from the fire's origin stands in.
+        let delay = flight_ticks(flight.origin, position, flight.speed, flight.offset, self.hz);
+        Some((target, flight.fired.saturating_add(delay)))
     }
 
     pub(super) fn send_skill_effect(&self, cast: Cast, blocked: bool, entries: &[SkillHit]) {

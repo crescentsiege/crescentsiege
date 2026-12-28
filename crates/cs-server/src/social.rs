@@ -624,11 +624,23 @@ pub(crate) fn refusal(code: Refusal) -> SocialCode {
 }
 
 pub(crate) fn result(action: SocialAction, code: SocialCode, ids: Vec<u64>) -> ServerMessage {
+    named_result(action, code, None, None, ids)
+}
+
+/// A `SocialResult` with its `name` and `amount`: MSG-053 (Q-2485), an `ok` result repeats the
+/// character or clan the request named, in its stored spelling, and the amount paid or given.
+pub(crate) fn named_result(
+    action: SocialAction,
+    code: SocialCode,
+    name: Option<String>,
+    amount: Option<u64>,
+    ids: Vec<u64>,
+) -> ServerMessage {
     ServerMessage::SocialResult(SocialResult {
         action,
         code,
-        name: None,
-        amount: None,
+        name,
+        amount,
         ids,
         detail: None,
     })

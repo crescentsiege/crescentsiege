@@ -951,7 +951,10 @@ impl Core {
             return false;
         };
         let above = spec.above.unwrap_or_else(|| count_dialog_above(data.profile));
-        ui.show(window, false);
+        // UIS-023 (Q-2473): a child dialog of the window it counts for, which stays open under it.
+        if !ui.show_child(window, spec.owner, false) {
+            return false;
+        }
         if !place_count_dialog(ui, spec.owner, window, above) {
             ui.hide(window);
             return false;

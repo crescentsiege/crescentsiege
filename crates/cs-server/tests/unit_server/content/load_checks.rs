@@ -199,9 +199,10 @@ fn srv_002_character_move_reads_the_zones_table_of_the_release() {
     let config = World::config(&release, |_| ());
     let work = TempDir::new().unwrap();
     let db = fs::canonicalize(work.path()).unwrap().join("realm.sqlite");
-    admin::migrate(&db, None, &mut Vec::new()).unwrap();
-    AdminContext::open(&db, Some(&config), AdminCommand::Move(1)).unwrap();
-    let refused = AdminContext::open(&db, Some(&config), AdminCommand::Move(77)).unwrap_err();
+    crate::unlocked(|| admin::migrate(&db, None, &mut Vec::new())).unwrap();
+    crate::unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::Move(1))).unwrap();
+    let refused =
+        crate::unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::Move(77))).unwrap_err();
     assert!(refused.to_string().contains("zone 77 is not hosted"), "{refused}");
 }
 

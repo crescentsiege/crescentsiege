@@ -725,7 +725,7 @@ option to preserve the layout-dependent default.
 The client tables are `object_motions`, `portraits`, `quest_headings`,
 `quest_locations`, `quest_maps`, `helper_messages`, `helper_keywords`,
 `timer_kinds`, `help_pages`, `world_map_pages`, `world_map_finds`, `tips`,
-and `story_scenes`. Both `portraits` texture columns, `first` and `second`,
+`story_scenes` and `target_frames` (`template` key, `frame` u8; HUD-052A). Both `portraits` texture columns, `first` and `second`,
 allow null. Recompile existing portrait tables against the updated schema.
 The shared `board_sections` table uses role `both`.
 `object_motions` has the compound key `(kind, open)`. Its parts, helper

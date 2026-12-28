@@ -137,6 +137,7 @@ interval = 1.0
 list_interval = 3.0
 max = 50
 colours = {party = 4294901760, online = 4278255360, offline = 4286611584}
+count_text = "fixture.help_body"
 
 [mail]
 count_text = "fixture.help_body"

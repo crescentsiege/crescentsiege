@@ -99,16 +99,17 @@ impl FrontRuntime {
             .format(format, |field| (field == "money").then_some(Value::UInt(price)))
     }
 
-    /// NQP-031 (Q-2199, Q-2281): the menu a reset bill opened over stays under it, although opening the bill hides
-    /// a `hides_others` menu (UIS-023): the menu is shown again behind the bill, without the opening steps, so the
-    /// bill's menu session stays open until the menu's own close.
-    pub(in crate::front) fn nqp_keep_menu_under_bill(&mut self, npc: EntityId) {
+    /// NQP-031 (Q-2199, Q-2281), UIS-023 (Q-2473): a reset bill over the NPC's open menu is a child dialog of the
+    /// menu: it hides no window, so even a `hides_others` menu stays open under it until its own close, and it
+    /// hides with the menu. Without an open menu the bill opens as an ordinary window. Either way it takes focus.
+    pub(in crate::front) fn nqp_show_bill(&mut self, bill: WindowId, npc: EntityId, silent: bool) {
         let menu = self
             .hud
             .as_ref()
             .and_then(|hud| hud.items.npc_windows.npc.menu_for(npc, &hud.item_windows));
-        if let Some(id) = menu {
-            self.ui.windows.show_without_opening(id, true);
+        if !menu.is_some_and(|menu| self.ui.windows.show_child(bill, menu, silent)) {
+            self.ui.windows.show(bill, silent);
+            self.ui.windows.focus(bill);
         }
     }
 
@@ -227,11 +228,7 @@ impl FrontRuntime {
                         price: *price,
                         menu,
                     });
-                    self.ui.windows.show(window, false);
-                    if menu {
-                        self.nqp_keep_menu_under_bill(npc);
-                    }
-                    self.ui.windows.focus(window);
+                    self.nqp_show_bill(window, npc, false);
                 } else {
                     let code = match code {
                         StatResetCode::Ok => "ok",

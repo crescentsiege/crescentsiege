@@ -279,6 +279,12 @@ pub(super) fn register_profile(schema: &mut ProfileSchema) -> Result<(), Registe
         "After a failed automatic cast: stop auto-attack, or keep it on (SKS-039).",
     ))?;
     schema.register(Entry::switch(
+        "skills.ground_flight_hits",
+        T::enumeration(&["aim", "first"]),
+        "aim",
+        "A ground cast's projectile that meets an enemy: lands at the aim point, or at once on that enemy alone (SKS-038).",
+    ))?;
+    schema.register(Entry::switch(
         "skills.auto_attack_target_lost",
         T::enumeration(&["interrupt", "fires"]),
         "interrupt",

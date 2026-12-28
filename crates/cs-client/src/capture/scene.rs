@@ -43,7 +43,7 @@ use crate::front::{
 
 use super::content::Content;
 use crate::front::clan_runtime::symbols::{self, preview::GpuTextures};
-use crate::items::preview::{CLOAK_TEXTURE, ITEM_TEXTURE};
+use crate::items::preview::{CLOAK_TEXTURE, FAMILIAR_TEXTURE, ITEM_TEXTURE};
 use crate::settings::video::SceneVideo;
 
 #[derive(Debug)]
@@ -94,6 +94,9 @@ pub struct Scene {
     cloak_character: Option<cs_render::wgpu::TextureView>,
     item_preview: crate::items::preview::Renderer,
     item_character: Option<cs_render::wgpu::TextureView>,
+    /// FAM-032A (Q-2416): the own familiar's model on a familiar page, this frame.
+    familiar_preview: crate::items::preview::Renderer,
+    familiar_character: Option<cs_render::wgpu::TextureView>,
     symbol_textures: GpuTextures,
     symbol_character: Option<cs_render::wgpu::TextureView>,
     /// GST-114A: the create screen's model in `preview_area`, this frame.
@@ -178,6 +181,8 @@ impl Scene {
             cloak_character: None,
             item_preview: Default::default(),
             item_character: None,
+            familiar_preview: crate::items::preview::Renderer::companion(),
+            familiar_character: None,
             symbol_textures: Default::default(),
             symbol_character: None,
             create_character: None,
@@ -1129,7 +1134,11 @@ impl Scene {
     }
 
     pub fn is_dynamic_ui_texture(id: &str) -> bool {
-        symbols::preview::dynamic(id) || matches!(id, CLOAK_TEXTURE | ITEM_TEXTURE | CREATE_TEXTURE)
+        symbols::preview::dynamic(id)
+            || matches!(
+                id,
+                CLOAK_TEXTURE | ITEM_TEXTURE | FAMILIAR_TEXTURE | CREATE_TEXTURE
+            )
     }
 
     pub fn prepare_dynamic_ui(
@@ -1168,6 +1177,18 @@ impl Scene {
         } else {
             None
         };
+        // FAM-032A (Q-2416): the own familiar's model, framed and drawn as the other area models (IWN-023).
+        self.familiar_character = if let Some(assets) = &mut self.assets {
+            self.familiar_preview.prepare_preview(
+                front,
+                assets,
+                self.options,
+                front.familiar_character_preview(),
+                ambient,
+            )?
+        } else {
+            None
+        };
         // GST-114A: the create screen's model, drawn from the select scene's actor into its area.
         self.create_character = match (&mut self.select, &self.assets) {
             (Some(scene), Some(assets)) if self.screen == Screen::CharacterSelect => {
@@ -1193,6 +1214,7 @@ impl Scene {
             Some(symbols::CHARACTER_TEXTURE) => self.symbol_character.is_some(),
             Some(CLOAK_TEXTURE) => self.cloak_character.is_some(),
             Some(ITEM_TEXTURE) => self.item_character.is_some(),
+            Some(FAMILIAR_TEXTURE) => self.familiar_character.is_some(),
             Some(CREATE_TEXTURE) => self.create_character.is_some(),
             _ => true,
         }
@@ -1203,6 +1225,8 @@ impl Scene {
     pub fn dynamic_ui_view(&self, id: &str) -> Option<UiTextureView> {
         let model = if id == ITEM_TEXTURE {
             &self.item_character
+        } else if id == FAMILIAR_TEXTURE {
+            &self.familiar_character
         } else if id == CREATE_TEXTURE {
             &self.create_character
         } else if id == CLOAK_TEXTURE {

@@ -33,6 +33,8 @@ mod checks;
 mod effects;
 #[path = "skills/extend_totals.rs"]
 mod extend_totals;
+#[path = "skills/landing.rs"]
+mod landing;
 #[path = "skills/learned.rs"]
 mod learned;
 #[path = "skills/npc.rs"]
@@ -45,6 +47,8 @@ mod status_repeat;
 mod status_ticks;
 #[path = "skills/statuses.rs"]
 mod statuses;
+#[path = "skills/timing.rs"]
+mod timing;
 
 const NO_REGEN: &str = "return { regen = function() return {hp = 0, mp = 0} end }";
 const ORIGIN: [f32; 3] = [6.0, 0.0, 4.0];

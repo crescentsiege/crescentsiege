@@ -5,6 +5,7 @@ use crate::{Problem, Profile, ProfileValue as V, value_file};
 use crate::engine::front::{Check, Checked};
 
 pub(crate) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Problem>) {
+    check_npc_names(profile, problems);
     if let Some(role) = profile.str("blc.tips.role") {
         push(
             problems,
@@ -605,6 +606,19 @@ fn check_window_tables(profile: &Profile, problems: &mut Vec<Problem>, at: &Chec
                     .require(!set || window == owner, &format!("only `{owner}` takes `{key}`")),
             );
         }
+    }
+}
+
+/// NQP-020A (Q-2420): `nqp.npc_names` names each window's text control by a control path.
+fn check_npc_names(profile: &Profile, problems: &mut Vec<Problem>) {
+    let Some(V::Record(windows)) = profile.get("nqp.npc_names") else {
+        return;
+    };
+    let at = Check::root("profile/ui/quests_party.toml").at("nqp.npc_names");
+    for (window, control) in windows {
+        let valid = !window.is_empty()
+            && matches!(control, V::Str(path) if !path.is_empty() && crate::engine::front::valid_control_path(path));
+        push(problems, at.at(window).require(valid, "invalid control path"));
     }
 }
 

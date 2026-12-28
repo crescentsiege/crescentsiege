@@ -64,6 +64,13 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         ProfileValue::Record([].into()),
         "Windows.",
     ))?;
+    // NQP-020A (Q-2420): the text control of each window that shows the name of the NPC that opened it.
+    schema.register(binding(
+        "nqp.npc_names",
+        map(ValueType::string(256), ValueType::string(256), 32),
+        ProfileValue::Record([].into()),
+        "Npc names.",
+    ))?;
     schema.register(binding(
         "nqp.npc.ignore_types",
         array(uint(255), 32),

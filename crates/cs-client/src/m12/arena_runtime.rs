@@ -218,6 +218,12 @@ impl FrontRuntime {
         if modal {
             return;
         }
+        if let Some(Dialog::Password(_)) = self.war.competition.arena.dialog
+            && !self.competition_visible(PASSWORD)
+        {
+            // UIS-023 (Q-2473): the password dialog hid with the list it asks for, and answers nothing.
+            self.war.competition.arena.dialog = None;
+        }
         if let Some(dialog) = self.war.competition.arena.dialog {
             self.arena_dialog_input(frame, escape, dialog);
         } else if self.arena_lobby_active() {

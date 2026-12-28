@@ -1183,6 +1183,15 @@ impl FrontRuntime {
         })
     }
 
+    /// The own record's clan id, alliance and duty, all 0 outside a clan: what CSC-010's clan marks read for the local
+    /// player (Q-2483).
+    pub(super) fn clan_own_record(&self) -> (u32, u32, u8) {
+        self.clan
+            .record
+            .as_ref()
+            .map_or((0, 0, 0), |record| (record.id, record.alliance, self.clan.duty))
+    }
+
     fn clan_local_mark(&self, mark: &str) -> bool {
         if let Some((key, value)) = mark.split_once('<') {
             let value = value.trim().parse::<u64>().ok();

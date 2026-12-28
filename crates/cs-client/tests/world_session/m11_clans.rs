@@ -2165,5 +2165,133 @@ plate.player_colours = {default=0xffffffff, rules=[
     );
 }
 
+/// The clan fixture with chat rows like a converted package's: the clan (`own_clan`), alliance (`allied_clan`) and
+/// chief (`clan_duty:100`) channels, each with a button in the chat window and a prefix.
+fn clan_chat_source() -> MemorySource {
+    let mut source = layout_source(SOCIAL);
+    let path = cs_profile::engine::hud::FILE;
+    let values = String::from_utf8(source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    source.insert(
+        path,
+        format!(
+            "chat.channels=[
+ {{ name='say', receive=['say'], send='say' }},
+ {{ name='clan', receive=['clan'], send='clan', prefix='$', requires='own_clan', button='btn_clan_chat' }},
+ {{ name='alliance', receive=['alliance'], send='alliance', prefix='#', requires='allied_clan', button='btn_ally_chat' }},
+ {{ name='chief', receive=['command'], send='command', prefix='^', requires='clan_duty:100', button='btn_chief_chat' }},
+ {{ name='system', route='info' }},
+]
+{values}"
+        ),
+    );
+    let chat_layout = "ui/hud/chat.cslayout";
+    let mut chat = layout::read(&source.read(chat_layout, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    chat.root.rect[3] += 30;
+    for (i, id) in CLAN_CHAT_BUTTONS.iter().enumerate() {
+        let left = chat.root.rect[0] + 70 * i as i32;
+        chat.root.children.push(node(
+            id,
+            [left, 274, left + 60, 294],
+            NodeKind::Button {
+                mode: Default::default(),
+                hit: None,
+            },
+            vec![],
+        ));
+    }
+    source.insert(chat_layout, layout::write(&chat).unwrap());
+    source
+}
+
+const CLAN_CHAT_BUTTONS: [&str; 3] = ["btn_clan_chat", "btn_ally_chat", "btn_chief_chat"];
+
+fn backspace(front: &mut FrontRuntime, clock: &mut FrameLoop) {
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        front.queue_input(InputEvent::Key(KeyEvent {
+            physical: PhysicalKey::Code(KeyCode::Backspace),
+            logical: LogicalKey::Named(NamedKey::Backspace),
+            location: Default::default(),
+            state,
+            repeat: false,
+            synthetic: false,
+        }));
+        clock.run(front);
+    }
+}
+
+/// Types `value` as a chat line: Enter opens the entry, which holds the selected channel's prefix, a backspace takes
+/// that (one byte) out, and Enter sends.
+fn chat_line(front: &mut FrontRuntime, clock: &mut FrameLoop, value: &str) {
+    enter(front, clock);
+    backspace(front, clock);
+    type_text(front, clock, value);
+    enter(front, clock);
+}
+
+fn chat_sends(recording: &WorldRecording) -> Vec<(cs_client::session::messages::ChatChannel, String)> {
+    recording
+        .messages()
+        .into_iter()
+        .filter_map(|entry| match entry.message {
+            cs_client::session::messages::ClientMessage::ChatSend { channel, text, .. } => {
+                Some((channel, text))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// HUD-100, HUD-115, CSC-010 (Q-2483): with the converted packages' rows, a line typed in the clan, alliance or
+// chief channel after a click on its button (the entry's prefix taken out, so the selected channel sends it), and
+// one typed with its prefix, each reaches the server as that channel's `ChatSend` while the channel's mark holds
+// for the local player: `own_clan` in a clan, `allied_clan` in an alliance, `clan_duty:100` with that duty in the
+// own record. Outside a clan none of the three sends, while a plain line still does.
+#[test]
+fn hud_115_q_2483_clan_alliance_and_chief_lines_are_sent_by_button_and_prefix() {
+    use cs_client::session::messages::ChatChannel;
+
+    let chief = || {
+        let Reply::ClanInfo { clan, .. } = clan(2, 2, 3, true, "") else {
+            unreachable!()
+        };
+        Reply::ClanInfo { duty: 100, clan }
+    };
+    let rows = [
+        (ChatChannel::Clan, "$", "clan"),
+        (ChatChannel::Alliance, "#", "alliance"),
+        (ChatChannel::Command, "^", "chief"),
+    ];
+    for (record, sending) in [
+        (None, &[][..]),
+        (Some(clan(2, 2, 0, false, "")), &[ChatChannel::Clan][..]),
+        (
+            Some(chief()),
+            &[ChatChannel::Clan, ChatChannel::Alliance, ChatChannel::Command][..],
+        ),
+    ] {
+        let in_clan = record.is_some();
+        let mut script = WorldScript::new(OWN);
+        if let Some(record) = record {
+            script = script.at(0, record);
+        }
+        let (mut front, mut clock, recording) = movement_session_from(script, &clan_chat_source(), tables);
+        for _ in 0..3 {
+            clock.run(&mut front);
+        }
+        chat_line(&mut front, &mut clock, "plain line");
+        let mut expected = vec![(ChatChannel::Say, "plain line".to_owned())];
+        for ((channel, prefix, name), button) in rows.into_iter().zip(CLAN_CHAT_BUTTONS) {
+            click(&mut front, &mut clock, "chat", button);
+            chat_line(&mut front, &mut clock, &format!("{name} by button"));
+            chat_line(&mut front, &mut clock, &format!("{prefix}{name} by prefix"));
+            if sending.contains(&channel) {
+                expected.push((channel, format!("{name} by button")));
+                expected.push((channel, format!("{name} by prefix")));
+            }
+        }
+        assert_eq!(chat_sends(&recording), expected, "in a clan: {in_clan}");
+    }
+}
+
 #[path = "m11_symbols_rankings.rs"]
 mod symbols_rankings;

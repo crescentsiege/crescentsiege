@@ -366,7 +366,8 @@ impl Board {
         if role == REGISTER {
             if answer == BoxAnswer::Yes && self.registering.is_some() && ui.visible(BOARD) {
                 self.reset_entries(ui);
-                if !ui.show(EDIT) {
+                // UIS-023 (Q-2473): the post dialog is a child dialog of the board.
+                if !ui.show_over(BOARD, EDIT) {
                     self.registering = None;
                 }
             } else {

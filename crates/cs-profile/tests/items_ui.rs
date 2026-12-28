@@ -777,6 +777,112 @@ fn iwn_088_q2021_confirm_at_and_layout_nation_default_parse_and_validate() {
     }
 }
 
+// IWN-089A (Q-2414): `run` is absent by default; with it a service names 1 to 64 frames, and optionally the group that
+// holds them and a cover.
+#[test]
+fn iwn_089a_q2414_service_run_defaults_parse_and_validate() {
+    let profile = load(&source(
+        "[iwn.services.plain]\nfinal_name = false\n\
+         [iwn.services.grouped]\nrun = { frames = ['group_img_load_0', 'group_img_load_1'], group = 'group_fx', cover = 'img_cover' }\n\
+         [iwn.services.bare]\nrun = { frames = ['panel/img_frame'] }",
+    ))
+    .unwrap();
+    let rows = Rows::from_profile(&profile);
+    assert_eq!(items_ui::Service::default().run, None);
+    assert_eq!(rows.services["plain"].run, None);
+    let grouped = rows.services["grouped"].run.as_ref().unwrap();
+    assert_eq!(grouped.frames, ["group_img_load_0", "group_img_load_1"]);
+    assert_eq!(grouped.group.as_deref(), Some("group_fx"));
+    assert_eq!(grouped.cover.as_deref(), Some("img_cover"));
+    assert_eq!(
+        grouped.frame_paths(),
+        ["group_fx/group_img_load_0", "group_fx/group_img_load_1"]
+    );
+    assert_eq!(grouped.cover_paths(), ["img_cover", "group_fx/img_cover"]);
+    let bare = rows.services["bare"].run.as_ref().unwrap();
+    assert_eq!((bare.group.as_deref(), bare.cover.as_deref()), (None, None));
+    assert_eq!(bare.frame_paths(), ["panel/img_frame"]);
+    assert!(bare.cover_paths().is_empty());
+
+    let most = vec!["'f'"; 64].join(",");
+    assert!(
+        load(&source(&format!(
+            "[iwn.services.sample]\nrun = {{ frames = [{most}] }}"
+        )))
+        .is_ok()
+    );
+    let too_many = vec!["'f'"; 65].join(",");
+    for value in [
+        "{ frames = [] }".to_owned(),
+        format!("{{ frames = [{too_many}] }}"),
+        "{ group = 'group_fx' }".into(),
+        "{ frames = 'group_img_load_0' }".into(),
+        "{ frames = ['f'], cover = 3 }".into(),
+        "{ frames = ['f'], speed = 2 }".into(),
+    ] {
+        assert!(
+            load(&source(&format!("[iwn.services.sample]\nrun = {value}"))).is_err(),
+            "{value} is refused"
+        );
+    }
+}
+
+// IWN-089A (Q-2414): a run's group, cover and frames bind on the service's window as optional controls, the frames in
+// their group and of any kind; without a run none of them is looked up.
+#[test]
+fn iwn_089a_q2414_run_controls_bind_in_their_group_and_are_optional() {
+    use cs_formats::layout;
+    use cs_profile::engine::items_ui::layouts::Layouts;
+
+    let layout = layout::read(
+        br#"
+        format = 1
+        design_size = [100, 100]
+        [root]
+        id = "root"
+        kind = "window"
+        rect = [0, 0, 100, 100]
+        [[root.children]]
+        id = "group_fx"
+        kind = "window"
+        rect = [0, 0, 50, 50]
+        [[root.children.children]]
+        id = "group_img_load_0"
+        kind = "window"
+        rect = [0, 0, 50, 50]
+        [[root.children.children]]
+        id = "group_img_load_1"
+        kind = "text"
+        font = { role = "default", size = 12 }
+        rect = [0, 0, 50, 50]
+        [[root.children.children]]
+        id = "img_cover"
+        kind = "image"
+        rect = [0, 0, 50, 50]
+    "#,
+    )
+    .unwrap();
+    let run = "run = { frames = ['group_img_load_0', 'group_img_load_1', 'group_img_load_2'], group = 'group_fx', cover = 'img_cover' }";
+    let profile = load(&source(&format!("[iwn.services.sample]\n{run}"))).unwrap();
+    let bindings = Layouts::new(&profile, |_| None).resolve("item_service", &layout.root);
+    assert_eq!(bindings.controls["group_fx"], [vec![0]]);
+    assert_eq!(bindings.controls["group_fx/group_img_load_0"], [vec![0, 0]]);
+    assert_eq!(bindings.controls["group_fx/group_img_load_1"], [vec![0, 1]]);
+    assert_eq!(bindings.controls["group_fx/img_cover"], [vec![0, 2]]);
+    for absent in ["group_fx/group_img_load_2", "img_cover"] {
+        assert!(!bindings.controls.contains_key(absent), "{absent}");
+        assert!(!bindings.missing.contains(absent), "{absent} is optional");
+    }
+
+    let defaults = load(&source("[iwn.services.sample]\nfinal_name = false")).unwrap();
+    let bindings = Layouts::new(&defaults, |_| None).resolve("item_service", &layout.root);
+    assert!(
+        bindings.controls.keys().all(|id| !id.starts_with("group_fx")),
+        "{:?}",
+        bindings.controls.keys()
+    );
+}
+
 #[test]
 fn service_presentation_rows_are_bounded_and_allow_silence() {
     let profile = load(&source(

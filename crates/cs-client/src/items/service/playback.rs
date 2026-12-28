@@ -48,6 +48,9 @@ pub(super) struct Playback {
     pub start: f64,
     pub animation: Animation,
     pub frames: Vec<u8>,
+    /// IWN-089: the covers open over `iwn.cover_steps` after the frames; IWN-089A (Q-2414): a run has no such steps,
+    /// so it, and the lock with it, ends with its last frame.
+    pub opens: bool,
 }
 
 impl Playback {
@@ -62,7 +65,7 @@ impl Playback {
         }
         let elapsed = elapsed.saturating_sub(timings.frame.saturating_mul(self.frames.len() as u64));
         let step = elapsed / timings.cover;
-        if step < u64::from(timings.steps) {
+        if self.opens && step < u64::from(timings.steps) {
             Cover::Open(step as u8)
         } else {
             Cover::Hidden
@@ -94,5 +97,58 @@ impl Roulette {
                     .get(random.integer(self.items.len() as u32) as usize)
                     .copied(),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIMINGS: Timings = Timings {
+        frame: 100_000_000,
+        cover: 50_000_000,
+        steps: 9,
+        roulette: 50_000_000,
+    };
+
+    fn at(playback: &Playback, seconds: f64) -> Cover {
+        playback.cover(TIMINGS, playback.start + seconds)
+    }
+
+    // IWN-089A (Q-2414): a run shows its frames one at a time for one `iwn.service_frame` each, for a failure as for a
+    // success, and ends with the last: no cover steps follow.
+    #[test]
+    fn iwn_089a_q2414_a_run_ends_with_its_last_frame() {
+        for animation in [Animation::Success, Animation::Failure] {
+            let run = Playback {
+                start: 0.0,
+                animation,
+                frames: vec![0, 2, 3],
+                opens: false,
+            };
+            assert_eq!(at(&run, 0.0), Cover::Frame(animation, 0));
+            assert_eq!(at(&run, 0.09), Cover::Frame(animation, 0));
+            assert_eq!(at(&run, 0.15), Cover::Frame(animation, 2));
+            assert_eq!(at(&run, 0.25), Cover::Frame(animation, 3));
+            assert_eq!(at(&run, 0.31), Cover::Hidden);
+            assert_eq!(at(&run, 0.5), Cover::Hidden);
+        }
+        // IWN-089 unchanged: the covers open over their steps after the frames.
+        let covers = Playback {
+            start: 0.0,
+            animation: Animation::Success,
+            frames: vec![0],
+            opens: true,
+        };
+        assert_eq!(at(&covers, 0.125), Cover::Open(0));
+        assert_eq!(at(&covers, 0.525), Cover::Open(8));
+        assert_eq!(at(&covers, 0.6), Cover::Hidden);
+        let empty = Playback {
+            start: 0.0,
+            animation: Animation::Failure,
+            frames: Vec::new(),
+            opens: false,
+        };
+        assert_eq!(at(&empty, 0.0), Cover::Hidden);
     }
 }

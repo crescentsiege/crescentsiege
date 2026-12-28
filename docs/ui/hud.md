@@ -176,6 +176,15 @@ The first valid reply sets HP immediately. Later replies and enabled HP percenta
 at the configured rate. The information window receives healing lines and, in `target_hp` damage mode,
 damage lines from the signed change.
 
+With `hud.target.frame` the bar shows one of several frame controls (HUD-052A, Q-2433). A zone object
+takes `object`. A template listed in the client table `target_frames` takes that row's frame, and any
+other monster or NPC takes `monster` or `npc`. A player takes `object` in a plain zone, `king` when
+their title is the ruler's, the first `players` row holding their rank mark, or else `unranked`. The
+first `bars` row matching the frame and the kind takes the hp value and speed, the other rows'
+controls and `pro_target` are hidden, and `cover` shows for the kinds in `cover_for`. A ranked
+player's mark texture is drawn at its own size at the top left of the frame's `mark` area. The frame
+is chosen again as the rank mark, title or zone changes. Without the key, `pro_target` alone is used.
+
 The world renderer draws the optional profile shape at the selected entity or object's position.
 The selected character's size class sets the marker scale. For a four-vertex ground ring, HUD-060
 samples at the shape offsets multiplied by the vertical scale, as amended in Q-342. A class can

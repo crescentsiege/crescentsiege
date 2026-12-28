@@ -590,7 +590,7 @@ fn is_button(tree: &UiTree, id: NodeId) -> bool {
         .is_some_and(|node| matches!(node.control, ControlState::Button(_)))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Player {
     pub zone: u16,
     pub nation: u8,
@@ -607,6 +607,32 @@ pub(crate) struct Player {
     pub running: Option<bool>,
     /// HLP-020's `party_invite_shown` (Q-2057): in no party, or leading one with a player selected who is not in it.
     pub party_invite_shown: bool,
+    /// What HUD-011's other marks read for the local player (CSC-010, Q-2483).
+    pub marks: OwnMarks,
+}
+
+/// The local player's own record and standing, from which HUD-011's marks are taken for it (CSC-010, WKC-031, WKC-065;
+/// Q-2483). The party marks are [`Player`]'s own fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnMarks {
+    /// The own record's clan id; 0 outside a clan.
+    pub clan: u32,
+    /// The own clan's alliance; 0 outside one.
+    pub alliance: u32,
+    /// The own record's duty, read only in a clan.
+    pub duty: u8,
+    /// The own `Standing.title`; 0 without one.
+    pub title: u16,
+    /// The own `Standing` flag bit 0 (WKC-031).
+    pub reported: bool,
+    /// The local player is the player the last `EventMarks` lists (WKC-065).
+    pub event: bool,
+    /// CSC-010's relation marks tested on the local player itself: its own name in the friend or the block list, its
+    /// own clan with that relation in the last `ClanRelations`.
+    pub friend: bool,
+    pub blocked: bool,
+    pub clan_war: bool,
+    pub clan_battle_opponent: bool,
 }
 
 impl Player {
@@ -621,26 +647,67 @@ impl Player {
             .map(String::as_str)
     }
 
+    /// A term of a chat channel's `requires` (HUD-100), a button's `show_when` (HLP-020) or a CSC-003 condition's
+    /// party terms: a mark of HUD-011 taken for the local player or a state of HLP-020 (Q-2483). Any other term is
+    /// false.
     pub(crate) fn matches(self, term: &str) -> bool {
-        match term {
-            "sitting" => self.sitting,
+        let term = match term {
+            "me:in_party" | "me:party_leader" | "me:recruiting" => term.get(3..).unwrap_or(term),
+            _ => term,
+        };
+        self.mark(term).or_else(|| self.state(term)).unwrap_or(false)
+    }
+
+    /// The mark `term` of HUD-011 ([`hud::HUD_MARKS`], [`hud::HUD_NUMBERED_MARKS`]) taken for the local player
+    /// (CSC-010, Q-2483); None when `term` is not a mark.
+    pub(crate) fn mark(self, term: &str) -> Option<bool> {
+        let marks = self.marks;
+        let in_clan = marks.clan != 0;
+        Some(match term {
+            // CSC-010: for the local player `own_clan` is "in a clan" and `allied_clan` "in an alliance".
+            "own_clan" => in_clan,
+            "allied_clan" => in_clan && marks.alliance != 0,
+            "friend" => marks.friend,
+            "blocked" => marks.blocked,
+            "clan_war" => marks.clan_war,
+            "clan_battle_opponent" => marks.clan_battle_opponent,
+            "reported" => marks.reported,
+            "event" => marks.event,
+            // WAR-006: a character is never hostile to itself.
+            "hostile" => false,
+            // NQP-068, NQP-069: the party copy is not empty; the own state bits.
             "party" => self.party,
-            "in_party" | "me:in_party" => self.in_party,
-            "party_leader" | "me:party_leader" => self.party_leader,
-            "recruiting" | "me:recruiting" => self.recruiting,
+            "in_party" => self.in_party,
+            "party_leader" => self.party_leader,
+            "recruiting" => self.recruiting,
+            _ => {
+                let (prefix, value) = term.split_once(':')?;
+                let value = value.parse::<u16>().ok()?;
+                match prefix {
+                    "clan_duty" => in_clan && u16::from(marks.duty) == value,
+                    "title" => marks.title == value,
+                    _ => return None,
+                }
+            }
+        })
+    }
+
+    /// The state `term` of HLP-020 ([`hud::SHOW_WHEN_STATES`] and `nation:<n>`); None when `term` is not a state.
+    pub(crate) fn state(self, term: &str) -> Option<bool> {
+        Some(match term {
+            "sitting" => self.sitting,
             "standing" => !self.sitting,
             "helper_locked" => !self.helper_ready,
             "helper_ready" => self.helper_ready,
+            "in_party" => self.in_party,
+            "party_leader" => self.party_leader,
+            "never" => false,
             "running" => self.running == Some(true),
             "walking" => self.running == Some(false),
             "party_invite_shown" => self.party_invite_shown,
             "party_button_shown" => !self.party_invite_shown,
-            _ => {
-                term.strip_prefix("nation:")
-                    .and_then(|nation| nation.parse::<u8>().ok())
-                    == Some(self.nation)
-            }
-        }
+            _ => term.strip_prefix("nation:")?.parse::<u8>().ok()? == self.nation,
+        })
     }
 }
 
@@ -796,5 +863,62 @@ mod tests {
         let others = press(&mut bar, 4);
         assert_eq!(others.len(), 1);
         assert_eq!(others[0].control, "btn_status");
+    }
+
+    // HUD-100, HUD-115 (Q-2483): the client has an answer for every mark of the list the profile check takes, numbered
+    // ones included, and for every HLP-020 state, so no name the check accepts in `requires` or `show_when` can be one
+    // the client takes for false unknowingly. A name outside the lists has none.
+    #[test]
+    fn hud_100_q_2483_every_mark_and_state_of_the_shared_lists_has_an_answer() {
+        let player = Player::default();
+        for name in hud::HUD_MARKS {
+            assert!(player.mark(name).is_some(), "mark {name}");
+        }
+        for prefix in hud::HUD_NUMBERED_MARKS {
+            for value in ["0", "1", "100", "65535"] {
+                let name = format!("{prefix}:{value}");
+                assert!(hud::hud_mark(&name), "{name}");
+                assert!(player.mark(&name).is_some(), "mark {name}");
+            }
+        }
+        for name in hud::SHOW_WHEN_STATES {
+            assert!(player.state(name).is_some(), "state {name}");
+        }
+        assert!(player.state("nation:2").is_some());
+        for name in ["in_clan", "clan_duty:x", "title:65536", "gm", "flying"] {
+            assert_eq!(player.mark(name), None, "{name}");
+            assert_eq!(player.state(name), None, "{name}");
+        }
+    }
+
+    // CSC-010 (Q-2483): for the local player `own_clan` is "in a clan", `allied_clan` "in an alliance" and
+    // `clan_duty:<n>` the own record's duty while in a clan; `title:<n>` is the own standing's title.
+    #[test]
+    fn csc_010_q_2483_clan_marks_read_the_own_record() {
+        let player = |clan, alliance, duty, title| Player {
+            marks: OwnMarks {
+                clan,
+                alliance,
+                duty,
+                title,
+                ..OwnMarks::default()
+            },
+            ..Player::default()
+        };
+        let outside = player(0, 0, 0, 0);
+        for term in ["own_clan", "allied_clan", "clan_duty:0", "clan_duty:100"] {
+            assert!(!outside.matches(term), "{term}");
+        }
+        assert!(outside.matches("title:0"));
+        let member = player(7, 0, 1, 3);
+        assert!(member.matches("own_clan") && !member.matches("allied_clan"));
+        assert!(member.matches("clan_duty:1") && !member.matches("clan_duty:100"));
+        assert!(member.matches("title:3") && !member.matches("title:4"));
+        let chief = player(7, 4, 100, 0);
+        assert!(chief.matches("own_clan") && chief.matches("allied_clan") && chief.matches("clan_duty:100"));
+        assert!(
+            !chief.matches("clan_duty:356"),
+            "a duty is a byte; 356 is not 100"
+        );
     }
 }

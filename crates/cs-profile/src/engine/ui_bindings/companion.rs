@@ -724,6 +724,7 @@ pub fn expand_for<T: Tree>(
     } else {
         None
     };
+    let model_area = crate::engine::familiar_profile::model_area(profile, name);
     let service = (name == "familiar_service")
         .then(|| crate::engine::items_ui::layouts::Layouts::new(profile, |key| tables.get(key)));
     for fixed in specs()
@@ -757,11 +758,18 @@ pub fn expand_for<T: Tree>(
                     | ("stall_buy", "text_title" | "btn_close")
             ) {
                 bindings.optional(path, expected_kind(path), "MCH-001");
+            } else if (name, path) == ("familiar_state", "img_familiar") && model_area.is_some() {
+                // FAM-032A (Q-2416): a page whose familiar model stands in an area needs no `img_familiar`.
+                bindings.optional(path, Kind::Image, "FAM-032A");
             } else {
                 bindings.add(path, expected_kind(path));
             }
         }
         familiars_authored(name, &mut bindings, tables.get("companion_kinds"));
+        // FAM-032A (Q-2416): the area named in `fam.model_area` for this page.
+        if let Some(area) = model_area {
+            bindings.add(area, Kind::Area);
+        }
         mall_authored(name, &mut bindings);
         item_extras_authored(name, profile, &mut bindings);
         stalls_cells(name, profile, &mut bindings);
@@ -804,5 +812,69 @@ mod tests {
         // The other shop controls the mall shares stay required.
         assert!(required.contains(&"btn_page_down"), "{required:?}");
         assert!(!required.contains(&"btn_page_up"), "{required:?}");
+    }
+
+    fn companions_profile(settings: &str) -> Profile {
+        let source = crate::MemorySource::new()
+            .with(
+                crate::MANIFEST_ID,
+                "name='fam-fixture'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['companions_ui']",
+            )
+            .with(crate::engine::familiar_profile::FILE, settings);
+        let schema = crate::engine::profile_schema().unwrap();
+        let tables = crate::engine::engine_tables().unwrap();
+        Profile::load(&source, &schema, &tables).unwrap()
+    }
+
+    // FAM-032A (Q-2416): a page named in `fam.model_area` binds its area, and the state page then needs no
+    // `img_familiar`; by default the area is not looked up and `img_familiar` stays required.
+    #[test]
+    fn q2416_fam_032a_model_area_binds_and_frees_img_familiar() {
+        let layout = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+              [[root.children]]\nkind='area'\nid='area_pet'\nrect=[0,0,40,40]\narea_kind='fixture'\n",
+        )
+        .unwrap();
+        let tree = LayoutTree::new(&layout.root);
+        let model =
+            companions_profile("[fam.model_area]\nfamiliar_state='area_pet'\nfamiliar_items='area_pet'");
+        let defaults = companions_profile("");
+        let bound = |expanded: &Expanded<_>, path: &str| {
+            expanded
+                .bindings
+                .iter()
+                .any(|binding| binding.path == path && binding.node.is_some())
+        };
+        for page in ["familiar_state", "familiar_items"] {
+            let expanded = expand(&tree, &model, page);
+            assert!(bound(&expanded, "area_pet"), "{page}");
+            let required: Vec<_> = expanded.missing_required().collect();
+            assert!(!required.contains(&"img_familiar"), "{page}: {required:?}");
+            let expanded = expand(&tree, &defaults, page);
+            assert!(
+                expanded.bindings.iter().all(|binding| binding.path != "area_pet"),
+                "{page}"
+            );
+        }
+        assert!(
+            expand(&tree, &model, "familiar_state")
+                .missing_optional()
+                .any(|entry| entry == ("img_familiar", "FAM-032A"))
+        );
+        let required: Vec<_> = expand(&tree, &defaults, "familiar_state")
+            .missing_required()
+            .map(str::to_owned)
+            .collect();
+        assert!(required.iter().any(|path| path == "img_familiar"), "{required:?}");
+        // A named area missing from the layout is reported.
+        let empty = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n",
+        )
+        .unwrap();
+        let required: Vec<_> = expand(&LayoutTree::new(&empty.root), &model, "familiar_items")
+            .missing_required()
+            .map(str::to_owned)
+            .collect();
+        assert!(required.iter().any(|path| path == "area_pet"), "{required:?}");
     }
 }

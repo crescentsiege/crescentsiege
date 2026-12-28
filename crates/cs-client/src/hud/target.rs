@@ -40,7 +40,65 @@ pub(super) struct TargetBar {
     dying: bool,
     /// The targeted zone object's ID, if any.
     object: Option<u32>,
+    /// HUD-052A (Q-2433): the progress control taking the hp while frames are set (`None`: `pro_target`).
+    bar: Option<String>,
+    /// HUD-052A (Q-2433): the shown frame's mark area and the rank mark texture drawn at its top left.
+    mark: Option<(NodeId, String)>,
 }
+
+/// HUD-052A (Q-2433): the frame for what the bar shows, its kind, and a player's rank mark (0: none).
+fn frame_choice(
+    setting: &hud::TargetFrame,
+    entity: Option<&cs_world::entities::Entity>,
+    rules: &Rules<'_>,
+    profile: &cs_profile::Profile,
+) -> (u8, hud::TargetKind, u16) {
+    use cs_formats::table::Value as Column;
+    let Some(entity) = entity else {
+        return (setting.object, hud::TargetKind::Object, 0);
+    };
+    match Rules::kind(entity) {
+        EntityKind::Player => {
+            let mark = entity.social.as_ref().map_or(0, |tag| tag.mark);
+            // The ruler's title (WAR-073) stands for kingship.
+            let ruler = profile.int("ruler.title").unwrap_or(1);
+            let king = entity
+                .standing
+                .is_some_and(|standing| standing.title != 0 && i64::from(standing.title) == ruler);
+            (
+                setting.player(Some(rules.zone), king, mark),
+                hud::TargetKind::Player,
+                mark,
+            )
+        }
+        kind => {
+            let kind = if kind == EntityKind::Monster {
+                hud::TargetKind::Monster
+            } else {
+                hud::TargetKind::Npc
+            };
+            let row = rules
+                .content
+                .tables
+                .get(TARGET_FRAMES)
+                .and_then(|table| table.get(entity.template))
+                .and_then(|row| match row.get("frame") {
+                    Some(Column::UInt(frame)) => u8::try_from(frame).ok(),
+                    _ => None,
+                })
+                .filter(|&frame| usize::from(frame) < setting.frames.len());
+            let fallback = if kind == hud::TargetKind::Monster {
+                setting.monster
+            } else {
+                setting.npc
+            };
+            (row.unwrap_or(fallback), kind, 0)
+        }
+    }
+}
+
+/// HUD-052A (Q-2433): the client table of frames by template.
+pub(crate) const TARGET_FRAMES: &str = "target_frames";
 
 impl Hud {
     pub(crate) fn target_frame(
@@ -120,6 +178,19 @@ impl Hud {
                 })
             })
             .or_else(|| object_label(text, view.object?, view.rules.nation));
+        // HUD-052A (Q-2433): the frame, chosen for the entity shown or else the object.
+        let frames = hud::target_frame(text.profile);
+        let shown = alive
+            .or(dying)
+            .filter(|entity| entity.zone_object.is_none())
+            .filter(|entity| view.rules.relation(entity, RelationUse::Target).is_some());
+        let choice = frames
+            .as_ref()
+            .filter(|_| display.is_some())
+            .map(|setting| frame_choice(setting, shown, &view.rules, text.profile));
+        if choice.is_none() {
+            self.target.mark = None;
+        }
         let role = WindowRole::TargetBar;
         let root = self.windows.tree(ui, role).and_then(|tree| tree.root());
         let replaced = self.target.root != root;
@@ -168,10 +239,18 @@ impl Hud {
                     level,
                     display.level.map_or_else(String::new, |level| level.to_string()),
                 );
-                if changed || replaced || emptied || view.object.is_some() {
+                let mut bar_changed = false;
+                if let (Some(setting), Some((frame, kind, mark))) = (&frames, choice) {
+                    let bar = apply_frame(tree, &lookup, text.profile, setting, frame, kind, mark);
+                    bar_changed = self.target.bar.as_deref() != Some(bar.0.as_str());
+                    self.target.bar = Some(bar.0);
+                    self.target.mark = bar.1;
+                }
+                if changed || replaced || emptied || bar_changed || view.object.is_some() {
+                    let bar = self.target.bar.as_deref().unwrap_or("pro_target");
                     bars::update(
                         tree,
-                        lookup.find(tree, "pro_target"),
+                        lookup.find(tree, bar),
                         100,
                         if view.object.is_some() {
                             100
@@ -274,8 +353,16 @@ impl Hud {
         self.target.hp = value;
         if let Some(tree) = self.windows.tree_mut(ui, WindowRole::TargetBar) {
             let lookup = Lookup::new(profile, WindowRole::TargetBar, tree, None);
-            bars::update(tree, lookup.find(tree, "pro_target"), 100, value, update);
+            // HUD-052A (Q-2433): the shown frame's bar takes the value while frames are set.
+            let bar = self.target.bar.as_deref().unwrap_or("pro_target");
+            bars::update(tree, lookup.find(tree, bar), 100, value, update);
         }
+    }
+
+    /// HUD-052A (Q-2433): the target bar's window, the shown frame's mark area and the rank mark texture for it.
+    pub(crate) fn target_mark(&self) -> Option<(cs_ui::windows::WindowId, NodeId, &str)> {
+        let (area, asset) = self.target.mark.as_ref()?;
+        Some((self.windows.id(WindowRole::TargetBar)?, *area, asset.as_str()))
     }
 
     fn target_smoothing(&self) -> Update {
@@ -284,6 +371,72 @@ impl Hud {
             rate: self.settings.target_rate,
         }
     }
+}
+
+/// HUD-052A (Q-2433): shows exactly the chosen frame, the bar row's control for it (hiding the other rows' controls and
+/// `pro_target` unless named), and the cover for the kinds of `cover_for`; returns the bar's path and the mark to draw.
+fn apply_frame(
+    tree: &mut cs_ui::tree::UiTree,
+    lookup: &Lookup<'_>,
+    profile: &cs_profile::Profile,
+    setting: &hud::TargetFrame,
+    frame: u8,
+    kind: hud::TargetKind,
+    mark: u16,
+) -> (String, Option<(NodeId, String)>) {
+    let mut shown = None;
+    for (index, path) in setting.frames.iter().enumerate() {
+        if let Some(id) = lookup.find_any(tree, path) {
+            let this = index == usize::from(frame);
+            tree.set_hidden(id, !this);
+            if this {
+                shown = Some(id);
+            }
+        }
+    }
+    let bar = setting
+        .bar(frame, kind)
+        .map_or_else(String::new, |row| row.bar.clone());
+    let others = setting
+        .bars
+        .iter()
+        .map(|row| row.bar.as_str())
+        .chain(["pro_target"])
+        .filter(|path| *path != bar);
+    let others: Vec<_> = others.filter_map(|path| lookup.find(tree, path)).collect();
+    for id in others {
+        tree.set_hidden(id, true);
+    }
+    if let Some(id) = Some(bar.as_str())
+        .filter(|path| !path.is_empty())
+        .and_then(|path| lookup.find(tree, path))
+    {
+        tree.set_hidden(id, false);
+    }
+    if let Some(cover) = setting
+        .cover
+        .as_deref()
+        .and_then(|path| lookup.find_any(tree, path))
+    {
+        tree.set_hidden(cover, !setting.cover_for.contains(&kind));
+    }
+    let texture = (mark != 0)
+        .then(|| {
+            cs_profile::engine::ui_bindings::social::records(profile, "rankings.mark_textures")
+                .find(|row| {
+                    cs_profile::engine::ui_bindings::social::uint_field(Some(row), "mark")
+                        == Some(u32::from(mark))
+                })
+                .and_then(|row| cs_profile::engine::ui_bindings::social::string_field(Some(row), "texture"))
+                .filter(|asset| !asset.is_empty())
+        })
+        .flatten();
+    let area = setting
+        .mark
+        .as_deref()
+        .zip(shown)
+        .and_then(|(path, frame)| tree.find_from(frame, path.split('/')));
+    (bar, area.zip(texture.map(str::to_owned)))
 }
 
 pub(crate) struct TargetView<'a> {

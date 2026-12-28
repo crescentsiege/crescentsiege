@@ -3,7 +3,10 @@
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 use cs_formats::{
-    character::clips::{self, Clip, ClipTable},
+    character::{
+        clips::{self, Clip, ClipTable},
+        descriptor,
+    },
     layout::{self, AreaKind, Entry, Font, LayoutNode, NodeKind, Rect},
     texture::{
         self, ColorSpace, Metadata, Payload, PixelFormat, Supercompression, TextureInfo, TextureShape,
@@ -26,6 +29,9 @@ pub const STATS: &str = "tables/stats.toml";
 pub const ICON_SETTINGS: &str = "profile/ui/items.toml";
 pub const ZONE_FILE: &str = "zones/synthetic.cszsrv";
 pub const CREATION: &str = "tables/creation.toml";
+const HERO: &str = "characters/hero/hero.cschr";
+/// The players' look: the hero without its collision part (Q-2476).
+const PLAYER_LOOK: &str = "characters/hero/player.cschr";
 const TASKBAR: &str = "
 taskbar.buttons=[
     {control='btn_globalmap',action='window',arg='world_map'},
@@ -60,6 +66,14 @@ pub fn generate_with_drops(folder: &Path, scenario: DropScenario) -> Result<(), 
 }
 
 fn generate_fixture(folder: &Path, drops: Option<DropScenario>) -> Result<(), Box<dyn std::error::Error>> {
+    crate::write_files(folder, fixture_files(drops)?)?;
+    Ok(())
+}
+
+/// Every file of the playtest fixture, keyed by package-relative path.
+pub(crate) fn fixture_files(
+    drops: Option<DropScenario>,
+) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
     let mut files = crate::build_files()?;
     let hud = crate::hud::source(TASKBAR, false)?;
     for id in hud.list("")? {
@@ -294,6 +308,12 @@ fn generate_fixture(folder: &Path, drops: Option<DropScenario>) -> Result<(), Bo
     for (path, data) in TABLES {
         put(&mut files, path, data);
     }
+    // Q-2476: the players' look has no collision part, as player looks have none; the monster's look keeps the hero's.
+    let mut player = descriptor::parse(files.get(HERO).ok_or("missing synthetic hero")?)?;
+    player.collision = None;
+    let player = player.to_toml();
+    descriptor::validate(player.as_bytes())?;
+    put(&mut files, PLAYER_LOOK, &player);
     let zones_id = "tables/zones.toml";
     let zones = std::str::from_utf8(files.get(zones_id).ok_or("missing synthetic zones")?)?.replacen(
         "server = \"zones/synthetic.cszsrv\"",
@@ -347,8 +367,7 @@ fn generate_fixture(folder: &Path, drops: Option<DropScenario>) -> Result<(), Bo
     put(&mut files, terrain_id, &terrain);
     files.insert("world-inputs/height.f32".into(), vec![0; 33 * 33 * 4]);
     files.insert("textures/smoke-icon.ktx2".into(), icon()?);
-    crate::write_files(folder, files)?;
-    Ok(())
+    Ok(files)
 }
 
 fn configure_drops(
@@ -839,16 +858,16 @@ const TABLES: &[(&str, &str)] = &[
 id=1
 nation=1
 name='playtest.race_a'
-select_character='characters/hero/hero.cschr'
+select_character='characters/hero/player.cschr'
 default_class=1
-looks=1
+looks=2
 [[row]]
 id=2
 nation=1
 name='playtest.race_b'
-select_character='characters/hero/hero.cschr'
+select_character='characters/hero/player.cschr'
 default_class=1
-looks=1",
+looks=2",
     ),
     (
         "tables/classes.toml",
@@ -878,7 +897,7 @@ parts=[]",
     ),
     (
         "tables/looks.toml",
-        "[[row]]\nid=1\ncharacter='characters/hero/hero.cschr'",
+        "[[row]]\nid=1\ncharacter='characters/hero/hero.cschr'\n[[row]]\nid=2\ncharacter='characters/hero/player.cschr'",
     ),
     ("tables/npc_templates.toml", MONSTER),
     (

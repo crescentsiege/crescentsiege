@@ -217,7 +217,8 @@ pub(in crate::zone) struct Targeting {
 /// interval in force and the casts started since. The next falls due at that moment + `count` ×
 /// the interval, on the first tick at or after it, so the rounding of one interval never adds to
 /// the next. A cast that starts later than its due tick (a pause, a target out of reach) starts a
-/// new chain, and so does a change of the interval.
+/// new chain, and so does a change of the interval: a weapon change counts the worn weapon's
+/// interval from the start of the chain's last cast (Q-2463).
 #[derive(Clone, Copy, Debug)]
 struct ShotAnchor {
     tick: u64,
@@ -227,10 +228,28 @@ struct ShotAnchor {
 }
 
 impl ShotAnchor {
-    /// The tick on which the next automatic cast falls due.
-    fn due(&self, hz: u16) -> u64 {
-        let after = self.offset.as_secs_f64() + f64::from(self.count) * self.interval;
-        self.tick.saturating_add(ticks(after, hz))
+    /// The tick on which the next automatic cast of `interval` seconds falls due. With the
+    /// chain's own interval: its first moment + `count` × the interval. With another one (a
+    /// weapon change, SKS-039, Q-2463): one such interval after the chain's last cast started (the
+    /// first one's moment, or a later one's due tick, on which it started), never the rest of the
+    /// old interval.
+    fn due(&self, interval: f64, hz: u16) -> u64 {
+        if interval.to_bits() == self.interval.to_bits() {
+            let after = self.offset.as_secs_f64() + f64::from(self.count) * self.interval;
+            return self.tick.saturating_add(ticks(after, hz));
+        }
+        let (tick, offset) = match self.count {
+            0 | 1 => (self.tick, self.offset),
+            count => (
+                Self {
+                    count: count - 1,
+                    ..*self
+                }
+                .due(self.interval, hz),
+                Duration::ZERO,
+            ),
+        };
+        tick.saturating_add(ticks(offset.as_secs_f64() + interval, hz))
     }
 }
 
@@ -260,11 +279,12 @@ impl Targeting {
         self.last_combat = None;
     }
 
-    /// SKS-039 (Q-2435): whether the next automatic cast, of `interval` seconds, is still to
-    /// come on `tick`. Without a chain the last swing's interval counts.
+    /// SKS-039 (Q-2435, Q-2463): whether the next automatic cast, of `interval` seconds (the worn
+    /// weapon's), is still to come on `tick`. Without a chain (none yet, or a basic strike since)
+    /// the last swing's interval counts.
     fn shot_waiting(&self, tick: u64, interval: f64, hz: u16) -> bool {
         match self.shot_anchor {
-            Some(anchor) => tick < anchor.due(hz),
+            Some(anchor) => tick < anchor.due(interval, hz),
             None => self
                 .last_swing
                 .is_some_and(|last| tick.saturating_sub(last) < ticks(interval, hz)),
@@ -274,9 +294,9 @@ impl Targeting {
     /// SKS-039 (Q-2435): an automatic cast started on `tick`, `offset` into it: on its due tick
     /// with the same interval it is the chain's next, otherwise the first of a new one.
     fn shot_started(&mut self, tick: u64, offset: Duration, interval: f64, hz: u16) {
-        let next = self
-            .shot_anchor
-            .filter(|anchor| anchor.interval.to_bits() == interval.to_bits() && tick == anchor.due(hz));
+        let next = self.shot_anchor.filter(|anchor| {
+            anchor.interval.to_bits() == interval.to_bits() && tick == anchor.due(interval, hz)
+        });
         self.shot_anchor = Some(match next {
             Some(anchor) => ShotAnchor {
                 count: anchor.count.saturating_add(1),
@@ -907,7 +927,11 @@ async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId) {
                 .map(|suppressed| (reason, suppressed));
         } else {
             player.targeting.last_swing = Some(ctx.tick);
-            if automatic.is_some() {
+            if automatic.is_none() {
+                // SKS-039 (Q-2463): after a basic strike the next automatic cast counts from that
+                // swing, not from an earlier chain.
+                player.targeting.shot_anchor = None;
+            } else {
                 player.targeting.shot_started(ctx.tick, offset, seconds, ctx.hz);
                 // SKS-034 (Q-2435): the new shot ends what is left of the last one's pause.
                 player.casts.end_shot();
@@ -1658,5 +1682,40 @@ mod regen_clock_tests {
         );
         assert!(!moved.due(26, 3, settings), "a message exactly 30 ticks after it");
         assert!(moved.due(27, 4, settings), "a message 31 ticks after it");
+    }
+}
+
+#[cfg(test)]
+mod shot_chain_tests {
+    use std::time::Duration;
+
+    use super::Targeting;
+
+    /// SKS-039 (Q-2435, Q-2463): a chain at 0.5 s from tick 100 (17 ms in) falls due on 111 and
+    /// 121; after its second cast (on 111) a weapon of 1.5 s is due 30 ticks after that start,
+    /// on 141, not on the old chain's 121, and a cast there starts a new chain. One of 0.5 s worn
+    /// during a 1.5 s chain falls due 10 ticks after the chain's first moment, on 111 rather than
+    /// 131, and at once when that has passed. A basic strike since the chain makes the last swing
+    /// count instead.
+    #[test]
+    fn sks_039_q_2463_a_weapon_change_counts_the_worn_interval_from_the_last_cast() {
+        let offset = Duration::from_millis(17);
+        let mut chain = Targeting::default();
+        chain.shot_started(100, offset, 0.5, 20);
+        assert!(chain.shot_waiting(110, 0.5, 20) && !chain.shot_waiting(111, 0.5, 20));
+        chain.shot_started(111, Duration::ZERO, 0.5, 20);
+        assert!(chain.shot_waiting(120, 0.5, 20) && !chain.shot_waiting(121, 0.5, 20));
+        assert!(chain.shot_waiting(140, 1.5, 20) && !chain.shot_waiting(141, 1.5, 20));
+        chain.shot_started(141, Duration::ZERO, 1.5, 20);
+        assert!(chain.shot_waiting(170, 1.5, 20) && !chain.shot_waiting(171, 1.5, 20));
+
+        let mut slow = Targeting::default();
+        slow.shot_started(100, offset, 1.5, 20);
+        assert!(slow.shot_waiting(110, 0.5, 20) && !slow.shot_waiting(111, 0.5, 20));
+        assert!(!slow.shot_waiting(125, 0.5, 20), "at once once it has passed");
+
+        slow.last_swing = Some(130);
+        slow.shot_anchor = None;
+        assert!(slow.shot_waiting(139, 0.5, 20) && !slow.shot_waiting(140, 0.5, 20));
     }
 }

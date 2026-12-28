@@ -5,6 +5,7 @@ percent_format = "{value:.2}"
 stance_colour = 0xffff00ff
 quiet_reasons = ["rule"]
 box_codes = ["too_far"]
+model_area = { familiar_state = "area_pet" }
 
 [fam.windows.familiar_bar]
 search = ["root", "panel"]

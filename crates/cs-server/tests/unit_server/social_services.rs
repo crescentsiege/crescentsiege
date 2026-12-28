@@ -1728,7 +1728,8 @@ fn t_css_18_stopped_server_clan_commands_and_mail_purge_are_logged() {
         }
         ids
     };
-    let ctx = AdminContext::open(&path, Some(&config), AdminCommand::AccountWrite).unwrap();
+    let ctx =
+        crate::unlocked(|| AdminContext::open(&path, Some(&config), AdminCommand::AccountWrite)).unwrap();
     let log = Captured::default();
     let run = |command: ClanCommand| log.run(|| stopped_clan(&ctx, Some(&config), WORLD, &command));
     let listed = run(ClanCommand::List).unwrap();

@@ -390,6 +390,13 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         "gm_level >= 2 | title:1".into(),
         "Report authority.",
     ))?;
+    // WKC-081A (Q-2421): `selected` shows the selected report's votes in `text_agree0` and `text_opposite0`.
+    schema.register(binding(
+        "wkc.report.votes",
+        names(&["rows", "selected"]),
+        "rows".into(),
+        "Report votes.",
+    ))?;
     schema.register(binding(
         "wkc.report.selected_colour",
         uint(4294967295),

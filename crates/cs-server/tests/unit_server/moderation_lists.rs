@@ -496,7 +496,7 @@ async fn gm_012_character_history_reads_the_item_log_live_and_offline_as_json() 
 
     // Offline, on the stopped realm's database: the same rows, as JSON and as text.
     let config = operator_config();
-    let ctx = AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite).unwrap();
+    let ctx = crate::unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite)).unwrap();
     let mut out = Vec::new();
     moderation::run(&ctx, &db, &history(Vec::new(), None, None, true), None, &mut out).unwrap();
     let offline_rows = json(&String::from_utf8(out).unwrap());

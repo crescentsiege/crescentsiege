@@ -8,7 +8,7 @@ use cs_storage::{ItemHoldings, ItemLogKind, ItemParty, ItemPlace};
 use crate::inventory::{
     AreaKind, ItemError, balance, check_weight, from_slots, into_slots, log, take, wire_item,
 };
-use crate::social::{MailRecipient, Social, character_record, clean, head, integer, result};
+use crate::social::{MailRecipient, Social, character_record, clean, head, integer, named_result};
 use crate::zone::{Resident, Zone, ZoneSession, rules};
 
 use super::{Request, Stage, outside_interval};
@@ -17,6 +17,10 @@ pub(super) enum Write {
     Read,
     Send {
         receiver: cs_storage::CharId,
+        /// MSG-053 (Q-2485): the receiver's stored name and the money the letter gives, for
+        /// the `ok` result.
+        name: String,
+        money: u64,
         capacity: u16,
         holdings: ItemHoldings,
     },
@@ -335,6 +339,8 @@ impl Zone {
         Ok(Stage::Mail(
             Write::Send {
                 receiver: receiver.id,
+                name: receiver.name.clone(),
+                money: request.money,
                 capacity,
                 holdings,
             },
@@ -506,6 +512,7 @@ impl Zone {
             }
         }
         let mut ids = Vec::new();
+        let mut named = (None, None);
         let action = write.action();
         let code = match (write, response) {
             (Write::Read, Ok(Response::Read(letter, changed))) => {
@@ -521,13 +528,19 @@ impl Zone {
             }
             (
                 Write::Send {
-                    receiver, capacity, ..
+                    receiver,
+                    name,
+                    money,
+                    capacity,
+                    ..
                 },
                 Ok(Response::Sent(_, arrived, mailbox)),
             ) => {
                 if arrived && let Some(session) = service.session(*receiver) {
                     service.notify(&session, mailbox, *capacity, true);
                 }
+                // MSG-053 (Q-2485): the receiver's stored name; the money given, when any.
+                named = (Some(name.clone()), Some(*money).filter(|money| *money > 0));
                 SocialCode::Ok
             }
             (
@@ -552,7 +565,7 @@ impl Zone {
             (_, Err(code)) => code,
             _ => SocialCode::Other,
         };
-        owner.send_clan(result(action, code, ids));
+        owner.send_clan(named_result(action, code, named.0, named.1, ids));
     }
 
     pub(super) fn mail_list(

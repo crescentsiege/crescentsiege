@@ -125,10 +125,11 @@ async fn ops_srv_002_an_invitee_is_created_and_a_forgotten_password_reset_with_t
 
     // Before the first start: `cs-server migrate`, then `cs-server account create Invitee
     // --password-file <file>` on the stopped realm.
-    admin::migrate(&db, Some(&config), &mut out).unwrap();
+    crate::unlocked(|| admin::migrate(&db, Some(&config), &mut out)).unwrap();
     let first = password_file(&dir, "invitee-password", FIRST);
     {
-        let ctx = AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite).unwrap();
+        let ctx =
+            crate::unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite)).unwrap();
         account::create(&ctx, "Invitee", Some(&first), &mut io::empty(), &mut out).unwrap();
     }
     fs::remove_file(&first).unwrap();
@@ -180,7 +181,8 @@ async fn ops_srv_002_an_invitee_is_created_and_a_forgotten_password_reset_with_t
     // With the server stopped the same command opens the database itself.
     let third = password_file(&dir, "invitee-password", THIRD);
     {
-        let ctx = AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite).unwrap();
+        let ctx =
+            crate::unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite)).unwrap();
         account::set_password(&ctx, "Invitee", Some(&third), &mut io::empty(), &mut out).unwrap();
     }
     let world = World::start_on_file(Content::new(), |_| (), &db).await;
@@ -218,10 +220,11 @@ async fn ops_srv_002_a_generated_password_is_printed_once_and_logs_the_invitee_i
     let mut out = Vec::new();
 
     // With the server stopped: `cs-server account create Invitee --generate-password`.
-    admin::migrate(&db, Some(&config), &mut out).unwrap();
+    crate::unlocked(|| admin::migrate(&db, Some(&config), &mut out)).unwrap();
     out.clear();
     {
-        let ctx = AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite).unwrap();
+        let ctx =
+            crate::unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite)).unwrap();
         account::create_generated(&ctx, "Invitee", &mut out).unwrap();
     }
     assert!(String::from_utf8_lossy(&out).starts_with("created account id=1 name=Invitee\n"));
@@ -285,10 +288,11 @@ async fn ops_srv_002_a_generated_password_never_reaches_the_log() {
     let db = dir.join("realm.sqlite");
     let config = operator_config();
     let mut out = Vec::new();
-    admin::migrate(&db, Some(&config), &mut out).unwrap();
+    crate::unlocked(|| admin::migrate(&db, Some(&config), &mut out)).unwrap();
     out.clear();
     let ((), log) = logged(async {
-        let ctx = AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite).unwrap();
+        let ctx =
+            crate::unlocked(|| AdminContext::open(&db, Some(&config), AdminCommand::AccountWrite)).unwrap();
         account::create_generated(&ctx, "Invitee", &mut out).unwrap();
     })
     .await;

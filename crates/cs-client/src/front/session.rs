@@ -361,6 +361,7 @@ impl FrontRuntime {
     /// holds `engine.send_batch_max` messages. Outside a frame (a driver acting between frames) there is no F8 to
     /// wait for: the outbox is handed over at once and the port's answer to this message returned.
     pub(crate) fn queue_message(&mut self, message: OutboxMessage) -> Result<(), SessionError> {
+        self.nqp_npc_names_request(&message);
         self.outbox.push(message, self.time.now)?;
         if self.frame_open {
             return Ok(());
@@ -405,6 +406,8 @@ impl FrontRuntime {
 
     /// Returns true if the port had no more events ready to process.
     pub(super) fn receive(&mut self, placement_world: Option<super::PlacementWorld<'_>>) -> bool {
+        // NQP-020A (Q-2420): windows opened since the last look, not by a message.
+        self.nqp_npc_names(false);
         let start = Instant::now();
         let limits = self.options.limits;
         let budget = limits.dispatch_time(self.loading_context());
@@ -510,12 +513,16 @@ impl FrontRuntime {
             _ => None,
         };
         if self.world_connected && self.player.is_some() && self.observe_world_controls(&message) {
+            self.nqp_npc_names_observing(true);
             self.observe_hud(&message, previous_level);
             self.observe_skills(&message);
             self.observe_nqp(&message);
             self.observe_social(&message);
             self.observe_clan(&message);
             self.observe_war(&message);
+            // NQP-020A (Q-2420): windows this message opened.
+            self.nqp_npc_names_observing(false);
+            self.nqp_npc_names(true);
             if let Some(previous) = previous_progress
                 && self.player.as_ref().is_some_and(|player| {
                     (player.character.summary.level, player.character.experience) != previous

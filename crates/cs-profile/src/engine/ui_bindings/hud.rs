@@ -196,6 +196,24 @@ pub fn expand_for_nation<T: Tree>(
         };
         entries.insert(path.into(), (expected_kind(path), requirement));
     }
+    // HUD-052A (Q-2433): with frames, each frame, bar and the cover is needed, and `pro_target` is optional.
+    if role == WindowRole::TargetBar
+        && let Some(frame) = hud::target_frame(profile)
+    {
+        entries.insert(
+            "pro_target".into(),
+            (Kind::Progress, Optional { rule: "HUD-052A" }),
+        );
+        for path in &frame.frames {
+            entries.insert(path.clone(), (Kind::Any, Required));
+        }
+        for row in &frame.bars {
+            entries.insert(row.bar.clone(), (Kind::Progress, Required));
+        }
+        if let Some(cover) = &frame.cover {
+            entries.insert(cover.clone(), (Kind::Any, Required));
+        }
+    }
     match role {
         WindowRole::Chat => {
             entries.extend(

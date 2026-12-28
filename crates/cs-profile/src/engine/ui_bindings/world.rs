@@ -149,6 +149,34 @@ const REPORTS: &[WindowSpec] = &[WindowSpec::new(
 )
 .runs(&[(0..=7, &["text_user{n}", "text_agree{n}", "text_opposite{n}"])])];
 
+/// WKC-081A (Q-2421): with `wkc.report.votes = "selected"`, `text_agree0` and `text_opposite0` show the selected
+/// report's votes, and the rows need only their names.
+const SELECTED_REPORT_CHECK: WindowSpec = WindowSpec::new(
+    "report_check",
+    &[
+        "text_cur_page",
+        "text_total_page",
+        "btn_prev",
+        "btn_next",
+        "text_target",
+        "text_reporting",
+        "text_agreement",
+        "text_date",
+        "text_contents",
+        "text_waring",
+        "btn_doing0",
+        "btn_doing1",
+        "btn_doing0/text_forward",
+        "btn_doing0/text_back",
+        "btn_doing1/text_forward",
+        "btn_doing1/text_back",
+        "btn_close",
+        "text_agree0",
+        "text_opposite0",
+    ],
+)
+.runs(&[(0..=7, &["text_user{n}"])]);
+
 // Map voting (§11).
 const MAP_VOTE: &[WindowSpec] = &[WindowSpec::new(
     "map_vote",
@@ -323,7 +351,8 @@ const SIEGE: &[WindowSpec] = &[
     WindowSpec::new("confirm_box", &["text_msg", "btn_ok", "btn_cancel"]),
     WindowSpec::new("cloak_list", &["btn_mantle", "btn_application", "btn_close"]),
     ROW_CLOAK_SHOP,
-    WindowSpec::new("cloak_palette", &["img_palette"]),
+    // WKC-108A (Q-2422): a colour by three number entries and `apply` (a button, bound in `expand`).
+    WindowSpec::new("cloak_palette", &["img_palette"]).optional("WKC-108A", &["edit_r", "edit_g", "edit_b"]),
     WindowSpec::new("catapult", &["scroll_bar"]),
 ];
 const WINDOWS: &[&[WindowSpec]] = &[WAR_STATUS, BOARD, ARENAS, REPORTS, MAP_VOTE, RULERS, SIEGE];
@@ -603,6 +632,9 @@ pub fn expand<T: Tree>(
     if name == "cloak_shop" && profile.str("wkc.cloak.mode") == Some("grid") {
         spec = &GRID_CLOAK_SHOP;
     }
+    if name == "report_check" && profile.str("wkc.report.votes") == Some("selected") {
+        spec = &SELECTED_REPORT_CHECK;
+    }
     let mut controls = Controls::default();
     for control in spec.fixed {
         controls.add(control, Requirement::Required);
@@ -686,6 +718,10 @@ pub fn expand<T: Tree>(
             {
                 controls.add("btn_fee", Requirement::Required);
             }
+        }
+        // WKC-108A (Q-2422): `apply` takes the entries as the colour.
+        "cloak_palette" => {
+            controls.add_kind("apply", Kind::Button, Requirement::Optional { rule: "WKC-108A" });
         }
         "cloak_shop" => {
             for (index, _) in profile

@@ -211,6 +211,15 @@ height. Later intervals remove another tenth, with the geometry and texture
 coordinates cropped together. Roulette displays its first draw on Start and
 advances every `iwn.roulette_step`.
 
+A service with `iwn.services.<key>.run = { frames, group, cover }` plays one run
+of frames for a success and a failure alike instead (IWN-089A, Q-2414). A frame
+is any control, usually a group of pictures, looked up in `group` when it is set;
+missing frames are skipped. The group and its frames stay hidden outside a run.
+Sending shows the group and the cover; a perform reply whose outcome has an
+animation shows the frames one at a time, each for one `iwn.service_frame`, then
+hides everything and shows the result. There are no cover steps, so the window's
+lock ends with the last frame. Any other reply hides the group at once.
+
 The HUD hotkey window uses the slot controls in `hotkeys.window.layouts`. An
 inventory right-click configured with the `hotkey` action uses the first free
 authored slot on the current page and layout. Item assignments are saved under

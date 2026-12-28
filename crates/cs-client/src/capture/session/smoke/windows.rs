@@ -693,6 +693,10 @@ impl<'a> Audit<'a> {
                 preview::TEXTURE => live.front.inventory_preview().map(|(rect, _)| rect),
                 preview::ITEM_TEXTURE => live.front.item_preview().map(|request| request.rect),
                 preview::CLOAK_TEXTURE => live.front.cloak_character_preview().map(|request| request.rect),
+                preview::FAMILIAR_TEXTURE => live
+                    .front
+                    .familiar_character_preview()
+                    .map(|request| request.rect),
                 crate::front::clan_runtime::symbols::CHARACTER_TEXTURE => {
                     live.front.symbol_character_preview().map(|request| request.rect)
                 }

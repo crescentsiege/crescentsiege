@@ -161,6 +161,13 @@ impl ServerError {
             _ => 1,
         }
     }
+
+    /// Whether the start was refused because another process holds the database's run lock
+    /// (SRV-002): a running server or an admin command.
+    #[must_use]
+    pub const fn is_locked(&self) -> bool {
+        matches!(self, Self::Database(DatabaseError::Locked(_)))
+    }
 }
 
 /// Server runtime holding validated configuration, verified content, the storage worker,
@@ -1755,6 +1762,15 @@ async fn wait_for_ctrl_c(signal: impl Future<Output = io::Result<()>>) {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    /// SRV-002: only a refusal for a database lock held elsewhere counts as locked.
+    #[test]
+    fn srv_002_only_a_held_run_lock_is_locked() {
+        let db = PathBuf::from("realm.sqlite");
+        assert!(ServerError::Database(DatabaseError::Locked(db.clone())).is_locked());
+        assert!(!ServerError::Database(DatabaseError::Missing(db)).is_locked());
+        assert!(!ServerError::Forced.is_locked());
+    }
 
     #[tokio::test]
     async fn ctrl_c_listener_failure_does_not_trigger_shutdown() {

@@ -17,6 +17,9 @@ pub(in crate::zone) struct Settings {
     pub(super) background_max: usize,
     pub(super) hit_report_early: f64,
     pub(super) ground_hit_radius: f64,
+    /// `skills.ground_flight_hits = first` (SKS-038, Q-2464): a ground cast's projectile that meets
+    /// an enemy near its line lands at once on that one alone.
+    pub(super) ground_flight_first: bool,
     pub(in crate::zone) stealth_despawn_delay: f64,
     pub(super) area_target_radius: bool,
     pub(super) area_skip_protected: bool,
@@ -72,6 +75,7 @@ impl Settings {
             background_max: profile.int("skills.background_max").unwrap_or(4) as usize,
             hit_report_early: profile.float("skills.hit_report_early").unwrap_or(0.3),
             ground_hit_radius: profile.float("skills.ground_hit_radius").unwrap_or(2.0),
+            ground_flight_first: profile.str("skills.ground_flight_hits") == Some("first"),
             stealth_despawn_delay: profile.float("skills.stealth_despawn_delay").unwrap_or(0.3),
             area_target_radius: profile.bool("skills.area_target_radius").unwrap_or(false),
             area_skip_protected: profile.bool("skills.area_skip_protected").unwrap_or(false),

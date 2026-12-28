@@ -94,7 +94,7 @@ async fn ops_033_gm_and_admin_command_audit_lines_land_in_the_audit_file() {
     let (subscriber, admin_log) =
         cs_server::logging::build(&log_config.to_platform_for_admin(), &log_config.audit()).unwrap();
     tracing::subscriber::with_default(subscriber, || {
-        let ctx = AdminContext::open(&db, None, AdminCommand::AccountWrite).unwrap();
+        let ctx = crate::unlocked(|| AdminContext::open(&db, None, AdminCommand::AccountWrite)).unwrap();
         admin::account::set_gm(&ctx, "Ledger", 1, &mut Vec::new()).unwrap();
         tracing::info!("an ordinary line of the admin command");
     });

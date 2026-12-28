@@ -189,6 +189,8 @@ pub(crate) enum ChangeReply {
     Alliance {
         action: SocialAction,
         invite: Option<alliances::Invitation>,
+        /// MSG-053 (Q-2485): the stored name of the clan the request named, for its `ok` result.
+        name: Option<String>,
     },
     Conflict {
         battle: bool,
@@ -1407,10 +1409,15 @@ impl ClanService {
                 if let Some(id) = id {
                     state.send_info(settings, id);
                     state.send(id, state.relations(id));
+                    // MSG-053 (Q-2485): the new clan's stored name and the price paid.
+                    let name = match &plan.request {
+                        store::Request::Create { clan, .. } => Some(clan.name.as_str()),
+                        _ => None,
+                    };
                     defer(
                         messages,
                         id,
-                        result(SocialAction::ClanCreate, SocialCode::Ok, None, Some(plan.cost)),
+                        result(SocialAction::ClanCreate, SocialCode::Ok, name, Some(plan.cost)),
                     );
                     tracing::info!(character = %id, clan = ?state.membership.get(&id), "clan created");
                 }
@@ -1458,7 +1465,9 @@ impl ClanService {
                 }
                 self.update_info(state, plan, None);
                 if let (Some(id), Some(action)) = (id, plan.action()) {
-                    defer(messages, id, result(action, SocialCode::Ok, None, None));
+                    // MSG-053 (Q-2485): a removal repeats the removed member's stored name.
+                    let name = removed.then_some(member.name.as_str());
+                    defer(messages, id, result(action, SocialCode::Ok, name, None));
                 }
             }
             ChangeReply::Duty(member) => {
@@ -1477,7 +1486,7 @@ impl ClanService {
                     defer(
                         messages,
                         id,
-                        result(SocialAction::ClanDuty, SocialCode::Ok, None, None),
+                        result(SocialAction::ClanDuty, SocialCode::Ok, Some(&member.name), None),
                     );
                 }
             }
@@ -1490,11 +1499,12 @@ impl ClanService {
                 state.send_info(settings, old.character);
                 state.send_info(settings, new.character);
                 tracing::info!(clan, actor = ?audit_actor, chief = %new.character, old = %old.character, "clan chief transferred");
+                // CSS-035, MSG-053 (Q-2485): the new chief's stored name.
                 if let Some(id) = id {
                     defer(
                         messages,
                         id,
-                        result(SocialAction::ClanTransfer, SocialCode::Ok, None, None),
+                        result(SocialAction::ClanTransfer, SocialCode::Ok, Some(&new.name), None),
                     );
                 }
             }
@@ -1582,7 +1592,7 @@ impl ClanService {
                         kills_by_clan = ?scores.kills_by_clan, scores = ?scores.scores, "clan conflict ended");
                 }
             }
-            ChangeReply::Alliance { action, invite } => {
+            ChangeReply::Alliance { action, invite, name } => {
                 if let Some(invite) = invite {
                     defer(
                         messages,
@@ -1596,7 +1606,11 @@ impl ClanService {
                     );
                 }
                 if let Some(id) = id {
-                    defer(messages, id, result(*action, SocialCode::Ok, None, None));
+                    defer(
+                        messages,
+                        id,
+                        result(*action, SocialCode::Ok, name.as_deref(), None),
+                    );
                 }
             }
             ChangeReply::Symbol => {

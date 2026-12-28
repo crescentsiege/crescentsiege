@@ -14,7 +14,7 @@ use cs_storage::{CharId, GmLevel, StorageReply};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::social::{MailRecipient, Social, refusal, result};
+use crate::social::{MailRecipient, Social, named_result, refusal, result};
 
 use super::{Zone, ZoneSession};
 
@@ -315,8 +315,10 @@ impl Zone {
         });
         match &pending.stage {
             Stage::Contacts(list, added, action, _) => {
-                let code = match response {
+                let (code, name) = match response {
                     Ok(Response::ContactChanged(contact, contacts)) => {
+                        // MSG-053 (Q-2485): the `ok` repeats the character's stored name.
+                        let name = contact.name.clone();
                         let changed = Some(self.time.instant());
                         let mut limits = owner.social_limits.lock().unwrap_or_else(PoisonError::into_inner);
                         match list {
@@ -331,12 +333,12 @@ impl Zone {
                                 owner.send_clan(block_list(contacts));
                             }
                         }
-                        SocialCode::Ok
+                        (SocialCode::Ok, Some(name))
                     }
-                    Err(code) => code,
-                    _ => SocialCode::Other,
+                    Err(code) => (code, None),
+                    _ => (SocialCode::Other, None),
                 };
-                owner.send_clan(result(*action, code, Vec::new()));
+                owner.send_clan(named_result(*action, code, name, None, Vec::new()));
                 owner
                     .social_limits
                     .lock()

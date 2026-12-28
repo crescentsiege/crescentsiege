@@ -1403,3 +1403,180 @@ fn t_fam_06_vitals_animation_status_cancellation_and_health_crossings() {
         [cancel(0, 1), cancel(1, 2)]
     );
 }
+
+const MODEL_TEXTURE: &str = "@familiar-preview";
+/// FAM-032A (Q-2416): the model areas of the state and items pages, in their layouts.
+const STATE_MODEL: [i32; 4] = [120, 90, 180, 140];
+const ITEMS_MODEL: [i32; 4] = [60, 90, 120, 140];
+
+/// `item_source` whose state and items pages have an `area_pet`, named in `fam.model_area` when `named`.
+fn model_source(named: bool) -> cs_profile::MemorySource {
+    let mut source = item_source(false);
+    for (page, rect) in [(STATE, STATE_MODEL), (ITEMS, ITEMS_MODEL)] {
+        let path = format!("ui/test-{page}.cslayout");
+        let layout = String::from_utf8(source.read(&path, 65536).unwrap()).unwrap();
+        source.insert(
+            path,
+            format!(
+                "{layout}[[root.children]]\nid='area_pet'\nrect={rect:?}\nkind='area'\narea_kind='group'\n"
+            ),
+        );
+    }
+    if named {
+        familiar_settings(
+            &mut source,
+            "[fam.model_area]\nfamiliar_state='area_pet'\nfamiliar_items='area_pet'",
+        );
+    }
+    source
+}
+
+/// Companion kinds 1 and 2 on templates 7 and 8, and template 9 for a spawned entity, each with its own look and
+/// scale.
+fn model_tables(content: &mut cs_client::front::roles::FrontContent) {
+    use cs_formats::table::RowInput;
+    content.tables.insert(
+        "companion_kinds".into(),
+        super::super::fixture_entity_table(
+            "column=[{name='id',type='u32',key=true},{name='template',type='u32'}]",
+            vec![
+                RowInput::new(()).with("id", 1_u32).with("template", 7_u32),
+                RowInput::new(()).with("id", 2_u32).with("template", 8_u32),
+            ],
+        ),
+    );
+    content.tables.insert(
+        "npc_templates".into(),
+        super::super::fixture_entity_table(
+            "column=[{name='id',type='u32',key=true},{name='look',type='u32'},{name='scale',type='f32'}]",
+            [(7_u32, 31_u32, 1.0_f32), (8, 32, 1.5), (9, 33, 2.0)]
+                .into_iter()
+                .map(|(id, look, scale)| {
+                    RowInput::new(())
+                        .with("id", id)
+                        .with("look", look)
+                        .with("scale", scale)
+                })
+                .collect(),
+        ),
+    );
+}
+
+fn familiar_look(front: &FrontRuntime) -> Option<cs_world::looks::LookSource> {
+    front
+        .familiar_character_preview()
+        .map(|request| request.dressing.source)
+}
+
+fn npc(look: u32, scale: f32) -> Option<cs_world::looks::LookSource> {
+    Some(cs_world::looks::LookSource::Npc {
+        template_look: Some(look),
+        scale,
+    })
+}
+
+fn model_drawn_at(front: &mut FrontRuntime, rect: [i32; 4]) -> bool {
+    let rect = rect.map(|n| n as f32);
+    draw(front)
+        .quads
+        .iter()
+        .any(|quad| quad.rect == rect && quad.texture.asset_id() == Some(MODEL_TEXTURE))
+}
+
+fn model_drawn(front: &mut FrontRuntime) -> bool {
+    draw(front)
+        .quads
+        .iter()
+        .any(|quad| quad.texture.asset_id() == Some(MODEL_TEXTURE))
+}
+
+// FAM-032A (Q-2416): the own familiar's model stands in the page's `fam.model_area` area, drawn there as IWN-023's other
+// area models: its companion kind's template's look and scale, or the look and scale its entity has in the world once
+// it is known. It follows the familiar that is out and is gone without one.
+#[test]
+fn fam_032a_q2416_model_stands_for_the_familiar_out_and_follows_it() {
+    let source = model_source(true);
+    let script = WorldScript::new(OWN).at(0, inventory([(BAG, item(42, 612, 1)), (WORN, item(44, 614, 1))]));
+    let script = replies(script, 90, [worn_info(PET, Some(44), Some(5678))]);
+    let mut replacement = worn_info(PET + 1, Some(44), None);
+    if let ServerMessage::CompanionInfo { kind, .. } = &mut replacement {
+        *kind = 2;
+    }
+    let script = replies(script, 91, [replacement]);
+    let mut entity = spawn_companion(PET + 1, OWN, CompanionRole::Familiar, 2, "Wren", [0.0, 0.0, 2.0]);
+    if let ServerMessage::EntitySpawn { template, .. } = &mut entity {
+        *template = 9;
+    }
+    let script = replies(script, 93, [entity]);
+    let script = replies(script, 92, [gone(PET + 1)]);
+    let (mut front, mut clock, _log) = movement_session_from(script, &source, model_tables);
+    assert_eq!(familiar_look(&front), None, "no familiar out");
+
+    deliver(&mut front, &mut clock, 90);
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(window(&front, STATE).visible());
+    let request = front.familiar_character_preview().expect("the familiar is out");
+    let state_area = node(&front, STATE, "area_pet").rect;
+    assert_eq!(request.rect, state_area);
+    assert_eq!(request.dressing.source, npc(31, 1.0).unwrap());
+    assert!(request.dressing.equipment.is_empty());
+    assert!(request.portrait.is_none());
+    // Without turning: the preview's own `turn` (IWN-023's default, -20 degrees).
+    assert!(
+        (request.angle.to_degrees() + 20.0).abs() < 1e-4,
+        "{}",
+        request.angle
+    );
+    assert!(model_drawn_at(&mut front, state_area));
+    assert!(
+        icon_at(&mut front, STATE, "img_familiar", CHARM_ICON),
+        "the icon is unchanged"
+    );
+
+    click(&mut front, &mut clock, "familiar", "btn_items");
+    assert!(window(&front, ITEMS).visible() && !window(&front, STATE).visible());
+    let items_area = node(&front, ITEMS, "area_pet").rect;
+    assert_ne!(items_area, state_area);
+    assert_eq!(
+        front.familiar_character_preview().map(|request| request.rect),
+        Some(items_area)
+    );
+    assert!(model_drawn_at(&mut front, items_area));
+    assert!(!model_drawn_at(&mut front, state_area));
+    assert!(
+        icon_at(&mut front, ITEMS, "area_bag_0", FOOD_ICON),
+        "the page's cells still draw"
+    );
+
+    deliver(&mut front, &mut clock, 91);
+    assert_eq!(familiar_look(&front), npc(32, 1.5), "the replacement's kind");
+    assert!(model_drawn_at(&mut front, items_area));
+    deliver(&mut front, &mut clock, 93);
+    assert_eq!(familiar_look(&front), npc(33, 2.0), "its entity in the world");
+
+    deliver(&mut front, &mut clock, 92);
+    assert_eq!(familiar_look(&front), None, "gone");
+    assert!(!model_drawn(&mut front));
+}
+
+// FAM-032A (Q-2416): without a matching worn familiar item the area is empty, and without `fam.model_area` no page shows
+// a model.
+#[test]
+fn fam_032a_q2416_model_area_is_empty_without_a_worn_match_or_the_key() {
+    for (named, worn, what) in [(true, 99, "unmatched serial"), (false, 44, "no fam.model_area")] {
+        let source = model_source(named);
+        let script =
+            WorldScript::new(OWN).at(0, inventory([(BAG, item(42, 612, 1)), (WORN, item(44, 614, 1))]));
+        let script = replies(script, 90, [worn_info(PET, Some(worn), Some(5678))]);
+        let (mut front, mut clock, _log) = movement_session_from(script, &source, model_tables);
+        deliver(&mut front, &mut clock, 90);
+        tap(&mut front, &mut clock, KeyCode::KeyF);
+        assert!(window(&front, STATE).visible(), "{what}");
+        assert_eq!(familiar_look(&front), None, "{what}");
+        assert!(!model_drawn(&mut front), "{what}");
+        click(&mut front, &mut clock, "familiar", "btn_items");
+        assert!(window(&front, ITEMS).visible(), "{what}");
+        assert_eq!(familiar_look(&front), None, "{what}");
+        assert!(!model_drawn(&mut front), "{what}");
+    }
+}

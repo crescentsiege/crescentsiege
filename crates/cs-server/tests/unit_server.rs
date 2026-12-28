@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use cs_bot::proto::{EntityId, Hello, Platform, Role, ServerMessage};
 use cs_bot::{Bot, ZoneEntry};
 use cs_server::config::ServerConfig;
-use cs_server::server::{CombatTestCommand, CombatTestReply, Harness};
+use cs_server::server::{CombatTestCommand, CombatTestReply, Harness, HarnessError};
 use cs_storage::{
     AccountId, CharId, CharacterState, GmLevel, InventorySlot, ItemInstance, ItemPlace, NewCharacter,
 };
@@ -116,6 +116,8 @@ mod notice_delivery;
 mod npc_events;
 #[path = "unit_server/object_rows.rs"]
 mod object_rows;
+#[path = "unit_server/ok_names.rs"]
+mod ok_names;
 #[path = "unit_server/ops_log.rs"]
 mod ops_log;
 #[path = "unit_server/ops_realm.rs"]
@@ -211,6 +213,60 @@ fn paused<T>(test: impl std::future::Future<Output = T>) -> impl std::future::Fu
     held_clock::paused(WATCHDOG, test)
 }
 
+/// A refusal because another process holds the database's run lock (SRV-002).
+trait LockRefusal {
+    fn lock_refused(&self) -> bool;
+}
+
+impl LockRefusal for cs_server::admin::AdminError {
+    fn lock_refused(&self) -> bool {
+        self.is_locked()
+    }
+}
+
+impl LockRefusal for HarnessError {
+    fn lock_refused(&self) -> bool {
+        matches!(self, Self::Server(error) if error.is_locked())
+    }
+}
+
+/// `open`'s result once no other process holds the database's run lock (SRV-002): for a
+/// writable admin command, `migrate` and a server's start on a database file, each of which
+/// locks `<db>.lock` while it runs.
+///
+/// One of them just after another has let go of the lock can still find it held. A test of this
+/// binary that runs in a child process ([`test_process::alone`]) may start that child while the
+/// lock is held, and the child keeps its copy of the lock file's descriptor, and with it the lock,
+/// until it starts the test binary over. How soon that is depends on the machine's load, so the
+/// open is tried again while the lock is held elsewhere; only the watchdog ends the wait. A test
+/// that expects the lock to be held (a running server's) opens without this.
+fn unlocked<T, E: LockRefusal + std::fmt::Display>(mut open: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        match open() {
+            Err(error) if error.lock_refused() => {
+                assert!(Instant::now() < deadline, "the database stayed locked: {error}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// [`Harness::start_on_file`] once no other process holds the database's run lock ([`unlocked`]).
+async fn start_unlocked(config: &ServerConfig, db: &std::path::Path) -> Result<Harness, HarnessError> {
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        match Harness::start_on_file(config.clone(), db).await {
+            Err(error) if error.lock_refused() => {
+                assert!(Instant::now() < deadline, "the database stayed locked: {error}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// How many tests of this target run at once. Each starts a whole server, so more than this
 /// only makes them wait on each other for processor time.
 const AT_ONCE: usize = 8;
@@ -296,7 +352,8 @@ impl World {
         config
     }
 
-    /// As [`Self::start_with`], on the database file `db` ([`Harness::start_on_file`]).
+    /// As [`Self::start_with`], on the database file `db` ([`Harness::start_on_file`], once no
+    /// other process holds its run lock: [`start_unlocked`]).
     async fn start_on_file(
         content: Content,
         configure: impl FnOnce(&mut ServerConfig),
@@ -304,7 +361,7 @@ impl World {
     ) -> Self {
         let release = content.build();
         let config = Self::config(&release, configure);
-        let harness = Harness::start_on_file(config, db).await.unwrap();
+        let harness = start_unlocked(&config, db).await.unwrap();
         Self {
             harness,
             _release: release,

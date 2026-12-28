@@ -28,7 +28,7 @@ pub(super) enum Relation {
     Enemy,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(super) struct Cost {
     pub(super) hp: u32,
     pub(super) mp: u32,
@@ -37,6 +37,9 @@ pub(super) struct Cost {
     /// SKS-110 `skill_cost.on_effect` (Q-2375): `mp` is checked before the cast as always but
     /// taken only when an effect of the skill took hold on its target.
     pub(super) on_effect: bool,
+    /// SKS-036 `skill_cost.at_landing` (Q-2465): a cast with a flight is checked at fire and pays
+    /// at its landing; `on_effect` goes before it.
+    pub(super) at_landing: bool,
 }
 
 pub(super) struct Checked {
@@ -409,7 +412,7 @@ impl Zone {
 
     /// SKS-033: the radius a cast measures to is WLD-080's, so an NPC target's is its template's
     /// `reach_radius`, else its `body_radius` (Q-1561).
-    fn skill_target_radius(&self, entity: &EntityRef<'_>) -> f64 {
+    pub(super) fn skill_target_radius(&self, entity: &EntityRef<'_>) -> f64 {
         match entity {
             EntityRef::Player(_) => self.simulation.combat.player_radius,
             EntityRef::Npc(npc) => self
@@ -760,7 +763,25 @@ impl Zone {
                 .as_ref()
                 .and_then(|output| output.field("on_effect")?.as_bool())
                 .unwrap_or(false),
+            // SKS-036 (Q-2465): likewise.
+            at_landing: output
+                .as_ref()
+                .and_then(|output| output.field("at_landing")?.as_bool())
+                .unwrap_or(false),
         };
+        self.cost_payable(source, &cost, skill.require_item)?;
+        Ok(cost)
+    }
+
+    /// SKS-036: whether `source` can pay `cost` (mp at least `mp`, hp above a positive `hp`, the
+    /// item carried) and carries `require_item`; at the request, at fire and, under
+    /// `skill_cost.at_landing`, at the landing (Q-2465).
+    pub(super) fn cost_payable(
+        &self,
+        source: &EntityRef<'_>,
+        cost: &Cost,
+        require_item: Option<u32>,
+    ) -> Result<(), SkillCode> {
         let vitals = source.vitals();
         if vitals.mp < cost.mp {
             return Err(SkillCode::NoMp);
@@ -768,8 +789,12 @@ impl Zone {
         if cost.hp > 0 && vitals.hp <= cost.hp {
             return Err(SkillCode::NoHp);
         }
+        let player = match source {
+            EntityRef::Player(player) => Some(*player),
+            EntityRef::Npc(npc) => npc.owner.and_then(|owner| self.residents.get(&owner)),
+        };
         if let Some(player) = player
-            && (cost.item.is_some() || skill.require_item.is_some())
+            && (cost.item.is_some() || require_item.is_some())
         {
             let places = from_slots(&player.character.state.inventory);
             let has = |id, count| match source {
@@ -777,12 +802,12 @@ impl Zone {
                 EntityRef::Npc(_) => self.simulation.inventory.familiar_has(&places, id, count),
             };
             if cost.item.is_some_and(|id| !has(id, u32::from(cost.count)))
-                || skill.require_item.is_some_and(|id| !has(id, 1))
+                || require_item.is_some_and(|id| !has(id, 1))
             {
                 return Err(SkillCode::NoItem);
             }
         }
-        Ok(cost)
+        Ok(())
     }
 
     pub(super) fn skill_caster_view(&self, source: &EntityRef<'_>) -> Value {

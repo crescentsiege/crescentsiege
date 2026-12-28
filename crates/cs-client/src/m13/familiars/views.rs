@@ -881,6 +881,63 @@ fn draw_familiar_item(
     }
 }
 
+/// FAM-032A (Q-2416): the area of the familiar page `window` named by `fam.model_area`, in which the own familiar's
+/// model stands: none while the page names none or its area is hidden, and none without a matching worn familiar item
+/// (FAM-032), which leaves the area empty.
+pub(crate) fn model_area(
+    core: &Core,
+    data: &Data<'_>,
+    pet: &Companion,
+    (tree, bindings): (&UiTree, &Windows),
+    window: &str,
+) -> Option<NodeId> {
+    let path = cs_profile::engine::familiar_profile::model_area(data.profile, window)?;
+    worn_familiar_item(core, data, pet)?;
+    bindings
+        .control(window, path)
+        .filter(|&area| tree.is_visible(area))
+}
+
+/// FAM-032A (Q-2416): the model's picture over `area`, drawn at the area's place in the page's drawing order (IWN-023).
+fn model_quad(tree: &UiTree, area: NodeId) -> Option<(NodeId, UiQuad)> {
+    let rect = tree.node(area)?.rect.map(|n| n as f32);
+    Some((
+        area,
+        UiQuad {
+            texture: UiTexture::MappedAsset {
+                id: crate::items::preview::FAMILIAR_TEXTURE.into(),
+                angle: 0.0,
+            },
+            rect,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            colour: u32::MAX,
+            filter: UiFilter::Point,
+        },
+    ))
+}
+
+/// FAM-032, FAM-033 and FAM-032A: draws a familiar page's controls, skipping `img_familiar`, with the familiar's model
+/// in the page's model area, then the worn familiar item's icon in `img_familiar`.
+fn draw_page(
+    core: &Core,
+    data: &Data<'_>,
+    pet: &Companion,
+    (tree, bindings): (&UiTree, &Windows),
+    window: &str,
+    (controls, draw): (&mut cs_ui::controls::Controls, &mut UiDrawList),
+) -> Option<Result<(), cs_ui::text::TextError>> {
+    let image = bindings.control(window, "img_familiar");
+    let model = model_area(core, data, pet, (tree, bindings), window).and_then(|area| model_quad(tree, area));
+    let skip: Vec<_> = image.into_iter().collect();
+    if let Err(error) =
+        crate::items::preview::draw_with_model(controls, tree, (tree.root()?, &skip), model, draw)
+    {
+        return Some(Err(error));
+    }
+    draw_familiar_item(core, data, pet, (tree, image), window, draw);
+    Some(Ok(()))
+}
+
 fn icon(list: &mut UiDrawList, asset: &str, rect: cs_formats::layout::Rect, uv: [f32; 4]) {
     list.quads.push(UiQuad {
         texture: UiTexture::Asset(asset.into()),
@@ -975,24 +1032,14 @@ impl Familiars {
         }
         let state = Page::State.window();
         if owns(state).is_some() {
-            let image = bindings.control(state, "img_familiar");
-            if let Err(error) =
-                controls.draw_control_tree(tree, tree.root()?, &image.into_iter().collect::<Vec<_>>(), draw)
-            {
-                return Some(Err(error));
-            }
-            draw_familiar_item(core, data, pet, (tree, image), state, draw);
-            return Some(Ok(()));
+            return draw_page(core, data, pet, (tree, bindings), state, (controls, draw));
         }
         let window = owns(ITEMS)?;
         // FAM-033 (Q-2244): `img_familiar` shows the worn familiar item, never the layout's placeholder picture.
-        let image = bindings.control(ITEMS, "img_familiar");
-        if let Err(error) =
-            controls.draw_control_tree(tree, tree.root()?, &image.into_iter().collect::<Vec<_>>(), draw)
-        {
-            return Some(Err(error));
+        match draw_page(core, data, pet, (tree, bindings), ITEMS, (controls, draw)) {
+            Some(Ok(())) => {}
+            other => return other,
         }
-        draw_familiar_item(core, data, pet, (tree, image), ITEMS, draw);
         for cell in cells(core, data, bindings, window) {
             if let (Some((at, serial)), Source::Place(place)) = (self.feed, cell.source)
                 && at == place

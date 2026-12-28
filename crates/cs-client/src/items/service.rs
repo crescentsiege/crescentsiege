@@ -1,4 +1,4 @@
-//! Table-driven item service windows (IWN-086–089).
+//! Table-driven item service windows (IWN-086–089, IWN-089A).
 
 mod playback;
 mod rows;
@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, mem};
 
 use cs_formats::layout::NodeKind;
 use cs_profile::engine::items_ui::{
-    CellRole, ConfirmAt, Service as UiRules, ServiceCellRole, ServiceFailure,
+    CellRole, ConfirmAt, Service as UiRules, ServiceCellRole, ServiceFailure, ServiceRun,
 };
 use cs_ui::{
     BoxAnswer, NodeId, UiFrame,
@@ -230,7 +230,17 @@ impl Service {
                     }
                     animation = outcome.animation;
                 }
-                let frames: Vec<_> = if let Some(prefix) = frame_prefix(animation) {
+                // IWN-089A (Q-2414): with a `run`, its frames play for a success and a failure alike; missing ones are
+                // skipped without extending the lock.
+                let frames: Vec<_> = if animation == Animation::None {
+                    Vec::new()
+                } else if let Some(run) = &session.rules.run {
+                    (0..=u8::MAX)
+                        .zip(run.frame_paths())
+                        .filter(|(_, path)| windows.control(ui, &session.row.window, path).is_some())
+                        .map(|(index, _)| index)
+                        .collect()
+                } else if let Some(prefix) = frame_prefix(animation) {
                     (0..=18)
                         .filter(|n| {
                             windows
@@ -245,6 +255,7 @@ impl Service {
                     start: now,
                     frames,
                     animation,
+                    opens: session.rules.run.is_none(),
                 });
                 session.cover = session.playback.as_ref().map_or(Cover::Hidden, |playback| {
                     playback.cover(Timings::new(data.profile), now)
@@ -1349,8 +1360,13 @@ impl Service {
                 node.disabled = !enabled;
             }
         }
+        // IWN-089A (Q-2414): a run replaces the covers and frame rows, which stay hidden. Outside a run its group and
+        // frames are hidden; sending shows the group and the cover, and a reply with an animation shows one frame at
+        // a time.
+        let run = session.rules.run.as_ref();
+        let shown = session.cover != Cover::Hidden;
         for name in COVERS {
-            set_visible(ui, name, session.cover != Cover::Hidden);
+            set_visible(ui, name, shown && run.is_none());
         }
         for animation in [Animation::Success, Animation::Failure] {
             if let Some(prefix) = frame_prefix(animation) {
@@ -1358,9 +1374,21 @@ impl Service {
                     set_visible(
                         ui,
                         &format!("{prefix}{i}"),
-                        session.cover == Cover::Frame(animation, i),
+                        run.is_none() && session.cover == Cover::Frame(animation, i),
                     );
                 }
+            }
+        }
+        if let Some(run) = run {
+            for path in run.group.iter().chain(&run.cover_paths()) {
+                set_visible(ui, path, shown);
+            }
+            for (index, path) in (0..=u8::MAX).zip(run.frame_paths()) {
+                set_visible(
+                    ui,
+                    &path,
+                    matches!(session.cover, Cover::Frame(_, at) if at == index),
+                );
             }
         }
         // IWN-088 (Q-2167): `img_upgrade` shows over the target cell after a success, until the press that returns
@@ -1425,8 +1453,14 @@ impl Service {
         let covers = COVERS.map(|cover| windows.control(ui, name, cover));
         let overlays = ["img_upgrade", "img_result"].map(|role| windows.control(ui, name, role));
         let counts: Vec<_> = cells.iter().filter_map(|cell| cell.count).collect();
-        let frame = match session.cover {
-            Cover::Frame(animation, index) => frame_prefix(animation)
+        let run = session
+            .rules
+            .run
+            .as_ref()
+            .map(|run| RunNodes::resolve(run, ui, windows, name));
+        let frame = match (session.cover, &run) {
+            (Cover::Frame(_, index), Some(run)) => run.frames.get(usize::from(index)).copied().flatten(),
+            (Cover::Frame(animation, index), None) => frame_prefix(animation)
                 .and_then(|prefix| windows.control(ui, name, &format!("{prefix}{index}"))),
             _ => None,
         };
@@ -1436,6 +1470,7 @@ impl Service {
             .chain(covers.into_iter().flatten())
             .chain(overlays.into_iter().flatten())
             .chain(frame)
+            .chain(run.iter().flat_map(RunNodes::all))
             .collect();
         controls.draw_control_tree(tree, root, &skipped, list)?;
         let draw_item = |list: &mut cs_ui::draw::UiDrawList, node, item: &ItemInst| {
@@ -1514,10 +1549,60 @@ impl Service {
                 }
             }
         }
+        // IWN-089A (Q-2414): the run draws over the cells as the covers do: its group, then the cover, then the frame
+        // that shows.
+        if let Some(run) = &run {
+            let parts: Vec<_> = run
+                .cover
+                .into_iter()
+                .chain(run.frames.iter().copied().flatten())
+                .collect();
+            if let Some(group) = run.group.filter(|&node| tree.is_visible(node)) {
+                controls.draw_control_tree(tree, group, &parts, list)?;
+            }
+            if let Some(cover) = run.cover.filter(|&node| tree.is_visible(node)) {
+                controls.draw_control_tree(tree, cover, &[], list)?;
+            }
+        }
         if let Some(frame) = frame.filter(|&node| tree.is_visible(node)) {
             controls.draw_control_tree(tree, frame, &[], list)?;
         }
         Ok(())
+    }
+}
+
+/// IWN-089A (Q-2414): the nodes of a service's `run` in its window: the group, the cover (as given, else in the group)
+/// and each frame in order, `None` for one the layout lacks.
+struct RunNodes {
+    group: Option<NodeId>,
+    cover: Option<NodeId>,
+    frames: Vec<Option<NodeId>>,
+}
+
+impl RunNodes {
+    fn resolve(run: &ServiceRun, ui: &WindowManager, windows: &Windows, window: &str) -> Self {
+        Self {
+            group: run
+                .group
+                .as_deref()
+                .and_then(|group| windows.control(ui, window, group)),
+            cover: run
+                .cover_paths()
+                .iter()
+                .find_map(|path| windows.control(ui, window, path)),
+            frames: run
+                .frame_paths()
+                .iter()
+                .map(|path| windows.control(ui, window, path))
+                .collect(),
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.group
+            .into_iter()
+            .chain(self.cover)
+            .chain(self.frames.iter().copied().flatten())
     }
 }
 

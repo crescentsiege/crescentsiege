@@ -1,0 +1,5 @@
+# HUD-052A (Q-2433): the target bar's frame for a template.
+column = [
+    { name = "template", type = "u32", key = true },
+    { name = "frame", type = "u8" },
+]

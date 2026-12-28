@@ -208,6 +208,7 @@ impl ClanService {
             ChangeReply::Alliance {
                 action: SocialAction::AllianceJoin,
                 invite: Some(invite),
+                name: None,
             },
         ))
     }
@@ -225,31 +226,34 @@ impl ClanService {
         }
         let alliance = group.record.alliance;
         let clan = group.record.id;
-        let (update, action) = if let Some(target) = remove {
+        let (update, action, name) = if let Some(target) = remove {
             if alliance != clan {
                 return Err(SocialCode::NoPermission);
             }
-            if target == clan
-                || state
-                    .clans
-                    .get(&target)
-                    .is_none_or(|group| group.record.alliance != alliance)
-            {
-                return Err(SocialCode::NotMember);
-            }
-            (target, SocialAction::AllianceRemove)
+            let removed = state
+                .clans
+                .get(&target)
+                .filter(|group| target != clan && group.record.alliance == alliance)
+                .ok_or(SocialCode::NotMember)?;
+            // MSG-053 (Q-2485): the removal's `ok` repeats the removed clan's stored name.
+            let name = Some(removed.record.name.clone());
+            (target, SocialAction::AllianceRemove, name)
         } else {
             if alliance == 0 {
                 return Err(SocialCode::NotMember);
             }
-            (clan, SocialAction::AllianceLeave)
+            (clan, SocialAction::AllianceLeave, None)
         };
         let mut change = group.change();
         change.alliances = state.detach_alliance(update);
         Ok(Planned::update(
             Some(id),
             change,
-            ChangeReply::Alliance { action, invite: None },
+            ChangeReply::Alliance {
+                action,
+                invite: None,
+                name,
+            },
         ))
     }
 }

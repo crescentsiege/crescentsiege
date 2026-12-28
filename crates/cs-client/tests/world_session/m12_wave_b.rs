@@ -412,6 +412,7 @@ fn fixture(missing_count_ok: bool) -> MemorySource {
             reports.text("root.children", "text_back");
         }
     }
+    reports.text("root", "str_npcname");
 
     let mut map = Controls::default();
     for index in 0..3 {
@@ -438,6 +439,8 @@ fn fixture(missing_count_ok: bool) -> MemorySource {
         map.image(group, &format!("img_result{index}"));
         map.text(group, &format!("str_num{index}"));
     }
+    // NQP-020A (Q-2420): the text a profile may name for the NPC's name.
+    map.text("root", "str_npcname");
 
     let mut player_menu = Controls::default();
     player_menu.btn("root", "btn_dynamic00");
@@ -1493,6 +1496,73 @@ fn t_wkc_08_report_entry_checks_pages_selection_and_all_votes() {
     assert_eq!(walk.box_(), "Result not_allowed");
 }
 
+/// WKC-081A (Q-2421): with `wkc.report.votes = "selected"`, `text_agree0` and `text_opposite0` follow the
+/// selected report, the other rows' vote texts are not bound, and only the names select a row.
+#[test]
+fn wkc_081a_q2421_selected_votes_follow_the_selection() {
+    let request = C::ReportListRequest { page: 1 };
+    let mut first = report(1, "Rival", true);
+    first.consents = 7;
+    first.objections = 1;
+    let mut second = report(2, "Other", false);
+    second.consents = 4;
+    second.objections = 9;
+    let script = WorldScript::new(OWN)
+        .on_send(
+            request.clone(),
+            [(0, report_list(1, vec![first, second], super::WkcCode::Ok))],
+        )
+        .on_send(
+            C::ReportListRequest { page: 2 },
+            [(0, report_list(2, Vec::new(), super::WkcCode::Ok))],
+        );
+    let script = push(
+        script,
+        1,
+        [S::EntityStanding {
+            id: OWN,
+            standing: super::Standing { title: 1, flags: 0 },
+        }],
+    );
+    let profile = PROFILE.replace("[wkc.report]\n", "[wkc.report]\nvotes = \"selected\"\n");
+    assert_ne!(profile, PROFILE);
+    let source = fixture(false).with("profile/wkc.toml", profile);
+    let mut walk = Walk::start(script, &source);
+    walk.inject(1);
+    walk.command("/check");
+    assert_eq!(walk.requests(), [request]);
+    let hud = walk.front.hud().unwrap();
+    for path in ["text_agree0", "text_opposite0", "text_user1"] {
+        assert!(hud.m12_control("report_check", path).is_some(), "{path}");
+    }
+    for path in ["text_agree1", "text_opposite1", "text_agree7", "text_opposite7"] {
+        assert!(hud.m12_control("report_check", path).is_none(), "{path}");
+    }
+    let votes = |walk: &Walk| {
+        (
+            walk.text("report_check", "text_target").to_owned(),
+            walk.text("report_check", "text_agree0").to_owned(),
+            walk.text("report_check", "text_opposite0").to_owned(),
+        )
+    };
+    let rival = ("Target Rival".to_owned(), "7".to_owned(), "1".to_owned());
+    let other = ("Target Other".to_owned(), "4".to_owned(), "9".to_owned());
+    assert_eq!(votes(&walk), rival);
+    assert_eq!(walk.text("report_check", "text_user1"), "Other");
+    walk.named(KeyCode::ArrowDown, NamedKey::ArrowDown);
+    assert_eq!(votes(&walk), other);
+    walk.click("report_check", "text_agree0");
+    assert_eq!(votes(&walk), other);
+    walk.click("report_check", "text_user0");
+    assert_eq!(votes(&walk), rival);
+    // An empty page selects no report, and the two texts empty.
+    walk.click("report_check", "btn_next");
+    walk.wait(2);
+    assert_eq!(walk.text("report_check", "text_cur_page"), "2");
+    assert_eq!(walk.text("report_check", "text_agree0"), "");
+    assert_eq!(walk.text("report_check", "text_opposite0"), "");
+}
+
 #[test]
 fn t_wkc_08_question_prompts_answer_no_answer_detention_and_timeouts() {
     use super::{QuestionOp::*, WkcCode::*};
@@ -1609,6 +1679,90 @@ fn vote_reply(
             .iter()
             .map(|&(zone, votes)| super::MapVotes { zone, votes })
             .collect(),
+    }
+}
+
+/// NQP-020A (Q-2420): the text `nqp.npc_names` names for a window, read from the layout.
+fn npc_name(walk: &Walk, window: &str) -> String {
+    let windows = &walk.front.ui.windows;
+    let tree = &windows
+        .window(windows.named_window(window).unwrap())
+        .unwrap()
+        .tree;
+    let node = tree.node(tree.find(["str_npcname"]).unwrap()).unwrap();
+    node.text.clone().unwrap_or_default()
+}
+
+/// NQP-020A (Q-2420): `map_vote`, opened after talking to the NPC, shows the NPC's name and keeps it while its own
+/// buttons send; `report_check`, opened by a command, shows none; without the key nothing is written.
+#[test]
+fn nqp_020a_q2420_the_npc_that_opened_a_window_names_it_and_a_command_does_not() {
+    use super::{MapVoteReplyOp as Reply, MapVoteRequestOp as Op};
+    let talk = World::Interact { target: NPC };
+    let list = C::ReportListRequest { page: 1 };
+    let script = || {
+        let mut spawn = target_spawn(NPC, EntityKind::Npc, 0.0, 1.0, 1, 0);
+        if let S::EntitySpawn { name, .. } = &mut spawn {
+            *name = "Warden".into();
+        }
+        let script = WorldScript::new(OWN)
+            .at(0, spawn)
+            .on_send(
+                talk.clone(),
+                [(1, vote_reply(Reply::Open, super::WkcCode::Ok, None, &[], None))],
+            )
+            .on_send(
+                C::MapVoteRequest {
+                    npc: NPC,
+                    op: Op::Time,
+                    zone: None,
+                },
+                [(
+                    0,
+                    vote_reply(Reply::Time, super::WkcCode::Ok, Some(60), &[], None),
+                )],
+            )
+            .on_send(
+                list.clone(),
+                [(
+                    0,
+                    report_list(1, vec![report(1, "Rival", false)], super::WkcCode::Ok),
+                )],
+            );
+        push(
+            script,
+            1,
+            [S::EntityStanding {
+                id: OWN,
+                standing: super::Standing { title: 1, flags: 0 },
+            }],
+        )
+    };
+    let named = fixture(false)
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name='war-wave-b'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['hud','effects','wkc','social','quests_party_ui']",
+        )
+        .with(
+            "profile/ui/quests_party.toml",
+            "[nqp]\nnpc_names = { map_vote = 'str_npcname', report_check = 'str_npcname' }",
+        );
+    for (source, name) in [(named, "Warden"), (fixture(false), "")] {
+        let mut walk = Walk::start(script(), &source);
+        walk.inject(1);
+        walk.front.send_world(talk.clone()).unwrap();
+        walk.wait(2);
+        assert!(walk.visible("map_vote"));
+        assert_eq!(npc_name(&walk, "map_vote"), name);
+        walk.click("map_vote", "btn00");
+        walk.wait(2);
+        assert!(walk.visible("map_vote"));
+        assert_eq!(npc_name(&walk, "map_vote"), name);
+        walk.command("/check");
+        assert_eq!(walk.requests().last(), Some(&list));
+        assert!(walk.visible("report_check"));
+        assert_eq!(npc_name(&walk, "report_check"), "");
+        assert_eq!(npc_name(&walk, "map_vote"), name);
     }
 }
 

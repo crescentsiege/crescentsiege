@@ -783,6 +783,46 @@ fn siege_open(window: SiegeWindow, tax: Option<u64>) -> S {
     }
 }
 
+// UIS-023 (Q-2473), WKC-002, WKC-097, WKC-098: the tax dialog is a child dialog of the treasury (`hides_others`):
+// it opens in front of it with focus while the treasury stays open; hiding the treasury hides the dialog too, and it
+// answers nothing (no rate change goes out).
+#[test]
+fn uis_023_q2473_the_tax_dialog_keeps_the_treasury_and_hides_with_it() {
+    let rate = treasury(TreasuryOp::Rate, None, None);
+    let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN)).on_send(
+        rate.clone(),
+        [(
+            0,
+            treasury_reply(TreasuryOp::Rate, WkcCode::Ok, None, Some(9), None),
+        )],
+    );
+    let (mut front, mut clock, record) = movement_session_from(script, &source("", None, false), |_| {});
+    push(&mut front, &mut clock, 77);
+    click(&mut front, &mut clock, "treasury", "btn_taxchange");
+    assert_eq!(text(&front, "tax_rate", "text_money"), "9");
+    assert!(
+        shown(&front, "treasury"),
+        "the treasury stays under the tax dialog"
+    );
+    let ui = &front.ui.windows;
+    let [treasury, tax] = ["treasury", "tax_rate"].map(|name| ui.named_window(name).unwrap());
+    assert!(
+        ui.window(treasury)
+            .unwrap()
+            .has_style(cs_formats::layout::WindowStyle::HidesOthers)
+    );
+    let order: Vec<_> = ui.visible().map(|(id, _)| id).collect();
+    let at = |id| order.iter().position(|&shown| shown == id);
+    assert!(at(tax).is_some() && at(tax) < at(treasury));
+    assert_eq!(ui.focused(), Some(tax));
+    click(&mut front, &mut clock, "tax_rate", "btn_up");
+    front.ui.windows.hide(treasury);
+    clock.run(&mut front);
+    assert!(!shown(&front, "tax_rate"));
+    named(&mut front, &mut clock, KeyCode::Enter, NamedKey::Enter);
+    assert_eq!(requests(&record), [rate]);
+}
+
 #[test]
 fn t_wkc_08_senate_prompt_votes_without_an_npc_and_requires_its_named_purpose() {
     for omit in [None, Some(("wkc.ruler_choice", "senate_vote"))] {
@@ -2047,6 +2087,49 @@ fn t_wkc_110_cloak_grid_palette_opens_without_tint_points_and_yes_refuses_the_co
     );
     box_answer(&mut front, &mut clock, BoxAnswer::Yes);
     assert_eq!(requests(&recording), [buy]);
+}
+
+/// WKC-108A (Q-2422): with `edit_r`, `edit_g`, `edit_b` and `apply`, the entries take digits only, at most three;
+/// `apply` takes them as the colour (more than 255 as 255, empty as 0), and a click on `img_palette` fills them.
+#[test]
+fn wkc_108a_q2422_palette_entries_take_a_colour_by_numbers() {
+    let palette = format!(
+        "format=1\ndesign_size=[800,600]\n[root]\nid='root'\nkind='window'\nrect=[0,0,240,44]\n{}[[root.children]]\nid='apply'\nrect=[0,22,57,42]\nkind='button'\n",
+        layout("img_palette edit_r edit_g edit_b")
+    );
+    let fixture = source("", None, true)
+        .with("texture/picker.ktx2", picker())
+        .with("ui/war_test/cloak_palette.cslayout", palette);
+    let script = WorldScript::new(OWN).on_send(
+        World::Emote { action: 77 },
+        [(0, grid_clan(1)), (0, grid_offers(None))],
+    );
+    let (mut front, mut clock, _recording) = movement_session_from(script, &fixture, add_grid_designs);
+    push(&mut front, &mut clock, 77);
+    click(&mut front, &mut clock, "cloak_list", "btn_mantle");
+    assert!(shown(&front, CLOAK_PALETTE));
+    assert!(front.hud().unwrap().m12_control(CLOAK_PALETTE, "apply").is_some());
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_base0");
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_pattern0");
+    let entries = |front: &FrontRuntime| {
+        ["edit_r", "edit_g", "edit_b"].map(|entry| text(front, CLOAK_PALETTE, entry).to_owned())
+    };
+    let colour = |front: &FrontRuntime| worn(front).map(|(.., colour)| colour);
+    assert_eq!(entries(&front), ["", "", ""]);
+    for (entry, typed) in [("edit_r", "1a2b9"), ("edit_g", "300")] {
+        click(&mut front, &mut clock, CLOAK_PALETTE, entry);
+        type_text(&mut front, &mut clock, typed);
+    }
+    assert_eq!(entries(&front), ["129", "300", ""]);
+    assert_eq!(colour(&front), Some(0));
+    click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
+    assert_eq!(colour(&front), Some(0x81_ff_00));
+    assert_eq!(entries(&front), ["129", "300", ""]);
+    pick_colour(&mut front, &mut clock);
+    assert_eq!(entries(&front), ["18", "52", "86"]);
+    assert_eq!(colour(&front), Some(0x12_34_56));
+    click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
+    assert_eq!(colour(&front), Some(0x12_34_56));
 }
 
 #[test]

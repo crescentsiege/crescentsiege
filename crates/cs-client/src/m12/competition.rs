@@ -299,20 +299,26 @@ impl FrontRuntime {
         for &style in styles {
             self.ui.windows.add_layout_style(id, style);
         }
-        let arena_list = matches!(name, "arena_message" | "arena_password" | "arena_create")
-            .then(|| self.war_window("arena_list"))
-            .flatten()
-            .filter(|&id| {
-                self.ui
-                    .windows
-                    .window(id)
-                    .is_some_and(|window| window.accepts_input())
-            });
-        self.ui.windows.show(id, false);
-        if let Some(arena_list) = arena_list {
-            self.ui.windows.show_without_opening(arena_list, true);
+        // UIS-023 (Q-2473): a child dialog of a shown owner hides no window and hides with its owner.
+        let owner = super::dialogs::war_dialog_owner(name).and_then(|owner| self.war_window(owner));
+        if !owner.is_some_and(|owner| self.ui.windows.show_child(id, owner, false)) {
+            // The list stays under its message and its creation form, which are not its child dialogs: a notice
+            // stays when the lobby replaces the list.
+            let arena_list = matches!(name, "arena_message" | "arena_create")
+                .then(|| self.war_window("arena_list"))
+                .flatten()
+                .filter(|&id| {
+                    self.ui
+                        .windows
+                        .window(id)
+                        .is_some_and(|window| window.accepts_input())
+                });
+            self.ui.windows.show(id, false);
+            if let Some(arena_list) = arena_list {
+                self.ui.windows.show_without_opening(arena_list, true);
+            }
+            self.ui.windows.focus(id);
         }
-        self.ui.windows.focus(id);
         let [width, height] = self.ui.windows.viewport().map(|size| size as i32);
         self.ui
             .windows

@@ -7,7 +7,7 @@ use cs_bot::proto::{
     BoardAction, BoardJoinAnswer, BoardJoinAsk, BoardKind, BoardList, BoardQuery, BoardQueryKind,
     BoardRegister, ChatChannel, ChatFailReason, ChatSend, ClientMessage, DisconnectReason, PartyAnswer,
     PartyCode, PartyDisbandedReason, PartyInfo, PartyInvite, PartyInvited, PartyKick, PartyLoot,
-    PartyLootMode, PartyPromote, PartyRemovedReason, ReturnToCharacterSelect,
+    PartyLootMode, PartyPromote, PartyRemovedReason, ReturnToCharacterSelect, SocialAction, SocialCode,
     entity_state_bits::{IN_PARTY, PARTY_LEADER, RECRUIT_MASK, RECRUIT_RECRUITING, RECRUIT_SEEKING},
 };
 
@@ -1841,13 +1841,21 @@ async fn nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts() {
     let (mut blocked, _, _) = world.join("Blocked", ids[4]).await;
     let (mut slow, _, _) = world.join("Slow", ids[5]).await;
     let (mut foreign, foreign_entity, _) = world.join("Foreign", ids[6]).await;
-    // The leader blocks one asker (CSS-101).
+    // The leader blocks one asker (CSS-101). The block is in force once its write is stored and
+    // the zone has taken up the reply, which then sends its result: a round trip through the
+    // session does not wait for the storage thread, so under load the asker's ask could reach the
+    // board before the block did.
     chief
         .block_add(cs_bot::proto::BlockAdd {
             name: "Blocked".into(),
         })
         .unwrap();
-    session_barrier(&mut chief).await;
+    let blocked_result = message(&mut chief, |message| match message {
+        ServerMessage::SocialResult(result) if result.action == SocialAction::BlockAdd => Some(result.code),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blocked_result, SocialCode::Ok);
 
     seeker.board_remove().unwrap();
     board_result(&mut seeker, Remove, Seeker, PartyCode::NotMember).await;

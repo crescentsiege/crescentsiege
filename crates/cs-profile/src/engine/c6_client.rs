@@ -41,6 +41,8 @@ const TABLES: &[(&str, &str, Role, usize)] = &[
     table!("quest_headings", Client, 65_536),
     table!("quest_locations", Client, 65_535),
     table!("quest_maps", Client, 65_536),
+    // HUD-052A (Q-2433)
+    table!("target_frames", Client, 65_536),
 ];
 
 pub fn register_tables(tables: &mut EngineTables) -> Result<(), DeclareError> {

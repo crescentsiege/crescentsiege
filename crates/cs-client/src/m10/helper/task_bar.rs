@@ -231,6 +231,7 @@ mod tests {
             recruiting: false,
             running: None,
             party_invite_shown: false,
+            marks: Default::default(),
         }
     }
 

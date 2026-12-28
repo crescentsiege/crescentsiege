@@ -283,6 +283,50 @@ fn hud_150_minimap_start_visible_defaults_false_and_parses() {
     assert_problem(wrong, &cs_profile::value_file("hud"), "minimap.start_visible");
 }
 
+/// HUD-052A (Q-2433): `hud.target.frame` is unset by default; a frame setting reads with its rows and picks a
+/// player's frame by plain zone, kingship and rank mark; frame numbers past `frames`, a repeated frame, bad paths,
+/// an unknown kind and more than 32 frames are refused.
+#[test]
+fn hud_052a_q2433_target_frame_defaults_reads_and_validates() {
+    let bare = load(&source("", "")).unwrap();
+    assert_eq!(hud::target_frame(&bare), None);
+    let good = "target.frame = { frames = ['a', 'b', 'c'], object = 2, npc = 2, monster = 0, unranked = 1, \
+        king = 0, players = [{ marks = [20, 30], frame = 0 }, { marks = [21], frame = 2 }], plain_zones = [5], \
+        mark = 'mark_pos', bars = [{ frames = [0], for = ['monster'], bar = 'long/bar' }, { bar = 'short/bar' }], \
+        cover = 'cover', cover_for = ['npc'] }";
+    let profile = load(&source("hud", good)).unwrap();
+    let frame = hud::target_frame(&profile).unwrap();
+    assert_eq!(frame.frames, ["a", "b", "c"]);
+    assert_eq!(frame.cover_for, [hud::TargetKind::Npc]);
+    assert_eq!(frame.player(Some(5), true, 20), 2);
+    assert_eq!(frame.player(Some(6), true, 20), 0);
+    assert_eq!(frame.player(None, false, 30), 0);
+    assert_eq!(frame.player(None, false, 21), 2);
+    assert_eq!(frame.player(None, false, 0), 1);
+    assert_eq!(frame.player(None, false, 99), 1);
+    assert_eq!(frame.bar(0, hud::TargetKind::Monster).unwrap().bar, "long/bar");
+    assert_eq!(frame.bar(0, hud::TargetKind::Npc).unwrap().bar, "short/bar");
+    assert_eq!(frame.bar(1, hud::TargetKind::Monster).unwrap().bar, "short/bar");
+    let base = "frames = ['a', 'b'], object = 1, npc = 1, monster = 0, unranked = 1";
+    let file = cs_profile::value_file("hud");
+    let too_many = (0..33).map(|n| format!("'f{n}'")).collect::<Vec<_>>().join(", ");
+    for invalid in [
+        format!("target.frame = {{ {base}, king = 2 }}"),
+        "target.frame = { frames = ['a'], object = 1, npc = 0, monster = 0, unranked = 0 }".to_owned(),
+        format!("target.frame = {{ {base}, players = [{{ marks = [1], frame = 5 }}] }}"),
+        format!("target.frame = {{ {base}, bars = [{{ frames = [3], bar = 'x' }}] }}"),
+        format!("target.frame = {{ {base}, bars = [{{ bar = '' }}] }}"),
+        format!("target.frame = {{ {base}, bars = [{{ for = ['item'], bar = 'x' }}] }}"),
+        format!("target.frame = {{ {base}, mark = 'a//b' }}"),
+        "target.frame = { frames = ['a', 'a'], object = 0, npc = 0, monster = 0, unranked = 0 }".to_owned(),
+        format!("target.frame = {{ frames = [{too_many}], object = 0, npc = 0, monster = 0, unranked = 0 }}"),
+        "target.frame = { frames = ['a'], npc = 0, monster = 0, unranked = 0 }".to_owned(),
+    ] {
+        let error = load(&source("hud", &invalid)).unwrap_err();
+        assert_problem(error, &file, "target.frame");
+    }
+}
+
 fn check_bounds(ty: &ValueType, key: &str) {
     let accepted = |value: ProfileValue| assert!(ty.accept(value.clone()).is_ok(), "{key}: {value}");
     let rejected = |value: ProfileValue| assert!(ty.accept(value.clone()).is_err(), "{key}: {value}");

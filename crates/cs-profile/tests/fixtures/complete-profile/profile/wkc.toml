@@ -78,6 +78,7 @@ too_long = "fixture.help_body"
 max_bytes = 30
 authority = "gm_level >= 2 | title:1"
 selected_colour = 4294901760
+votes = "rows"
 fields = {}
 labels = {}
 

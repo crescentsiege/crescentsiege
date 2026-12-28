@@ -4066,6 +4066,8 @@ mod model_dimensions;
 #[cfg(all(feature = "dev", feature = "gpu"))]
 #[path = "world_session/linked_pick.rs"]
 mod linked_pick;
+#[path = "world_session/target_frames.rs"]
+mod target_frames;
 
 #[path = "world_session/headless.rs"]
 mod headless;

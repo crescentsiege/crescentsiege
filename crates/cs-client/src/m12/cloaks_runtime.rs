@@ -35,6 +35,15 @@ const SHOP: &str = "cloak_shop";
 const PALETTE: &str = "cloak_palette";
 const APPROVAL: &str = "wkc.cloak.buy";
 
+/// WKC-108A (Q-2422): the red, green and blue entries of `cloak_palette`.
+const PALETTE_ENTRIES: [&str; 3] = ["edit_r", "edit_g", "edit_b"];
+
+/// WKC-108A (Q-2422): an entry's colour component: its digits, more than 255 as 255, empty (or no number) as 0.
+fn palette_component(text: &str) -> u8 {
+    text.parse::<u32>()
+        .map_or(0, |value| u8::try_from(value.min(255)).unwrap_or(u8::MAX))
+}
+
 #[derive(Default)]
 pub(super) struct Cloaks {
     offers: Vec<Design>,
@@ -305,6 +314,7 @@ impl FrontRuntime {
             if let Some(node) = self.war_node_mut(PALETTE, "img_palette") {
                 node.click_on_press = true;
             }
+            self.open_palette_entries();
             if let (Some(shop), Some(id)) = (
                 self.war_window(SHOP).and_then(|id| self.ui.windows.window(id)),
                 self.war_window(PALETTE),
@@ -567,6 +577,56 @@ impl FrontRuntime {
                 .and_then(|picker| picker.sample(node.rect, *uv, point))
         {
             self.war.cloaks.colour = colour;
+            self.write_palette_entries(colour);
+        } else if self.war_active(PALETTE)
+            && self.cloak_palette_entries()
+            && self.war_pressed(frame, PALETTE, "apply")
+        {
+            // WKC-108A (Q-2422): `apply` takes the entries as the colour, as a click on the image does.
+            let [red, green, blue] = PALETTE_ENTRIES.map(|path| {
+                palette_component(
+                    self.war_node(PALETTE, path)
+                        .and_then(|node| node.text.as_deref())
+                        .unwrap_or_default(),
+                )
+            });
+            self.war.cloaks.colour = u32::from_be_bytes([0, red, green, blue]);
+        }
+    }
+
+    /// WKC-108A (Q-2422): whether `cloak_palette` binds the three entries and `apply`; with fewer, none is used.
+    pub(super) fn cloak_palette_entries(&self) -> bool {
+        PALETTE_ENTRIES
+            .iter()
+            .chain(&["apply"])
+            .all(|path| self.war_control(PALETTE, path).is_some())
+    }
+
+    /// WKC-108A (Q-2422): the entries take digits only, at most three, and open empty (colour 0).
+    fn open_palette_entries(&mut self) {
+        if !self.cloak_palette_entries() {
+            return;
+        }
+        for path in PALETTE_ENTRIES {
+            if let Some(node) = self.war_node_mut(PALETTE, path) {
+                if let NodeKind::Entry(style) = &mut node.kind {
+                    style.digits = true;
+                    style.max_bytes = 3;
+                }
+                node.control = ControlState::Entry(Default::default());
+                node.text = Some(String::new());
+            }
+        }
+    }
+
+    /// WKC-108A (Q-2422): a colour taken from `img_palette` is written into the entries as 0 to 255.
+    fn write_palette_entries(&mut self, colour: u32) {
+        if !self.cloak_palette_entries() {
+            return;
+        }
+        let [_, red, green, blue] = colour.to_be_bytes();
+        for (path, value) in PALETTE_ENTRIES.into_iter().zip([red, green, blue]) {
+            self.war_text_set(PALETTE, path, value.to_string());
         }
     }
 

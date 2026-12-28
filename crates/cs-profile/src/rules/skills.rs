@@ -397,6 +397,8 @@ pub(super) fn signatures(world: &[RuleSignature]) -> Vec<RuleSignature> {
                 ("item_count", u16_type(), input("skill", "item_count")),
                 // Q-2375: `mp` taken only once an effect of the skill took hold on its target.
                 ("on_effect", optional(T::Bool), D::Bool { value: false }),
+                // Q-2465: a cast with a flight pays at its landing; `on_effect` goes before it.
+                ("at_landing", optional(T::Bool), D::Bool { value: false }),
             ],
         ),
         rule(

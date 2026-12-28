@@ -757,8 +757,8 @@ impl Merchants {
                 && ui.control("stall_confirm", "btn_ok").is_some()
                 && ui.control("stall_confirm", "btn_cancel").is_some()
                 && let Some(question) = question
+                && ui.show_child(owner, window)
             {
-                ui.show_child(owner, window);
                 ui.set_text("stall_confirm", "text_message", question);
                 self.dialog = Some(Dialog::Confirm(order, Some(window)));
             }

@@ -132,6 +132,60 @@ fn map_210_q2281_shop_and_storage_open_from_a_hiding_menu() {
     assert_eq!(logged(&log, &close(NpcWindow::Storage)), 0);
 }
 
+// UIS-023 (Q-2473), IWN-015, IWN-062: the count dialog is a child dialog of the window it counts for. Over a
+// `hides_others` shop it opens in front with focus while the shop stays open, and the purchase goes out; hiding the
+// shop while the dialog shows hides the dialog too, and it answers nothing (no second purchase).
+#[test]
+fn uis_023_q2473_the_count_dialog_keeps_its_hiding_shop_and_hides_with_it() {
+    let buy = ClientMessage::ShopBuy {
+        seq: 0,
+        npc: NPC,
+        shop: 3,
+        item: 100,
+        count: 2,
+        to: Some(at(BAG, 0)),
+        price: 13,
+        page: 1,
+        place: 0,
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, snapshot(200, 0, 100, vec![]))
+        .on_send(ClientMessage::Emote { action: 0 }, [(0, shop(13))])
+        .on_send(buy.clone(), [(0, outcome(0, ItemCode::Failed))]);
+    let (mut front, mut clock, log) = start(script, false);
+    fired(&mut front, &mut clock, 0);
+    assert!(shown(&front, "shop"));
+    style_window(&mut front, "shop", &[layout::WindowStyle::HidesOthers]);
+    ui_click(&mut front, &mut clock, "shop", "btn_page_down", MouseButton::Left);
+    let over_shop = |front: &FrontRuntime| {
+        let windows = &front.ui.windows;
+        let [shop, count] = ["shop", "count_dialog"].map(|name| windows.named_window(name).unwrap());
+        let order: Vec<_> = windows.visible().map(|(id, _)| id).collect();
+        let at = |id| order.iter().position(|&shown| shown == id);
+        assert!(at(shop).is_some(), "the shop stays under its count dialog");
+        assert!(at(count).is_some() && at(count) < at(shop));
+        assert_eq!(windows.focused(), Some(count));
+    };
+    ui_click(&mut front, &mut clock, "shop", "shop0", MouseButton::Right);
+    over_shop(&front);
+    enter(&mut front, &mut clock, "2");
+    assert!(!shown(&front, "count_dialog"));
+    assert!(shown(&front, "shop"));
+    assert_eq!(logged(&log, &buy), 1);
+    ui_click(&mut front, &mut clock, "shop", "shop0", MouseButton::Right);
+    over_shop(&front);
+    let shop = front.ui.windows.named_window("shop").unwrap();
+    front.ui.windows.hide(shop);
+    frames(&mut front, &mut clock, 8);
+    assert!(!shown(&front, "count_dialog"));
+    let purchases = log
+        .messages()
+        .iter()
+        .filter(|entry| matches!(entry.message, ClientMessage::ShopBuy { .. }))
+        .count();
+    assert_eq!(purchases, 1);
+}
+
 // MAP-210 (Q-2281), INP-078, IWN-095: walking closes a `hide_on_move` loot window and leaves nothing behind: no
 // loot state, and the bundle's loot opens again.
 #[test]

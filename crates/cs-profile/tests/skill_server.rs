@@ -520,6 +520,57 @@ fn q_2436_weapon_at_fire_and_auto_attack_target_lost() {
     }
 }
 
+/// Q-2464 (SKS-038, SKS-120): `skills.ground_flight_hits` is `aim` (default) or `first`.
+#[test]
+fn q_2464_ground_flight_hits_is_aim_or_first() {
+    let schema = profile_schema().unwrap();
+    let engine = engine_tables().unwrap();
+    let empty = Profile::load(&common::profile_with(&[]), &schema, &engine).unwrap();
+    assert_eq!(
+        empty.get("skills.ground_flight_hits"),
+        Some(&ProfileValue::Str("aim".into()))
+    );
+    let set = common::profile_with(&[("skills", "ground_flight_hits = 'first'")]);
+    let profile = Profile::load(&set, &schema, &engine).unwrap();
+    assert_eq!(
+        profile.get("skills.ground_flight_hits"),
+        Some(&ProfileValue::Str("first".into()))
+    );
+    for bad in ["ground_flight_hits = 'nearest'", "ground_flight_hits = true"] {
+        let error = Profile::load(&common::profile_with(&[("skills", bad)]), &schema, &engine)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile/skills.toml"), "{error}");
+    }
+}
+
+/// Q-2465 (SKS-036, SKS-110): `skill_cost` may return `at_landing`, an optional bool defaulting to
+/// false, after `on_effect`.
+#[test]
+fn q_2465_skill_cost_at_landing_is_an_optional_bool_defaulting_to_false() {
+    let cost = engine_rule("skill_cost").unwrap();
+    let names: Vec<_> = cost.outputs.iter().map(|field| field.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["mp", "hp", "item", "item_count", "on_effect", "at_landing"]
+    );
+    let field = cost
+        .outputs
+        .iter()
+        .find(|field| field.name == "at_landing")
+        .unwrap();
+    assert_eq!(
+        field.ty,
+        RuleType::Optional {
+            value: Box::new(RuleType::Bool)
+        }
+    );
+    assert_eq!(
+        cost.default.get("at_landing"),
+        Some(&RuleDefault::Bool { value: false })
+    );
+}
+
 /// Q-1262 (SKS-001 `flags`, SKS-031 step 5): `locks_background` is a `skills.flags` value, last in
 /// schema order (it changes the table's schema hash, TBL-012).
 #[test]

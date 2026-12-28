@@ -8425,3 +8425,54 @@ fn inp_066_q2397_the_fixing_press_acts_on_the_selection_without_moving() {
         }
     }
 }
+
+// INP-066, INP-052 (Q-2476): while ground aiming, a hostile player under the cursor is found by its bounding box, though
+// its look has no collision part (no player look has one): it becomes the target and the aim moves to its picked point
+// at terrain height. A player of the own nation under the cursor is no hostile player, so it does not become the target
+// and the aim stays on the ground.
+#[test]
+fn inp_066_q2476_ground_aiming_finds_a_hostile_player_by_its_box_and_not_an_ally() {
+    const ENEMY: u32 = 41;
+    const ALLY: u32 = 42;
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(ENEMY, EntityKind::Player, 0.0, 3.0, 2, 0))
+        .at(0, target_spawn(ALLY, EntityKind::Player, 0.0, 4.0, 1, 0));
+    let (mut front, mut clock, _) = movement_session_from(script, &source("predict=false"), |content| {
+        aim_skills(content);
+        targeting_zones(content);
+    });
+    assert!(front.world_hostile(ENEMY));
+    assert!(!front.world_hostile(ALLY));
+    // Q-2476: each body is hit by its box only, as a look without a collision part is.
+    let body = |point: Vec3| PickHits {
+        bounds: Some(point),
+        detail: Some(point),
+        ..PickHits::default()
+    };
+    let aim = |front: &mut FrontRuntime, clock: &mut FrameLoop, picks: &mut PickFixture| {
+        front.queue_input(InputEvent::CursorMoved(CursorPosition { x: 400.0, y: 400.0 }));
+        target_step(front, clock, picks);
+        front.ground_aim().unwrap().point.unwrap()
+    };
+    let mut picks = PickFixture::default();
+    aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+    let ground = aim(&mut front, &mut clock, &mut picks);
+
+    picks.bodies.insert(ALLY, body(Vec3::new(0.5, 1.0, 4.0)));
+    assert_eq!(
+        aim(&mut front, &mut clock, &mut picks),
+        ground,
+        "an ally under the cursor"
+    );
+    assert_eq!(front.world_target(), None, "an ally under the cursor");
+
+    picks.bodies.clear();
+    picks.bodies.insert(ENEMY, body(Vec3::new(0.5, 1.0, 3.0)));
+    assert_eq!(
+        aim(&mut front, &mut clock, &mut picks),
+        Vec3::new(0.5, 0.0, 3.0),
+        "a hostile player under the cursor"
+    );
+    assert_eq!(front.world_target(), Some(Selection::Entity(ENEMY)));
+    assert!(front.ground_aim().unwrap().fixed_at.is_none());
+}

@@ -7,6 +7,8 @@ mod dialogue;
 mod helper_tests;
 #[path = "scenes/event_strip.rs"]
 mod notices;
+#[path = "runtime/npc_names.rs"]
+mod npc_names;
 #[path = "npc/party/runtime.rs"]
 mod party;
 #[path = "npc/party_board/runtime.rs"]
@@ -91,6 +93,7 @@ pub(super) struct State {
     top_clans: std::collections::BTreeMap<u8, String>,
     motions: crate::m10::Motions,
     world_clock: crate::m10::WorldClock,
+    npc_names: npc_names::State,
 }
 
 impl State {

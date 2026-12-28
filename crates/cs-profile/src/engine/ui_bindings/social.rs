@@ -1190,6 +1190,10 @@ pub fn expand_for<T: Tree>(tree: &T, profile: &Profile, name: &str, nation: u32)
         };
         bind(&path, kind, requirement);
     }
+    // CSC-110A (Q-2424): the count of friends goes into the page's optional `str_num` while the profile names its text.
+    if name == "friends" && profile.str("friends.count_text").is_some_and(|id| !id.is_empty()) {
+        bind("str_num", Kind::Text, Optional { rule: "CSC-110A" });
+    }
     if name == "player_menu" {
         for row in records(profile, "menu.fixed") {
             if let Some(control) = string_field(Some(row), "control") {

@@ -119,6 +119,8 @@ pub struct UiWindow {
     stacked_below: Option<WindowId>,
     /// The window this one belongs to, and when it was attached ([WindowManager::set_owner]).
     owner: Option<(WindowId, u64)>,
+    /// UIS-023 (Q-2473): the window this one last opened as a child dialog of ([WindowManager::show_child]).
+    dialog_owner: Option<WindowId>,
     pointer: WindowPointer,
 }
 
@@ -554,6 +556,7 @@ impl WindowManager {
             attached_popup: None,
             stacked_below: None,
             owner: None,
+            dialog_owner: None,
             pointer: WindowPointer::default(),
         };
         window.place(rect, self.scale, self.viewport);
@@ -1454,8 +1457,59 @@ impl WindowManager {
         if self.window(id).is_none_or(UiWindow::showing) {
             return false;
         }
+        if let Some(window) = self.window_mut(id) {
+            window.dialog_owner = None;
+        }
         self.open(id, silent);
         true
+    }
+
+    /// UIS-023 (Q-2473): opens `id` as a child dialog of `owner`, a window that asks something for it (a count, a
+    /// price, a text, a yes or no). It opens without step (1), so it hides no window whatever the styles of either,
+    /// moves in front and gets focus; a refocus that reopens it skips step (1) too, and its owner opening again
+    /// does not hide it. When its owner hides, it hides too ([Self::hide] and every other hiding), answering
+    /// nothing: the behaviour that opened it sees it hidden. Refused (nothing shown) when `owner` is not showing,
+    /// is `id`, or is itself a child dialog of `id`. A dialog already showing is moved to `owner` and raised.
+    /// `silent` leaves out its opening sound, as for [Self::show].
+    pub fn show_child(&mut self, id: WindowId, owner: WindowId, silent: bool) -> bool {
+        if id == owner
+            || self.window(id).is_none()
+            || self.window(owner).is_none_or(|window| !window.showing())
+            || self.child_of(owner, id)
+        {
+            return false;
+        }
+        if let Some(window) = self.window_mut(id) {
+            window.dialog_owner = Some(owner);
+        }
+        self.open(id, silent);
+        true
+    }
+
+    /// The window `id` last opened as a child dialog of ([Self::show_child]); `None` after an ordinary opening.
+    #[must_use]
+    pub fn dialog_owner(&self, id: WindowId) -> Option<WindowId> {
+        self.window(id)?.dialog_owner
+    }
+
+    /// Whether `id` is a child dialog of `owner`, directly or through other child dialogs.
+    fn child_of(&self, id: WindowId, owner: WindowId) -> bool {
+        let mut current = self.dialog_owner(id);
+        for _ in 0..self.instances.len() {
+            match current {
+                Some(window) if window == owner => return true,
+                Some(window) => current = self.dialog_owner(window),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// A child dialog whose owner is showing ([Self::show_child]).
+    fn open_child(&self, id: WindowId) -> bool {
+        self.dialog_owner(id)
+            .and_then(|owner| self.window(owner))
+            .is_some_and(UiWindow::showing)
     }
 
     fn open(&mut self, id: WindowId, silent: bool) {
@@ -1464,16 +1518,28 @@ impl WindowManager {
         let keep = window.has_style(WindowStyle::KeepOnHideAll);
         let left = window.has_style(WindowStyle::DockLeft);
         let right = window.has_style(WindowStyle::DockRight);
-        let raise = !window.has_style(WindowStyle::NeverFocus);
-        self.hide_matching(false, |other, window| {
-            other != id
-                && !window.has_style(WindowStyle::KeepOnHideAll)
-                && (hide_others
-                    || !keep
-                        && (window.has_style(WindowStyle::HidesOthers)
-                            || (left && window.has_style(WindowStyle::DockLeft))
-                            || (right && window.has_style(WindowStyle::DockRight))))
-        });
+        let child = self.open_child(id);
+        let raise = child || !window.has_style(WindowStyle::NeverFocus);
+        // UIS-023 (Q-2473): a child dialog skips step (1), and a window's own child dialogs stay open under its
+        // step (1).
+        if !child {
+            let children: Vec<_> = self
+                .instances
+                .keys()
+                .copied()
+                .filter(|&other| self.child_of(other, id))
+                .collect();
+            self.hide_matching(false, |other, window| {
+                other != id
+                    && !window.has_style(WindowStyle::KeepOnHideAll)
+                    && !children.contains(&other)
+                    && (hide_others
+                        || !keep
+                            && (window.has_style(WindowStyle::HidesOthers)
+                                || (left && window.has_style(WindowStyle::DockLeft))
+                                || (right && window.has_style(WindowStyle::DockRight))))
+            });
+        }
         let newly_shown = self.window(id).is_some_and(|window| !window.showing());
         if newly_shown {
             self.show_without_opening(id, silent);
@@ -1483,7 +1549,11 @@ impl WindowManager {
         } else if newly_shown {
             self.place_never_focus(id);
         }
-        self.focus = self.front_focus(UiWindow::can_open_focus);
+        self.focus = if child && self.window(id).is_some_and(UiWindow::can_focus) {
+            Some(id)
+        } else {
+            self.front_focus(UiWindow::can_open_focus)
+        };
     }
 
     /// UIS-023 (Q-2253): a `never_focus` window newly shown by an opening goes directly behind the rearmost visible
@@ -1600,7 +1670,11 @@ impl WindowManager {
 
     /// Hide a temporary overlay before its host restores the suspended window stack.
     pub fn hide_without_refocus(&mut self, id: WindowId) {
-        if self.hide_inner(id, true) && self.focus == Some(id) {
+        if self.hide_inner(id, true)
+            && self
+                .focus
+                .is_some_and(|focus| self.window(focus).is_none_or(|window| !window.showing()))
+        {
             self.focus = None;
         }
     }
@@ -1637,6 +1711,16 @@ impl WindowManager {
         }
         self.cursor_windows.remove(&id);
         self.events.extend(sound);
+        // UIS-023 (Q-2473): its child dialogs hide with it, answering nothing.
+        let children: Vec<_> = self
+            .instances
+            .iter()
+            .filter(|(_, window)| window.dialog_owner == Some(id) && window.visible)
+            .map(|(&child, _)| child)
+            .collect();
+        for child in children {
+            self.hide_inner(child, immediate);
+        }
         true
     }
 
@@ -1657,6 +1741,9 @@ impl WindowManager {
             }
             if window.owner.is_some_and(|(owner, _)| owner == id) {
                 window.owner = None;
+            }
+            if window.dialog_owner == Some(id) {
+                window.dialog_owner = None;
             }
         }
         true
@@ -2921,5 +3008,128 @@ styles = ['never_focus']
         assert_eq!(front_to_back(&windows), ["top", "c", "a", "b"]);
         assert_eq!(windows.focused(), Some(c));
         assert!(windows.registered("a") && !windows.registered("missing"));
+    }
+
+    fn dialog_stack() -> WindowManager {
+        let registry = registry::read(
+            b"[hp_bar]\nlayout = 'ui/hp.cslayout'\nstyles = ['never_focus', 'keep_on_hide_all']\n\
+              [top]\nlayout = 'ui/top.cslayout'\nstyles = ['always_on_top', 'never_focus', 'keep_on_hide_all']\n\
+              [setup]\nlayout = 'ui/setup.cslayout'\nstyles = ['hides_others']\n\
+              [other]\nlayout = 'ui/other.cslayout'\nstyles = ['hides_others']\n\
+              [plain]\nlayout = 'ui/plain.cslayout'\n\
+              [count]\nlayout = 'ui/count.cslayout'\n\
+              [price]\nlayout = 'ui/price.cslayout'\nstyles = ['hides_others']",
+        )
+        .unwrap();
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        for (asset, rect) in [
+            ("ui/hp.cslayout", [0, 0, 120, 40]),
+            ("ui/top.cslayout", [250, 100, 350, 140]),
+            ("ui/setup.cslayout", [0, 20, 200, 180]),
+            ("ui/other.cslayout", [200, 20, 380, 180]),
+            ("ui/plain.cslayout", [100, 20, 300, 180]),
+            ("ui/count.cslayout", [50, 50, 150, 100]),
+            ("ui/price.cslayout", [60, 60, 160, 110]),
+        ] {
+            insert_panel(&mut windows, asset, rect);
+        }
+        for name in ["hp_bar", "top", "setup", "other", "plain", "count", "price"] {
+            windows.create(name, 0).unwrap();
+        }
+        for name in ["hp_bar", "top"] {
+            let id = windows.named_window(name).unwrap();
+            assert!(windows.show_silently(id));
+        }
+        windows
+    }
+
+    // UIS-023 (Q-2473): a child dialog opens without step (1): it hides no window whatever the styles of either (a
+    // `hides_others` owner, a `hides_others` dialog), moves in front of its owner and gets focus. A refocus that
+    // reopens it, and its owner opening again, keep both shown. An ordinary `hides_others` opening still hides
+    // the others, the dialogs included.
+    #[test]
+    fn uis_023_q_2473_a_child_dialog_hides_no_window_and_takes_focus() {
+        let mut windows = dialog_stack();
+        let [setup, other, plain, count, price] =
+            ["setup", "other", "plain", "count", "price"].map(|name| windows.named_window(name).unwrap());
+        assert!(windows.show(setup, false));
+        assert_eq!(front_to_back(&windows), ["top", "setup", "hp_bar"]);
+        assert!(windows.show_child(count, setup, false));
+        assert_eq!(front_to_back(&windows), ["top", "count", "setup", "hp_bar"]);
+        assert_eq!(windows.focused(), Some(count));
+        assert_eq!(windows.dialog_owner(count), Some(setup));
+        // A refocus reopens the dialog by the opening steps, still without step (1).
+        windows.refocus();
+        assert_eq!(front_to_back(&windows), ["top", "count", "setup", "hp_bar"]);
+        assert_eq!(windows.focused(), Some(count));
+        // The owner opening again keeps its own dialog.
+        windows.open(setup, true);
+        assert!(windows.window(count).unwrap().visible());
+        assert_eq!(windows.focused(), Some(setup));
+        windows.open(count, true);
+        assert!(windows.hide(count));
+        assert_eq!(windows.focused(), Some(setup));
+        // A `hides_others` dialog over the owner hides nothing either.
+        assert!(windows.show_child(price, setup, false));
+        assert_eq!(front_to_back(&windows), ["top", "price", "setup", "hp_bar"]);
+        assert_eq!(windows.focused(), Some(price));
+        assert!(windows.hide(price));
+        // No owner that is not shown, no owner of itself, no cycle.
+        assert!(!windows.show_child(count, plain, false));
+        assert!(!windows.show_child(setup, setup, false));
+        assert!(!windows.window(count).unwrap().visible());
+        assert!(windows.show_child(count, setup, false));
+        assert!(!windows.show_child(setup, count, false));
+        // UIS-023 step (1) as before: an ordinary `hides_others` window hides every other window, the owner and
+        // its dialog with it; an ordinary window hides the `hides_others` one.
+        assert!(windows.show(other, false));
+        assert_eq!(front_to_back(&windows), ["top", "other", "hp_bar"]);
+        assert_eq!(windows.focused(), Some(other));
+        assert!(windows.show(plain, false));
+        assert_eq!(front_to_back(&windows), ["top", "plain", "hp_bar"]);
+        // A window opened ordinarily is no longer a child dialog.
+        assert!(windows.show(count, false));
+        assert_eq!(windows.dialog_owner(count), None);
+    }
+
+    // UIS-023 (Q-2473): when its owner hides, by its close, by another window's step (1), by movement or by an
+    // immediate hide, a child dialog hides too and focus goes on as for any hide; a dialog hidden on its own
+    // leaves the owner open.
+    #[test]
+    fn uis_023_q_2473_a_child_dialog_hides_with_its_owner() {
+        let mut windows = dialog_stack();
+        let [setup, other, plain, count, price] =
+            ["setup", "other", "plain", "count", "price"].map(|name| windows.named_window(name).unwrap());
+        let shown = |windows: &WindowManager, id| windows.window(id).unwrap().visible();
+        assert!(windows.show(setup, false));
+        assert!(windows.show_child(count, setup, false));
+        assert!(windows.hide(setup));
+        assert!(!shown(&windows, count));
+        assert_eq!(windows.focused(), None);
+        // Another window's step (1).
+        assert!(windows.show(setup, false));
+        assert!(windows.show_child(count, setup, false));
+        assert!(windows.show(plain, false));
+        assert!(!shown(&windows, setup) && !shown(&windows, count));
+        assert_eq!(windows.focused(), Some(plain));
+        assert!(windows.hide(plain));
+        // A dialog of a dialog hides with the first owner; an immediate hide is the same.
+        assert!(windows.show(setup, false));
+        assert!(windows.show_child(count, setup, false));
+        assert!(windows.show_child(price, count, false));
+        assert!(windows.hide_immediately(setup));
+        assert!(!shown(&windows, count) && !shown(&windows, price));
+        // Movement hides a `hide_on_move` owner, and its dialog with it.
+        assert!(windows.show(other, false));
+        windows.add_layout_style(other, WindowStyle::HideOnMove);
+        assert!(windows.show_child(count, other, false));
+        windows.player_moved();
+        assert!(!shown(&windows, other) && !shown(&windows, count));
+        // The dialog's own close leaves its owner open and focused.
+        assert!(windows.show(setup, false));
+        assert!(windows.show_child(count, setup, false));
+        assert!(windows.hide(count));
+        assert!(shown(&windows, setup));
+        assert_eq!(windows.focused(), Some(setup));
     }
 }

@@ -563,6 +563,10 @@ impl Zone {
             let key = checks::cooldown_key(input.skill, skill.cooldown_group);
             Ok((check, (cooldown, action_time), key, speed))
         })();
+        // An instant requested cast fires while its request is handled, part-way into the tick:
+        // its landing and its pause count from that moment (SKC-052, Q-2373). A fire in a tick has
+        // offset zero.
+        let offset = self.cast_offset(cast.input);
         let result = match plan {
             Ok((mut check, timing, key, speed)) => {
                 // SKS-110 (Q-2375): an `on_effect` mp cost, checked again above, waits for an
@@ -572,35 +576,49 @@ impl Zone {
                 } else {
                     0
                 };
+                // SKS-036 (Q-2465): with `at_landing` (and no `on_effect`, which goes before it) a
+                // cast with a flight, its costs checked above, pays them at its landing.
+                let at_landing = check.cost.at_landing
+                    && !check.cost.on_effect
+                    && self.has_flight(
+                        &Cast {
+                            target: check.target,
+                            ..cast
+                        },
+                        speed,
+                        offset,
+                    );
+                let landing_cost = at_landing.then(|| std::mem::take(&mut check.cost));
                 self.pay_skill_cost(cast.caster, check.cost, cast.input.item_place)
                     .await
-                    .map(|paid| (timing, key, speed, check.target, paid, mp_on_effect))
+                    .map(|paid| (timing, key, speed, check.target, paid, mp_on_effect, landing_cost))
             }
             Err(failure) => Err(failure),
         };
-        let ((cooldown, action_time), key, speed, target, vitals_paid, mp_on_effect) = match result {
-            Ok(plan) => {
-                // WLD-098 (Q-2252): a player's own cast with a cast time is a client message again
-                // at fire, once its cost is taken; an instant cast counted once, at its request.
-                if cast.duration > 0.0 && !cast.input.automatic && !cast.input.gm {
-                    combat::count_cast_fire(self, cast.caster);
+        let ((cooldown, action_time), key, speed, target, vitals_paid, mp_on_effect, landing_cost) =
+            match result {
+                Ok(plan) => {
+                    // WLD-098 (Q-2252): a player's own cast with a cast time is a client message again
+                    // at fire, once its cost is taken; an instant cast counted once, at its request.
+                    if cast.duration > 0.0 && !cast.input.automatic && !cast.input.gm {
+                        combat::count_cast_fire(self, cast.caster);
+                    }
+                    plan
                 }
-                plan
-            }
-            Err(failure) => {
-                self.skill_failed(
-                    cast.caster,
-                    cast.input,
-                    (cast.duration > 0.0).then_some(cast.id),
-                    failure,
-                );
-                if cast.duration > 0.0 {
-                    self.send_interrupted(cast, Reason::Failed);
+                Err(failure) => {
+                    self.skill_failed(
+                        cast.caster,
+                        cast.input,
+                        (cast.duration > 0.0).then_some(cast.id),
+                        failure,
+                    );
+                    if cast.duration > 0.0 {
+                        self.send_interrupted(cast, Reason::Failed);
+                    }
+                    self.finish_npc_cast(cast.caster, cast.input, false);
+                    return false;
                 }
-                self.finish_npc_cast(cast.caster, cast.input, false);
-                return false;
-            }
-        };
+            };
         // SKS-036 (Q-2162): the aim resolved again at fire decides the target.
         cast.target = target;
         if let Some(target) = cast.target
@@ -609,10 +627,6 @@ impl Zone {
             self.react_companions(cast.caster, target);
         }
         self.finish_npc_cast(cast.caster, cast.input, true);
-        // An instant requested cast fires while its request is handled, part-way into the tick:
-        // its landing and its pause count from that moment (SKC-052, Q-2373). A fire in a tick has
-        // offset zero.
-        let offset = self.cast_offset(cast.input);
         if cast.slot == CastSlot::Main && self.simulation.skills.busy_through_action {
             let until = self
                 .tick
@@ -635,6 +649,7 @@ impl Zone {
         let mut flight = Flight::new(self, cast, speed, offset, cooldown.map(|_| key));
         flight.ready = self.flights.landing_tick(&flight, self.tick);
         flight.mp_on_effect = mp_on_effect;
+        flight.landing_cost = landing_cost;
         self.skill_presentation(cast.caster, |own| {
             ServerMessage::SkillFire(SkillFire {
                 caster: cast.caster,
@@ -1097,6 +1112,11 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
         session: None,
         cooldown: None,
         mp_on_effect: 0,
+        landing_cost: None,
+        fired: 0,
+        offset: Duration::ZERO,
+        speed: 0.0,
+        first_hit: None,
     }
 }
 
@@ -1165,6 +1185,11 @@ mod tests {
             session: None,
             cooldown: None,
             mp_on_effect: 0,
+            landing_cost: None,
+            fired: 0,
+            offset: Duration::ZERO,
+            speed: 0.0,
+            first_hit: None,
         }
     }
 

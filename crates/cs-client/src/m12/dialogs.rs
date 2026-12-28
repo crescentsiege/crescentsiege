@@ -70,6 +70,20 @@ impl Wait {
     }
 }
 
+/// UIS-023 (Q-2473): the window each of this spec's child dialogs (WKC-002) asks for, and the introduction, which
+/// asks the treasury for a text. `castle_rate` replaces `castle_rate_message` and asks for the tariff.
+pub(super) fn war_dialog_owner(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "tax_rate" | "introduction" => "treasury",
+        "confirm_box" => "siege_applicants",
+        "castle_collect" => "castle_admin",
+        "castle_rate_message" | "castle_rate" => "castle_tariff",
+        "arena_password" => "arena_list",
+        "arena_count" => "arena_lobby",
+        _ => return None,
+    })
+}
+
 pub(super) fn key(frame: &UiFrame, named: NamedKey) -> bool {
     frame.input.keyboard.iter().any(|event| {
         matches!(event, KeyboardEvent::Key(key) if key.state == cs_ui::input::ButtonState::Pressed && key.logical == LogicalKey::Named(named))
@@ -159,24 +173,18 @@ impl FrontRuntime {
             "treasury" | "castle_guard" => &[WindowStyle::HidesOthers, WindowStyle::HideOnMove],
             "election" => &[WindowStyle::HideOnMove],
             "ruler_box" | "ruler_choice" | "confirm_box" => &[WindowStyle::AlwaysOnTop],
+            // WKC-108A (Q-2422): with its entries the palette takes the keyboard.
+            "cloak_palette" if self.cloak_palette_entries() => &[WindowStyle::AlwaysOnTop],
             "cloak_palette" => &[WindowStyle::AlwaysOnTop, WindowStyle::NeverFocus],
             _ => &[],
         };
         for &style in styles {
             self.ui.windows.add_layout_style(id, style);
         }
-        let treasury = matches!(name, "tax_rate" | "introduction")
-            .then(|| self.war_window("treasury"))
-            .flatten()
-            .filter(|&id| {
-                self.ui
-                    .windows
-                    .window(id)
-                    .is_some_and(|window| window.accepts_input())
-            });
-        self.ui.windows.show(id, false);
-        if let Some(treasury) = treasury {
-            self.ui.windows.show_without_opening(treasury, true);
+        // UIS-023 (Q-2473): a child dialog of a shown owner hides no window and hides with its owner.
+        let owner = war_dialog_owner(name).and_then(|owner| self.war_window(owner));
+        if !owner.is_some_and(|owner| self.ui.windows.show_child(id, owner, false)) {
+            self.ui.windows.show(id, false);
         }
         if matches!(name, "election" | "treasury" | "castle_guard" | "cloak_list") {
             self.war_centre(id, None);

@@ -27,6 +27,7 @@ const TABLES: &[(&str, Role, u16)] = &[
     ("quest_headings", Role::Client, 1),
     ("quest_locations", Role::Client, 2),
     ("quest_maps", Role::Client, 1),
+    ("target_frames", Role::Client, 1),
 ];
 
 fn fixture() -> &'static Path {
@@ -357,8 +358,80 @@ fn hud_002_nqp_nation_remaps_validate_bounds_and_paths() {
     }
 }
 
+/// NQP-020A (Q-2420): `nqp.npc_names` is empty by default, takes up to 32 windows each naming a text control, and
+/// refuses an empty or malformed path, a value that is no path, and a 33rd window.
+#[test]
+fn nqp_020a_q2420_npc_names_default_and_validate() {
+    let schema = profile_schema().unwrap();
+    let tables = engine_tables().unwrap();
+    let load = |body: &str| {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['quests_party_ui']",
+            )
+            .with("profile/ui/quests_party.toml", body.to_owned());
+        Profile::load(&source, &schema, &tables)
+    };
+    let defaults = load("").unwrap();
+    assert_eq!(
+        defaults.get("nqp.npc_names"),
+        Some(&cs_profile::ProfileValue::Record([].into()))
+    );
+    let set =
+        load("[nqp]\nnpc_names = { treasury = 'str_npcname', map_vote = 'group_menu/str_npcname' }").unwrap();
+    let Some(cs_profile::ProfileValue::Record(names)) = set.get("nqp.npc_names") else {
+        panic!("expected a record");
+    };
+    assert_eq!(
+        names.get("map_vote"),
+        Some(&cs_profile::ProfileValue::Str("group_menu/str_npcname".into()))
+    );
+    let full = (0..32)
+        .map(|n| format!("w{n} = 'str_npcname'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(load(&format!("[nqp]\nnpc_names = {{ {full} }}")).is_ok());
+    for invalid in [
+        "[nqp]\nnpc_names = { treasury = '' }".to_owned(),
+        "[nqp]\nnpc_names = { treasury = 'panel//str_npcname' }".into(),
+        "[nqp]\nnpc_names = { treasury = 3 }".into(),
+        "[nqp]\nnpc_names = 'treasury'".into(),
+        format!("[nqp]\nnpc_names = {{ {full}, w32 = 'str_npcname' }}"),
+    ] {
+        assert!(load(&invalid).is_err(), "{invalid}");
+    }
+}
+
 // WKC-003: the client reads the `timer_kinds` (client) and `board_sections` (both roles, at most 8 rows) tables with
 // the columns, defaults and bounds the spec defines.
+/// HUD-052A (Q-2433): `target_frames` is a client table keyed by `template` with a `frame` u8.
+#[test]
+fn hud_052a_q2433_target_frames_declare_the_spec_columns() {
+    let tables = engine_tables().unwrap();
+    let profile = Profile::defaults(&profile_schema().unwrap(), &tables);
+    assert_eq!(npcs::table_role("target_frames"), Some(Role::Client));
+    let bytes = compile("target_frames", "[[row]]\ntemplate = 7\nframe = 11");
+    let frames = profile.tables().open("target_frames", &bytes).unwrap();
+    assert_eq!(frames.get(7u32).unwrap().get("frame"), Some(Value::UInt(11)));
+    assert!(frames.get(8u32).is_none());
+    for invalid in [
+        "[[row]]\ntemplate = 7\nframe = 256",
+        "[[row]]\ntemplate = 7",
+        "[[row]]\nframe = 1",
+        "[[row]]\ntemplate = 7\nframe = 1\n[[row]]\ntemplate = 7\nframe = 2",
+    ] {
+        let result = compile_with_schema(
+            tables.get("target_frames").unwrap(),
+            "tables/target_frames.toml",
+            invalid.as_bytes(),
+            &NoResolver,
+            &SourceOptions::default(),
+        );
+        assert!(result.is_err(), "{invalid}");
+    }
+}
+
 #[test]
 fn wkc_003_timer_kinds_and_board_sections_declare_the_spec_columns() {
     let tables = engine_tables().unwrap();
@@ -471,6 +544,8 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
         ("wkc.timer.anchor", "hp_bar/img_mail_normal"),
         ("wkc.objective_route", "chat"),
         ("wkc.cloak.mode", "rows"),
+        // WKC-081A (Q-2421)
+        ("wkc.report.votes", "rows"),
     ] {
         assert_eq!(defaults.str(key), Some(value), "{key}");
     }
@@ -538,6 +613,7 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
     };
     for invalid in [
         "[wkc.timer]\nslots = 0".to_owned(),
+        "[wkc.report]\nvotes = 'all'".into(),
         "[wkc.timer]\nslots = 9".into(),
         "[wkc.timer]\nrise = [128]".into(),
         "[wkc.timer]\nrise = [0, 0, 0, 0, 0, 0, 0, 0, 0]".into(),

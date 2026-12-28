@@ -365,12 +365,16 @@ impl FrontRuntime {
             .left
             .release
             .then(|| {
+                // WKC-081A (Q-2421): with the selected report's votes, only the names select a row.
+                let patterns: &[&str] = if self.report_votes_selected() {
+                    &["text_user{n}"]
+                } else {
+                    &["text_user{n}", "text_agree{n}", "text_opposite{n}"]
+                };
                 (0..check.rows.len()).find(|&index| {
-                    ["text_user{n}", "text_agree{n}", "text_opposite{n}"]
-                        .iter()
-                        .any(|pattern| {
-                            self.competition_hit(frame, CHECK, &self.competition_row(CHECK, pattern, index))
-                        })
+                    patterns.iter().any(|pattern| {
+                        self.competition_hit(frame, CHECK, &self.competition_row(CHECK, pattern, index))
+                    })
                 })
             })
             .flatten();
@@ -427,6 +431,12 @@ impl FrontRuntime {
         self.competition_hide(CHECK);
     }
 
+    /// WKC-081A (Q-2421): whether `text_agree0` and `text_opposite0` show the selected report's votes
+    /// (`wkc.report.votes = "selected"`) rather than each row's (WKC-081).
+    fn report_votes_selected(&self) -> bool {
+        self.content.profile.str("wkc.report.votes") == Some("selected")
+    }
+
     fn render_report_check(&mut self) {
         let check = &self.war.competition.reports.check;
         let selected = check.selected;
@@ -435,6 +445,7 @@ impl FrontRuntime {
         let page = check.page;
         let pages = check.pages;
         let selected_colour = self.competition_colour_value("wkc.report.selected_colour");
+        let votes_selected = self.report_votes_selected();
         for index in 0..8 {
             let row = rows.get(index);
             for (pattern, value) in [
@@ -442,6 +453,10 @@ impl FrontRuntime {
                 ("text_agree{n}", row.map(|row| row.consents.to_string())),
                 ("text_opposite{n}", row.map(|row| row.objections.to_string())),
             ] {
+                // WKC-081A (Q-2421): the rows' votes are neither needed nor written.
+                if votes_selected && pattern != "text_user{n}" {
+                    continue;
+                }
                 let path = self.competition_row(CHECK, pattern, index);
                 self.competition_set_text(CHECK, &path, value.unwrap_or_default());
                 self.competition_hidden(CHECK, &path, row.is_none());
@@ -459,6 +474,15 @@ impl FrontRuntime {
         self.competition_set_text(CHECK, "text_total_page", pages.to_string());
         self.competition_hidden(CHECK, "text_waring", true);
         let row = selected.and_then(|index| rows.get(index));
+        if votes_selected {
+            // WKC-081A (Q-2421): `text_agree0` and `text_opposite0` show the selected report's votes.
+            for (control, value) in [
+                ("text_agree0", row.map(|row| row.consents.to_string())),
+                ("text_opposite0", row.map(|row| row.objections.to_string())),
+            ] {
+                self.competition_set_text(CHECK, control, value.unwrap_or_default());
+            }
+        }
         let date = row
             .and_then(|row| {
                 let date = time::OffsetDateTime::from_unix_timestamp(i64::try_from(row.date).ok()?).ok()?;
