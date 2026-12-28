@@ -33,7 +33,7 @@ pub struct ZoneReport {
     pub queue_depth: Option<usize>,
     /// Cumulative inputs discarded by the per-tick cap.
     pub dropped_inputs: Option<u64>,
-    /// Cumulative inputs refused when their session queue was full.
+    /// Cumulative inputs that waited for room in their session queue (none is refused).
     pub input_overflow: Option<u64>,
 }
 

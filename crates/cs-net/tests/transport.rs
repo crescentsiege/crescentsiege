@@ -142,7 +142,7 @@ async fn t_net_033_peer_disconnect_preserves_detail_after_queued_messages() {
     ));
     assert!(
         matches!(within(inbound.recv_with_close_info()).await, Some(Event::Closed {
-        reason: CloseInfo { reason: DisconnectReason::Other, peer_disconnect: Some(message) },
+        reason: CloseInfo { reason: DisconnectReason::Other, peer_disconnect: Some(message), .. },
     }) if message == disconnect)
     );
     assert!(inbound.recv().await.is_none());
@@ -155,7 +155,8 @@ async fn t_net_033_peer_disconnect_preserves_detail_after_queued_messages() {
         Some(Event::Closed {
             reason: CloseInfo {
                 reason: DisconnectReason::Other,
-                peer_disconnect: None
+                peer_disconnect: None,
+                ..
             },
         })
     ));

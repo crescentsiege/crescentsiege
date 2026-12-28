@@ -18,7 +18,7 @@ use crate::{
     PreDecodeHook,
 };
 
-use super::{End, Hooks, Settings};
+use super::{CloseCause, End, Hooks, Settings};
 
 pub(super) struct Reader<'a, R> {
     io: BufReader<R>,
@@ -61,8 +61,8 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
             mut extension,
         } = match timeout_at(self.deadline(), install).await {
             Ok(Ok(hooks)) => hooks,
-            Ok(Err(_)) => return End::notify(DisconnectReason::Other),
-            Err(_) => return End::timeout(),
+            Ok(Err(_)) => return End::notify(DisconnectReason::Other, CloseCause::ApplicationClosed),
+            Err(_) => return self.timed_out(),
         };
         let mut codec = FrameReader::new(I::DIRECTION, self.config.frame_limits.before_login);
         loop {
@@ -79,11 +79,11 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
             match message.control() {
                 Some(Control::Ping(value)) => match timeout_at(self.deadline(), pongs.send(value)).await {
                     Ok(Ok(())) => (),
-                    Ok(Err(_)) => return End::silent(DisconnectReason::Other),
-                    Err(_) => return End::timeout(),
+                    Ok(Err(_)) => return End::silent(DisconnectReason::Other, CloseCause::Internal),
+                    Err(_) => return self.timed_out(),
                 },
                 Some(Control::Pong(_)) => {}
-                Some(Control::Disconnect(reason)) => return End::silent(reason),
+                Some(Control::Disconnect(reason)) => return End::silent(reason, CloseCause::PeerDisconnect),
                 None => {
                     if let Err(end) = self.deliver(inbound, message).await {
                         return end;
@@ -109,10 +109,16 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
         self.last_received += waiting.elapsed();
         match result {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(End::notify(DisconnectReason::Other)),
+            Ok(Err(_)) => Err(End::notify(
+                DisconnectReason::Other,
+                CloseCause::ApplicationClosed,
+            )),
             Err(_) => {
                 tracing::warn!(peer = %self.peer.client, "application stalled");
-                Err(End::notify(DisconnectReason::Other))
+                Err(End::notify(
+                    DisconnectReason::Other,
+                    CloseCause::ApplicationStalled,
+                ))
             }
         }
     }
@@ -125,7 +131,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
     ) -> Result<Option<I>, End> {
         let mut length = [0; 4];
         match self.read_bytes(&mut length).await? {
-            0 => return Err(End::silent(DisconnectReason::Other)),
+            0 => return Err(End::silent(DisconnectReason::Other, CloseCause::PeerClosed)),
             4 => (),
             _ => return Err(self.invalid(None, "truncated frame length")),
         }
@@ -205,7 +211,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
                 Ok(PreDecodeDecision::ProtocolError) => return Err(self.invalid(Some(id), "pre-decode hook")),
                 Err(_) => {
                     tracing::error!(peer = %self.peer.client, message_id = id, "pre-decode hook panicked");
-                    return Err(End::notify(DisconnectReason::Other));
+                    return Err(End::notify(DisconnectReason::Other, CloseCause::HookPanicked));
                 }
             }
         }
@@ -240,7 +246,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
             Ok(PreDecodeDecision::ProtocolError) => return Err(self.invalid(Some(id), "extension hook")),
             Err(_) => {
                 tracing::error!(peer = %self.peer.client, message_id = id, "extension hook panicked");
-                return Err(End::notify(DisconnectReason::Other));
+                return Err(End::notify(DisconnectReason::Other, CloseCause::HookPanicked));
             }
         }
         Ok(None)
@@ -299,7 +305,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
     async fn fill(&mut self) -> Result<bool, End> {
         let deadline = self.deadline();
         if Instant::now() >= deadline {
-            return Err(End::timeout());
+            return Err(self.timed_out());
         }
         if !self.io.buffer().is_empty() {
             return Ok(true);
@@ -307,14 +313,24 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
         match timeout_at(deadline, self.io.fill_buf()).await {
             Ok(Ok([])) => Ok(false),
             Ok(Ok(_)) => Ok(true),
-            Ok(Err(_)) => Err(End::silent(DisconnectReason::Other)),
-            Err(_) => Err(End::timeout()),
+            Ok(Err(_)) => Err(End::silent(DisconnectReason::Other, CloseCause::ReadError)),
+            Err(_) => Err(self.timed_out()),
         }
     }
 
     fn deadline(&self) -> Instant {
         let idle = self.last_received + self.config.idle_timeout;
         self.first_deadline.map_or(idle, |first| first.min(idle))
+    }
+
+    /// The close at [`Self::deadline`]: the first-message time when it came first (NET-031),
+    /// otherwise the idle time (NET-030).
+    fn timed_out(&self) -> End {
+        let idle = self.last_received + self.config.idle_timeout;
+        End::timeout(match self.first_deadline {
+            Some(first) if first <= idle => CloseCause::FirstMessageTimeout,
+            _ => CloseCause::IdleTimeout,
+        })
     }
 
     /// A frame over the limit or one that does not decode: clients never send one, so the peer's

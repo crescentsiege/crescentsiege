@@ -915,7 +915,7 @@ impl FrontRuntime {
         let profile = &self.content.profile;
         let matched = records(profile, "social.results").find(|row| {
             matches_row(string_field(Some(row), "action"), action)
-                && matches_row(string_field(Some(row), "code"), code)
+                && matches_code(string_field(Some(row), "code"), code)
         });
         let row_colour = if matched.is_some() {
             0xffffff00
@@ -1416,6 +1416,11 @@ impl FrontRuntime {
 
 fn matches_row(value: Option<&str>, key: &str) -> bool {
     matches!(value, Some("*")) || value == Some(key)
+}
+
+/// CSC-002 (Q-2457): a result row's `code`, where `*` stands for every failure and so never matches `ok`.
+fn matches_code(value: Option<&str>, code: &str) -> bool {
+    matches_row(value, code) && !(value == Some("*") && code == "ok")
 }
 
 fn optional_text(value: Option<&str>) -> Value<'_> {

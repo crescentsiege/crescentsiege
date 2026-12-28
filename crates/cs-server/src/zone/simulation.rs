@@ -1234,6 +1234,11 @@ impl ZoneSession {
         self.output.set_full_for_test(full);
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn connection_stats_for_test(&self) -> cs_net::ConnectionStats {
+        self.output.connection_stats()
+    }
+
     pub(crate) fn send_clan(&self, message: ServerMessage) -> bool {
         self.output.send(Role::World, message)
     }
@@ -1610,7 +1615,7 @@ pub struct ZoneTickStats {
     pub worst: Duration,
     /// Inputs discarded by the LIM-012 per-tick cap.
     pub dropped_inputs: u64,
-    /// Inputs refused when their session queue is full.
+    /// Inputs that waited for room in their session queue (SRV-010A: none is refused).
     pub input_overflow: u64,
     pub dropped_audits: u64,
     /// HLS-004 refusal counters since the zone worker started, by TownResult code.

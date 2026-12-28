@@ -531,6 +531,24 @@ impl Server {
         true
     }
 
+    /// The counters of `character`'s world connection: how often sends woke its writer
+    /// (SRV-010A: once per batch), whether its reliable reserve ran out. `None` when the
+    /// character has no world session.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn connection_stats_for_test(
+        &self,
+        world: WorldId,
+        character: CharId,
+    ) -> Option<cs_net::ConnectionStats> {
+        self.simulation
+            .as_ref()?
+            .world_sessions(world)
+            .into_iter()
+            .find(|entry| entry.char_id == character)
+            .map(|session| session.connection_stats_for_test())
+    }
+
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn zone_identity_for_test(

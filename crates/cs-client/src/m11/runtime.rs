@@ -294,8 +294,10 @@ impl FrontRuntime {
             .unwrap_or_default()
             .iter()
             .find(|row| {
-                let matches = |key, wanted| {
-                    matches!(string_field(row, key), Some("*")) || string_field(row, key) == Some(wanted)
+                // CSC-002 (Q-2457): as a `code`, `*` stands for every failure, so it never answers `ok`.
+                let matches = |key, wanted: &str| match string_field(row, key) {
+                    Some("*") => key != "code" || wanted != "ok",
+                    value => value == Some(wanted),
                 };
                 matches("action", action) && matches("code", code)
             });

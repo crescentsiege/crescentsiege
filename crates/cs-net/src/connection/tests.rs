@@ -11,6 +11,7 @@ use tokio::time::advance;
 use super::*;
 
 mod batch;
+mod close_causes;
 mod drain;
 
 #[test]
@@ -242,6 +243,50 @@ async fn net_032_exhausted_reliable_reserve_waits_for_the_configured_deadline() 
     ));
 }
 
+/// SRV-010A: a graced batch admits each message as `try_send_with_grace` would, in order: the
+/// reliable ones into the reserve past the capacity, and it stops at the first that does not fit.
+#[tokio::test(start_paused = true)]
+async fn srv_010a_a_graced_batch_admits_as_graced_sends_one_by_one() {
+    let options = ConnectionConfig {
+        outbound_capacity: 1,
+        first_message_timeout: Duration::from_secs(30),
+        queue_full_timeout: Duration::from_secs(2),
+        ..ConnectionConfig::default()
+    };
+    let (handle, _inbound, _peer) = local_transport(options, 1);
+    let message = ServerMessage::LoginFail(LoginFail {
+        reason: LoginFailReason::BadCredentials,
+        until: None,
+        retry_after: None,
+    });
+    let sent = handle
+        .try_send_batch_with_grace(std::iter::repeat_n(message.clone(), 100))
+        .unwrap();
+    assert_eq!((sent.queued, sent.dropped), (100, 0));
+    assert_eq!(handle.stats().outbound_wakes, 1);
+    assert!(!handle.stats().overflowed);
+    let Err(BatchError::Full(full)) = handle.try_send_batch_with_grace(std::iter::repeat_n(message, 40))
+    else {
+        panic!("the reserve took more than 129");
+    };
+    assert_eq!((full.queued, full.dropped, full.rest.len()), (29, 0, 11));
+    assert_eq!(handle.stats().outbound_queued, 129);
+    assert_eq!(handle.stats().outbound_wakes, 2);
+    assert!(handle.stats().overflowed);
+}
+
+/// SRV-010A: `closing` resolves when the connection begins to close, and not before.
+#[tokio::test(start_paused = true)]
+async fn srv_010a_closing_resolves_once_the_connection_closes() {
+    let (handle, _inbound, _peer) = local_transport(ConnectionConfig::default(), 64);
+    let waiting = handle.clone();
+    let mut closing = tokio::spawn(async move { waiting.closing().await });
+    assert!(timeout(Duration::from_secs(1), &mut closing).await.is_err());
+    assert!(handle.close(DisconnectReason::Kicked));
+    timeout(Duration::from_secs(1), closing).await.unwrap().unwrap();
+    timeout(Duration::from_secs(1), handle.closing()).await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_application_can_resume_after_the_peer_idle_time() {
     let options = ConnectionConfig {
@@ -373,11 +418,12 @@ async fn close_after_flush_is_bounded_when_the_peer_does_not_read() {
 #[test]
 fn internal_and_application_closes_use_the_first_committed_reason() {
     let outbox = Outbox::<ServerMessage>::new(1, Duration::from_secs(5));
-    assert!(outbox.begin_close(End::timeout()).is_ok());
+    assert!(outbox.begin_close(End::timeout(CloseCause::QueueFull)).is_ok());
     assert!(matches!(
         outbox.begin_close(End {
             reason: DisconnectReason::Kicked,
-            shutdown: Shutdown::Drain
+            shutdown: Shutdown::Drain,
+            cause: CloseCause::LocalClose,
         }),
         Err(End {
             reason: DisconnectReason::Timeout,
@@ -390,15 +436,17 @@ fn internal_and_application_closes_use_the_first_committed_reason() {
         outbox
             .begin_close(End {
                 reason: DisconnectReason::Kicked,
-                shutdown: Shutdown::Drain
+                shutdown: Shutdown::Drain,
+                cause: CloseCause::LocalClose,
             })
             .is_ok()
     );
     assert!(matches!(
-        outbox.begin_close(End::timeout()),
+        outbox.begin_close(End::timeout(CloseCause::QueueFull)),
         Err(End {
             reason: DisconnectReason::Kicked,
-            shutdown: Shutdown::Drain
+            shutdown: Shutdown::Drain,
+            cause: CloseCause::LocalClose,
         })
     ));
 }

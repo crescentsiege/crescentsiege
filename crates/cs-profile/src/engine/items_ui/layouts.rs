@@ -7,7 +7,7 @@ use cs_formats::{
     table::{Table, Value},
 };
 
-use super::{AreaKind as AreaRow, CellRole, Rows, Service, WindowBindings, window_bindings};
+use super::{AreaKind as AreaRow, CellRole, Rows, Service, ShopBasket, WindowBindings, window_bindings};
 use crate::{
     Profile,
     engine::{
@@ -144,6 +144,8 @@ pub struct Layouts {
     worn_area: Option<(u8, String)>,
     bag_size: Option<u16>,
     currencies: Vec<u8>,
+    /// IWN-063A (Q-2413): `iwn.shop.basket`, whose controls the shop binds when set.
+    basket: Option<ShopBasket>,
 }
 
 impl Layouts {
@@ -158,6 +160,7 @@ impl Layouts {
             worn_area: Some((0, "worn".into())),
             bag_size: None,
             currencies: Vec::new(),
+            basket: ShopBasket::from_profile(profile),
         };
         if let Some(table) = table("item_services") {
             for row in table.rows() {
@@ -309,10 +312,99 @@ impl Layouts {
         if window == "hotkeys" {
             self.hotkeys(root, &search, &binding, &mut result);
         }
+        if window == "shop" {
+            self.basket_bindings(root, &mut result);
+        }
         if !search.is_empty() {
             self.cells(window, root, &search, &binding, &mut result);
         }
         result
+    }
+
+    /// IWN-063A (Q-2413): with `iwn.shop.basket`, the shop binds the basket's cells (areas) and each mode's `group`
+    /// (a window), `tab` and `commit` (buttons) and `total` (a text), all required, and its `clear` (a button),
+    /// `label` and `info` (texts) where given, optional. Each path is followed from the layout root as written, as
+    /// the client finds it: a mode's controls may lie under its `group`, and its `tab` in the other mode's group.
+    ///
+    /// Money and weight are written into every group that has the control (IWN-063A), and `btn_gold` and the
+    /// `img_currency_<id>` pictures follow the currency in each (IWN-062): so every copy of `btn_gold`,
+    /// `string_item_name`, `text_weight` and `img_currency_<id>` at any depth under a mode's group, found by its ID as
+    /// the client finds it, is bound too, optional, at the group's path and the copy's IDs below it. A copy the window's own lookup already bound (its search may name a group) is not
+    /// bound twice.
+    fn basket_bindings(&self, root: &LayoutNode, result: &mut Bindings) {
+        const OPTIONAL: Requirement = Requirement::Optional { rule: "IWN-063A" };
+        const COPIES: [(&str, Kind); 3] = [
+            ("btn_gold", Kind::Button),
+            ("string_item_name", Kind::Text),
+            ("text_weight", Kind::Text),
+        ];
+        let Some(basket) = &self.basket else { return };
+        let cells = basket
+            .cells
+            .iter()
+            .map(|path| (path, Kind::Area, Requirement::Required));
+        let modes = [&basket.buy, &basket.sell].into_iter().flat_map(|mode| {
+            [
+                (Some(&mode.group), Kind::Window, Requirement::Required),
+                (Some(&mode.tab), Kind::Button, Requirement::Required),
+                (Some(&mode.commit), Kind::Button, Requirement::Required),
+                (Some(&mode.total), Kind::Text, Requirement::Required),
+                (mode.clear.as_ref(), Kind::Button, OPTIONAL),
+                (mode.label.as_ref(), Kind::Text, OPTIONAL),
+                (mode.info.as_ref(), Kind::Text, OPTIONAL),
+            ]
+            .into_iter()
+            .filter_map(|(path, kind, requirement)| Some((path?, kind, requirement)))
+        });
+        for (path, kind, requirement) in cells.chain(modes) {
+            result.bind_path(root, path, kind, requirement);
+        }
+        for mode in [&basket.buy, &basket.sell] {
+            let Some(group) = find_path(root, &[], &mode.group, |node| Kind::Window.matches(node)) else {
+                continue;
+            };
+            let Some(start) = at(root, &group) else { continue };
+            let mut open: Vec<_> = start
+                .children
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, child)| {
+                    (
+                        child,
+                        child_path(&group, index),
+                        format!("{}/{}", mode.group, child.id),
+                    )
+                })
+                .collect();
+            while let Some((node, path, written)) = open.pop() {
+                open.extend(node.children.iter().enumerate().rev().map(|(index, child)| {
+                    (child, child_path(&path, index), format!("{written}/{}", child.id))
+                }));
+                let currency = node
+                    .id
+                    .to_ascii_lowercase()
+                    .strip_prefix("img_currency_")
+                    .is_some_and(|id| id.parse::<u8>().is_ok())
+                    .then_some(Kind::Image);
+                let Some(kind) = COPIES
+                    .iter()
+                    .find_map(|&(id, kind)| node.id.eq_ignore_ascii_case(id).then_some(kind))
+                    .or(currency)
+                    .filter(|kind| kind.matches(&node.kind))
+                else {
+                    continue;
+                };
+                if result
+                    .expanded
+                    .iter()
+                    .any(|entry| entry.node.as_ref() == Some(&path))
+                {
+                    continue;
+                }
+                result.bind_found(&written, kind, OPTIONAL, Some(path));
+            }
+        }
     }
 
     fn expected_kind(&self, window: &str, id: &str) -> Kind {
@@ -817,6 +909,23 @@ impl Bindings {
         selected
     }
 
+    /// Binds `path` as written, step by step from the layout root, without the window's `ids` or search groups.
+    fn bind_path(&mut self, root: &LayoutNode, path: &str, kind: Kind, requirement: Requirement) {
+        let selected = find_path(root, &[], path, |node| kind.matches(node));
+        self.bind_found(path, kind, requirement, selected);
+    }
+
+    /// Binds `path` to `selected`, the control a lookup found for it, if any.
+    fn bind_found(&mut self, path: &str, kind: Kind, requirement: Requirement, selected: Option<Path>) {
+        if let Some(node) = &selected {
+            let paths = self.controls.entry(path.into()).or_default();
+            if !paths.contains(node) {
+                paths.push(node.clone());
+            }
+        }
+        self.record(path, path, kind, requirement, selected);
+    }
+
     fn record(&mut self, id: &str, path: &str, kind: Kind, requirement: Requirement, node: Option<Path>) {
         if requirement.is_error() && node.is_none() {
             self.missing.insert(id.into());
@@ -1111,14 +1220,21 @@ pub(in crate::engine) fn search_groups(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-    use cs_formats::layout;
+    use std::collections::BTreeMap;
+
+    use cs_formats::layout::{self, LayoutNode};
 
     use super::{CellRole, Layouts};
     use crate::{
         MANIFEST_ID, MemorySource, Profile,
-        engine::{engine_tables, items_ui::FILE, profile_schema},
+        engine::{
+            engine_tables,
+            items_ui::FILE,
+            profile_schema,
+            ui_bindings::{Expanded, Kind, Requirement, WindowTable},
+        },
     };
 
     // IWN-002 (Q-1838): a shop whose merchant grid (count_offset 100) and bag grid (count_offset 0) share area IDs in
@@ -1230,5 +1346,371 @@ mod tests {
                 ("worn".into(), 1, vec![5], None),
             ]
         );
+    }
+
+    /// IWN-063A (Q-2413): a basket of two cells; buy's `tab` lies in the sell group and sell's in the buy group, buy
+    /// gives `clear`, `label` and `info`, sell none of them.
+    const BASKET: &str = "[iwn.shop.basket]\ncells = ['cart0', 'cart1']\n\
+         buy = { group = 'base_buy', tab = 'base_sell/btn_to_buy', commit = 'base_buy/btn_buy', \
+         clear = 'base_buy/btn_clear', total = 'base_buy/text_total', label = 'base_buy/text_label', \
+         info = 'base_buy/text_info' }\n\
+         sell = { group = 'base_sell', tab = 'base_buy/btn_to_sell', commit = 'base_sell/btn_sell', \
+         total = 'base_sell/text_total' }\n";
+
+    /// The shop controls bound without a basket (IWN-062, IWN-063), as the `shop` row lists them.
+    const SHOP: &[&str] = &[
+        "btn_close",
+        "btn_page_up",
+        "btn_page_down",
+        "string_page",
+        "string_item_name",
+        "text_weight",
+        "btn_gold",
+    ];
+
+    fn shop_profile(items: &str) -> Profile {
+        let source = MemorySource::new()
+            .with(MANIFEST_ID, "name='layout-test'\nversion='1.0.0'\nprofile_api='3.0'")
+            .with(FILE, items)
+            .with(
+                "strings/en/items.toml",
+                "items.cannot_equip='Cannot equip'\nitems.destroy_confirm='Destroy?'\n[items.count]\nquantity='Quantity'",
+            );
+        Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap()
+    }
+
+    /// A shop layout with the shop's own controls, the two basket cells and the two mode groups, less `without`.
+    fn shop_layout(without: &str) -> LayoutNode {
+        shop_layout_with(&[without], &[])
+    }
+
+    /// The shop's money and weight controls: the root has them in [shop_layout], each group in `copies` in
+    /// [shop_layout_with].
+    const COPIES: [&str; 3] = ["string_item_name", "text_weight", "btn_gold"];
+
+    /// [shop_layout] less the paths in `without`, with [COPIES] and an `img_currency_1` picture added last under each
+    /// group in `copies`.
+    fn shop_layout_with(without: &[&str], copies: &[&str]) -> LayoutNode {
+        let text = "kind='text'\nfont={role='default',size=10}";
+        let button = "kind='button'";
+        let cart = "kind='area'\narea_kind='basket_test'";
+        let mut toml =
+            "format=1\ndesign_size=[1024,768]\n[root]\nkind='window'\nrect=[0,0,200,200]\n".to_owned();
+        let mut add = |table: &str, path: &str, kind: &str| {
+            if !without.contains(&path) {
+                let id = path.rsplit('/').next().unwrap();
+                toml += &format!("[[{table}]]\nid='{id}'\nrect=[0,0,20,20]\n{kind}\n");
+            }
+        };
+        for &id in SHOP {
+            add(
+                "root.children",
+                id,
+                if id.starts_with("btn_") { button } else { text },
+            );
+        }
+        add("root.children", "cart0", cart);
+        add("root.children", "cart1", cart);
+        for (group, controls) in [
+            (
+                "base_buy",
+                &[
+                    ("btn_buy", button),
+                    ("btn_clear", button),
+                    ("btn_to_sell", button),
+                    ("text_total", text),
+                    ("text_label", text),
+                    ("text_info", text),
+                ][..],
+            ),
+            (
+                "base_sell",
+                &[("btn_sell", button), ("btn_to_buy", button), ("text_total", text)][..],
+            ),
+        ] {
+            add("root.children", group, "kind='window'");
+            for (id, kind) in controls {
+                add("root.children.children", &format!("{group}/{id}"), kind);
+            }
+            if copies.contains(&group) {
+                for id in COPIES {
+                    let kind = if id.starts_with("btn_") { button } else { text };
+                    add("root.children.children", &format!("{group}/{id}"), kind);
+                }
+                add(
+                    "root.children.children",
+                    &format!("{group}/img_currency_1"),
+                    "kind='image'",
+                );
+            }
+        }
+        layout::read(toml.as_bytes()).unwrap().root
+    }
+
+    /// The shop's bindings from the engine's binding list, as the layout check and the client read it.
+    fn shop_bindings(profile: &Profile, root: &LayoutNode) -> Expanded<Vec<usize>> {
+        WindowTable::new(profile, &BTreeMap::new()).expand("shop", 1, root)
+    }
+
+    fn entry<'a>(
+        bindings: &'a Expanded<Vec<usize>>,
+        path: &str,
+    ) -> &'a crate::engine::ui_bindings::ExpandedBinding<Vec<usize>> {
+        bindings
+            .bindings
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap_or_else(|| panic!("{path} is bound"))
+    }
+
+    // IWN-063A (Q-2413): with `iwn.shop.basket`, the shop binds the basket's cells and each mode's controls at the
+    // paths the profile writes, a `tab` in the other mode's group included; a complete layout leaves no problem.
+    #[test]
+    fn iwn_063a_q2413_shop_binds_the_basket_cells_and_mode_controls() {
+        let profile = shop_profile(BASKET);
+        let root = shop_layout("");
+        let bindings = shop_bindings(&profile, &root);
+        let optional = Requirement::Optional { rule: "IWN-063A" };
+        for (path, kind, requirement, node) in [
+            ("cart0", Kind::Area, Requirement::Required, vec![7]),
+            ("cart1", Kind::Area, Requirement::Required, vec![8]),
+            ("base_buy", Kind::Window, Requirement::Required, vec![9]),
+            (
+                "base_sell/btn_to_buy",
+                Kind::Button,
+                Requirement::Required,
+                vec![10, 1],
+            ),
+            (
+                "base_buy/btn_buy",
+                Kind::Button,
+                Requirement::Required,
+                vec![9, 0],
+            ),
+            (
+                "base_buy/text_total",
+                Kind::Text,
+                Requirement::Required,
+                vec![9, 3],
+            ),
+            ("base_buy/btn_clear", Kind::Button, optional, vec![9, 1]),
+            ("base_buy/text_label", Kind::Text, optional, vec![9, 4]),
+            ("base_buy/text_info", Kind::Text, optional, vec![9, 5]),
+            ("base_sell", Kind::Window, Requirement::Required, vec![10]),
+            (
+                "base_buy/btn_to_sell",
+                Kind::Button,
+                Requirement::Required,
+                vec![9, 2],
+            ),
+            (
+                "base_sell/btn_sell",
+                Kind::Button,
+                Requirement::Required,
+                vec![10, 0],
+            ),
+            (
+                "base_sell/text_total",
+                Kind::Text,
+                Requirement::Required,
+                vec![10, 2],
+            ),
+        ] {
+            let entry = entry(&bindings, path);
+            assert_eq!(
+                (entry.kind, entry.requirement, entry.node.as_ref()),
+                (kind, requirement, Some(&node)),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            bindings.missing_required().collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            bindings.missing_optional().collect::<Vec<_>>(),
+            Vec::<(&str, &str)>::new()
+        );
+        let resolved = Layouts::new(&profile, |_| None).resolve("shop", &root);
+        assert!(resolved.missing.is_empty(), "{:?}", resolved.missing);
+        assert_eq!(
+            resolved.controls.get("base_sell/btn_to_buy"),
+            Some(&vec![vec![10, 1]])
+        );
+    }
+
+    // IWN-063A (Q-2413): a mode's `commit` is required: a layout without it is a layout problem.
+    #[test]
+    fn iwn_063a_q2413_a_missing_commit_is_a_missing_required_control() {
+        let profile = shop_profile(BASKET);
+        let root = shop_layout("base_sell/btn_sell");
+        let bindings = shop_bindings(&profile, &root);
+        assert_eq!(
+            bindings.missing_required().collect::<Vec<_>>(),
+            ["base_sell/btn_sell"]
+        );
+        let resolved = Layouts::new(&profile, |_| None).resolve("shop", &root);
+        assert_eq!(
+            resolved.missing.iter().collect::<Vec<_>>(),
+            ["base_sell/btn_sell"]
+        );
+    }
+
+    // IWN-063A (Q-2413): `clear` is optional: a layout without it has no problem, only the optional note.
+    #[test]
+    fn iwn_063a_q2413_a_missing_clear_is_no_problem() {
+        let profile = shop_profile(BASKET);
+        let root = shop_layout("base_buy/btn_clear");
+        let bindings = shop_bindings(&profile, &root);
+        assert_eq!(
+            bindings.missing_required().collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            bindings.missing_optional().collect::<Vec<_>>(),
+            [("base_buy/btn_clear", "IWN-063A")]
+        );
+        assert!(
+            Layouts::new(&profile, |_| None)
+                .resolve("shop", &root)
+                .missing
+                .is_empty()
+        );
+    }
+
+    // IWN-063A (Q-2413), UIS-023: `label` and `info` are texts a binding writes: bound as resolved texts, not
+    // hide-only, so the client blanks their layout text until the basket writes them.
+    #[test]
+    fn iwn_063a_q2413_label_and_info_are_written_texts() {
+        let profile = shop_profile(BASKET);
+        let root = shop_layout("");
+        let bindings = shop_bindings(&profile, &root);
+        for (path, node) in [
+            ("base_buy/text_label", vec![9, 4]),
+            ("base_buy/text_info", vec![9, 5]),
+        ] {
+            let entry = entry(&bindings, path);
+            assert_eq!(entry.kind, Kind::Text, "{path}");
+            assert_ne!(entry.requirement, Requirement::HideOnly, "{path}");
+            assert_eq!(entry.node, Some(node), "{path}");
+        }
+    }
+
+    // IWN-063A (Q-2413): without `iwn.shop.basket` the shop binds what it bound before, and none of the basket's
+    // paths; with it, the same bindings come first and the basket's follow.
+    #[test]
+    fn iwn_063a_q2413_without_a_basket_the_shop_bindings_are_unchanged() {
+        let root = shop_layout("");
+        let plain = shop_bindings(&shop_profile(""), &root);
+        let mut paths: Vec<_> = plain.bindings.iter().map(|entry| entry.path.as_str()).collect();
+        paths.sort_unstable();
+        let mut expected = SHOP.to_vec();
+        expected.sort_unstable();
+        assert_eq!(paths, expected);
+        assert!(plain.bindings.iter().all(|entry| entry.node.is_some()));
+        let basket = shop_bindings(&shop_profile(BASKET), &root);
+        assert_eq!(
+            basket.bindings.get(..plain.bindings.len()),
+            Some(&plain.bindings[..])
+        );
+        assert_eq!(basket.bindings.len(), plain.bindings.len() + 13);
+        let resolved = Layouts::new(&shop_profile(""), |_| None).resolve("shop", &root);
+        assert!(resolved.controls.keys().all(|id| SHOP.contains(&id.as_str())));
+    }
+
+    /// [BASKET] with the window's search naming the root and both mode groups, so the root's lookup of a control the
+    /// root lacks takes the buy group's copy first.
+    fn searched_basket() -> String {
+        format!("{BASKET}[iwn.windows.shop]\nsearch = ['root', 'base_buy', 'base_sell']\n")
+    }
+
+    /// How many of `bindings` bind `node`.
+    fn bound(bindings: &Expanded<Vec<usize>>, node: &[usize]) -> usize {
+        bindings
+            .bindings
+            .iter()
+            .filter(|entry| entry.node.as_deref() == Some(node))
+            .count()
+    }
+
+    // IWN-063A (Q-2413), IWN-062: money and weight are written into every group that has the control, and `btn_gold`
+    // and the `img_currency_<id>` pictures follow the currency in each, so with no root copies and one in each mode
+    // group, the root's lookup takes the buy group's (the search names it first) and the sell group's are bound at the
+    // group's path, optional, as are both groups' currency pictures (the root looks none up without a currency
+    // table); none is bound twice and nothing is missing.
+    #[test]
+    fn iwn_063a_q2413_each_mode_group_binds_its_money_and_weight_copies() {
+        let profile = shop_profile(&searched_basket());
+        let root = shop_layout_with(&COPIES, &["base_buy", "base_sell"]);
+        let bindings = shop_bindings(&profile, &root);
+        let optional = Requirement::Optional { rule: "IWN-063A" };
+        // The root keeps btn_close, the page controls and string_page (0 to 3), then cart0, cart1, base_buy (6) and
+        // base_sell (7); the copies follow each group's own controls.
+        for (path, kind, requirement, node) in [
+            ("string_item_name", Kind::Text, Requirement::Required, vec![6, 6]),
+            ("text_weight", Kind::Text, Requirement::Required, vec![6, 7]),
+            ("btn_gold", Kind::Button, Requirement::Required, vec![6, 8]),
+            ("base_sell/string_item_name", Kind::Text, optional, vec![7, 3]),
+            ("base_sell/text_weight", Kind::Text, optional, vec![7, 4]),
+            ("base_sell/btn_gold", Kind::Button, optional, vec![7, 5]),
+            ("base_buy/img_currency_1", Kind::Image, optional, vec![6, 9]),
+            ("base_sell/img_currency_1", Kind::Image, optional, vec![7, 6]),
+        ] {
+            let entry = entry(&bindings, path);
+            assert_eq!(
+                (entry.kind, entry.requirement, entry.node.as_ref()),
+                (kind, requirement, Some(&node)),
+                "{path}"
+            );
+            assert_eq!(bound(&bindings, &node), 1, "{path} is bound once");
+        }
+        for path in COPIES.map(|id| format!("base_buy/{id}")) {
+            assert!(
+                bindings.bindings.iter().all(|entry| entry.path != path),
+                "{path} is bound by the root's lookup only"
+            );
+        }
+        assert_eq!(
+            bindings.missing_required().collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            bindings.missing_optional().collect::<Vec<_>>(),
+            Vec::<(&str, &str)>::new()
+        );
+        let resolved = Layouts::new(&profile, |_| None).resolve("shop", &root);
+        assert!(resolved.missing.is_empty(), "{:?}", resolved.missing);
+        assert_eq!(
+            resolved.controls.get("base_sell/btn_gold"),
+            Some(&vec![vec![7, 5]])
+        );
+    }
+
+    // IWN-063A (Q-2413): with copies in one mode group only, the root's lookup binds that group's, which are not
+    // bound again at the group's path, and the other group's absence is no problem.
+    #[test]
+    fn iwn_063a_q2413_copies_in_one_mode_group_are_no_problem() {
+        let profile = shop_profile(&searched_basket());
+        for (group, index, first) in [("base_buy", 6, 6), ("base_sell", 7, 3)] {
+            let root = shop_layout_with(&COPIES, &[group]);
+            let bindings = shop_bindings(&profile, &root);
+            for (offset, id) in (0..).zip(COPIES) {
+                let node = vec![index, first + offset];
+                assert_eq!(entry(&bindings, id).node.as_ref(), Some(&node), "{group}: {id}");
+                assert_eq!(bound(&bindings, &node), 1, "{group}: {id} is bound once");
+            }
+            assert_eq!(
+                bindings.missing_required().collect::<Vec<_>>(),
+                Vec::<&str>::new(),
+                "{group}"
+            );
+            assert_eq!(
+                bindings.missing_optional().collect::<Vec<_>>(),
+                Vec::<(&str, &str)>::new(),
+                "{group}"
+            );
+            let resolved = Layouts::new(&profile, |_| None).resolve("shop", &root);
+            assert!(resolved.missing.is_empty(), "{group}: {:?}", resolved.missing);
+        }
     }
 }

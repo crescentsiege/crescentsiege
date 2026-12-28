@@ -637,8 +637,10 @@ impl Shop {
         self.refresh_basket(core, ui, windows, data);
     }
 
-    /// IWN-063A (Q-2413): only the mode's group shows; money and weight go into every group that has the control;
-    /// the mode's `total`, `label` and `info` texts; `commit` is disabled while the basket is empty.
+    /// IWN-063A (Q-2413): only the mode's group shows; money and weight go into every group that has the control, and
+    /// in every group `btn_gold` shows only while the shop's `currency` is 0 and `img_currency_<id>` only while it is
+    /// `id`, as the window's own do (IWN-062); the mode's `total`, `label` and `info` texts; `commit` is disabled
+    /// while the basket is empty.
     fn refresh_basket(&self, core: &Core, ui: &mut WindowManager, windows: &Windows, data: &Data<'_>) {
         let (Some(basket), Some(session)) = (&self.basket, &self.session) else {
             return;
@@ -674,6 +676,16 @@ impl Shop {
                     for node in named_below(tree, group, control) {
                         set(tree, Some(node), text);
                     }
+                }
+                for node in named_below(tree, group, "btn_gold") {
+                    tree.set_hidden(node, session.currency != 0);
+                }
+                let pictures: Vec<_> = below(tree, group, |id| currency_picture(id).is_some())
+                    .into_iter()
+                    .filter_map(|node| Some((node, currency_picture(&tree.node(node)?.control_id)?)))
+                    .collect();
+                for (node, currency) in pictures {
+                    tree.set_hidden(node, currency != session.currency);
                 }
             }
             if let Some(node) = find(tree, &controls.commit).and_then(|node| tree.node_mut(node)) {
@@ -1476,14 +1488,29 @@ fn sell_message(
 
 /// IWN-063A (Q-2413): the nodes below `root`, at any depth, whose control ID is `id`.
 fn named_below(tree: &cs_ui::tree::UiTree, root: cs_ui::NodeId, id: &str) -> Vec<cs_ui::NodeId> {
+    below(tree, root, |control| control.eq_ignore_ascii_case(id))
+}
+
+/// IWN-062: the currency ID an `img_currency_<id>` control shows, any case.
+fn currency_picture(control: &str) -> Option<u8> {
+    control
+        .to_ascii_lowercase()
+        .strip_prefix("img_currency_")?
+        .parse()
+        .ok()
+}
+
+/// The controls at any depth below `root` whose ID `matches`.
+fn below(
+    tree: &cs_ui::tree::UiTree,
+    root: cs_ui::NodeId,
+    matches: impl Fn(&str) -> bool,
+) -> Vec<cs_ui::NodeId> {
     let mut found = Vec::new();
     let mut open = vec![root];
     while let Some(parent) = open.pop() {
         for &child in tree.node(parent).map(|node| node.children()).unwrap_or_default() {
-            if tree
-                .node(child)
-                .is_some_and(|node| node.control_id.eq_ignore_ascii_case(id))
-            {
+            if tree.node(child).is_some_and(|node| matches(&node.control_id)) {
                 found.push(child);
             }
             open.push(child);

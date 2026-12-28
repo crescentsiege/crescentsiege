@@ -139,6 +139,15 @@ impl SessionLease {
         });
     }
 
+    /// Resolves once the owner has been asked to end the session, leaving the request for
+    /// [`Self::end_requested`] to take (SRV-010A: a session waiting on its zone stops waiting).
+    pub(crate) async fn ending(&self) {
+        let mut events = self.events.clone();
+        let _ = events
+            .wait_for(|status| matches!(status, Status::Ending(_)))
+            .await;
+    }
+
     /// Wait for the owner to be asked to end the session.
     pub async fn end_requested(&mut self) -> DisconnectReason {
         match self

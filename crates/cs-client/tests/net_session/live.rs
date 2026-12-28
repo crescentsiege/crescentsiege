@@ -824,13 +824,13 @@ async fn explicit_close_and_drop_deliver_disconnect_to_server() {
     port.close(LOGIN);
     assert!(
         matches!(timeout(WAIT, login.recv_with_close_info()).await.unwrap(), Some(Event::Closed {
-        reason: CloseInfo { reason: proto::DisconnectReason::Other, peer_disconnect: Some(message) },
+        reason: CloseInfo { reason: proto::DisconnectReason::Other, peer_disconnect: Some(message), .. },
     }) if message == expected)
     );
     drop(port);
     assert!(
         matches!(timeout(WAIT, world.recv_with_close_info()).await.unwrap(), Some(Event::Closed {
-        reason: CloseInfo { reason: proto::DisconnectReason::Other, peer_disconnect: Some(message) },
+        reason: CloseInfo { reason: proto::DisconnectReason::Other, peer_disconnect: Some(message), .. },
     }) if message == expected)
     );
 }

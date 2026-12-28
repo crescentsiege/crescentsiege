@@ -483,6 +483,28 @@ fn t_csc_136_send_trims_receiver_and_distinguishes_full_from_success() {
     assert_eq!(f.text(MAIL, BODY), "");
 }
 
+/// CSC-002 (Q-2457): a `*` code row never answers a success. A deleted letter (`ok`) prints nothing from it; a
+/// refusal prints its line.
+#[test]
+fn t_csc_002_q2457_a_wildcard_code_row_prints_no_line_for_a_success() {
+    let mut f = fixture(
+        r#"social.results=[{action="mail_delete",code="*",text="social.code.self",colour=0xff123456}]"#,
+    );
+    open(&mut f);
+    f.requests();
+    let before = f.front.hud().unwrap().lines().len();
+    result(&mut f, p::SocialAction::MailDelete, p::SocialCode::Ok, vec![1]);
+    assert_eq!(f.front.hud().unwrap().lines().len(), before);
+    result(
+        &mut f,
+        p::SocialAction::MailDelete,
+        p::SocialCode::Offline,
+        vec![],
+    );
+    assert_eq!(f.front.hud().unwrap().lines().len(), before + 1);
+    assert_eq!(f.front.hud().unwrap().lines().back().unwrap().colour, 0xff123456);
+}
+
 #[test]
 fn t_csc_137_take_clears_contents_and_delete_clears_reader_and_rows() {
     let mut f = fixture("");

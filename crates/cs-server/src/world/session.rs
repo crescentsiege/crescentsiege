@@ -11,14 +11,14 @@ use cs_proto::{
 use cs_storage::{
     AccountId, CharId, Character, CharacterState, EnqueueError, ReplyError, StorageHandle, ZoneId,
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{debug, error, info, warn};
 
 use crate::chat::RateReply;
 use crate::config::SaveRetryConfig;
 use crate::gm;
-use crate::login::now;
+use crate::login::{BanEvent, SessionLease, now};
 use crate::net::{HostedWorld, SessionOutput};
 use crate::zone::{
     Admission, Admitted, Combat, CombatRequest, MoveReports, MovementLocks, PopulationSlot, SpeedHistory,
@@ -27,17 +27,66 @@ use crate::zone::{
 
 use super::{CharacterError, WorldData, stats::CharacterView};
 
+#[derive(Clone, Copy)]
 pub(crate) struct WorldContext<'a> {
     pub(crate) data: &'a WorldData,
     pub(crate) world: &'a HostedWorld,
     pub(crate) output: &'a SessionOutput,
     pub(crate) storage: &'a StorageHandle,
     pub(crate) account: AccountId,
+    /// Whether the server is stopping (SRV-003).
+    pub(crate) shutdown: &'a watch::Receiver<bool>,
+    /// The session's login lease, once it has one: a kick or a newer login ends it (SES-006).
+    pub(crate) lease: Option<&'a SessionLease>,
+    /// Bans as they are made (GM-010).
+    pub(crate) bans: &'a broadcast::Sender<BanEvent>,
 }
 
 impl WorldContext<'_> {
     pub(crate) fn send(&self, message: ServerMessage) -> bool {
         self.output.send(Role::World, message)
+    }
+
+    /// SRV-010A: hands a request to the zone, waiting while the zone is behind rather than ending
+    /// the session for it. The wait gives up when the connection closes (false: the session
+    /// ends), or with true, leaving the request, when the server begins to stop, the session's
+    /// lease is asked to end (a kick, a newer login) or its account is banned: the session's
+    /// own arms for those act next, at once rather than once the zone has caught up. A zone
+    /// that has stopped or become unavailable closes the session, as before.
+    pub(crate) async fn hand_to_zone(&self, request: impl Future<Output = bool>) -> bool {
+        let mut request = std::pin::pin!(request);
+        // Most requests find room at once: no watch is set up for them.
+        tokio::select! {
+            biased;
+            queued = &mut request => return queued || self.close(DisconnectReason::Other),
+            () = std::future::ready(()) => {}
+        }
+        let mut shutdown = self.shutdown.clone();
+        let mut bans = self.bans.subscribe();
+        let account = self.account;
+        let banned = async move {
+            loop {
+                match bans.recv().await {
+                    Ok(event) if event.account != account => {}
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+                }
+            }
+        };
+        let ending = async {
+            match self.lease {
+                Some(lease) => lease.ending().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            queued = request => queued || self.close(DisconnectReason::Other),
+            () = self.output.closing() => false,
+            _ = shutdown.wait_for(|stopping| *stopping) => true,
+            () = ending => true,
+            () = banned => true,
+        }
     }
 
     fn close(&self, reason: DisconnectReason) -> bool {
@@ -408,16 +457,13 @@ impl WorldSession {
         // ARCH-082 (Q-2329): an ordered request is followed by its fence, so the move reports sent
         // after it wait for it, at the tick too.
         let ordered = crate::zone::moves_first(&message);
-        let output = ctx.output;
         if !self.dispatch_message(ctx, message).await {
             return false;
         }
         match &self.online {
             Some(online) if ordered => {
-                online.zone.fence(online.id, online.reports.fence()) || {
-                    output.close(DisconnectReason::Other);
-                    false
-                }
+                ctx.hand_to_zone(online.zone.fence(online.id, online.reports.fence()))
+                    .await
             }
             _ => true,
         }
@@ -505,10 +551,13 @@ impl WorldSession {
             }
             ClientMessage::Logout(_) => return self.request_leave(&ctx, Departure::Logout).await,
             ClientMessage::WhisperBlock(input) if let Some(online) = &self.online => {
-                return online
-                    .zone
-                    .social_request(online.id, crate::zone::social::Request::Whisper(input.blocked))
-                    || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(
+                        online
+                            .zone
+                            .social_request(online.id, crate::zone::social::Request::Whisper(input.blocked)),
+                    )
+                    .await;
             }
             ClientMessage::ChatSend(input) if let Some(online) = &self.online => {
                 if let Some(presence) = &self.presence {
@@ -540,36 +589,56 @@ impl WorldSession {
             }
             ClientMessage::MoveInput(input) if let Some(online) = &self.online => {
                 let moving = input.mode != MoveMode::Stop;
-                online.reports.send(input);
+                if !ctx
+                    .hand_to_zone(async {
+                        online.reports.send(input).await;
+                        true
+                    })
+                    .await
+                {
+                    return false;
+                }
                 return !moving || self.cancel_leave(&ctx);
             }
             ClientMessage::Posture(input) if let Some(online) = &self.online => {
-                return online.zone.posture(online.id, input.sitting) || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(online.zone.posture(online.id, input.sitting))
+                    .await;
             }
             ClientMessage::Emote(input) if let Some(online) = &self.online => {
-                return online.zone.emote(online.id, input) || ctx.close(DisconnectReason::Other);
+                return ctx.hand_to_zone(online.zone.emote(online.id, input)).await;
             }
             ClientMessage::ItemDrop(input) if let Some(online) = &self.online => {
-                return online
-                    .zone
-                    .ground_request(online.id, crate::zone::GroundRequest::Drop(input))
-                    || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(
+                        online
+                            .zone
+                            .ground_request(online.id, crate::zone::GroundRequest::Drop(input)),
+                    )
+                    .await;
             }
             ClientMessage::LootOpen(input) if let Some(online) = &self.online => {
-                return online
-                    .zone
-                    .ground_request(online.id, crate::zone::GroundRequest::Open(input))
-                    || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(
+                        online
+                            .zone
+                            .ground_request(online.id, crate::zone::GroundRequest::Open(input)),
+                    )
+                    .await;
             }
             ClientMessage::LootTake(input) if let Some(online) = &self.online => {
-                return online
-                    .zone
-                    .ground_request(online.id, crate::zone::GroundRequest::Take(input))
-                    || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(
+                        online
+                            .zone
+                            .ground_request(online.id, crate::zone::GroundRequest::Take(input)),
+                    )
+                    .await;
             }
             ClientMessage::ServiceRequest(input) if let Some(online) = &self.online => {
-                return online.zone.service_request(online.id, input).await
-                    || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(online.zone.service_request(online.id, input))
+                    .await;
             }
             message @ ClientMessage::InventoryRequest(_) if let Some(online) = &self.online => {
                 let now = Instant::now();
@@ -577,7 +646,7 @@ impl WorldSession {
                     return ctx.ignore(&message, "inventory was requested recently");
                 }
                 self.next_inventory_request = Some(now + Duration::from_secs(5));
-                return online.zone.request_inventory(online.id) || ctx.close(DisconnectReason::Other);
+                return ctx.hand_to_zone(online.zone.request_inventory(online.id)).await;
             }
             ClientMessage::TownReturn(request)
                 if let (Some(online), Some(presence)) = (&self.online, &self.presence) =>
@@ -593,8 +662,9 @@ impl WorldSession {
                 };
             }
             ClientMessage::Recommend(request) if let Some(online) = &self.online => {
-                return online.zone.recommend(online.id, request.target).await
-                    || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(online.zone.recommend(online.id, request.target))
+                    .await;
             }
             message @ (ClientMessage::PartyInvite(_)
             | ClientMessage::PartyAnswer(_)
@@ -625,7 +695,9 @@ impl WorldSession {
                 return true;
             }
             ClientMessage::QuestRequest(request) if let Some(online) = &self.online => {
-                return online.zone.quest_request(online.id, request) || ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(online.zone.quest_request(online.id, request))
+                    .await;
             }
             message
                 if (0x0b00..=0x0bff).contains(&message.id())
@@ -634,8 +706,9 @@ impl WorldSession {
                 if let (Some(online), Some(request)) =
                     (&self.online, crate::clans::Request::from_client(&message))
                 {
-                    return online.zone.clan_request(online.id, request)
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.clan_request(online.id, request))
+                        .await;
                 }
                 return ctx.ignore(&message, "character has not entered the zone");
             }
@@ -655,14 +728,17 @@ impl WorldSession {
                 if let Some(online) = &self.online
                     && let Some(request) = crate::zone::social::Request::from_client(message)
                 {
-                    return online.zone.social_request(online.id, request)
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.social_request(online.id, request))
+                        .await;
                 }
                 return true;
             }
             ClientMessage::NameChange(request) => {
                 if let Some(online) = &self.online {
-                    return online.zone.name_change(online.id, request) || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.name_change(online.id, request))
+                        .await;
                 }
                 return true;
             }
@@ -808,15 +884,17 @@ impl WorldSession {
             }
             message if let Some(request) = crate::zone::stalls::Request::from_client(&message) => {
                 if let Some(online) = &self.online {
-                    return online.zone.stall_request(online.id, request).await
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.stall_request(online.id, request))
+                        .await;
                 }
                 return ctx.close(DisconnectReason::ProtocolError);
             }
             message if let Some(request) = crate::zone::familiars::Request::from_client(&message) => {
                 if let Some(online) = &self.online {
-                    return online.zone.companion_request(online.id, request)
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.companion_request(online.id, request))
+                        .await;
                 }
                 return ctx.close(DisconnectReason::ProtocolError);
             }
@@ -854,8 +932,9 @@ impl WorldSession {
             {
                 let Some(online) = &self.online else { return false };
                 if let Some(request) = crate::zone::mall::Request::from_client(&message) {
-                    return online.zone.mall_request(online.id, request).await
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.mall_request(online.id, request))
+                        .await;
                 }
                 return false;
             }
@@ -863,46 +942,51 @@ impl WorldSession {
                 if let Some(online) = &self.online
                     && let Some(request) = crate::zone::item_extras::Request::from_client(&message)
                 {
-                    return online.zone.item_extra_request(online.id, request).await
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.item_extra_request(online.id, request))
+                        .await;
                 }
                 if let Some(online) = &self.online
                     && let Some(request) = crate::zone::inventory::seals::Request::from_client(&message)
                 {
-                    return online.zone.seal_request(online.id, request).await
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.seal_request(online.id, request))
+                        .await;
                 }
                 return ctx.stub_m13_request(message, dead);
             }
             message if let Some(online) = &self.online => {
                 if let Some(request) = crate::zone::skills::PointAndClassRequest::from_client(&message) {
-                    return online.zone.point_and_class_request(online.id, request)
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.point_and_class_request(online.id, request))
+                        .await;
                 }
                 if let Some(request) = crate::zone::skills::Request::from_client(&message) {
-                    return online.zone.skill_request(online.id, request)
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.skill_request(online.id, request))
+                        .await;
                 }
                 if let Some(request) = crate::zone::inventory::TransferRequest::from_client(&message) {
-                    return online.zone.transfer_request(online.id, request).await
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.transfer_request(online.id, request))
+                        .await;
                 }
                 if let Some(request) = crate::zone::inventory::Request::from_client(&message) {
-                    return online.zone.item_request(online.id, request).await
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.item_request(online.id, request))
+                        .await;
                 }
                 if let Some(request) = crate::zone::inventory::WindowRequest::from_client(&message) {
-                    return online.zone.npc_window_request(online.id, request)
-                        || ctx.close(DisconnectReason::Other);
+                    return ctx
+                        .hand_to_zone(online.zone.npc_window_request(online.id, request))
+                        .await;
                 }
                 let Some(request) = CombatRequest::from_client(&message) else {
                     return ctx.refuse_unavailable(&message, "request is not implemented");
                 };
-                if online.zone.combat_request(online.id, request) {
-                    return true;
-                }
-                debug!(character = %online.id, message_id = message.id(), reason = "zone_queue_unavailable", "combat request refused");
-                return ctx.close(DisconnectReason::Other);
+                return ctx
+                    .hand_to_zone(online.zone.combat_request(online.id, request))
+                    .await;
             }
             message => return ctx.refuse_unavailable(&message, "character has not entered the zone"),
         };

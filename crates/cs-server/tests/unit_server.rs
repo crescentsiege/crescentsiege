@@ -100,6 +100,8 @@ mod item_variants;
 mod leave_moves;
 #[path = "unit_server/login_checks.rs"]
 mod login_checks;
+#[path = "unit_server/logouts.rs"]
+mod logouts;
 #[path = "unit_server/mall.rs"]
 mod mall;
 #[path = "unit_server/market.rs"]

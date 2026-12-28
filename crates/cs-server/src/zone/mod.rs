@@ -1009,20 +1009,31 @@ impl ZoneHandle {
         self.clock.tick.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn posture(&self, character: CharId, sitting: bool) -> bool {
-        self.commands
-            .try_send(Command::Posture(character, sitting))
-            .is_ok()
+    /// SRV-010A: queues a player's request, waiting for room while the zone is behind rather
+    /// than refusing it, so that lag alone never ends a session. The queue stays bounded: each
+    /// session waits with at most one command, and its reader stops taking the client's frames
+    /// meanwhile. False once the zone has stopped or become unavailable.
+    async fn queue(&self, command: Command) -> bool {
+        let mut health = self.health.clone();
+        tokio::select! {
+            biased;
+            sent = self.commands.send(command) => sent.is_ok(),
+            _ = health.wait_for(|available| !*available) => false,
+        }
+    }
+
+    pub(crate) async fn posture(&self, character: CharId, sitting: bool) -> bool {
+        self.queue(Command::Posture(character, sitting)).await
     }
 
     /// ARCH-082 (Q-2329): passed after an ordered request ([`moves_first`]) with the fence
     /// [`MoveReports::fence`] returned.
-    pub(crate) fn fence(&self, character: CharId, fence: u64) -> bool {
-        self.commands.try_send(Command::Fence(character, fence)).is_ok()
+    pub(crate) async fn fence(&self, character: CharId, fence: u64) -> bool {
+        self.queue(Command::Fence(character, fence)).await
     }
 
-    pub(crate) fn emote(&self, character: CharId, emote: Emote) -> bool {
-        self.commands.try_send(Command::Emote(character, emote)).is_ok()
+    pub(crate) async fn emote(&self, character: CharId, emote: Emote) -> bool {
+        self.queue(Command::Emote(character, emote)).await
     }
 
     fn deliver_quest_kills(&self, character: CharId) {
@@ -1050,10 +1061,8 @@ impl ZoneHandle {
         }
     }
 
-    pub(crate) fn quest_request(&self, character: CharId, request: cs_proto::QuestRequest) -> bool {
-        self.commands
-            .try_send(Command::QuestRequest(character, request))
-            .is_ok()
+    pub(crate) async fn quest_request(&self, character: CharId, request: cs_proto::QuestRequest) -> bool {
+        self.queue(Command::QuestRequest(character, request)).await
     }
 
     pub(crate) async fn gm_save_bind(
@@ -1089,18 +1098,16 @@ impl ZoneHandle {
             .map_err(|error| error.to_string())?
     }
 
-    pub(crate) fn clan_request(&self, character: CharId, request: crate::clans::Request) -> bool {
-        self.commands
-            .try_send(Command::ClanRequest(character, request))
-            .is_ok()
+    pub(crate) async fn clan_request(&self, character: CharId, request: crate::clans::Request) -> bool {
+        self.queue(Command::ClanRequest(character, request)).await
     }
 
     pub(super) async fn flush_clan_tags(&self) {
         let _ = self.request(Command::FlushClanTags).await;
     }
 
-    pub(crate) fn name_change(&self, id: CharId, request: cs_proto::NameChange) -> bool {
-        self.commands.try_send(Command::NameChange(id, request)).is_ok()
+    pub(crate) async fn name_change(&self, id: CharId, request: cs_proto::NameChange) -> bool {
+        self.queue(Command::NameChange(id, request)).await
     }
 
     pub(crate) async fn gm_close_room(&self, owner: CharId, level: u8) -> Result<(), ZoneError> {
@@ -1120,10 +1127,8 @@ impl ZoneHandle {
             .map_err(|_| cs_proto::SocialCode::Other)?
     }
 
-    pub(crate) fn social_request(&self, id: CharId, request: social::Request) -> bool {
-        self.commands
-            .try_send(Command::SocialRequest(id, request))
-            .is_ok()
+    pub(crate) async fn social_request(&self, id: CharId, request: social::Request) -> bool {
+        self.queue(Command::SocialRequest(id, request)).await
     }
 
     /// Returns once the request has been answered (MSG-082), or false when the zone is gone.
@@ -1158,26 +1163,25 @@ impl ZoneHandle {
         }
     }
 
-    pub(crate) fn npc_window_request(&self, character: CharId, request: inventory::WindowRequest) -> bool {
-        self.commands
-            .try_send(Command::NpcWindowRequest(character, request))
-            .is_ok()
+    pub(crate) async fn npc_window_request(
+        &self,
+        character: CharId,
+        request: inventory::WindowRequest,
+    ) -> bool {
+        self.queue(Command::NpcWindowRequest(character, request)).await
     }
 
-    pub(crate) fn point_and_class_request(
+    pub(crate) async fn point_and_class_request(
         &self,
         character: CharId,
         request: skills::PointAndClassRequest,
     ) -> bool {
-        self.commands
-            .try_send(Command::PointAndClassRequest(character, request))
-            .is_ok()
+        self.queue(Command::PointAndClassRequest(character, request))
+            .await
     }
 
-    pub(crate) fn combat_request(&self, character: CharId, request: CombatRequest) -> bool {
-        self.commands
-            .try_send(Command::CombatRequest(character, request))
-            .is_ok()
+    pub(crate) async fn combat_request(&self, character: CharId, request: CombatRequest) -> bool {
+        self.queue(Command::CombatRequest(character, request)).await
     }
 
     pub(crate) async fn war_spawns(&self, war: u16, spawn: bool) -> Result<(), ZoneError> {
@@ -1379,12 +1383,12 @@ impl ZoneHandle {
             .unwrap_or(false)
     }
 
-    pub(crate) fn ground_request(&self, id: CharId, request: GroundRequest) -> bool {
-        self.commands.try_send(Command::Ground(id, request)).is_ok()
+    pub(crate) async fn ground_request(&self, id: CharId, request: GroundRequest) -> bool {
+        self.queue(Command::Ground(id, request)).await
     }
 
-    pub(crate) fn request_inventory(&self, id: CharId) -> bool {
-        self.commands.try_send(Command::InventoryRequest(id)).is_ok()
+    pub(crate) async fn request_inventory(&self, id: CharId) -> bool {
+        self.queue(Command::InventoryRequest(id)).await
     }
 
     pub(crate) async fn seal_locations(
@@ -1422,10 +1426,8 @@ impl ZoneHandle {
             .await?
     }
 
-    pub(crate) fn companion_request(&self, character: CharId, request: familiars::Request) -> bool {
-        self.commands
-            .try_send(Command::CompanionRequest(character, request))
-            .is_ok()
+    pub(crate) async fn companion_request(&self, character: CharId, request: familiars::Request) -> bool {
+        self.queue(Command::CompanionRequest(character, request)).await
     }
 
     /// WLD-098 (Q-2171): counts a client message once the zone has handled the commands sent
@@ -1436,10 +1438,8 @@ impl ZoneHandle {
             .is_ok()
     }
 
-    pub(crate) fn skill_request(&self, character: CharId, request: skills::Request) -> bool {
-        self.commands
-            .try_send(Command::SkillRequest(character, request))
-            .is_ok()
+    pub(crate) async fn skill_request(&self, character: CharId, request: skills::Request) -> bool {
+        self.queue(Command::SkillRequest(character, request)).await
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1725,6 +1725,7 @@ impl ZoneSupervisor {
             world,
             maps,
             tick: 0,
+            moves_tick: 0,
             tick_at: Instant::now(),
             tick_due: Instant::now(),
             request_offset: Duration::ZERO,
@@ -1934,6 +1935,9 @@ struct Zone {
     /// one that has it, and perhaps others), so a move rechecks only the pairs a stealth can
     /// change (SRV-010A). `None` at other times.
     stealthed: Option<BTreeSet<EntityId>>,
+    /// The tick whose run last took its players' move reports: the per-tick input cap allows
+    /// one cap for each tick period since (ARCH-082, Q-2456).
+    moves_tick: u64,
     tick_at: Instant,
     /// When the current tick was due: the boundary a request's arrival is measured from (Q-2367).
     tick_due: Instant,

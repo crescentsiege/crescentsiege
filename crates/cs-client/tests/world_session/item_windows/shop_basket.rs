@@ -17,6 +17,12 @@ sell = { group = 'base_sell', tab = 'base_buy/btn_to_sell', commit = 'base_sell/
 /// A shop layout with two merchant cells, four bag cells, three basket cells and the two mode groups, each with its
 /// own money and weight texts. A group's controls are placed from the group's corner.
 fn basket_shop(content: &mut FrontContent) {
+    shaped_shop(content, false);
+}
+
+/// [basket_shop], or with `gold_in_groups` the same with no `btn_gold` at the root and one in each mode group, beside
+/// a narrower `text_weight`, and an `img_currency_1` in each beside a narrower `string_item_name`.
+fn shaped_shop(content: &mut FrontContent, gold_in_groups: bool) {
     let text = "kind='text'\nfont={role='default',size=12}";
     let button = "kind='button'";
     let shop = "kind='area'\narea_kind='items_shop'";
@@ -39,15 +45,22 @@ fn basket_shop(content: &mut FrontContent) {
         ("string_page", "[5,5,80,23]", text),
         ("btn_gold", "[95,95,115,115]", button),
     ] {
-        children += &node("root.children", id, rect, kind);
+        if !(gold_in_groups && id == "btn_gold") {
+            children += &node("root.children", id, rect, kind);
+        }
     }
+    let (money, weight) = if gold_in_groups {
+        ("[2,2,98,15]", "[2,16,98,29]")
+    } else {
+        ("[2,2,122,15]", "[2,16,122,29]")
+    };
     for (group, rect, controls) in [
         (
             "base_buy",
             "[120,25,244,100]",
             vec![
-                ("string_item_name", "[2,2,122,15]", text),
-                ("text_weight", "[2,16,122,29]", text),
+                ("string_item_name", money, text),
+                ("text_weight", weight, text),
                 ("btn_buy", "[2,31,40,45]", button),
                 ("btn_clear", "[42,31,80,45]", button),
                 ("btn_to_sell", "[82,31,122,45]", button),
@@ -60,8 +73,8 @@ fn basket_shop(content: &mut FrontContent) {
             "base_sell",
             "[120,104,244,178]",
             vec![
-                ("string_item_name", "[2,2,122,15]", text),
-                ("text_weight", "[2,16,122,29]", text),
+                ("string_item_name", money, text),
+                ("text_weight", weight, text),
                 ("btn_sell", "[2,31,40,45]", button),
                 ("btn_clear", "[42,31,80,45]", button),
                 ("btn_to_buy", "[82,31,122,45]", button),
@@ -70,7 +83,12 @@ fn basket_shop(content: &mut FrontContent) {
         ),
     ] {
         children += &node("root.children", group, rect, "kind='window'");
-        for (id, rect, kind) in controls {
+        let gold = [
+            ("btn_gold", "[100,16,122,29]", button),
+            ("img_currency_1", "[100,2,122,15]", "kind='image'"),
+        ];
+        let gold = gold.into_iter().filter(|_| gold_in_groups);
+        for (id, rect, kind) in controls.into_iter().chain(gold) {
             children += &node("root.children.children", id, rect, kind);
         }
     }
@@ -606,4 +624,94 @@ fn iwn_063a_q2413_a_shop_without_a_basket_buys_at_once() {
     assert_eq!(logged(&log, &buy(0, 100, 2, 0, 10, 0)), 1);
     assert_eq!(cell(&front, 0), None);
     assert!(!disabled(&front, "base_buy/btn_buy"));
+}
+
+// IWN-063A (Q-2413), IWN-062: with no root `btn_gold` and a copy in each mode group (the window's search naming the
+// root and both groups), every group's copy shows while the shop's `currency` is 0 and hides otherwise, every group's
+// `img_currency_1` shows only while it is 1, its money and weight texts are written, and a press on the sell group's copy acts as one on the buy group's: the shop gives
+// `btn_gold` no press of its own, so neither sends, prints, opens or switches anything.
+#[test]
+fn iwn_063a_q2413_every_mode_groups_btn_gold_follows_the_currency() {
+    let points = ServerMessage::ShopOpen {
+        npc: NPC,
+        shop: 4,
+        currency: 1,
+        tax_percent: 0,
+        grant: None,
+        pages: 1,
+        page_size: 2,
+        entries: vec![],
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, snapshot(120, 0, 60, vec![]))
+        .on_send(ClientMessage::Emote { action: 0 }, [(0, wares(10, 20))])
+        .on_send(ClientMessage::Emote { action: 1 }, [(0, points)]);
+    let settings = format!("{BASKET}[iwn.windows.shop]\nsearch = ['root', 'base_buy', 'base_sell']\n");
+    let (mut front, mut clock, log) = start_shaped(script, false, &settings, "0.05", |content| {
+        shaped_shop(content, true)
+    });
+    let hidden = |front: &FrontRuntime, path: &str| {
+        window_tree(front, "shop")
+            .node(shop_node(front, path))
+            .unwrap()
+            .hidden
+    };
+    fired(&mut front, &mut clock, 0);
+    assert!(visible(&front, "base_buy/btn_gold"));
+    assert!(!hidden(&front, "base_sell/btn_gold"));
+    assert!(hidden(&front, "base_buy/img_currency_1"));
+    assert!(hidden(&front, "base_sell/img_currency_1"));
+    assert_eq!(shop_text(&front, "base_sell/string_item_name"), "120");
+    for control in ["string_item_name", "text_weight"] {
+        let buying = shop_text(&front, &format!("base_buy/{control}"));
+        assert!(!buying.is_empty(), "{control}");
+        assert_eq!(
+            shop_text(&front, &format!("base_sell/{control}")),
+            buying,
+            "{control}"
+        );
+    }
+
+    // What a press on `path` does: the messages sent, the lines printed, whether the count dialog or the yes/no box
+    // opened, whether the shop is still shown and in the same mode.
+    let press = |front: &mut FrontRuntime, clock: &mut FrameLoop, path: &str| {
+        let sent = log.messages().len();
+        let printed = front.hud().unwrap().lines().len();
+        let mode = visible(front, "base_sell");
+        press_path(front, clock, path);
+        (
+            log.messages()
+                .into_iter()
+                .skip(sent)
+                .map(|entry| entry.message)
+                .collect::<Vec<_>>(),
+            front.hud().unwrap().lines().len() - printed,
+            shown(front, "count_dialog"),
+            shown(front, "confirm_box"),
+            shown(front, "shop"),
+            visible(front, "base_sell") == mode,
+        )
+    };
+    let buying = press(&mut front, &mut clock, "base_buy/btn_gold");
+    assert_eq!(buying, (Vec::new(), 0, false, false, true, true));
+    press_path(&mut front, &mut clock, "base_buy/btn_to_sell");
+    assert!(visible(&front, "base_sell") && !visible(&front, "base_buy"));
+    assert!(
+        visible(&front, "base_sell/btn_gold"),
+        "the sell group's money button shows"
+    );
+    let selling = press(&mut front, &mut clock, "base_sell/btn_gold");
+    assert_eq!(selling, buying);
+
+    // A points shop shows its currency instead of either copy.
+    fired(&mut front, &mut clock, 1);
+    assert!(shown(&front, "shop"));
+    assert!(hidden(&front, "base_buy/btn_gold"));
+    assert!(hidden(&front, "base_sell/btn_gold"));
+    assert!(visible(&front, "base_buy/img_currency_1"));
+    assert!(!hidden(&front, "base_sell/img_currency_1"));
+    assert_eq!(
+        shop_text(&front, "base_sell/string_item_name"),
+        shop_text(&front, "base_buy/string_item_name")
+    );
 }

@@ -34,8 +34,8 @@ use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsConnector;
 
 pub use connection::{
-    BatchError, BatchFull, BatchSent, CLOSE_DRAIN_BYTES, CLOSE_DRAIN_TIME, CloseInfo, ConnectionHandle,
-    ConnectionStats, Event, Inbound, LimitsPhase, SendOutcome, TrySendError,
+    BatchError, BatchFull, BatchSent, CLOSE_DRAIN_BYTES, CLOSE_DRAIN_TIME, CloseCause, CloseInfo,
+    ConnectionHandle, ConnectionStats, Event, Inbound, LimitsPhase, SendOutcome, TrySendError,
 };
 pub use cs_proto::DisconnectReason;
 pub use delay::{LinkDelay, MAX_LINK_DELAY};

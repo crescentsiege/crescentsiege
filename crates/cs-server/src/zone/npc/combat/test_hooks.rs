@@ -55,6 +55,12 @@ pub enum CombatTestCommand {
     /// Runs one tick whose zone clock moved on by this much since the last tick: a stalled tick
     /// (WLD-010, Q-1668). Answers `TickTimes`.
     StallTick(Duration),
+    /// Runs one tick that covers this many tick periods, as the run after a lag does (ARCH-082,
+    /// Q-2456): the tick counter moves on by that many. Answers `Applied`.
+    TickCovering(u64),
+    /// Holds the zone's actor for this long on the tokio clock, as a zone that has fallen behind
+    /// holds it: nothing it is sent meanwhile is handled (SRV-010A). Answers `Applied` after.
+    Block(Duration),
     AdvanceClock {
         elapsed: Duration,
         game: Duration,
@@ -345,6 +351,16 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
                 worst: elapsed,
                 mean: elapsed,
             });
+        }
+        CombatTestCommand::TickCovering(periods) => {
+            if !ctx.simulation.manual_ticks() {
+                return None;
+            }
+            ctx.tick = ctx.tick.saturating_add(periods.saturating_sub(1));
+            manual_tick(ctx, Duration::from_secs_f64(1.0 / f64::from(ctx.hz.max(1)))).await;
+        }
+        CombatTestCommand::Block(held) => {
+            tokio::time::sleep(held).await;
         }
         CombatTestCommand::FaintNpc(id) => {
             ctx.npcs.entities.get(&id)?;

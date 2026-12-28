@@ -46,6 +46,15 @@ fn address(index: usize) -> SocketAddr {
 
 /// An arena of `players` with no one in the world yet; `place` gives each one's start.
 async fn crowd(names: &[String], place: impl Fn(usize) -> (f32, f32)) -> Arena {
+    crowd_with(names, place, |_| {}).await
+}
+
+/// As [`crowd`], with `edit` applied to the server's configuration.
+async fn crowd_with(
+    names: &[String],
+    place: impl Fn(usize) -> (f32, f32),
+    edit: impl FnOnce(&mut ServerConfig),
+) -> Arena {
     let players: Vec<Player<'_>> = names
         .iter()
         .enumerate()
@@ -56,6 +65,7 @@ async fn crowd(names: &[String], place: impl Fn(usize) -> (f32, f32)) -> Arena {
         .collect();
     let mut arena = Arena::seeded(crowd_content(), &players, |config| {
         config.worlds[0].capacity = config.worlds[0].capacity.max(names.len() as u32 + 8);
+        edit(config);
     })
     .await;
     for (index, name) in names.iter().enumerate() {
@@ -268,9 +278,9 @@ async fn srv_010a_crowd_bench() {
         let mut ticks: Vec<(Duration, TickPhases)> = Vec::new();
         let mut received = 0usize;
         for tick in 0..24u16 {
-            // One player at a time: the zone's command queue is shared, and a request it cannot
-            // take closes the connection (world/session.rs), so a burst from every bot at once
-            // would test that instead.
+            // One player at a time, each move taken in before the next is sent, so that the
+            // timed tick has every player's move (a burst from every bot at once would wait on
+            // the zone's shared command queue instead).
             for index in 0..size {
                 let (x, z) = place(index);
                 let leg = f32::from(tick % 20);
@@ -317,4 +327,311 @@ async fn srv_010a_crowd_bench() {
         eprint!("{report}");
     }
     eprintln!("srv_010a_crowd_bench (micros, median/worst over 20 ticks):\n{report}");
+}
+
+/// The emotes `of` made that `messages` show.
+fn emotes_of(messages: &[ServerMessage], of: EntityId) -> usize {
+    messages
+        .iter()
+        .filter(|message| matches!(message, ServerMessage::EntityAction(action) if action.id == of))
+        .count()
+}
+
+/// SRV-010A: a zone that falls behind holds its players' requests back rather than closing
+/// their connections. Four players send 60 emotes each while their zone's actor is held, more
+/// than the zone's queue (128 commands) holds with their WLD-098 counts; a client whose own
+/// queue fills waits and sends again, as the stream backs up. Once the zone catches up it
+/// handles every emote, and the players are all still in the world.
+#[tokio::test]
+async fn srv_010a_a_zone_behind_holds_requests_back_without_closing() {
+    const EMOTERS: usize = 4;
+    const EMOTES: usize = 60;
+    let names: Vec<String> = (0..=EMOTERS).map(|index| format!("crowd{index}")).collect();
+    let mut arena = crowd_with(
+        &names,
+        |index| (20.0 + index as f32, 20.0),
+        |config| {
+            config.limits.rate_other_burst = 4096;
+        },
+    )
+    .await;
+    for index in 0..=EMOTERS {
+        arena.messages(index).await;
+    }
+    let flood = async {
+        for _ in 0..EMOTES {
+            for bot in &arena.bots[..EMOTERS] {
+                let emote = cs_bot::proto::ClientMessage::Emote(cs_bot::proto::Emote { action: 1 });
+                while let Err(error) = bot.send(emote.clone()) {
+                    assert!(matches!(error, cs_bot::BotError::QueueFull), "{error:?}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    };
+    let (held, ()) = tokio::join!(arena.command(Command::Block(Duration::from_millis(500))), flood);
+    assert!(matches!(held, Some(Reply::Applied)), "{held:?}");
+    let watcher = arena.messages(EMOTERS).await;
+    for index in 0..EMOTERS {
+        let sent = arena.messages(index).await;
+        assert!(
+            !sent
+                .iter()
+                .any(|message| matches!(message, ServerMessage::Disconnect(_))),
+            "player {index} was closed: {sent:?}"
+        );
+        let emoter = arena.ids[index];
+        assert_eq!(emotes_of(&sent, emoter), EMOTES, "player {index}");
+        assert_eq!(
+            emotes_of(&watcher, emoter),
+            EMOTES,
+            "player {index}, seen by the watcher"
+        );
+    }
+    arena.stop().await;
+}
+
+/// The move reports zone 1 has dropped for its per-tick cap so far.
+fn dropped_inputs(arena: &Arena) -> u64 {
+    arena
+        .harness
+        .server()
+        .zone_tick_stats()
+        .iter()
+        .find(|stats| stats.zone == 1)
+        .map_or(0, |stats| stats.dropped_inputs)
+}
+
+/// ARCH-082, SRV-010A (Q-2456): the input cap counts tick periods, not runs. Eight reports (the
+/// cap is 4) taken by a run that covers two periods, because the zone lagged, all apply; the
+/// same eight before a one-period run still lose four, dropped and counted.
+#[tokio::test]
+async fn arch_082_q_2456_a_run_covering_several_periods_allows_the_cap_for_each() {
+    let names = vec![String::from("lagged")];
+    let mut arena = crowd(&names, |_| (20.0, 20.0)).await;
+    arena.messages(0).await;
+    let at = [20.0, 0.0, 20.0];
+    let mut seq = 0;
+    let mut burst = |arena: &Arena| {
+        for _ in 0..8 {
+            seq += 1;
+            arena.bots[0].move_input(input(at, seq, MoveMode::Stop)).unwrap();
+        }
+    };
+    let before = dropped_inputs(&arena);
+    burst(&arena);
+    arena.messages(0).await;
+    arena.apply(Command::TickCovering(2)).await;
+    assert_eq!(
+        dropped_inputs(&arena),
+        before,
+        "a two-period run drops none of eight"
+    );
+
+    burst(&arena);
+    arena.messages(0).await;
+    arena.tick(1).await;
+    assert_eq!(
+        dropped_inputs(&arena),
+        before + 4,
+        "a one-period run keeps the cap"
+    );
+    arena.stop().await;
+}
+
+/// SRV-010A: a tick's moves go to each viewer as one batch, one wake of its connection's writer
+/// however many players moved, in the order each would have been sent alone (the recorder
+/// above pins that order). Eight players walk one step each in a viewer's area; the viewer's
+/// connection is woken once by the tick, and the viewer is sent all eight moves.
+#[tokio::test]
+async fn srv_010a_a_ticks_moves_reach_each_viewer_in_one_wake() {
+    const MOVERS: usize = 8;
+    let names: Vec<String> = (0..=MOVERS).map(|index| format!("batch{index}")).collect();
+    let place = |index: usize| (6.0 + index as f32, 8.0);
+    let mut arena = crowd(&names, place).await;
+    for index in 0..=MOVERS {
+        arena.messages(index).await;
+    }
+    for index in 0..MOVERS {
+        let (x, z) = place(index);
+        arena.bots[index]
+            .move_input(input([x + 0.2, 0.0, z], 1, MoveMode::Run))
+            .unwrap();
+        arena.messages(index).await;
+    }
+    let server = arena.harness.server();
+    let viewer = arena.chars[MOVERS];
+    let wakes = || {
+        server
+            .connection_stats_for_test(WORLD, viewer)
+            .unwrap()
+            .outbound_wakes
+    };
+    let before = wakes();
+    arena.tick(1).await;
+    let after = wakes();
+    let movers: Vec<EntityId> = arena.ids[..MOVERS].to_vec();
+    let moves = arena
+        .messages(MOVERS)
+        .await
+        .into_iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntityMove(update) => Some(update.id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(moves, movers, "each mover's step, in the due order");
+    assert_eq!(after - before, 1, "one wake for the tick's moves");
+    arena.stop().await;
+}
+
+/// SRV-010A: a tick with 400 players in one interest area never exhausts a viewer's reliable
+/// reserve (NET-032), so it neither loses a reliable message nor closes a connection, even on
+/// this one-thread runtime, where no connection's writer drains its queue while the tick runs.
+/// Every player steps each tick and a quarter of them fight; the moves are unreliable and may
+/// be dropped above half a queue.
+#[tokio::test]
+async fn srv_010a_a_400_viewer_tick_never_exhausts_the_reliable_reserve() {
+    const PLAYERS: usize = 400;
+    let names: Vec<String> = (0..PLAYERS).map(|index| format!("reserve{index}")).collect();
+    let place = |index: usize| (10.0 + 0.6 * (index % 20) as f32, 10.0 + 0.6 * (index / 20) as f32);
+    let mut arena = crowd(&names, place).await;
+    let target = arena.npc(2).await;
+    for index in 0..PLAYERS {
+        if index.is_multiple_of(4) {
+            arena.bots[index].attack_start(target).unwrap();
+        }
+        arena.messages(index).await;
+    }
+    // The most messages any viewer had waiting after a tick: the tick's moves to it pile up.
+    let mut deepest = 0;
+    for tick in 0..3u16 {
+        for index in 0..PLAYERS {
+            let (x, z) = place(index);
+            let step = 0.2 * f32::from(tick + 1);
+            arena.bots[index]
+                .move_input(input([x + step, 0.0, z], tick + 1, MoveMode::Run))
+                .unwrap();
+            arena.messages(index).await;
+        }
+        arena.tick(1).await;
+        let server = arena.harness.server();
+        for (index, &character) in arena.chars.iter().enumerate() {
+            let stats = server.connection_stats_for_test(WORLD, character).unwrap();
+            assert!(
+                !stats.overflowed,
+                "player {index}'s reserve ran out at tick {tick}: {stats:?}"
+            );
+            deepest = deepest.max(stats.outbound_queued);
+        }
+        for index in 0..PLAYERS {
+            let sent = arena.messages(index).await;
+            assert!(
+                !sent
+                    .iter()
+                    .any(|message| matches!(message, ServerMessage::Disconnect(_))),
+                "player {index} was closed at tick {tick}"
+            );
+        }
+    }
+    assert!(
+        deepest >= PLAYERS - 1,
+        "no viewer's queue held a tick's moves: {deepest}"
+    );
+    arena.stop().await;
+}
+
+/// How a session waiting on its zone is ended from outside.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    /// A second login to the account (SES-006): the lease asks the session to end.
+    NewerLogin,
+    /// A ban of the account (GM-010).
+    Ban,
+}
+
+/// SRV-010A: a session waiting for room in its zone's queue still acts on a newer login or a
+/// ban at once, not once the zone catches up. Zone 1's actor is held for 3 s while its player
+/// floods emotes, so the session waits; the ending must close it within a second.
+async fn a_waiting_session_is_ended_promptly(ending: Ending) {
+    let names = vec![String::from("waiting")];
+    let mut arena = crowd_with(
+        &names,
+        |_| (20.0, 20.0),
+        |config| {
+            config.limits.rate_other_burst = 4096;
+        },
+    )
+    .await;
+    arena.messages(0).await;
+    let account = arena
+        .harness
+        .storage()
+        .get_account_by_name(&names[0])
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let server = arena.harness.server();
+    let harness = &arena.harness;
+    let bot = &mut arena.bots[0];
+    let hold = server.test_combat(WORLD, 1, Command::Block(Duration::from_secs(3)));
+    let end = async {
+        for _ in 0..200 {
+            let emote = cs_bot::proto::ClientMessage::Emote(cs_bot::proto::Emote { action: 1 });
+            if bot.send(emote).is_err() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        let closed = async {
+            let reason = timeout(Duration::from_secs(1), async {
+                loop {
+                    match bot.recv().await {
+                        Ok(_) => {}
+                        Err(cs_bot::BotError::Disconnected(reason)) => return reason,
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            })
+            .await;
+            (reason, started.elapsed())
+        };
+        let act = async {
+            match ending {
+                Ending::NewerLogin => {
+                    let mut login = harness.connect_from(address(7)).unwrap();
+                    let hello = Bot::hello_request("0.1.0", Platform::Linux, REALM, Role::Login);
+                    login.hello(hello).await.unwrap().unwrap();
+                    let _ = login.login(&names[0], PASSWORD).await;
+                }
+                Ending::Ban => server.ban_account(account, None, None).await.unwrap(),
+            }
+        };
+        tokio::join!(closed, act).0
+    };
+    let (held, (reason, after)) = tokio::join!(hold, end);
+    assert!(matches!(held, Some(Reply::Applied)), "{held:?}");
+    let expected = match ending {
+        Ending::NewerLogin => cs_bot::proto::DisconnectReason::DuplicateLogin,
+        Ending::Ban => cs_bot::proto::DisconnectReason::Banned,
+    };
+    assert_eq!(
+        reason.ok(),
+        Some(expected),
+        "{ending:?}: the waiting session was not closed within a second ({after:?})"
+    );
+    arena.stop().await;
+}
+
+#[tokio::test]
+async fn srv_010a_ses_006_a_session_waiting_on_its_zone_yields_to_a_newer_login_at_once() {
+    a_waiting_session_is_ended_promptly(Ending::NewerLogin).await;
+}
+
+#[tokio::test]
+async fn srv_010a_gm_010_a_session_waiting_on_its_zone_is_banned_at_once() {
+    a_waiting_session_is_ended_promptly(Ending::Ban).await;
 }

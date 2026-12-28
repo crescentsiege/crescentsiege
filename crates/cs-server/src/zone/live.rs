@@ -59,8 +59,18 @@ impl Zone {
         }
     }
 
+    /// ARCH-082 (Q-2456): the input cap for reports taken for tick period `period`: the per-tick
+    /// cap for each period since the last tick run took the reports (at least one), so a run
+    /// that covers several periods, because the zone lagged, drops no input for the lag alone
+    /// while a flooder is held to the same rate over time.
+    fn input_cap_for(&self, period: u64) -> usize {
+        let periods = usize::try_from(period.saturating_sub(self.moves_tick).max(1)).unwrap_or(usize::MAX);
+        self.simulation.input_cap.saturating_mul(periods)
+    }
+
     pub(super) async fn step(&mut self) {
-        let cap = self.simulation.input_cap;
+        let cap = self.input_cap_for(self.tick);
+        self.moves_tick = self.moves_tick.max(self.tick);
         let batches: Vec<_> = self
             .residents
             .iter_mut()
@@ -123,7 +133,8 @@ impl Zone {
     /// [`Self::neighbours`] would, but viewer by viewer (SRV-010A): a viewer's moves go to its
     /// connection one after another, and what is the same for every viewer (the mover's region,
     /// visibility and stealth) is looked up once. Each viewer gets the moves it would get mover
-    /// by mover, in the same order: the due order.
+    /// by mover, in the same order: the due order, and as one batch (one lock of its queue, one
+    /// wake of its connection's writer).
     fn broadcast_moves(&self, due: Vec<EntityMove>) {
         struct Mover {
             id: EntityId,
@@ -148,8 +159,9 @@ impl Zone {
         if movers.is_empty() {
             return;
         }
-        let mut queued = 0;
+        let mut queued = 0usize;
         let mut seen = Vec::with_capacity(movers.len());
+        let mut batch = Vec::with_capacity(movers.len());
         for (region, viewers) in self.player_regions.members() {
             seen.clear();
             seen.extend(
@@ -167,13 +179,17 @@ impl Zone {
                         && !self.stealth_interest.contains_key(&(mover.id, viewer))
                         && !(mover.stealthed && self.hidden_from(viewer, mover.id))
                     {
-                        player.output.send(Role::World, mover.message.clone());
-                        queued += 1;
+                        batch.push(mover.message.clone());
                     }
+                }
+                if !batch.is_empty() {
+                    queued += batch.len();
+                    player.output.send_all(Role::World, std::mem::take(&mut batch));
                 }
             }
         }
-        self.fanout.fetch_add(queued, Ordering::Relaxed);
+        self.fanout
+            .fetch_add(u64::try_from(queued).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     /// WLD-010: the character has the `stunned` or `rooted` state, or is a member of a chat room.
@@ -224,7 +240,15 @@ impl Zone {
         if self.applying_moves {
             return;
         }
-        let cap = self.simulation.input_cap;
+        // Between runs a request's reports count against the next tick's period, or a later
+        // one when the request arrived that many periods after this tick was due.
+        let period = Duration::from_secs_f64(1.0 / f64::from(self.hz.max(1)));
+        let behind = self.request_offset.as_nanos() / period.as_nanos().max(1);
+        let cap = self.input_cap_for(
+            self.tick
+                .saturating_add(1)
+                .saturating_add(u64::try_from(behind).unwrap_or(u64::MAX)),
+        );
         let Some(resident) = self
             .residents
             .get_mut(&entity)

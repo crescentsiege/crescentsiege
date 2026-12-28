@@ -50,6 +50,11 @@ pub struct CloseInfo {
     /// The peer's explicit Disconnect, including its optional detail.
     /// EOF, local failures and locally initiated closes have no peer message.
     pub peer_disconnect: Option<Disconnect>,
+    /// What ended the connection, finer than `reason`: a full outbound queue and an idle peer both
+    /// close with `Timeout`, for example (NET-030 to NET-033).
+    pub cause: CloseCause,
+    /// Whether this side's `Disconnect` was written in full before the close (NET-033).
+    pub goodbye: bool,
 }
 
 impl Default for CloseInfo {
@@ -57,7 +62,77 @@ impl Default for CloseInfo {
         Self {
             reason: DisconnectReason::Other,
             peer_disconnect: None,
+            cause: CloseCause::Internal,
+            goodbye: false,
         }
+    }
+}
+
+/// What ended a connection, as [`CloseInfo::cause`] reports it. [`Self::as_str`] names it in
+/// snake case, for logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseCause {
+    /// The peer sent `Disconnect` (NET-033).
+    PeerDisconnect,
+    /// The peer closed its side between frames, with no `Disconnect`.
+    PeerClosed,
+    /// Reading from the stream failed.
+    ReadError,
+    /// Writing to the stream failed.
+    WriteError,
+    /// No first message within the first-message time (NET-031).
+    FirstMessageTimeout,
+    /// Nothing received within the idle time (NET-030).
+    IdleTimeout,
+    /// The login was not completed within the login time (NET-031).
+    LoginTimeout,
+    /// The outbound queue stayed full past its time (NET-032).
+    QueueFull,
+    /// A frame or message was rejected either way: over a limit, malformed, or one that does not
+    /// decode or encode (NET-011, NET-021, NET-022).
+    ProtocolError,
+    /// The application did not take a received message within its stall time.
+    ApplicationStalled,
+    /// The application dropped its receive half or never installed its hooks.
+    ApplicationClosed,
+    /// The application's pre-decode or extension hook panicked.
+    HookPanicked,
+    /// The application asked for the close ([`ConnectionHandle::close`],
+    /// [`ConnectionHandle::close_after_flush`], or a queued `Disconnect`).
+    LocalClose,
+    /// The application closed after failing to queue its output
+    /// ([`ConnectionHandle::close_on_output_failure`]).
+    OutputFailure,
+    /// The connection task ended in an unexpected way (one of its own channels closed, or it
+    /// panicked).
+    Internal,
+}
+
+impl CloseCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PeerDisconnect => "peer_disconnect",
+            Self::PeerClosed => "peer_closed",
+            Self::ReadError => "read_error",
+            Self::WriteError => "write_error",
+            Self::FirstMessageTimeout => "first_message_timeout",
+            Self::IdleTimeout => "idle_timeout",
+            Self::LoginTimeout => "login_timeout",
+            Self::QueueFull => "queue_full",
+            Self::ProtocolError => "protocol_error",
+            Self::ApplicationStalled => "application_stalled",
+            Self::ApplicationClosed => "application_closed",
+            Self::HookPanicked => "hook_panicked",
+            Self::LocalClose => "local_close",
+            Self::OutputFailure => "output_failure",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl fmt::Display for CloseCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -190,10 +265,17 @@ pub struct ConnectionStats {
     pub outbound_dropped: u64,
     pub pre_decode_dropped: u64,
     pub outbound_queued: usize,
+    /// How many times a send woke the connection's writer: once per message queued alone, once
+    /// per batch (ENG-094, SRV-010A).
+    pub outbound_wakes: u64,
+    /// A reliable message found the queue and its reserve full (NET-032): the connection
+    /// accepts nothing more and closes at its full-queue deadline.
+    pub overflowed: bool,
 }
 
 #[derive(Default)]
 struct Counters {
+    wakes: AtomicU64,
     sent: AtomicU64,
     received: AtomicU64,
     outbound_dropped: AtomicU64,
@@ -235,7 +317,9 @@ impl<M> ConnectionHandle<M> {
     /// Request an immediate, best-effort Disconnect, even if the queue is full.
     /// Returns whether this call initiated the close.
     pub fn close(&self, reason: DisconnectReason) -> bool {
-        self.outbox.begin_close(End::notify(reason)).is_ok()
+        self.outbox
+            .begin_close(End::notify(reason, CloseCause::LocalClose))
+            .is_ok()
     }
 
     /// Stop accepting new messages and send the queued messages in order before
@@ -246,8 +330,17 @@ impl<M> ConnectionHandle<M> {
             .begin_close(End {
                 reason,
                 shutdown: Shutdown::Drain,
+                cause: CloseCause::LocalClose,
             })
             .is_ok()
+    }
+
+    /// Resolves once the connection is closing, whatever ended it: a close requested here, the
+    /// peer, a timeout, a full queue or a failed write. A task that waits on something else for
+    /// this connection (SRV-010A: a session waiting for room in its zone's queue) gives up then.
+    pub async fn closing(&self) {
+        let mut status = self.outbox.status.subscribe();
+        let _ = status.wait_for(|status| status.closing.is_some()).await;
     }
 
     /// Select the ceiling for subsequent frames in both directions. Apply the
@@ -301,6 +394,8 @@ impl<M> ConnectionHandle<M> {
             outbound_dropped: counters.outbound_dropped.load(Ordering::Relaxed),
             pre_decode_dropped: counters.pre_decode_dropped.load(Ordering::Relaxed),
             outbound_queued: self.outbox.lock().len(),
+            outbound_wakes: counters.wakes.load(Ordering::Relaxed),
+            overflowed: self.outbox.status.borrow().overflowed,
         }
     }
 }
@@ -361,6 +456,10 @@ fn is_reliable<M: Message>(message: &M) -> bool {
     M::info(message.id()).is_none_or(|info| info.reliable)
 }
 
+/// The room past its capacity that a server publication's reliable messages may still take once
+/// the queue is full (`try_send_with_grace`).
+const RELIABLE_RESERVE: usize = 128;
+
 typed_send!(ServerMessage);
 typed_send!(ClientMessage);
 
@@ -372,12 +471,28 @@ impl ConnectionHandle<ServerMessage> {
         &self,
         message: ServerMessage,
     ) -> Result<SendOutcome, TrySendError<ServerMessage>> {
-        const RELIABLE_RESERVE: usize = 128;
         let reliable = is_reliable(&message);
         self.outbox.try_send_with(
             message,
             Outgoing::Message,
             reliable,
+            &self.settings.counters,
+            RELIABLE_RESERVE,
+        )
+    }
+
+    /// As [`Self::try_send_batch_counted`], with [`Self::try_send_with_grace`]'s reserve for
+    /// reliable messages: the result is what calling `try_send_with_grace` on each message in
+    /// turn and stopping at the first error would give, under one lock of the queue and one wake
+    /// of its writer (SRV-010A: one zone tick's moves to one viewer).
+    pub fn try_send_batch_with_grace(
+        &self,
+        messages: impl IntoIterator<Item = ServerMessage>,
+    ) -> Result<BatchSent, BatchError<ServerMessage>> {
+        self.outbox.try_send_batch_with(
+            messages,
+            Outgoing::Message,
+            is_reliable,
             &self.settings.counters,
             RELIABLE_RESERVE,
         )
@@ -391,9 +506,9 @@ impl ConnectionHandle<ServerMessage> {
         if status.closing.is_some() || status.overflowed {
             return false;
         }
-        self.outbox
-            .status
-            .send_modify(|status| status.closing = Some(End::notify(DisconnectReason::Other)));
+        self.outbox.status.send_modify(|status| {
+            status.closing = Some(End::notify(DisconnectReason::Other, CloseCause::OutputFailure));
+        });
         true
     }
 }
@@ -530,6 +645,7 @@ impl<M> Outbox<M> {
             Admission::Queue => self.push(&mut queue, wrap(message)),
         }
         drop(queue);
+        counters.wakes.fetch_add(1, Ordering::Relaxed);
         self.ready.notify_one();
         Ok(SendOutcome::Queued)
     }
@@ -569,6 +685,7 @@ impl<M> Outbox<M> {
         }
         drop(queue);
         if queued != 0 {
+            counters.wakes.fetch_add(1, Ordering::Relaxed);
             self.ready.notify_one();
         }
         match full {
@@ -595,7 +712,7 @@ impl<M> Outbox<M> {
             .is_some_and(|since| since.elapsed() >= self.full_timeout);
         if elapsed {
             self.status
-                .send_modify(|status| status.closing = Some(End::timeout()));
+                .send_modify(|status| status.closing = Some(End::timeout(CloseCause::QueueFull)));
             return None;
         }
         let message = queue.entries.pop_front();
@@ -652,10 +769,12 @@ struct Completion<M> {
 }
 
 impl<M> Completion<M> {
-    fn finish(mut self, reason: DisconnectReason, peer_disconnect: Option<Disconnect>) {
+    fn finish(mut self, end: End, peer_disconnect: Option<Disconnect>, goodbye: bool) {
         self.terminal = CloseInfo {
-            reason,
+            reason: end.reason,
             peer_disconnect,
+            cause: end.cause,
+            goodbye,
         };
     }
 }
@@ -665,7 +784,9 @@ impl<M> Drop for Completion<M> {
         if std::thread::panicking() {
             tracing::error!("transport connection task panicked");
         }
-        let _ = self.outbox.begin_close(End::silent(self.terminal.reason));
+        let _ = self
+            .outbox
+            .begin_close(End::silent(self.terminal.reason, self.terminal.cause));
         *self.outbox.lock() = Queue::default();
         if let Some(closed) = self.closed.take() {
             let _ = closed.send(std::mem::take(&mut self.terminal));
@@ -881,9 +1002,13 @@ where
         let (end, peer_disconnect) = tokio::select! {
             biased;
             end = wait_for_close(completion.outbox.status.subscribe()) => (end, None),
-            () = wait_for_login(login_deadline, settings.authenticated.subscribe()) => (End::timeout(), None),
-            () = wait_for_full(config.queue_full_timeout, completion.outbox.status.subscribe()) => (End::timeout(), None),
-            () = send_inbound.closed() => (End::notify(DisconnectReason::Other), None),
+            () = wait_for_login(login_deadline, settings.authenticated.subscribe()) => {
+                (End::timeout(CloseCause::LoginTimeout), None)
+            }
+            () = wait_for_full(config.queue_full_timeout, completion.outbox.status.subscribe()) => {
+                (End::timeout(CloseCause::QueueFull), None)
+            }
+            () = send_inbound.closed() => (End::notify(DisconnectReason::Other, CloseCause::ApplicationClosed), None),
             result = receive => result,
             end = writer.run(&mut write, &completion.outbox, &mut pongs, established) => (end, None),
         };
@@ -902,7 +1027,7 @@ where
         // The application learns of the close now; the drain holds only the socket and the
         // admission permits, so a lingering connection still counts against the connection caps
         // (LIM-001, LIM-002) until it is gone.
-        completion.finish(end.reason, peer_disconnect);
+        completion.finish(end, peer_disconnect, writer.said_goodbye);
         if drain {
             reader.drain().await;
         }
@@ -926,7 +1051,7 @@ async fn wait_for_close(mut status: watch::Receiver<QueueStatus>) -> End {
             return reason;
         }
         if status.changed().await.is_err() {
-            return End::silent(DisconnectReason::Other);
+            return End::silent(DisconnectReason::Other, CloseCause::Internal);
         }
     }
 }
@@ -984,29 +1109,32 @@ enum Shutdown {
 struct End {
     reason: DisconnectReason,
     shutdown: Shutdown,
+    cause: CloseCause,
 }
 
 impl End {
-    fn notify(reason: DisconnectReason) -> Self {
+    fn notify(reason: DisconnectReason, cause: CloseCause) -> Self {
         Self {
             reason,
             shutdown: Shutdown::Notify,
+            cause,
         }
     }
 
-    fn silent(reason: DisconnectReason) -> Self {
+    fn silent(reason: DisconnectReason, cause: CloseCause) -> Self {
         Self {
             reason,
             shutdown: Shutdown::Silent,
+            cause,
         }
     }
 
-    fn timeout() -> Self {
-        Self::notify(DisconnectReason::Timeout)
+    fn timeout(cause: CloseCause) -> Self {
+        Self::notify(DisconnectReason::Timeout, cause)
     }
 
     fn protocol() -> Self {
-        Self::notify(DisconnectReason::ProtocolError)
+        Self::notify(DisconnectReason::ProtocolError, CloseCause::ProtocolError)
     }
 }
 
@@ -1074,7 +1202,7 @@ impl<'a> Writer<'a> {
                     biased;
                     value = pongs.recv() => match value {
                         Some(value) => Outgoing::Message(O::from_control(Control::Pong(value))),
-                        None => return End::silent(DisconnectReason::Other),
+                        None => return End::silent(DisconnectReason::Other, CloseCause::Internal),
                     },
                     () = outbox.ready.notified() => continue,
                     () = sleep_until(last_sent + self.config.ping_after) => {
@@ -1085,7 +1213,7 @@ impl<'a> Writer<'a> {
             };
             match self.send_batch(io, outbox, message).await {
                 Err(end) => return end,
-                Ok(Some(reason)) => return End::silent(reason),
+                Ok(Some(reason)) => return End::silent(reason, CloseCause::LocalClose),
                 Ok(None) => {}
             }
             last_sent = Instant::now();
@@ -1102,6 +1230,11 @@ impl<'a> Writer<'a> {
             let _ = io.shutdown().await;
             return;
         }
+        // SRV-010A (Q-2454): a connection the server ends gets its goodbye. When draining, the
+        // queue has half of `disconnect_timeout`; a reader that has not taken it by then gets the
+        // `Disconnect` after the frame being written, in place of the rest of the queue, as a
+        // `Notify` close's `Disconnect` never waits for the queue.
+        let drain_until = Instant::now() + self.config.disconnect_timeout / 2;
         // Complete any partial write before sending Disconnect. When draining,
         // preserve the in-flight frames even if their first write was blocked.
         if (self.offset != 0 || (end.shutdown == Shutdown::Drain && !self.bytes.is_empty()))
@@ -1115,8 +1248,17 @@ impl<'a> Writer<'a> {
                 let Some(message) = message else {
                     break;
                 };
-                if self.send(io, &message).await.is_err() {
-                    return;
+                match timeout_at(drain_until, self.send(io, &message)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        // The frame cut short is finished; the rest of the queue is not sent.
+                        if self.flush_pending(io).await.is_err() {
+                            return;
+                        }
+                        outbox.lock().entries.clear();
+                        break;
+                    }
                 }
                 if matches!(message.control(), Some(Control::Disconnect(_))) {
                     self.said_goodbye = true;
@@ -1165,7 +1307,7 @@ impl<'a> Writer<'a> {
         if !self.bytes.is_empty() {
             self.flush_pending(io)
                 .await
-                .map_err(|_| End::silent(DisconnectReason::Other))?;
+                .map_err(|_| End::silent(DisconnectReason::Other, CloseCause::WriteError))?;
         }
         outbox.release(borrowed);
         if matches!(outcome, Ok(Some(_))) {
@@ -1187,7 +1329,7 @@ impl<'a> Writer<'a> {
         }
         self.flush_pending(io)
             .await
-            .map_err(|_| End::silent(DisconnectReason::Other))
+            .map_err(|_| End::silent(DisconnectReason::Other, CloseCause::WriteError))
     }
 
     fn begin(&mut self) {

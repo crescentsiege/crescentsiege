@@ -3,11 +3,12 @@ use std::sync::{
     Arc, Mutex, OnceLock, PoisonError,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 use cs_net::limits::{Violation, chain};
 use cs_net::{
-    ConnectionHandle, Event, Inbound, Incoming, LimitsPhase, PreDecodeDecision, PreDecodeHook, SendOutcome,
-    TrySendError,
+    CloseInfo, ConnectionHandle, Event, Inbound, Incoming, LimitsPhase, PreDecodeDecision, PreDecodeHook,
+    SendOutcome, TrySendError,
 };
 use cs_proto::{
     ClientMessage, CreateAccountResult, DisconnectReason, EntityId, Hello, HelloReject, HelloRejectReason,
@@ -15,7 +16,7 @@ use cs_proto::{
     SessionState, StateCheck, TargetHp, WorldPopulation, WorldSummary, WorldTicket, check_client_state,
     state_after_server_message,
 };
-use cs_storage::{Account, GmLevel, WorldId};
+use cs_storage::{Account, AccountId, GmLevel, WorldId};
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{debug, info, warn};
@@ -24,7 +25,7 @@ use zeroize::Zeroizing;
 use super::{HostedWorld, Route, Service};
 use crate::config::WorldStatus;
 use crate::extensions::{ExtensionPeer, PeerSlot};
-use crate::login::{BanEvent, IssueError, SessionLease, login_failure, now};
+use crate::login::{BanEvent, IssueError, SessionLease, TicketStore, login_failure, now};
 use crate::world::{WorldContext, WorldSession};
 
 struct DecodeState {
@@ -168,6 +169,12 @@ impl LandingReplies {
 }
 
 impl SessionOutput {
+    /// Resolves once the connection is closing, whatever ended it (SRV-010A: a session waiting
+    /// on its zone gives up then).
+    pub(crate) async fn closing(&self) {
+        self.handle.closing().await;
+    }
+
     pub(crate) fn next_interaction_token(&self) -> Option<u32> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.interaction_token = state.interaction_token.checked_add(1)?;
@@ -195,7 +202,7 @@ impl SessionOutput {
                 Err(TrySendError::Closed(_)) => return false,
                 Err(TrySendError::Full(pending)) => {
                     message = *pending;
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }
         }
@@ -286,6 +293,52 @@ impl SessionOutput {
         self.send_outcome(role, message).is_some()
     }
 
+    /// SRV-010A: sends `messages`, in order, as [`Self::send`] would send each in turn, but under
+    /// one lock of the connection's queue and one wake of its writer: one zone tick's moves to
+    /// one viewer. Messages that change the session's state, and replies held for a landing,
+    /// take the one-by-one path. False when one of them could not be queued; as with `send`,
+    /// nothing after it is then queued.
+    pub(crate) fn send_all(&self, role: Role, messages: Vec<ServerMessage>) -> bool {
+        if LANDING_REPLIES.try_with(|_| ()).is_ok()
+            || messages
+                .iter()
+                .any(|message| state_after_server_message(message.id(), role).is_some())
+        {
+            let mut sent = true;
+            for message in messages {
+                sent &= self.send(role, message);
+            }
+            return sent;
+        }
+        #[cfg(feature = "test-hooks")]
+        let messages: Vec<ServerMessage> = if self.full_for_test.load(Ordering::Relaxed) {
+            messages
+                .into_iter()
+                .filter(|message| message.reliable())
+                .collect()
+        } else {
+            messages
+        };
+        let mut queue = Vec::with_capacity(messages.len());
+        {
+            let mut seals = self
+                .seal_visibility
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for message in messages {
+                let (records, after) = seals.observe(&message);
+                if after {
+                    queue.push(message);
+                    queue.extend(records);
+                } else {
+                    queue.extend(records);
+                    queue.push(message);
+                }
+            }
+        }
+        self.handle.try_send_batch_with_grace(queue).is_ok()
+    }
+
     /// Sends as [`Self::send`] does and says what became of `message`: `None` when it could not be
     /// queued, `Some(Dropped)` when the transport dropped it as unreliable under load (NET-032,
     /// MSG-066). A reply held for a landing counts as queued.
@@ -356,6 +409,12 @@ impl SessionOutput {
     /// The connection's protocol state, for the status line (SRV-030 hook).
     pub(crate) fn state(&self) -> SessionState {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).state
+    }
+
+    /// The connection's counters (SRV-010A hook).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn connection_stats(&self) -> cs_net::ConnectionStats {
+        self.handle.stats()
     }
 
     /// Messages waiting in the connection's outbound queue (SRV-030 hook).
@@ -473,11 +532,16 @@ pub(super) async fn run(
         role: None,
         ip,
         authenticated: None,
+        handoff: None,
+        redeemed: None,
         extension_peer,
         gm_verdicts,
+        shutdown: shutdown.clone(),
     };
+    // #175: how the connection ended, for the logout line.
+    let mut closed = None;
     // SRV-003 and SRV-030 hook: listed until the transport teardown below has finished.
-    let _registered = session.service.connections.register(session.output.clone());
+    let registered = session.service.connections.register(session.output.clone());
 
     loop {
         let deadline = session.world_state.deadline();
@@ -532,6 +596,7 @@ pub(super) async fn run(
                     }
                     Some(Event::Closed { reason }) => {
                         session.closed_by_transport(&reason);
+                        closed = Some(reason);
                         break;
                     }
                     None => break,
@@ -543,16 +608,55 @@ pub(super) async fn run(
     // A close request is asynchronous. Keep the account registered until all queued
     // writes and the transport teardown have finished.
     session.finish_world().await;
-    finish(&mut inbound, &session.output).await;
-    if let Some(authenticated) = session.authenticated {
-        info!(event = "logout", account = ?authenticated.account.name, account_id = %authenticated.account.id,
-            %ip, time = now(), "account logged out");
+    let finished = finish(&mut inbound, &session.output).await;
+    drop(registered);
+    if let Some(handed_off) = session.log_logout(&closed.or(finished).unwrap_or_default()) {
+        drop(inbound);
+        handed_off.end(shutdown).await;
     }
 }
 
-async fn finish(inbound: &mut Inbound<ClientMessage>, output: &SessionOutput) {
-    while let Some(Event::Message(message)) = inbound.recv().await {
-        output.check_world_request(&message);
+/// Recheck what the reader still queued, then take the transport's terminal event: why the
+/// connection ended (`None` once it has been taken).
+async fn finish(inbound: &mut Inbound<ClientMessage>, output: &SessionOutput) -> Option<CloseInfo> {
+    loop {
+        match inbound.recv_with_close_info().await? {
+            Event::Message(message) => {
+                output.check_world_request(&message);
+            }
+            Event::Closed { reason } => return Some(reason),
+        }
+    }
+}
+
+/// A world ticket the login session handed its player to (SES-006).
+struct Handoff {
+    ticket: [u8; 32],
+    expiry: Instant,
+}
+
+/// ACC-008 (#177): a player session that a login session handed to a world ticket, after the
+/// login connection has closed. A redeemed ticket's world session logs its logout; this logs it
+/// for a ticket never redeemed, when the ticket expires or the server shuts down first.
+struct HandedOff {
+    tickets: Arc<TicketStore>,
+    handoff: Handoff,
+    account: Account,
+    ip: IpAddr,
+}
+
+impl HandedOff {
+    async fn end(self, mut shutdown: watch::Receiver<bool>) {
+        let reason = tokio::select! {
+            biased;
+            () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => "shutdown",
+            () = sleep_until(self.handoff.expiry) => "ticket_expired",
+        };
+        if self.tickets.unused(&self.handoff.ticket) {
+            let Self { account, ip, .. } = self;
+            info!(event = "logout", account = ?account.name, account_id = %account.id, %ip, time = now(),
+                role = "login", reason, "account logged out");
+        }
     }
 }
 
@@ -578,10 +682,17 @@ struct Session {
     role: Option<Role>,
     ip: IpAddr,
     authenticated: Option<Authenticated>,
+    /// Login role: the world ticket this session queued, which hands the player session on.
+    handoff: Option<Handoff>,
+    /// World role: the account whose ticket this session redeemed. The player session is this
+    /// session's from then on, even if admission then fails.
+    redeemed: Option<AccountId>,
     /// The negotiated operator extensions, set when `HelloOk` is sent (VER-007).
     extension_peer: PeerSlot,
     /// GM-013: which `GmCommand`s on their way here were over the GM bucket.
     gm_verdicts: SharedGmVerdicts,
+    /// SRV-003: whether the server is stopping, for a request waiting on its zone (SRV-010A).
+    shutdown: watch::Receiver<bool>,
 }
 
 impl Session {
@@ -597,6 +708,47 @@ impl Session {
         {
             self.service.limits.report(self.ip, Violation::Timeout);
         }
+    }
+
+    /// ACC-008 (#177): one `logout` line per player session, the login session's `login` line
+    /// being its start. A login session that handed its player to a world logs none: the world
+    /// session that redeems the ticket logs it; one never redeemed is returned, to be logged when
+    /// the ticket expires or the server stops ([`HandedOff::end`]). #175: the line says how the
+    /// connection ended (`reason`, [`cs_net::CloseCause`]), the `Disconnect` reason (`disconnect`,
+    /// the peer's own for `peer_disconnect`) and whether this side's `Disconnect` was written
+    /// (`goodbye`).
+    fn log_logout(self, close: &CloseInfo) -> Option<HandedOff> {
+        let ip = self.ip;
+        let role = if self.role == Some(Role::World) {
+            "world"
+        } else {
+            "login"
+        };
+        let (reason, disconnect, goodbye) = (close.cause.as_str(), close.reason, close.goodbye);
+        match (self.authenticated, self.handoff) {
+            (Some(authenticated), Some(handoff)) => {
+                let account = authenticated.account;
+                debug!(account = ?account.name, account_id = %account.id, %ip, reason, ?disconnect, goodbye,
+                    "login session handed off to a world");
+                return Some(HandedOff {
+                    tickets: self.service.login.tickets.clone(),
+                    handoff,
+                    account,
+                    ip,
+                });
+            }
+            (Some(Authenticated { account, .. }), None) => {
+                info!(event = "logout", account = ?account.name, account_id = %account.id, %ip, time = now(),
+                    role, reason, ?disconnect, goodbye, "account logged out");
+            }
+            (None, _) => {
+                if let Some(account_id) = self.redeemed {
+                    info!(event = "logout", %account_id, %ip, time = now(), role, reason, ?disconnect, goodbye,
+                        "account logged out");
+                }
+            }
+        }
+        None
     }
 
     async fn finish_world(&mut self) {
@@ -652,6 +804,12 @@ impl Session {
                         output: &self.output,
                         storage: &self.service.storage,
                         account: authenticated.account.id,
+                        shutdown: &self.shutdown,
+                        lease: self
+                            .authenticated
+                            .as_ref()
+                            .map(|authenticated| &authenticated.lease),
+                        bans: &self.service.login.bans,
                     },
                     message,
                 )
@@ -690,6 +848,12 @@ impl Session {
                 output: &self.output,
                 storage: &self.service.storage,
                 account: authenticated.account.id,
+                shutdown: &self.shutdown,
+                lease: self
+                    .authenticated
+                    .as_ref()
+                    .map(|authenticated| &authenticated.lease),
+                bans: &self.service.login.bans,
             })
             .await
     }
@@ -704,6 +868,12 @@ impl Session {
             output: &self.output,
             storage: &self.service.storage,
             account: authenticated.account.id,
+            shutdown: &self.shutdown,
+            lease: self
+                .authenticated
+                .as_ref()
+                .map(|authenticated| &authenticated.lease),
+            bans: &self.service.login.bans,
         })
     }
 
@@ -719,6 +889,12 @@ impl Session {
                 output: &self.output,
                 storage: &self.service.storage,
                 account: authenticated.account.id,
+                shutdown: &self.shutdown,
+                lease: self
+                    .authenticated
+                    .as_ref()
+                    .map(|authenticated| &authenticated.lease),
+                bans: &self.service.login.bans,
             },
             line,
         )
@@ -737,6 +913,12 @@ impl Session {
                 output: &self.output,
                 storage: &self.service.storage,
                 account: authenticated.account.id,
+                shutdown: &self.shutdown,
+                lease: self
+                    .authenticated
+                    .as_ref()
+                    .map(|authenticated| &authenticated.lease),
+                bans: &self.service.login.bans,
             },
             request,
         )
@@ -753,6 +935,12 @@ impl Session {
                 output: &self.output,
                 storage: &self.service.storage,
                 account: authenticated.account.id,
+                shutdown: &self.shutdown,
+                lease: self
+                    .authenticated
+                    .as_ref()
+                    .map(|authenticated| &authenticated.lease),
+                bans: &self.service.login.bans,
             },
             hit,
         )
@@ -771,7 +959,10 @@ impl Session {
             return false;
         }
         let id = match login.tickets.consume_in_world(ticket, self.ip, world.config.id) {
-            Ok(id) => id,
+            Ok(id) => {
+                self.redeemed = Some(id);
+                id
+            }
             Err(reason) => {
                 warn!(event = "world_ticket_rejected", %reason, ip = %self.ip, time = now(), world = world.config.id,
                     "world ticket redemption failed");
@@ -820,6 +1011,12 @@ impl Session {
             output: &self.output,
             storage,
             account: id,
+            shutdown: &self.shutdown,
+            lease: self
+                .authenticated
+                .as_ref()
+                .map(|authenticated| &authenticated.lease),
+            bans: &self.service.login.bans,
         };
         match ctx.list().await {
             Ok(true) => {
@@ -1034,7 +1231,7 @@ impl Session {
         }))
     }
 
-    fn select_world(&self, id: WorldId) -> bool {
+    fn select_world(&mut self, id: WorldId) -> bool {
         let (Some(authenticated), Some(world)) = (
             &self.authenticated,
             self.service.worlds.iter().find(|world| world.config.id == id),
@@ -1068,6 +1265,10 @@ impl Session {
             tickets.revoke(&ticket);
             return false;
         }
+        self.handoff = Some(Handoff {
+            ticket,
+            expiry: Instant::now() + Duration::from_secs(u64::from(tickets.lifetime_secs())),
+        });
         self.handle.close_after_flush(DisconnectReason::Other);
         false
     }

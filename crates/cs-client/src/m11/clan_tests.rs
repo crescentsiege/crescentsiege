@@ -354,6 +354,36 @@ social.results = [
     assert_eq!(f.front.hud().unwrap().lines().len(), before);
 }
 
+/// CSC-002 (Q-2457): as a `code`, `*` stands for every failure. A saved notice (`ok`) prints nothing from a `*` row; a
+/// refusal still takes it; and a row whose code is `ok` answers the success.
+#[test]
+fn t_csc_002_q2457_a_wildcard_code_row_never_answers_ok() {
+    let mut f = fixture(
+        r#"
+social.results = [
+  {action="clan_notice", code="*", text="clans.result", colour=0xff123456},
+  {action="clan_invite", code="ok", text="clans.result", colour=0xff654321},
+]
+"#,
+    );
+    info(&mut f, 1, Some(record(0, false)));
+    let before = f.front.hud().unwrap().lines().len();
+    result(&mut f, p::SocialAction::ClanNotice, p::SocialCode::Ok, None, None);
+    assert_eq!(f.front.hud().unwrap().lines().len(), before);
+    result(
+        &mut f,
+        p::SocialAction::ClanNotice,
+        p::SocialCode::TooLong,
+        None,
+        None,
+    );
+    assert_eq!(f.front.hud().unwrap().lines().len(), before + 1);
+    assert_eq!(f.front.hud().unwrap().lines().back().unwrap().colour, 0xff123456);
+    result(&mut f, p::SocialAction::ClanInvite, p::SocialCode::Ok, None, None);
+    assert_eq!(f.front.hud().unwrap().lines().len(), before + 2);
+    assert_eq!(f.front.hud().unwrap().lines().back().unwrap().colour, 0xff654321);
+}
+
 #[test]
 fn t_csc_003_conditions_combine_real_local_and_target_marks() {
     let mut f = fixture("");

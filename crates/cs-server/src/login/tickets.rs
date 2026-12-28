@@ -199,6 +199,15 @@ impl TicketStore {
         self.consume_checked(ticket, ip, Some(world), false)
     }
 
+    /// Whether the ticket `token` was never used (ACC-008): it is still live, or it expired. False
+    /// once it was redeemed or revoked, and once the store has forgotten it (TOMBSTONE_TTL, or a
+    /// store at capacity).
+    pub(crate) fn unused(&self, token: &Token) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.prune(Instant::now());
+        entries.live.contains_key(token) || entries.retired.get(token) == Some(&TicketError::Expired)
+    }
+
     fn consume_checked(
         &self,
         ticket: &[u8],
