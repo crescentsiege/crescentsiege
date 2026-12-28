@@ -741,10 +741,15 @@ async fn run(
 #[tokio::test]
 async fn t_war_16_m12_exit_bot_session() {
     let release = fixture::synthetic();
+    // WAR-081 (Q-2490): the same session with duels that only move.
+    let moving = fixture::synthetic_move();
     let packaged = std::env::var_os("CS_M12_EXIT_RELEASE").map(PathBuf::from);
-    for (label, root) in [("synthetic", release.root.as_path())]
-        .into_iter()
-        .chain(packaged.as_deref().map(|path| ("packaged", path)))
+    for (label, root) in [
+        ("synthetic", release.root.as_path()),
+        ("synthetic-move", moving.root.as_path()),
+    ]
+    .into_iter()
+    .chain(packaged.as_deref().map(|path| ("packaged", path)))
     {
         let env = Env(label == "packaged");
         let mut streams = Vec::new();

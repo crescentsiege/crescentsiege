@@ -56,7 +56,13 @@ pub struct UiNode {
     pub button_visual: ButtonVisual,
     pub control: ControlState,
     pub hidden: bool,
+    /// UIS-030 (Q-2474): the control ignores input and a button draws its disabled image (role 3) when it has one,
+    /// whichever behaviour disabled it.
     pub disabled: bool,
+    /// UIS-030 (Q-2474): the control takes no mouse input, as a disabled one does, but is not disabled and keeps its
+    /// look. For a behaviour that only ignores presses for a while (an unanswered request) or leaves them to its
+    /// window.
+    pub ignores_input: bool,
     /// Exposes a group control's children to pointer routing and tooltips.
     pub pointer_children: bool,
     pub right_click: bool,
@@ -254,6 +260,7 @@ impl UiTree {
             control: controls::dispatch(node),
             hidden: node.hidden,
             disabled: false,
+            ignores_input: false,
             pointer_children: false,
             right_click: false,
             click_on_press: false,

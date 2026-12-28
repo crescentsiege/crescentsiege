@@ -4,6 +4,14 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `wkc.duel.own_answer_text` in `profile/wkc.toml` and `clans.war.own_answer_text` in `profile/social.toml` (bool,
+  default true): false keeps the player's own refusal or withdrawal of a challenge silent; one that comes without an
+  own answer still shows (WKC-071, CSC-056, Q-2505).
+- `profile/war.toml`: `duel.mode` and `clan_battle.mode` (`fight` | `move`, default `fight`) and
+  `clan_battle.places` (optional, two rectangles `[x, z, end_x, end_z]` in metres, as `duel.areas`) and
+  `clan_battle.members_place` (optional, one such rectangle) (WAR-081, WAR-082, Q-2490, Q-2508).
+- `skills.ground_flight_hits` (`aim` | `first`, default `aim`; SKS-038, Q-2464) and the `skill_cost` output
+  `at_landing` (optional bool, default false; SKS-036, Q-2465).
 - A chat channel's `requires` (`hud.chat.channels`) takes any HUD-011 mark or an HLP-020 state; anything else is
   refused with "unknown HUD mark or state" (HUD-100, Q-2483). The marks and the states are now one public list shared
   with the client: new `hud::{HUD_MARKS, HUD_NUMBERED_MARKS, hud_mark, SHOW_WHEN_STATES, show_when_state,

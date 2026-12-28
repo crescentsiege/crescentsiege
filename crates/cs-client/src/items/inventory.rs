@@ -62,11 +62,11 @@ pub struct Inventory {
     panel_pointer: Option<PanelPointer>,
 }
 
-/// The destroy panel's mouse routing (IWN-026, Q-2085): the controls outside the panel it disabled, and
+/// The destroy panel's mouse routing (IWN-026, Q-2085): the controls outside the panel it set to ignore input, and
 /// `img_Destroy_middle` with its own `click_on_press` and `right_click`.
 #[derive(Debug, Default)]
 struct PanelPointer {
-    disabled: Vec<NodeId>,
+    blocked: Vec<NodeId>,
     middle: Option<(NodeId, bool, bool)>,
 }
 
@@ -1252,16 +1252,17 @@ impl Inventory {
     /// IWN-026 (Q-2085): while the destroy panel shows, the span of [`destroy_span`] is its hit area. There only
     /// the panel's children take the mouse, `img_Destroy_middle` taking the presses that none of the others take,
     /// even where the span reaches outside the window's region. Elsewhere in the window the mouse is swallowed:
-    /// every control outside `area_samma` is disabled and the window has no drag area. All of it is undone when
-    /// the panel hides.
+    /// every control outside `area_samma` ignores input and the window has no drag area. All of it is undone when
+    /// the panel hides. The panel only takes the window's presses for a while, so those controls are not disabled
+    /// and keep their look (UIS-030, Q-2474).
     fn sync_panel_pointer(&mut self, ui: &mut WindowManager, windows: &Windows, id: WindowId) {
         let shown = matches!(self.pending, Some(Confirmation::Destroy)) && core::visible(ui, id);
         if !shown {
             if let Some(saved) = self.panel_pointer.take() {
                 if let Some(window) = ui.window_mut(id) {
-                    for node in saved.disabled {
+                    for node in saved.blocked {
                         if let Some(node) = window.tree.node_mut(node) {
-                            node.disabled = false;
+                            node.ignores_input = false;
                         }
                     }
                     if let Some((middle, click, right)) = saved.middle
@@ -1293,7 +1294,7 @@ impl Inventory {
                 continue;
             }
             if let Some(control) = tree.node(node) {
-                if !control.disabled {
+                if !control.ignores_input {
                     outside.push(node);
                 }
                 pending.extend_from_slice(control.children());
@@ -1304,8 +1305,8 @@ impl Inventory {
         let Some(window) = ui.window_mut(id) else { return };
         for node in outside {
             if let Some(control) = window.tree.node_mut(node) {
-                control.disabled = true;
-                saved.disabled.push(node);
+                control.ignores_input = true;
+                saved.blocked.push(node);
             }
         }
         if let Some((middle, rect)) = span

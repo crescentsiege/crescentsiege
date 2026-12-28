@@ -32,7 +32,7 @@ use cs_ui::{
 use cs_world::zone::{AreaEvent, AreaSettings, AreaState};
 
 use super::{
-    Event, Hud, Line, LineRoute, Text,
+    EarlyInfo, Event, Hud, Line, LineRoute, Text,
     minimap::{self, MapDraw},
     windows::Lookup,
 };
@@ -647,7 +647,25 @@ impl Hud {
         let route = match kind.show {
             NoticeShow::Chat => Some((ChatRoute::Chat, LineRoute::Chat)),
             NoticeShow::Info => {
-                let route = if self.windows.has_layout(ui, WindowRole::InfoBox) {
+                // HUD-130 (Q-2509): the fallback to `chat` is for a profile without an `info_box`; a notice
+                // that comes before the box is built waits for it in HUD-015's queue.
+                if self.info_box && !self.windows.has_layout(ui, WindowRole::InfoBox) {
+                    self.chat.set_time(now);
+                    let made = self
+                        .chat
+                        .notice_line(text, (key, &kind), value, from, ChatRoute::Info);
+                    if let Some((channel, line, shown)) = made {
+                        let from = from.map(str::to_owned);
+                        self.queue_early(EarlyInfo::Notice {
+                            channel,
+                            from,
+                            line,
+                            shown,
+                        });
+                    }
+                    return None;
+                }
+                let route = if self.info_box {
                     ChatRoute::Info
                 } else {
                     ChatRoute::Chat

@@ -1956,11 +1956,14 @@ fn run_frames_shown(front: &FrontRuntime) -> Vec<usize> {
         .collect()
 }
 
+/// Whether the button takes presses. A request or a run holding the window only blocks them: the button is not
+/// disabled then and keeps its look (UIS-030, Q-2474).
 fn enabled(front: &FrontRuntime, id: &str) -> bool {
-    !window_tree(front, SERVICE)
+    let node = window_tree(front, SERVICE)
         .node(control(front, SERVICE, id))
-        .unwrap()
-        .disabled
+        .unwrap();
+    assert!(!node.disabled || id != "btn_cancel", "{id} is never disabled");
+    !node.disabled && !node.ignores_input
 }
 
 fn assets_drawn(front: &mut FrontRuntime) -> Vec<String> {

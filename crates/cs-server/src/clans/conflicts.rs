@@ -309,6 +309,15 @@ impl ClanService {
             return Err(SocialCode::TierTooLow);
         }
         let ready = state.prepare_conflict(kind, a, b, utc)?;
+        if ready.battle && self.battle_moves_only() {
+            // WAR-082 (Q-2490): accepting a battle that only moves records nothing and adds no
+            // relation; the two get `begun` and the war spec moves them and their idle members.
+            self.reserve_battle(&ready, war.zone)?;
+            state.send(war.from, state.war_message(&ready, a, ClanWarPhase::Begun));
+            state.send(id, state.war_message(&ready, b, ClanWarPhase::Begun));
+            self.queue_battle_move(war.from, id, ready.clans);
+            return Ok(None);
+        }
         let place = self.reserve_battle(&ready, war.zone)?;
         Ok(Some(self.start_plan(ready, Some(id), place)))
     }

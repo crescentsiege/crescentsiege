@@ -602,6 +602,22 @@ impl Chat {
         from: Option<&str>,
         route: ChatRoute,
     ) -> Option<Line> {
+        let (channel, line, shown) = self.notice_line(text, (kind, definition), value, from, route)?;
+        self.route_notice(channel, route, from.map(str::to_owned), line.clone());
+        shown.then_some(line)
+    }
+
+    /// A notice's channel and line for `route`, and whether the channel is shown, without routing it; `None`
+    /// when it is dropped. HUD-130 (Q-2509): an `info` notice that comes before the info box is built is made
+    /// here and routed by [Self::route_notice] once the box is.
+    pub(super) fn notice_line(
+        &self,
+        text: Text<'_>,
+        (kind, definition): (&str, &NoticeKind),
+        value: String,
+        from: Option<&str>,
+        route: ChatRoute,
+    ) -> Option<(Option<usize>, Line, bool)> {
         let channel = definition
             .channel
             .as_deref()
@@ -630,8 +646,18 @@ impl Chat {
             value.replace('\n', hud::chat_newline(text.profile)),
             row.map_or(definition.colour, |row| row.colour),
         );
-        self.route(channel, route, from.map(str::to_owned), line.clone());
-        shown.then_some(line)
+        Some((channel, line, shown))
+    }
+
+    /// Routes a line made by [Self::notice_line].
+    pub(super) fn route_notice(
+        &mut self,
+        channel: Option<usize>,
+        route: ChatRoute,
+        sender: Option<String>,
+        line: Line,
+    ) {
+        self.route(channel, route, sender, line);
     }
 
     pub(super) fn npc_shout(

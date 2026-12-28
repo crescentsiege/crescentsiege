@@ -162,6 +162,13 @@ pub trait UiBehaviour {
         false
     }
 
+    /// UIS-030 (Q-2502): this frame's step in seconds and `ui.repeat_delay`, for a push button driven outside
+    /// [`Self::mouse`] (a message box's answer buttons): back inside while held, it presses again once its held time
+    /// reaches the delay. The default never presses again.
+    fn button_timing(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
     /// Gives the host a chance to handle Escape after message boxes and before ordinary windows
     /// (INP-025). Return true to consume the event.
     fn key_before_window(&mut self, _event: &KeyboardEvent, _events: &mut Vec<UiEvent>) -> bool {

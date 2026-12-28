@@ -606,8 +606,10 @@ async fn upgrade(a: &mut Live<'_>) {
     assert!(slot(&a.front, POWDER_BAG).is_none());
     money(&a.front, "item_service", "text_gold", BUYER_AFTER_UPGRADE);
     icon(a, "item_service", "a_result", true).await;
+    // A request or a run only blocks presses: the button is not disabled meanwhile (UIS-030, Q-2474).
     step_until(&mut [a], "upgrade playback settles", |[a]| {
-        !ui::node(&a.front, "item_service", "btn_cancel").disabled
+        let node = ui::node(&a.front, "item_service", "btn_cancel");
+        !node.disabled && !node.ignores_input
     })
     .await;
     click(a, "item_service", "btn_close");

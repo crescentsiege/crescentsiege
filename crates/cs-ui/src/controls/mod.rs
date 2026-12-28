@@ -554,6 +554,10 @@ impl Controls {
 }
 
 impl UiBehaviour for Controls {
+    fn button_timing(&self) -> (f64, f64) {
+        (self.dt, seconds(self.settings.repeat_delay, 0.5))
+    }
+
     fn begin_frame(&mut self, input: &UiInput, dt: f64) {
         self.previous_cursor = self.input.cursor;
         self.input = input.pointer_only();
@@ -597,12 +601,18 @@ impl UiBehaviour for Controls {
         let Some(node) = tree.node(id) else { return false };
         let over = input.cursor.is_some_and(|point| node.hit_test(point));
         let parent = node.parent();
-        if node.disabled
+        let disabled = node.disabled;
+        if disabled
+            || node.ignores_input
             || parent
                 .and_then(|id| tree.node(id))
-                .is_some_and(|node| node.disabled)
+                .is_some_and(|node| node.disabled || node.ignores_input)
         {
-            cancel_capture(tree, id);
+            if disabled {
+                rest_disabled_button(tree, id);
+            } else {
+                cancel_capture(tree, id);
+            }
             self.set_capture(id, false);
             return false;
         }
@@ -722,6 +732,7 @@ impl UiBehaviour for Controls {
             .rev()
             .filter_map(|(id, node)| {
                 (!node.disabled
+                    && !node.ignores_input
                     && node.hit_test(point)
                     && matches!(node.kind, NodeKind::List { .. } | NodeKind::Scrollbar { .. }))
                 .then_some(id)
@@ -1121,7 +1132,11 @@ pub(crate) fn push_button(
     };
     let used = state.mouse(mouse, events);
     if node.button_visual != ButtonVisual::Blinking {
-        node.button_visual = match (state.held.is_some() || state.checked(), state.hovered) {
+        // UIS-030 (Q-2502): a hold whose cursor left, or came back before the repeat delay, shows normal.
+        node.button_visual = match (
+            state.pressed() || state.checked(),
+            state.hovered && state.held.is_none(),
+        ) {
             (true, _) => ButtonVisual::Pressed,
             (false, true) => ButtonVisual::Hover,
             _ => ButtonVisual::Normal,
@@ -1147,6 +1162,20 @@ pub(crate) fn cancel_capture(tree: &mut UiTree, id: NodeId) {
             }
         }
         _ => {}
+    }
+}
+
+/// UIS-030 (Q-2474): a disabled button takes no input. Its press and hover end, so enabled again it draws normal
+/// until a pass reaches it; `checked` and blinking stay its behaviour's.
+pub(crate) fn rest_disabled_button(tree: &mut UiTree, id: NodeId) {
+    cancel_capture(tree, id);
+    if let Some(node) = tree.node_mut(id)
+        && let ControlState::Button(button) = &mut node.control
+    {
+        button.hovered = false;
+        if node.button_visual == ButtonVisual::Hover {
+            node.button_visual = ButtonVisual::Normal;
+        }
     }
 }
 
@@ -1242,5 +1271,289 @@ mod tests {
             .draw_control_tree_marked(&tree, root, &[], Some(model), &mut draws)
             .unwrap();
         assert_eq!(at, None);
+    }
+
+    fn drawn_assets(controls: &mut Controls, tree: &UiTree) -> Vec<String> {
+        let mut draws = UiDrawList::default();
+        controls
+            .draw_control_tree(tree, tree.root().unwrap(), &[], &mut draws)
+            .unwrap();
+        draws
+            .quads
+            .iter()
+            .filter_map(|quad| quad.texture.asset_id().map(str::to_owned))
+            .collect()
+    }
+
+    fn pointer(x: f64, press: bool) -> UiInput {
+        UiInput {
+            cursor: Some(crate::input::CursorPosition { x, y: 10.0 }),
+            left: crate::input::MouseButtonState {
+                press,
+                held: press,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    // UIS-030 (Q-2474): a disabled button draws its disabled image (role 3) when it has one, whichever behaviour
+    // disabled it, and its normal image when it has none; enabled again it draws normal, a hover from before ended.
+    // A button that only ignores input for a while keeps its look and takes no press.
+    #[test]
+    fn uis_030_q2474_a_disabled_button_draws_its_disabled_image() {
+        let mut source =
+            String::from("format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,200,200]\n");
+        for (id, x, roles) in [("with", 0, 4), ("without", 40, 3), ("busy", 80, 4)] {
+            source += &format!(
+                "[[root.children]]\nkind='button'\nid='{id}'\nrect=[{x},0,{},20]\n",
+                x + 30
+            );
+            for role in 0..roles {
+                source += &format!(
+                    "[[root.children.children]]\nkind='image'\nid=''\nrect=[0,0,30,20]\nrole={role}\n\
+                     texture='ui/{id}_{role}.png'\n"
+                );
+            }
+        }
+        let layout = cs_formats::layout::read(source.as_bytes()).unwrap();
+        let mut tree = UiTree::new(&layout.root, crate::placement::UiScale::default());
+        let mut controls = Controls::new(
+            crate::text::TextEngine::new(Default::default(), |_| None).unwrap(),
+            Default::default(),
+        );
+        let [with, without, busy] = ["with", "without", "busy"].map(|id| tree.find([id]).unwrap());
+        assert_eq!(
+            drawn_assets(&mut controls, &tree),
+            ["ui/with_0.png", "ui/without_0.png", "ui/busy_0.png"]
+        );
+
+        // Disabled by setting the flag alone, the visual left as it was.
+        for id in [with, without] {
+            tree.node_mut(id).unwrap().disabled = true;
+        }
+        tree.node_mut(busy).unwrap().ignores_input = true;
+        assert_eq!(
+            drawn_assets(&mut controls, &tree),
+            ["ui/with_3.png", "ui/without_0.png", "ui/busy_0.png"]
+        );
+        let mut events = Vec::new();
+        let press = pointer(95.0, true);
+        controls.begin_frame(&press, 0.0);
+        assert!(!controls.mouse(&mut tree, busy, &press, &mut events));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(drawn_assets(&mut controls, &tree)[2], "ui/busy_0.png");
+
+        // Hovered, then disabled: the pass that sees the cursor leave ends the hover, so enabled again it is normal.
+        tree.node_mut(with).unwrap().disabled = false;
+        let over = pointer(15.0, false);
+        controls.begin_frame(&over, 0.0);
+        controls.mouse(&mut tree, with, &over, &mut events);
+        assert_eq!(drawn_assets(&mut controls, &tree)[0], "ui/with_2.png");
+        tree.node_mut(with).unwrap().disabled = true;
+        assert_eq!(drawn_assets(&mut controls, &tree)[0], "ui/with_3.png");
+        let away = pointer(150.0, false);
+        controls.begin_frame(&away, 0.0);
+        assert!(!controls.mouse(&mut tree, with, &away, &mut events));
+        for id in [with, without] {
+            tree.node_mut(id).unwrap().disabled = false;
+        }
+        assert_eq!(
+            drawn_assets(&mut controls, &tree),
+            ["ui/with_0.png", "ui/without_0.png", "ui/busy_0.png"]
+        );
+    }
+
+    /// A push button, a toggle and a repeating push button side by side, each with its normal, pressed and hover
+    /// images `ui/<id>_<role>.png`.
+    fn press_fixture() -> (UiTree, Controls) {
+        let mut source =
+            String::from("format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,200,200]\n");
+        for (id, x, mode) in [
+            ("push", 0, "push"),
+            ("toggle", 40, "toggle"),
+            ("repeat", 80, "push"),
+        ] {
+            source += &format!(
+                "[[root.children]]\nkind='button'\nid='{id}'\nmode='{mode}'\nrect=[{x},0,{},20]\n",
+                x + 30
+            );
+            for role in 0..3 {
+                source += &format!(
+                    "[[root.children.children]]\nkind='image'\nid=''\nrect=[0,0,30,20]\nrole={role}\n\
+                     texture='ui/{id}_{role}.png'\n"
+                );
+            }
+        }
+        let layout = cs_formats::layout::read(source.as_bytes()).unwrap();
+        let tree = UiTree::new(&layout.root, crate::placement::UiScale::default());
+        let controls = Controls::new(
+            crate::text::TextEngine::new(Default::default(), |_| None).unwrap(),
+            Default::default(),
+        );
+        (tree, controls)
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Left {
+        Press,
+        Hold,
+        Release,
+    }
+
+    /// One frame of 0.2 s with the cursor at `x` and the left button as `left`; the pass reaches `button` unless
+    /// `missed` (an earlier control acted). Returns the button's clicks, toggles and repeats.
+    fn press_frame(
+        (tree, controls): &mut (UiTree, Controls),
+        button: NodeId,
+        x: f64,
+        left: Left,
+        missed: bool,
+    ) -> Vec<UiEvent> {
+        let input = UiInput {
+            cursor: Some(crate::input::CursorPosition { x, y: 10.0 }),
+            left: crate::input::MouseButtonState {
+                press: left == Left::Press,
+                held: left != Left::Release,
+                release: left == Left::Release,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        controls.begin_frame(&input, 0.2);
+        if !missed {
+            controls.mouse(tree, button, &input, &mut events);
+        }
+        controls.tick(tree, 0.2, &mut events);
+        events.retain(|event| {
+            matches!(
+                event,
+                UiEvent::Click { .. } | UiEvent::Toggled { .. } | UiEvent::Repeat { .. }
+            )
+        });
+        events
+    }
+
+    /// The image `id` draws: `ui/<id>_<role>.png`, by role, and whether it is checked.
+    fn press_look((tree, controls): &mut (UiTree, Controls), id: &str) -> (u32, bool) {
+        let assets = drawn_assets(controls, tree);
+        let role = (0..3)
+            .find(|role| assets.contains(&format!("ui/{id}_{role}.png")))
+            .unwrap();
+        let node = tree.find([id]).unwrap();
+        let checked =
+            matches!(&tree.node(node).unwrap().control, ControlState::Button(button) if button.checked());
+        (role, checked)
+    }
+
+    // UIS-030 (Q-2502): leaving a pressed button ends the press: normal image, and a release outside is nothing; a
+    // toggle keeps its state. Also when the pass missed the leave.
+    #[test]
+    fn uis_030_q2502_leaving_ends_the_press_and_a_release_outside_does_not_click() {
+        const AWAY: f64 = 150.0;
+        for (id, x) in [("push", 15.0), ("toggle", 55.0), ("repeat", 95.0)] {
+            let mut ui = press_fixture();
+            let button = ui.0.find([id]).unwrap();
+            assert!(press_frame(&mut ui, button, x, Left::Press, false).is_empty());
+            assert_eq!(press_look(&mut ui, id), (1, false), "{id}: pressed");
+            assert!(press_frame(&mut ui, button, AWAY, Left::Hold, false).is_empty());
+            assert_eq!(press_look(&mut ui, id), (0, false), "{id}: left");
+            for _ in 0..4 {
+                assert!(
+                    press_frame(&mut ui, button, AWAY, Left::Hold, false).is_empty(),
+                    "{id}: no repeat outside"
+                );
+            }
+            assert!(
+                press_frame(&mut ui, button, AWAY, Left::Release, false).is_empty(),
+                "{id}"
+            );
+            assert_eq!(press_look(&mut ui, id), (0, false), "{id}: released outside");
+
+            // The leave missed: the button still shows pressed, but a release outside does not click.
+            assert!(press_frame(&mut ui, button, x, Left::Press, false).is_empty());
+            assert!(press_frame(&mut ui, button, AWAY, Left::Hold, true).is_empty());
+            assert_eq!(press_look(&mut ui, id), (1, false), "{id}: the leave was missed");
+            assert!(
+                press_frame(&mut ui, button, AWAY, Left::Release, false).is_empty(),
+                "{id}"
+            );
+            // Not pressed; it keeps its hover until a pass sees the cursor cross out (Q-2041).
+            assert_eq!(
+                press_look(&mut ui, id),
+                (2, false),
+                "{id}: released after a missed leave"
+            );
+        }
+    }
+
+    // UIS-030 (Q-2502): back inside while still held, the button shows normal and a release does nothing until the
+    // time held inside (not outside, restarting at each press) reaches `ui.repeat_delay` (0.5 s); then it is
+    // pressed again, repeats, and a release inside clicks.
+    #[test]
+    fn uis_030_q2502_coming_back_held_presses_again_after_the_repeat_delay() {
+        const AWAY: f64 = 150.0;
+        for (id, x) in [("push", 15.0), ("toggle", 55.0), ("repeat", 95.0)] {
+            let toggle = id == "toggle";
+            let mut ui = press_fixture();
+            let button = ui.0.find([id]).unwrap();
+            // Held 0.2 s inside and 0.8 s outside, then released at once on coming back: nothing.
+            press_frame(&mut ui, button, x, Left::Press, false);
+            assert!(press_frame(&mut ui, button, x, Left::Hold, false).is_empty());
+            for _ in 0..4 {
+                press_frame(&mut ui, button, AWAY, Left::Hold, false);
+            }
+            assert!(
+                press_frame(&mut ui, button, x, Left::Hold, false).is_empty(),
+                "{id}: back"
+            );
+            assert_eq!(press_look(&mut ui, id), (0, false), "{id}: back, not pressed yet");
+            assert!(
+                press_frame(&mut ui, button, x, Left::Release, false).is_empty(),
+                "{id}: released at once"
+            );
+
+            // A new press restarts the time: held 0.2 s inside, out, then back past the delay.
+            press_frame(&mut ui, button, x, Left::Press, false);
+            press_frame(&mut ui, button, x, Left::Hold, false);
+            press_frame(&mut ui, button, AWAY, Left::Hold, false);
+            assert!(
+                press_frame(&mut ui, button, x, Left::Hold, false).is_empty(),
+                "{id}: 0.4 s"
+            );
+            assert_eq!(press_look(&mut ui, id), (0, false), "{id}: 0.4 s");
+            assert_eq!(
+                press_frame(&mut ui, button, x, Left::Hold, false),
+                [UiEvent::Repeat { node: button }],
+                "{id}: 0.6 s"
+            );
+            assert_eq!(press_look(&mut ui, id), (1, false), "{id}: pressed again");
+            assert_eq!(
+                press_frame(&mut ui, button, x, Left::Hold, false),
+                [UiEvent::Repeat { node: button }],
+                "{id}: repeats"
+            );
+            let mut clicked = vec![UiEvent::Click { node: button }];
+            if toggle {
+                clicked.insert(
+                    0,
+                    UiEvent::Toggled {
+                        node: button,
+                        checked: true,
+                    },
+                );
+            }
+            assert_eq!(
+                press_frame(&mut ui, button, x, Left::Release, false),
+                clicked,
+                "{id}"
+            );
+            assert_eq!(
+                press_look(&mut ui, id),
+                (if toggle { 1 } else { 2 }, toggle),
+                "{id}: clicked"
+            );
+        }
     }
 }

@@ -1518,7 +1518,16 @@ mod tests {
             assert!(world.observe(&message, &front.content, 0.0), "{message:?}");
         }
         front.world_entities = Some(world);
-        front.hud = Some(Box::new(Hud::new(&front.content.profile, &character, 1, 0)));
+        let mut hud = Hud::new(&front.content.profile, &character, 1, 0);
+        // The HUD's windows are built, as on entering the world: an information line that comes before the info box
+        // is built waits for it (HUD-015, Q-2491).
+        let text = crate::hud::Text {
+            profile: &front.content.profile,
+            catalog: &front.content.strings,
+            language: "en",
+        };
+        hud.enter(&mut front.ui.windows, text, &front.content.tables, "Hunter", 1, 3);
+        front.hud = Some(Box::new(hud));
         front
     }
 

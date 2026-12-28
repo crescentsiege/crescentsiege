@@ -575,11 +575,14 @@ struct PickedEntity(EntityId);
 
 impl PickScene for PickedEntity {
     fn character(&mut self, entity: &Entity, _: Ray, _: bool) -> Option<PickHits> {
+        // INP-051 (Q-2476): the broad test is the bounding box for every character, so the hit is given there too.
+        let point = entity.motion.displayed.position;
         (self.0 == entity.id).then_some(PickHits {
-            collision: Some(entity.motion.displayed.position),
+            bounds: Some(point),
+            collision: Some(point),
+            detail: Some(point),
             has_collision: true,
             base_only: true,
-            ..Default::default()
         })
     }
 

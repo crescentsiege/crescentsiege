@@ -1669,9 +1669,10 @@ fn t_uis_03_box_buttons_answer_only_on_release_over_them() {
         }]
     );
     assert_eq!(visual(&ui), ButtonVisual::Pressed);
-    // Held outside the button, the box still owns the pointer; releasing there answers nothing.
+    // Held outside the button, the box still owns the pointer, the press ends (Q-2502), and releasing there
+    // answers nothing.
     assert!(frame(&mut ui, held(700, 700)).mouse_used);
-    assert_eq!(visual(&ui), ButtonVisual::Pressed);
+    assert_eq!(visual(&ui), ButtonVisual::Normal);
     let release = frame(&mut ui, released(700, 700));
     assert!(release.events.is_empty());
     assert_eq!(visual(&ui), ButtonVisual::Normal);

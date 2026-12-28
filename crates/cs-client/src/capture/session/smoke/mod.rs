@@ -7,6 +7,7 @@ mod heading;
 mod hud_checks;
 mod motion;
 mod prepare;
+mod two_players;
 mod walk;
 mod warnings;
 mod windows;
@@ -36,6 +37,8 @@ use serde_json::{Value as Json, json};
 use super::{Content, input, live::Live, server::Embedded};
 use crate::front::{FrontRuntime, Screen};
 use warnings::Warnings;
+
+pub use two_players::{Feature, TwoPlayerContent, TwoPlayerReport, TwoPlayerStep, run_two_players};
 
 pub(super) const RATE: f64 = 30.0;
 

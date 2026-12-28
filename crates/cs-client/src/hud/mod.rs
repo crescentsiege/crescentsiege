@@ -144,6 +144,21 @@ enum LineRoute {
     InfoWithChatFallback,
 }
 
+/// HUD-015 (Q-2491), HUD-130 (Q-2509): a line that came before `info_box` was built.
+#[derive(Debug)]
+enum EarlyInfo {
+    /// An information line, with its string ID.
+    Information(Line, Option<String>),
+    /// An `info` notice made for the information box: its channel, sender and line, and whether the channel is
+    /// shown.
+    Notice {
+        channel: Option<usize>,
+        from: Option<String>,
+        line: Line,
+        shown: bool,
+    },
+}
+
 /// Events shared with the world presentation and later HUD features.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -330,6 +345,13 @@ pub struct Hud {
     lines: VecDeque<Line>,
     line_routes: VecDeque<LineRoute>,
     system_route: ChatRoute,
+    /// HUD-015 (Q-2491): whether the profile lists an `info_box` window. Only a profile without one sends
+    /// information lines to `chat`.
+    info_box: bool,
+    /// HUD-015 (Q-2491): information lines, with their string IDs, that came before `info_box` was built (as
+    /// on arriving in a zone), in order; they go there once it is. HUD-130 (Q-2509): `info` notices wait here
+    /// too.
+    early_info: VecDeque<EarlyInfo>,
     plates: Plates,
     balloons: Balloons,
     combat: Combat,
@@ -417,6 +439,11 @@ impl Hud {
                 .into_iter()
                 .find(|channel| channel.name == "system")
                 .map_or(ChatRoute::Info, |channel| channel.route),
+            info_box: profile
+                .front_data()
+                .windows
+                .contains_key(WindowRole::InfoBox.name()),
+            early_info: VecDeque::new(),
             notices: notices::Notices::default(),
             server_notice: Default::default(),
             death: death::Death::default(),
@@ -597,6 +624,7 @@ impl Hud {
         self.render_experience(ui, text, Update::Immediate);
         self.render_identity(ui, text, name, level);
         self.chat.bind(ui, &self.windows, text);
+        self.post_early_information(ui);
         ids
     }
 
@@ -624,6 +652,7 @@ impl Hud {
         }
         self.windows.diagnose(ui, text.profile, tables, self.class);
         self.chat.bind(ui, &self.windows, text);
+        self.post_early_information(ui);
     }
 
     pub(crate) fn roots(&self, ui: &WindowManager) -> [Option<cs_ui::NodeId>; 4] {
@@ -1450,12 +1479,51 @@ impl Hud {
     }
 
     fn information_line(&mut self, ui: &mut WindowManager, line: Line, string: Option<&str>) {
-        self.chat.information(
-            self.windows.has_layout(ui, WindowRole::InfoBox),
-            line.clone(),
-            string,
-        );
+        // HUD-015 (Q-2491): the fallback to `chat` is for a profile without an `info_box`; a line that comes
+        // before the box is built waits for it.
+        let built = self.windows.has_layout(ui, WindowRole::InfoBox);
+        if self.system_route == ChatRoute::Info && self.info_box && !built {
+            self.queue_early(EarlyInfo::Information(line, string.map(str::to_owned)));
+            return;
+        }
+        self.chat.information(self.info_box, line.clone(), string);
         self.append_line(ui, LineRoute::System, line);
+    }
+
+    /// HUD-015 (Q-2491): holds a line that came before `info_box` was built, keeping the last
+    /// `hud.chat.scrollback` of them.
+    fn queue_early(&mut self, entry: EarlyInfo) {
+        if self.early_info.len() >= self.settings.chat_scrollback as usize {
+            self.early_info.pop_front();
+        }
+        if self.settings.chat_scrollback > 0 {
+            self.early_info.push_back(entry);
+        }
+    }
+
+    /// HUD-015 (Q-2491): once `info_box` is built, the information lines that came before it, in order;
+    /// HUD-130 (Q-2509): with them the `info` notices.
+    fn post_early_information(&mut self, ui: &mut WindowManager) {
+        if !self.windows.has_layout(ui, WindowRole::InfoBox) {
+            return;
+        }
+        for entry in std::mem::take(&mut self.early_info) {
+            match entry {
+                EarlyInfo::Information(line, string) => self.information_line(ui, line, string.as_deref()),
+                EarlyInfo::Notice {
+                    channel,
+                    from,
+                    line,
+                    shown,
+                } => {
+                    self.chat
+                        .route_notice(channel, ChatRoute::Info, from, line.clone());
+                    if shown {
+                        self.append_line(ui, LineRoute::InfoWithChatFallback, line);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn fallback_social_whisper(

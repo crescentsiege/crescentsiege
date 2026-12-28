@@ -43,6 +43,9 @@ const NPC_WINDOWS: &[&str] = &[
 #[derive(Default)]
 pub(in crate::front) struct State {
     duel: Option<f64>,
+    /// WKC-071 (Q-2505): the player's own No or Cancel was sent, and the `none` that follows it has not come
+    /// yet.
+    duel_refused: bool,
     arena: arena::Arena,
     reports: reports::Reports,
     map_vote: map_vote::Vote,

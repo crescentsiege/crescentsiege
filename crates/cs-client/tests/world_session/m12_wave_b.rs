@@ -815,6 +815,340 @@ fn t_wkc_08_duel_decisions_results_party_gate_and_wait() {
     assert!(walk.line("Leave the party first"));
 }
 
+/// WKC-071 (Q-2490): a duel that only moves the two (`duel.mode = move`) ends with `DuelState { none, ok }` and no
+/// result: it closes the waiting and challenge boxes and prints nothing.
+#[test]
+fn wkc_071_q_2490_duel_none_ok_without_a_result_closes_the_boxes_and_prints_nothing() {
+    use super::{
+        DuelPhase::{Challenged, None as NoDuel, Waiting},
+        WkcCode::Ok,
+    };
+    let challenge = C::DuelChallenge {
+        target: "Rival".into(),
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Player, 0.0, 2.0, 1, 0))
+        .on_send(challenge, [(0, duel(Waiting, Ok, None))]);
+    let script = push(script, 1, [duel(NoDuel, Ok, None)]);
+    let script = push(script, 2, [duel(Challenged, Ok, None)]);
+    let script = push(script, 3, [duel(NoDuel, Ok, None)]);
+    let mut walk = Walk::start(script, &fixture(false));
+    let printed = |walk: &Walk| {
+        let hud = walk.front.hud().unwrap();
+        (
+            hud.lines().len(),
+            hud.chat_lines(true).count(),
+            hud.chat_lines(false).count(),
+        )
+    };
+    let open = |walk: &Walk| walk.front.ui.messages.focused().is_some();
+    walk.command("/duel Rival");
+    assert_eq!(walk.box_(), "Waiting for Rival");
+    let before = printed(&walk);
+    walk.inject(1);
+    assert!(!open(&walk), "the waiting box closes");
+    assert_eq!(printed(&walk), before);
+    walk.inject(2);
+    assert_eq!(walk.box_(), "Rival challenges you");
+    let before = printed(&walk);
+    walk.inject(3);
+    assert!(!open(&walk), "the challenge box closes");
+    assert_eq!(printed(&walk), before);
+}
+
+/// WKC-071 (Q-2505): with `wkc.duel.own_answer_text` false, the `none` that follows the player's own Cancel (the
+/// challenger withdrawing) or No (the one challenged refusing) closes the box and prints nothing. The other player's
+/// `none`, and one that comes without an own answer (the time to answer ran out), print as before. True, the
+/// default, prints all four.
+#[test]
+fn wkc_071_q_2505_own_answer_text_quiets_only_the_players_own_refusal() {
+    use super::{
+        DuelPhase::{Challenged, None as NoDuel, Waiting},
+        WkcCode::{Cancelled, Declined, Ok},
+    };
+    for own_answer_text in [true, false] {
+        let challenge = C::DuelChallenge {
+            target: "Rival".into(),
+        };
+        let no = C::DuelAnswer { accept: false };
+        let script = WorldScript::new(OWN)
+            .at(0, target_spawn(OTHER, EntityKind::Player, 0.0, 2.0, 1, 0))
+            .on_send(challenge.clone(), [(0, duel(Waiting, Ok, None))])
+            .on_send(no.clone(), [(0, duel(NoDuel, Cancelled, None))])
+            .on_send(no, [(0, duel(NoDuel, Declined, None))])
+            .on_send(challenge, [(0, duel(Waiting, Ok, None))]);
+        let script = push(script, 1, [duel(Challenged, Ok, None)]);
+        let script = push(script, 2, [duel(NoDuel, Declined, None)]);
+        let script = push(script, 3, [duel(Challenged, Ok, None)]);
+        let script = push(script, 4, [duel(NoDuel, Cancelled, None)]);
+        let profile = PROFILE.replace(
+            "[wkc.duel]\n",
+            &format!("[wkc.duel]\nown_answer_text = {own_answer_text}\n"),
+        );
+        assert_ne!(profile, PROFILE);
+        let mut walk = Walk::start(script, &fixture(false).with("profile/wkc.toml", profile));
+        let count = |walk: &Walk, text: &str| {
+            walk.front
+                .hud()
+                .unwrap()
+                .chat_lines(true)
+                .filter(|line| line.text == text)
+                .count()
+        };
+        let open = |walk: &Walk| walk.front.ui.messages.focused().is_some();
+        let (cancelled, declined) = ("Duel result cancelled", "Duel result declined");
+        let own = usize::from(own_answer_text);
+
+        // The challenger withdraws: its own Cancel.
+        walk.command("/duel Rival");
+        assert_eq!(walk.box_(), "Waiting for Rival");
+        walk.escape();
+        assert!(!open(&walk), "{own_answer_text}: the waiting box closes");
+        assert_eq!(
+            count(&walk, cancelled),
+            own,
+            "{own_answer_text}: withdrawing challenger"
+        );
+        // The one challenged refuses: its own No.
+        walk.inject(1);
+        assert_eq!(walk.box_(), "Rival challenges you");
+        walk.answer(BoxAnswer::No, None);
+        assert!(!open(&walk), "{own_answer_text}: the challenge box closes");
+        assert_eq!(count(&walk, declined), own, "{own_answer_text}: refuser");
+        // The other player refuses this player's challenge.
+        walk.command("/duel Rival");
+        assert_eq!(walk.box_(), "Waiting for Rival");
+        walk.inject(2);
+        assert!(!open(&walk));
+        assert_eq!(
+            count(&walk, declined),
+            own + 1,
+            "{own_answer_text}: the other player's refusal"
+        );
+        // The time to answer runs out without an answer of one's own.
+        walk.inject(3);
+        assert_eq!(walk.box_(), "Rival challenges you");
+        walk.inject(4);
+        assert!(!open(&walk));
+        assert_eq!(count(&walk, cancelled), own + 1, "{own_answer_text}: timeout");
+        assert_eq!(
+            walk.requests().len(),
+            4,
+            "{own_answer_text}: two challenges and two refusals"
+        );
+    }
+}
+
+/// WKC-071 (Q-2509): `DuelState { none, ok }` without a result prints nothing whatever the profile's codes
+/// hold. With no `ok` row the `other` text ("Duel result {code}") isn't used; a real refusal (`declined`)
+/// still prints it.
+#[test]
+fn wkc_071_q_2509_none_ok_prints_nothing_without_an_ok_row() {
+    use super::{
+        DuelPhase::{Challenged, None as NoDuel, Waiting},
+        WkcCode::{Declined, Ok},
+    };
+    let profile = PROFILE.replace(
+        "ok = { show=\"none\" }\nother = { text=\"wave_b.other\"",
+        "other = { text=\"wave_b.other\"",
+    );
+    assert_ne!(profile, PROFILE, "the profile has no `ok` row for DuelState");
+    let challenge = C::DuelChallenge {
+        target: "Rival".into(),
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Player, 0.0, 2.0, 1, 0))
+        .on_send(challenge, [(0, duel(Waiting, Ok, None))]);
+    let script = push(script, 1, [duel(NoDuel, Ok, None)]);
+    let script = push(script, 2, [duel(Challenged, Ok, None)]);
+    let script = push(script, 3, [duel(NoDuel, Ok, None)]);
+    let script = push(script, 4, [duel(NoDuel, Declined, None)]);
+    let mut walk = Walk::start(script, &fixture(false).with("profile/wkc.toml", profile));
+    let printed = |walk: &Walk| {
+        let hud = walk.front.hud().unwrap();
+        (
+            hud.lines().len(),
+            hud.chat_lines(true).count(),
+            hud.chat_lines(false).count(),
+        )
+    };
+    let open = |walk: &Walk| walk.front.ui.messages.focused().is_some();
+    walk.command("/duel Rival");
+    assert_eq!(walk.box_(), "Waiting for Rival");
+    let before = printed(&walk);
+    walk.inject(1);
+    assert!(!open(&walk), "the waiting box closes");
+    assert_eq!(printed(&walk), before, "the challenger's `ok` prints nothing");
+    walk.inject(2);
+    assert_eq!(walk.box_(), "Rival challenges you");
+    let before = printed(&walk);
+    walk.inject(3);
+    assert!(!open(&walk), "the challenge box closes");
+    assert_eq!(
+        printed(&walk),
+        before,
+        "the accepting player's `ok` prints nothing"
+    );
+    assert!(!walk.line("Duel result ok"));
+    walk.inject(4);
+    assert!(walk.line("Duel result declined"), "a real refusal still prints");
+}
+
+/// WKC-002 (Q-2510): the code `ok` never uses `other`; without a row of its own it shows nothing. `ArenaResult`'s
+/// `create`, `join` and `spectate` without an `ok` row print nothing, and the client still acts on them: the
+/// windows close and the spectator can leave.
+#[test]
+fn wkc_002_q_2510_arena_ok_without_a_row_prints_nothing_and_still_acts() {
+    use super::{ArenaKind::Single, ArenaOp::*, LobbyAction, WkcCode::Ok};
+    let mut profile = PROFILE.to_owned();
+    for row in [
+        "[wkc.codes.ArenaResult.create]\nok = { text=\"wave_b.created\" }\n",
+        "[wkc.codes.ArenaResult.join]\nok = { show=\"none\" }\n",
+        "[wkc.codes.ArenaResult.spectate]\nok = { show=\"none\" }\n",
+    ] {
+        let header = row.lines().next().unwrap();
+        assert!(profile.contains(row), "{row}");
+        profile = profile.replace(row, &format!("{header}\n"));
+    }
+    let shown = |walk: &Walk, name: &str| {
+        walk.front
+            .ui
+            .windows
+            .named_window(name)
+            .and_then(|id| walk.front.ui.windows.window(id))
+            .is_some_and(|window| window.visible())
+    };
+    let printed = |walk: &Walk| {
+        let hud = walk.front.hud().unwrap();
+        (hud.lines().len(), walk.front.ui.messages.focused().is_some())
+    };
+    let join = |spectate| C::ArenaJoin {
+        npc: NPC,
+        room: 9,
+        spectate,
+        password: None,
+    };
+    let create = C::ArenaCreate {
+        npc: NPC,
+        kind: Single,
+        name: "Trial".into(),
+        password: Some("key".into()),
+    };
+    let start = |request: C, op| {
+        let script = push(WorldScript::new(OWN), 1, [arena_list(0, vec![room(9, false)])])
+            .on_send(request, [(0, arena_result(op, Ok))]);
+        let mut walk = Walk::start(script, &fixture(false).with("profile/wkc.toml", profile.clone()));
+        walk.inject(1);
+        assert!(walk.visible("arena_list"));
+        walk
+    };
+
+    // Spectate: the list closes and the player watches (can leave the arena).
+    let mut walk = start(join(true), Spectate);
+    walk.click("arena_list", "btn_visit");
+    assert_eq!(walk.text("arena_message", "text_message"), "Visit the arena?");
+    let before = printed(&walk);
+    walk.click("arena_message", "btn_ok");
+    assert!(walk.requests().contains(&join(true)));
+    assert!(!shown(&walk, "arena_list") && !shown(&walk, "arena_message"));
+    assert_eq!(printed(&walk), before, "spectate prints nothing");
+    walk.command("/leavearena");
+    assert!(
+        walk.requests().contains(&C::LobbyAction {
+            action: LobbyAction::Leave
+        }),
+        "spectating"
+    );
+
+    // Join: the list closes.
+    let mut walk = start(join(false), Join);
+    let before = printed(&walk);
+    walk.click("arena_list", "btn_join");
+    assert!(walk.requests().contains(&join(false)));
+    assert!(!shown(&walk, "arena_list") && !shown(&walk, "arena_message"));
+    assert_eq!(printed(&walk), before, "join prints nothing");
+
+    // Create: the create and list windows close.
+    let mut walk = start(create.clone(), Create);
+    walk.click("arena_list", "btn_create");
+    walk.click("arena_create", "btn_individual");
+    walk.click("arena_create", "edit_name");
+    walk.type_text("Trial");
+    walk.named(KeyCode::Tab, NamedKey::Tab);
+    walk.type_text("key");
+    let before = printed(&walk);
+    walk.enter();
+    assert!(walk.requests().contains(&create));
+    assert!(!shown(&walk, "arena_create") && !shown(&walk, "arena_list"));
+    assert!(!shown(&walk, "arena_message"), "create prints nothing");
+    assert_eq!(printed(&walk), before, "create prints nothing");
+}
+
+/// WKC-002 (Q-2510): `ReportVoteResult` `ok` without an `ok` row prints nothing (not the `other` text) and the
+/// client still asks for the page again; `ReportResult`, whose table has an `ok` row, still shows it.
+#[test]
+fn wkc_002_q_2510_report_vote_ok_without_a_row_prints_nothing_and_an_ok_row_still_shows() {
+    use super::{ReportVote::Consent, WkcCode::Ok};
+    let vote_rows = "[wkc.codes.ReportVoteResult]\nok = { show=\"none\" }\n";
+    assert!(PROFILE.contains(vote_rows));
+    let profile = PROFILE.replace(
+        vote_rows,
+        "[wkc.codes.ReportVoteResult]\nother = { text=\"wave_b.unknown\" }\n\n\
+         [wkc.codes.ReportResult]\nok = { text=\"war_test.reported\" }\n",
+    );
+    let strings = "\"war_test.reported\"=\"Report filed\"\n";
+    let submit = C::Report {
+        name: "Rival".into(),
+        charge: "Charge {n}".into(),
+    };
+    let request = C::ReportListRequest { page: 1 };
+    let vote = C::ReportVote {
+        report: 2,
+        vote: Consent,
+    };
+    let theirs = || vec![report(2, "Other", false)];
+    let script = WorldScript::new(OWN)
+        .on_send(submit.clone(), [(0, S::ReportResult { code: Ok })])
+        .on_send(request.clone(), [(0, report_list(1, theirs(), Ok))])
+        .on_send(vote.clone(), [(0, S::ReportVoteResult { report: 2, code: Ok })])
+        .on_send(request.clone(), [(0, report_list(1, theirs(), Ok))]);
+    let script = push(
+        script,
+        1,
+        [S::EntityStanding {
+            id: OWN,
+            standing: super::Standing { title: 1, flags: 0 },
+        }],
+    );
+    let source = fixture(false)
+        .with("profile/wkc.toml", profile)
+        .with("strings/en/war_test.toml", strings);
+    let mut walk = Walk::start(script, &source);
+    walk.command("/report Rival");
+    walk.type_text("Charge {n}");
+    walk.enter();
+    assert_eq!(walk.requests(), [submit]);
+    assert_eq!(walk.box_(), "Report filed", "an `ok` row of its own still shows");
+    walk.answer(BoxAnswer::Ok, None);
+
+    walk.inject(1);
+    walk.command("/check");
+    assert_eq!(walk.text("report_check", "text_target"), "Target Other");
+    let lines = walk.front.hud().unwrap().lines().len();
+    walk.click("report_check", "btn_doing0");
+    walk.wait(2);
+    assert!(
+        walk.requests().ends_with(&[vote, request]),
+        "the page is asked for again"
+    );
+    assert!(
+        walk.front.ui.messages.focused().is_none(),
+        "the vote prints nothing"
+    );
+    assert_eq!(walk.front.hud().unwrap().lines().len(), lines);
+    assert!(walk.visible("report_check"));
+}
+
 fn room(id: u16, locked: bool) -> super::ArenaRoom {
     super::ArenaRoom {
         room: id,
@@ -1004,7 +1338,8 @@ fn t_wkc_08_arena_list_creation_spectating_and_npc_close() {
     assert!(walk.requests().contains(&C::LobbyAction {
         action: LobbyAction::Leave
     }));
-    walk.answer(BoxAnswer::Ok, None);
+    // WKC-002 (Q-2510, Q-2511): `LobbyResult` has no `leave` table, so its `ok` shows nothing.
+    assert!(walk.front.ui.messages.focused().is_none());
 
     walk.inject(1);
     walk.click("arena_list", "btn_refresh");
@@ -1982,14 +2317,18 @@ fn t_wkc_01_duel_catalogue_fallback_for_all_wave_b_codes() {
     let mut walk = Walk::start(script, &fixture(false));
     for ((index, code), name) in codes.into_iter().enumerate().zip(names) {
         walk.inject(index as u16 + 100);
-        if code != Ok {
-            let expected = if code == Offline {
-                "Opponent is offline".into()
-            } else {
-                format!("Duel result {name}")
-            };
-            assert!(walk.line(&expected), "{code:?}");
+        if code == Ok {
+            // WKC-002 (Q-2510): `ok` never uses `other` or `wkc.unknown_result`; without a row of its own
+            // (ReportResult has none here) it shows nothing.
+            assert!(walk.front.ui.messages.focused().is_none(), "{code:?}");
+            continue;
         }
+        let expected = if code == Offline {
+            "Opponent is offline".into()
+        } else {
+            format!("Duel result {name}")
+        };
+        assert!(walk.line(&expected), "{code:?}");
         assert_eq!(walk.box_(), format!("Result {name}"));
         walk.answer(BoxAnswer::Ok, None);
     }

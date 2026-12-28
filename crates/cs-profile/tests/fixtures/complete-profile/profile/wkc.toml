@@ -43,6 +43,7 @@ marker = 0
 
 [wkc.duel]
 no_party = true
+own_answer_text = true
 colour = 4294967295
 in_party = "fixture.help_body"
 challenged = "fixture.help_body"

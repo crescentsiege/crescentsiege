@@ -7,11 +7,13 @@ use cs_ui::message_box::BoxAnswer;
 use super::FrontRuntime;
 use crate::session::{
     messages::ServerMessage,
+    scenes::WkcCode,
     war::{ClientMessage, DuelPhase, DuelResult},
 };
 
 const CHALLENGED: &str = "wkc.duel.challenged";
 const WAITING: &str = "wkc.duel.waiting";
+const OWN_ANSWER_TEXT: &str = "wkc.duel.own_answer_text";
 
 impl FrontRuntime {
     pub(super) fn challenge_duel(&mut self, target: String) {
@@ -38,8 +40,24 @@ impl FrontRuntime {
             return;
         };
         self.war.competition.duel = None;
+        let own_refusal = std::mem::take(&mut self.war.competition.duel_refused);
         self.close_box(CHALLENGED);
         self.close_box(WAITING);
+        // WKC-071 (Q-2509): `ok` without a result prints nothing whatever the profile's codes hold; with no `ok`
+        // row the `other` text isn't used.
+        if *state == DuelPhase::None && result.is_none() && *code == WkcCode::Ok {
+            return;
+        }
+        // WKC-071 (Q-2505): with `own_answer_text` false, the `none` that follows the player's own No or Cancel
+        // prints nothing; only the other player reads it. A `none` without an own answer (time ran out, the other
+        // left) prints.
+        if *state == DuelPhase::None
+            && result.is_none()
+            && own_refusal
+            && !self.content.profile.bool(OWN_ANSWER_TEXT).unwrap_or(true)
+        {
+            return;
+        }
         let args = [("name", Value::Text(other.as_deref().unwrap_or_default()))];
         let colour = self.competition_colour_value("wkc.duel.colour");
         match state {
@@ -82,10 +100,10 @@ impl FrontRuntime {
         if !matches!(role, CHALLENGED | WAITING) {
             return false;
         }
-        if self.war_send(ClientMessage::DuelAnswer {
-            accept: answer == BoxAnswer::Yes,
-        }) {
+        let accept = answer == BoxAnswer::Yes;
+        if self.war_send(ClientMessage::DuelAnswer { accept }) {
             self.war.competition.duel = Some(self.war_pending(()).deadline);
+            self.war.competition.duel_refused = !accept;
         }
         true
     }

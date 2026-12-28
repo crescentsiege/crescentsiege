@@ -1300,9 +1300,8 @@ fn t_csc_13_m11_tag_title_opens_password_dialog_within_range() {
             .as_deref(),
         Some("Lobby")
     );
-    front.input.frame.mouse.cursor = Some(point);
-    front.input.frame.mouse.left.double = true;
-    front.step_world_with_picks(&crate::FlatWorld, &mut picks, crate::VIEWPORT, None);
+    // Q-2477: the double click is the title window's own, made with the pointer.
+    double_click_in_world(&mut front, &mut clock, &mut picks, point);
     assert!(shown(&front, "room_enter"));
     assert_eq!(
         control(&front, "room_enter", "str_room_name").text.as_deref(),
@@ -1365,4 +1364,473 @@ fn uis_052_focused_box_leaves_the_friends_window_its_clicks() {
     );
     assert_eq!(requests(&log).last(), Some(&M11::FriendListRequest {}));
     assert!(front.ui.messages.focused().is_some(), "the box stays open");
+}
+
+/// A session for a character named `name`, on `source`.
+fn named_session(
+    script: WorldScript,
+    name: &str,
+    source: &MemorySource,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let characters = crate::CHARACTERS.replace("Test Player", name);
+    let port = cs_client::front::stub::StubConfig::parse(
+        cs_testdata::front::login::stub(&characters, "").as_bytes(),
+    )
+    .unwrap()
+    .into_port(3, "|")
+    .unwrap()
+    .with_world_script(script);
+    let (mut front, mut clock, log) = crate::movement_session_with_port(port, source, "0.05", |_| {});
+    front.resize_ui([800, 600], cs_ui::placement::UiScale::default());
+    clock.run(&mut front);
+    (front, clock, log)
+}
+
+/// Two left clicks at `position` through the platform's pointer events, each frame also the world's step.
+fn double_click_in_world(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    picks: &mut PickFixture,
+    position: CursorPosition,
+) {
+    front.queue_input(InputEvent::CursorMoved(position));
+    crate::target_step(front, clock, picks);
+    for _ in 0..2 {
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            front.queue_input(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                state,
+                position,
+                synthetic: false,
+            });
+            crate::target_step(front, clock, picks);
+        }
+    }
+}
+
+/// The names the room window's member list shows.
+fn room_members(front: &FrontRuntime) -> Vec<String> {
+    match &control(front, "room", "exit_user_name").control {
+        ControlState::Text(state) => state
+            .rows
+            .iter()
+            .flatten()
+            .map(|(name, _)| name.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The shown title window over a room's owner and the centre of its rectangle.
+fn room_title(front: &FrontRuntime) -> (WindowId, CursorPosition) {
+    let (id, title) = front
+        .ui
+        .windows
+        .visible()
+        .find(|(_, window)| window.name() == "room_title")
+        .unwrap();
+    let [l, t, r, b] = title.rect();
+    let point = CursorPosition {
+        x: f64::from(l + r) / 2.0,
+        y: f64::from(t + b) / 2.0,
+    };
+    // The title is the front window there, as it is over a player standing in the open.
+    assert_eq!(
+        front
+            .ui
+            .windows
+            .visible()
+            .find(|(_, window)| window.accepts_input() && window.tree.hit_root(point))
+            .map(|(id, window)| (id, window.name().to_owned())),
+        Some((id, "room_title".to_owned()))
+    );
+    (id, point)
+}
+
+// CSC-153 (Q-2477): the owner opens a room; the guest, seeing its title over the owner, double-clicks it with the
+// pointer (the title window takes the press, so the world neither walks nor sees the double click), enters, and both
+// see the members. The server's two sides are scripted: the owner's hears the guest join.
+fn owner_and_guest_join_by_the_title(locked: bool) {
+    use super::RoomEventKind::Joined;
+    let password = if locked { "19" } else { "" };
+    let state = |owner_id, members: &[&str]| Reply::RoomState {
+        room: 3,
+        name: "Lobby".into(),
+        owner: "Host".into(),
+        owner_id,
+        limit: 4,
+        locked,
+        members: members.iter().map(|&name| name.into()).collect(),
+    };
+
+    // The owner.
+    let create = M11::RoomCreate {
+        name: "Lobby".into(),
+        limit: 4,
+        password: password.into(),
+    };
+    let script = WorldScript::new(OWN).on_send(
+        create.clone(),
+        [
+            (0, state(OWN, &["Host"])),
+            (
+                30,
+                Reply::RoomEvent {
+                    kind: Joined,
+                    name: Some("Guest".into()),
+                },
+            ),
+        ],
+    );
+    let (mut host, mut host_clock, host_log) = named_session(script, "Host", &source());
+    click(&mut host, &mut host_clock, "task_bar", "btn_05");
+    assert!(shown(&host, "room_create"));
+    write(
+        &mut host,
+        &mut host_clock,
+        "room_create",
+        "edit_room_name",
+        "Lobby",
+    );
+    write(&mut host, &mut host_clock, "room_create", "edit_limit", "4");
+    if locked {
+        write(
+            &mut host,
+            &mut host_clock,
+            "room_create",
+            "edit_password",
+            password,
+        );
+    }
+    click(&mut host, &mut host_clock, "room_create", "btn_ok");
+    run_until(&mut host, &mut host_clock, |front| shown(front, "room"));
+    assert_eq!(room_members(&host), ["Host"]);
+    assert!(requests(&host_log).contains(&create));
+
+    // The guest.
+    let mut spawn = target_spawn(REMOTE, EntityKind::Player, 0.0, 3.0, 1, 0);
+    if let Reply::EntitySpawn { name, social, .. } = &mut spawn {
+        *name = "Host".into();
+        *social = Some(super::SocialTag {
+            clan: None,
+            mark: 0,
+            room: Some(super::SocialRoom {
+                room: 3,
+                title: "Lobby".into(),
+                locked,
+            }),
+        });
+    }
+    let enter = M11::RoomEnter {
+        owner: REMOTE,
+        password: password.into(),
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, spawn)
+        .on_send(enter.clone(), [(0, state(REMOTE, &["Host", "Guest"]))]);
+    let (mut guest, mut clock, log) = named_session(script, "Guest", &source());
+    let mut picks = PickFixture::default();
+    crate::target_step(&mut guest, &mut clock, &mut picks);
+    let (title, point) = room_title(&guest);
+    assert_eq!(
+        guest
+            .ui
+            .windows
+            .window(title)
+            .unwrap()
+            .tree
+            .node(
+                guest
+                    .ui
+                    .windows
+                    .window(title)
+                    .unwrap()
+                    .tree
+                    .find(["str_room_name"])
+                    .unwrap()
+            )
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("Lobby")
+    );
+    double_click_in_world(&mut guest, &mut clock, &mut picks, point);
+    assert!(
+        guest.world_controls().unwrap().mover.destination.is_none(),
+        "a press on the title walks nowhere"
+    );
+    assert!(
+        shown(&guest, "room_enter"),
+        "the title's double click shows room_enter"
+    );
+    assert_eq!(
+        control(&guest, "room_enter", "str_room_name").text.as_deref(),
+        Some("Lobby")
+    );
+    assert_eq!(!control(&guest, "room_enter", "edit_secret_num").hidden, locked);
+    if locked {
+        write(&mut guest, &mut clock, "room_enter", "edit_secret_num", password);
+    }
+    click(&mut guest, &mut clock, "room_enter", "bt_ok");
+    run_until(&mut guest, &mut clock, |front| shown(front, "room"));
+    assert_eq!(requests(&log), [M11::FriendListRequest {}, enter]);
+    assert_eq!(room_members(&guest), ["Host", "Guest"]);
+
+    // The owner's side hears the guest join.
+    run_until(&mut host, &mut host_clock, |front| room_members(front).len() == 2);
+    assert_eq!(room_members(&host), ["Host", "Guest"]);
+}
+
+// UIS-023 (Q-2253): the engine shows a room's title as a `never_focus` window, so it goes over the chat window and the
+// other HUD windows but under an open inventory, which keeps the focus.
+#[test]
+fn csc_153_q2253_a_room_title_shows_over_the_chat_and_under_an_open_inventory() {
+    let mut spawn = target_spawn(REMOTE, EntityKind::Player, 0.0, 3.0, 1, 0);
+    if let Reply::EntitySpawn { social, .. } = &mut spawn {
+        *social = Some(super::SocialTag {
+            clan: None,
+            mark: 0,
+            room: Some(super::SocialRoom {
+                room: 3,
+                title: "Lobby".into(),
+                locked: false,
+            }),
+        });
+    }
+    let (mut front, mut clock, _) = session(WorldScript::new(OWN).at(0, spawn));
+    let inventory = front.open_window("inventory", false, false).unwrap();
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.focused(), Some(inventory));
+    let mut picks = PickFixture::default();
+    crate::target_step(&mut front, &mut clock, &mut picks);
+    let order: Vec<_> = front
+        .ui
+        .windows
+        .visible()
+        .map(|(_, window)| window.name().to_owned())
+        .collect();
+    let at = |name: &str| order.iter().position(|shown| shown == name);
+    let (Some(inventory_at), Some(title), Some(chat)) = (at("inventory"), at("room_title"), at("chat"))
+    else {
+        panic!("inventory, title and chat all shown, front to back: {order:?}")
+    };
+    assert!(inventory_at < title && title < chat, "front to back: {order:?}");
+    assert_eq!(front.ui.windows.focused(), Some(inventory));
+}
+
+#[test]
+fn csc_153_q2477_owner_and_guest_join_an_open_room_by_a_double_click_on_its_title() {
+    owner_and_guest_join_by_the_title(false);
+}
+
+#[test]
+fn csc_153_q2477_owner_and_guest_join_a_locked_room_by_a_double_click_on_its_title() {
+    owner_and_guest_join_by_the_title(true);
+}
+
+/// The physical key a character is typed with on a US layout, ignoring Shift.
+fn key_code(ch: char) -> Option<KeyCode> {
+    use KeyCode::*;
+    const LETTERS: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ,
+        KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    const DIGITS: [KeyCode; 10] = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    match ch {
+        ' ' => Some(Space),
+        '/' => Some(Slash),
+        'a'..='z' | 'A'..='Z' => LETTERS
+            .get(usize::from(ch.to_ascii_lowercase() as u8 - b'a'))
+            .copied(),
+        '0'..='9' => DIGITS.get(usize::from(ch as u8 - b'0')).copied(),
+        _ => None,
+    }
+}
+
+/// Types `text` as the platform reports it: per character a physical key press with its text, then the release, a
+/// frame each. Returns the actions the key bindings gave on those frames.
+fn type_keys(front: &mut FrontRuntime, clock: &mut FrameLoop, text: &str) -> Vec<String> {
+    let mut actions = Vec::new();
+    for ch in text.chars() {
+        let logical = if ch == ' ' {
+            LogicalKey::Named(NamedKey::Space)
+        } else {
+            LogicalKey::Character(ch.to_string())
+        };
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            front.queue_input(InputEvent::Key(KeyEvent {
+                physical: PhysicalKey::Code(key_code(ch).unwrap()),
+                logical: logical.clone(),
+                location: Default::default(),
+                state,
+                repeat: false,
+                synthetic: false,
+            }));
+            if state == ButtonState::Pressed {
+                front.queue_input(InputEvent::Text(TextEvent::Chars(ch.to_string())));
+            }
+            clock.run(front);
+            actions.extend(front.input.frame.actions.iter().cloned());
+        }
+    }
+    actions
+}
+
+/// Enter pressed and released, a frame each, with the actions the key bindings gave.
+fn type_enter(front: &mut FrontRuntime, clock: &mut FrameLoop) -> Vec<String> {
+    let mut actions = Vec::new();
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        front.queue_input(InputEvent::Key(KeyEvent {
+            physical: PhysicalKey::Code(KeyCode::Enter),
+            logical: LogicalKey::Named(NamedKey::Enter),
+            location: Default::default(),
+            state,
+            repeat: false,
+            synthetic: false,
+        }));
+        clock.run(front);
+        actions.extend(front.input.frame.actions.iter().cloned());
+    }
+    actions
+}
+
+/// The social fixture with a `PM` command choosing a whisper partner and, for `multi_line`, a whisper window whose
+/// `edit_chat` is multi-line and which has no `btn_chat`.
+fn whisper_source(multi_line: bool) -> MemorySource {
+    let mut source = source();
+    let read = |source: &MemorySource, id: &str| {
+        let bytes = source.read(id, cs_profile::MAX_FILE_BYTES).unwrap();
+        std::str::from_utf8(&bytes).unwrap().to_owned()
+    };
+    let hud = read(&source, "profile/hud.toml").replacen(
+        "cmd.list = [",
+        "cmd.list = [\n  { word = \"hud.test.pm\", action = \"whisper_name\" },",
+        1,
+    );
+    assert!(hud.contains("hud.test.pm"));
+    source.insert("profile/hud.toml", hud);
+    let strings = read(&source, "strings/en/hud.toml") + "\"hud.test.pm\" = \"PM\"\n";
+    source.insert("strings/en/hud.toml", strings);
+    if multi_line {
+        let entry = node(
+            "edit_chat",
+            [5, 76, 175, 108],
+            NodeKind::Entry(Entry {
+                text: text_spec(),
+                password: false,
+                digits: false,
+                multi_line: true,
+                auto_scroll: true,
+                replace_on_first_key: false,
+                max_bytes: 512,
+            }),
+        );
+        source.insert(
+            "ui/social-test/whisper_open.cslayout",
+            layout::write(&layout::Layout {
+                format: layout::FORMAT_VERSION,
+                design_size: [800, 600],
+                root: pane(
+                    "root",
+                    [0, 0, 180, 110],
+                    vec![
+                        field("exit_id", 35, 0, 60),
+                        button("btn_bar", 0, 0),
+                        button("btn_hide", 115, 0),
+                        button("btn_close", 148, 0),
+                        node("exit_chat", [1, 24, 175, 72], NodeKind::Text(text_spec())),
+                        entry,
+                    ],
+                ),
+            })
+            .unwrap(),
+        );
+    }
+    source
+}
+
+// CSC-124 (Q-2479, Q-2480): `/PM name`, Enter, a sentence and Enter, typed as physical keys with no click between,
+// whisper the sentence to the partner: the full window shown by the command takes the keyboard focus, which the chat
+// entry's closing leaves there, Enter sends from either kind of entry, and no key binding runs on the way.
+fn typed_pm_then_sentence_whispers(multi_line: bool) {
+    let (mut front, mut clock, log) =
+        named_session(WorldScript::new(OWN), "Guest", &whisper_source(multi_line));
+    type_enter(&mut front, &mut clock);
+    type_keys(&mut front, &mut clock, "/PM Mica");
+    type_enter(&mut front, &mut clock);
+    let (open, window) = front
+        .ui
+        .windows
+        .visible()
+        .find(|(_, window)| window.name() == "whisper_open")
+        .unwrap();
+    let entry = window.tree.find(["edit_chat"]).unwrap();
+    assert!(
+        matches!(&window.tree.node(entry).unwrap().kind, NodeKind::Entry(spec) if spec.multi_line == multi_line)
+    );
+    assert_eq!(window.tree.find(["btn_chat"]).is_some(), !multi_line);
+    // Every letter of the sentence has a binding in the fixture (M, I, N, F, V), so a key the entry missed would run.
+    let mut actions = type_keys(&mut front, &mut clock, "Meet me in five");
+    let typed = front
+        .ui
+        .windows
+        .window(open)
+        .unwrap()
+        .tree
+        .node(entry)
+        .unwrap()
+        .text
+        .clone();
+    assert_eq!(
+        typed.as_deref(),
+        Some("Meet me in five"),
+        "the sentence goes into the whisper's input"
+    );
+    actions.extend(type_enter(&mut front, &mut clock));
+    assert_eq!(
+        actions,
+        Vec::<String>::new(),
+        "no key binding ran while typing the whisper"
+    );
+    let sent: Vec<_> = log
+        .messages()
+        .into_iter()
+        .filter_map(|record| match record.message {
+            message @ ClientMessage::ChatSend { .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [ClientMessage::ChatSend {
+            channel: ChatChannel::Whisper,
+            to: Some("Mica".into()),
+            text: "Meet me in five".into(),
+        }]
+    );
+    let window = front.ui.windows.window(open).unwrap();
+    assert!(
+        window
+            .tree
+            .node(entry)
+            .unwrap()
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty(),
+        "sending clears the input, no line break left in it"
+    );
+    assert!(front.world_controls().unwrap().mover.destination.is_none());
+}
+
+#[test]
+fn csc_124_q2479_typed_pm_then_a_sentence_whispers_from_a_single_line_entry() {
+    typed_pm_then_sentence_whispers(false);
+}
+
+#[test]
+fn csc_124_q2480_typed_pm_then_a_sentence_whispers_from_a_multi_line_entry() {
+    typed_pm_then_sentence_whispers(true);
 }

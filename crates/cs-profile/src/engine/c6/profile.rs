@@ -408,6 +408,21 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
         ProfileValue::Unset,
         "Clan battle spectator area code.",
     );
+    // WAR-082 (Q-2508): with `clan_battle.mode = move`, where the two go and where the other idle members
+    // of both clans go, rectangles in metres as `duel.areas` are.
+    let rectangle = || ValueType::list(ValueType::float(f64::from(f32::MIN), f64::from(f32::MAX)), 4, 4);
+    bind(
+        "clan_battle.places",
+        array(rectangle(), 2),
+        empty(),
+        "Placement rectangles for the two members of a clan battle that only moves.",
+    );
+    bind(
+        "clan_battle.members_place",
+        optional(rectangle()),
+        ProfileValue::Unset,
+        "Placement rectangle for the other members of a clan battle that only moves.",
+    );
     bind(
         "war.commander_entry",
         optional(ValueType::StringId),
@@ -973,6 +988,14 @@ const ENUMS: &[(&str, &[&str], &str, &str)] = &[
         &["challenger_zone", "any"],
         "challenger_zone",
         "Clan battle roster scope.",
+    ),
+    // WAR-081, WAR-082 (Q-2490): `move` only moves the pair (and, for a clan battle, the idle members).
+    ("duel.mode", &["fight", "move"], "fight", "Duel mode."),
+    (
+        "clan_battle.mode",
+        &["fight", "move"],
+        "fight",
+        "Clan battle mode.",
     ),
     ("ruler.item_limit", &["term", "bag"], "term", "Item limit."),
 ];

@@ -313,6 +313,7 @@ impl FrontRuntime {
     }
 
     pub(super) fn rooms_input(&mut self, frame: &UiFrame) {
+        self.room_title_input(frame);
         if self.social_showing(CREATE) {
             self.social_tab_input(CREATE, &["edit_room_name", "edit_limit", "edit_password"], frame);
             if self.social_clicked(frame, CREATE, "btn_cancel") {
@@ -814,9 +815,14 @@ impl FrontRuntime {
             .collect::<Vec<_>>();
         let mut previous = std::mem::take(&mut self.social.rooms.titles);
         for (owner, title, locked, x, y) in titles {
-            let window = previous
-                .remove(&owner)
-                .or_else(|| self.ui.windows.instantiate_copy(TITLE, self.cursor_nation()));
+            // Q-2477: each title is built from its layout file, never copied, so `ui.copy_reverses_children` leaves
+            // its children in their authored order (UIS-028) and the frame's images stay under `str_room_name`.
+            let window = previous.remove(&owner).or_else(|| {
+                let id = self.ui.windows.instantiate_layout(TITLE, self.cursor_nation())?;
+                // Placed over its owner every frame, so a press on it never starts a move.
+                self.ui.windows.set_locked(id, true);
+                Some(id)
+            });
             let Some(id) = window else { continue };
             if let Some(window) = self.ui.windows.window_mut(id) {
                 let root = window.tree.root();
@@ -855,7 +861,10 @@ impl FrontRuntime {
             if self.input.hud_hidden() {
                 self.ui.windows.hide_immediately(id);
             } else {
-                self.ui.windows.show_passive(id);
+                // Q-2477: a window like any other for the pointer, so a press on it is the window's and never the
+                // world's. UIS-023 (Q-2253): the engine shows it, `never_focus`, so it takes no keys or focus, hides
+                // nothing, and goes over the HUD windows but under an open one.
+                self.ui.windows.show_by_engine(id, true);
             }
             self.social.rooms.titles.insert(owner, id);
         }
@@ -864,26 +873,38 @@ impl FrontRuntime {
         }
     }
 
-    pub(in crate::front) fn click_social_room_title(
-        &mut self,
-        point: Option<cs_ui::input::CursorPosition>,
-        double: bool,
-    ) -> bool {
-        if !double || self.in_social_room() {
+    /// CSC-153 (Q-2477): a double click on a title is the title window's own. The window takes the press like any
+    /// other (UIS-020), so the world never sees it; the double click counts when the title is the front window under
+    /// the cursor.
+    fn room_title_input(&mut self, frame: &UiFrame) {
+        if !frame.input.left.double {
+            return;
+        }
+        let Some(point) = frame.input.cursor else { return };
+        let Some((id, _)) = self
+            .ui
+            .windows
+            .visible()
+            .find(|(_, window)| window.accepts_input() && window.tree.hit_root(point))
+        else {
+            return;
+        };
+        let owner = self
+            .social
+            .rooms
+            .titles
+            .iter()
+            .find_map(|(owner, title)| (*title == id).then_some(*owner));
+        if let Some(owner) = owner {
+            self.enter_by_room_title(owner);
+        }
+    }
+
+    /// CSC-153: what a double click on `owner`'s title does. False when it does nothing.
+    fn enter_by_room_title(&mut self, owner: EntityId) -> bool {
+        if self.in_social_room() {
             return false;
         }
-        let Some(point) = point else { return false };
-        let target = self.ui.windows.visible().rev().find_map(|(id, window)| {
-            if window.name() != TITLE || !window.tree.hit_root(point) {
-                return None;
-            }
-            self.social
-                .rooms
-                .titles
-                .iter()
-                .find_map(|(owner, title)| (*title == id).then_some(*owner))
-        });
-        let Some(owner) = target else { return false };
         let Some(store) = self.world_entities() else {
             return false;
         };
@@ -1235,13 +1256,10 @@ mod tests {
             assert_eq!((left - base_left, top - base_top), (-70, -40), "owner {owner}");
         }
 
+        // The pointer's path to these calls (the title window's own double click) is in world_session's m11 tests.
         let click = |f: &mut Fixture, owner: u32| {
-            let [left, top, right, bottom] = titles(f)[&owner].2;
-            let point = cs_ui::input::CursorPosition {
-                x: f64::from(left + right) / 2.0,
-                y: f64::from(top + bottom) / 2.0,
-            };
-            assert!(f.front.click_social_room_title(Some(point), true));
+            titles(f);
+            assert!(f.front.enter_by_room_title(owner));
         };
         click(&mut f, 3);
         assert!(f.visible(ENTER));
@@ -1268,11 +1286,142 @@ mod tests {
         assert!(!f.visible(ENTER));
         // While in a room a double click does nothing.
         state(&mut f, 1);
-        let [left, top, ..] = titles(&mut f)[&3].2;
-        let point = cs_ui::input::CursorPosition {
-            x: f64::from(left + 1),
-            y: f64::from(top + 1),
+        titles(&mut f);
+        assert!(!f.front.enter_by_room_title(3));
+    }
+
+    // Q-2477 (UIS-028): with `ui.copy_reverses_children`, a title is still built from its layout, so its frame's
+    // images draw first and `str_room_name` over them; a reversed copy would draw the frame over the title.
+    #[test]
+    fn csc_153_q2477_the_title_draws_over_its_frame_when_copies_reverse() {
+        use std::sync::Arc;
+
+        use cs_formats::{
+            font::roles,
+            layout::{self, Layout, LayoutNode},
         };
-        assert!(!f.front.click_social_room_title(Some(point), true));
+        use cs_ui::{
+            controls::Controls,
+            draw::{UiDrawList, UiTexture},
+            text::TextEngine,
+        };
+
+        const FRAME: [&str; 3] = [
+            "ui/title_left.ktx2",
+            "ui/title_middle.ktx2",
+            "ui/title_right.ktx2",
+        ];
+        fn node(id: &str, rect: layout::Rect, kind: NodeKind) -> LayoutNode {
+            LayoutNode {
+                id: id.into(),
+                rect,
+                kind,
+                children: vec![],
+                drag: None,
+                role: 0,
+                tooltip: None,
+                sounds: Default::default(),
+                resident: Default::default(),
+                hidden: false,
+            }
+        }
+        fn image(id: &str, rect: layout::Rect, texture: &str) -> LayoutNode {
+            node(
+                id,
+                rect,
+                NodeKind::Image {
+                    texture: Some(texture.into()),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    animated: false,
+                    fps: 0.0,
+                },
+            )
+        }
+        let text = layout::Text {
+            font: layout::Font {
+                role: "ui".into(),
+                size: 12.0,
+                bold: false,
+                italic: false,
+            },
+            colour: u32::MAX,
+            text: None,
+            line_spacing: 0,
+            single_line: true,
+            align: Default::default(),
+            valign: Default::default(),
+            shadow: false,
+        };
+        // The authored order: the frame, then the title over it, then the lock beside it.
+        let mut root = node("root", [0, 0, 120, 22], NodeKind::Window { styles: vec![] });
+        root.children = vec![
+            image("img_left", [0, 0, 10, 22], FRAME[0]),
+            image("img_middle", [10, 0, 100, 22], FRAME[1]),
+            image("img_right", [100, 0, 120, 22], FRAME[2]),
+            node("str_room_name", [10, 2, 100, 20], NodeKind::Text(text)),
+            image("img_secret", [100, 2, 120, 20], "ui/title_lock.ktx2"),
+        ];
+        let title = layout::write(&Layout {
+            format: layout::FORMAT_VERSION,
+            design_size: [640, 480],
+            root,
+        })
+        .unwrap();
+        let mut f = Fixture::new("", &[(TITLE, &["str_room_name", "img_secret"])], |source| {
+            source.insert(
+                cs_profile::MANIFEST_ID,
+                "name='social-fixture'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['social','hud','ui']",
+            );
+            source.insert("profile/ui.toml", "copy_reverses_children = true");
+            source.insert(format!("ui/{TITLE}.cslayout"), title);
+        });
+        assert_eq!(
+            f.front
+                .content
+                .profile
+                .bool(cs_profile::engine::ui::COPY_REVERSES_CHILDREN),
+            Some(true)
+        );
+        room_spawn(&mut f, 2, 1, 0, [2.0, 0.0, 0.0], "Reading bench", false);
+        let shown = titles(&mut f);
+        assert_eq!(shown[&2].0, "Reading bench");
+        let id = f.front.social.rooms.titles[&2];
+        let tree = &f.front.ui.windows.window(id).unwrap().tree;
+        let name =
+            crate::m11::instance_control(tree, &f.front.content.profile, TITLE, "str_room_name").unwrap();
+        let [l, t, r, b] = tree.node(name).unwrap().rect.map(|axis| axis as f32);
+        let font =
+            Arc::<[u8]>::from(&include_bytes!("../../../cs-testdata/fixtures/captures/regular.ttf")[..]);
+        let font_roles = roles::read(b"[roles.ui]\nregular='fonts/fixture.ttf'").unwrap();
+        let mut controls = Controls::new(
+            TextEngine::new(font_roles, |_| Some(font.clone())).unwrap(),
+            Default::default(),
+        );
+        let mut list = UiDrawList::default();
+        controls.draw_layout(tree, &mut list).unwrap();
+        // In drawing order: `None` for a glyph of the title, the texture of an image.
+        let drawn: Vec<Option<&str>> = list
+            .quads
+            .iter()
+            .filter_map(|quad| match &quad.texture {
+                UiTexture::GlyphAtlas(_) => {
+                    let [ql, qt, qr, qb] = quad.rect;
+                    let [x, y] = [(ql + qr) / 2.0, (qt + qb) / 2.0];
+                    (x >= l && x < r && y >= t && y < b).then_some(None)
+                }
+                texture => texture.asset_id().map(Some),
+            })
+            .collect();
+        let first_glyph = drawn.iter().position(Option::is_none);
+        assert!(first_glyph.is_some(), "the title draws its text: {drawn:?}");
+        let frame: Vec<_> = drawn.iter().flatten().copied().collect();
+        assert_eq!(
+            frame, FRAME,
+            "the frame in its authored order, the lock hidden: {drawn:?}"
+        );
+        assert!(
+            drawn[first_glyph.unwrap()..].iter().all(Option::is_none),
+            "no frame image draws over the title: {drawn:?}"
+        );
     }
 }

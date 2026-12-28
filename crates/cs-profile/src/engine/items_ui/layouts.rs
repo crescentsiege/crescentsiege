@@ -123,6 +123,7 @@ const WINDOWS: &[(&str, &[&str])] = &[
             "string_money_other",
             "string_money_inv",
             "btn_gold",
+            "btn_gold2",
             "btn_trade_my",
             "btn_trade_other",
             "btn_close",
@@ -512,6 +513,8 @@ impl Layouts {
         match (window, id) {
             ("loot", "btn_close" | "btn_take_all") => return Requirement::Optional { rule: "MAP-417" },
             ("loot", "text_money") => return Requirement::Optional { rule: "IWN-095" },
+            // Q-2495: a second coin button beside the offered money, where a layout has one.
+            ("trade", "btn_gold2") => return Requirement::Optional { rule: "IWN-083" },
             // A layout can put the count controls directly under the root.
             ("count_dialog", "base_tradeedit") => return Requirement::Optional { rule: "IWN-001" },
             _ => {}
@@ -1748,5 +1751,68 @@ mod tests {
             let resolved = Layouts::new(&profile, |_| None).resolve("shop", &root);
             assert!(resolved.missing.is_empty(), "{group}: {:?}", resolved.missing);
         }
+    }
+
+    /// A trade layout with the window's controls (IWN-001), `btn_gold2` added last when `second_coin`.
+    fn trade_layout(second_coin: bool) -> LayoutNode {
+        let mut toml =
+            "format=1\ndesign_size=[1024,768]\n[root]\nkind='window'\nrect=[0,0,200,200]\n".to_owned();
+        let ids = [
+            "text_id_my",
+            "text_id_other",
+            "string_money_my",
+            "string_money_other",
+            "string_money_inv",
+            "btn_gold",
+            "btn_trade_my",
+            "btn_trade_other",
+            "btn_close",
+        ];
+        for id in ids.into_iter().chain(second_coin.then_some("btn_gold2")) {
+            let kind = if id.starts_with("btn_") {
+                "kind='button'"
+            } else {
+                "kind='text'\nfont={role='default',size=10}"
+            };
+            toml += &format!("[[root.children]]\nid='{id}'\nrect=[0,0,20,20]\n{kind}\n");
+        }
+        layout::read(toml.as_bytes()).unwrap().root
+    }
+
+    // IWN-083 (Q-2495): the trade window binds `btn_gold2` as an optional button: a layout with it binds it, one
+    // without it has no problem, only the optional note.
+    #[test]
+    fn iwn_083_q2495_the_trade_window_binds_an_optional_second_coin_button() {
+        let profile = shop_profile("");
+        let tables = BTreeMap::new();
+        let table = WindowTable::new(&profile, &tables);
+        let root = trade_layout(true);
+        let bindings = table.expand("trade", 1, &root);
+        let entry = entry(&bindings, "btn_gold2");
+        assert_eq!(
+            (entry.kind, entry.requirement, entry.node.as_ref()),
+            (
+                Kind::Button,
+                Requirement::Optional { rule: "IWN-083" },
+                Some(&vec![9])
+            )
+        );
+        let resolved = Layouts::new(&profile, |_| None).resolve("trade", &root);
+        assert!(resolved.missing.is_empty(), "{:?}", resolved.missing);
+        assert_eq!(resolved.controls.get("btn_gold2"), Some(&vec![vec![9]]));
+
+        let root = trade_layout(false);
+        let bindings = table.expand("trade", 1, &root);
+        assert_eq!(
+            bindings.missing_required().collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            bindings.missing_optional().collect::<Vec<_>>(),
+            [("btn_gold2", "IWN-083")]
+        );
+        let resolved = Layouts::new(&profile, |_| None).resolve("trade", &root);
+        assert!(resolved.missing.is_empty(), "{:?}", resolved.missing);
+        assert_eq!(resolved.controls.get("btn_gold2"), None);
     }
 }

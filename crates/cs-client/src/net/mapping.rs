@@ -108,13 +108,13 @@ enum_from!(p::QuestStatus => npc::QuestStatus { Available, Active, Done, Ready }
 enum_from!(p::StatResetCode => npc::StatResetCode { Ok, NotEnoughMoney, NothingToReset, Equipped, Level, Class, PriceChanged, TooFar, Other });
 enum_from!(p::WarpSource => npc::WarpSource { Object, Npc });
 enum_from!(p::WarpCode => npc::WarpCode { Ok, Level, LevelRange, Money, Nation, War, Siege, Points, NotAllowed, Closed, Busy, Cooldown, TooFar, Full, Other });
-enum_from!(p::ObjectService => npc::ObjectService { Bind, Warp, Event, Service, None; Switch => None });
+enum_from!(p::ObjectService => npc::ObjectService { Bind, Warp, Event, Service, None, Switch });
 enum_from!(p::ObjectCode => npc::ObjectCode { Ok, Failed, NotAllowed, TooFar, Nation, Busy });
 enum_from!(p::QuestUpdateReason => npc::QuestUpdateReason { Start, Step, Ready, Unready, Complete, Abandon, Set, Gm });
 enum_from!(npc::QuestAction => p::QuestAction { Start, Check, Complete, Abandon });
 enum_from!(p::QuestCode => npc::QuestCode { Ok, NotAllowed, WrongState, Requirements, Level, Class, Nation, TooFar, TooMany, Cooldown, Choose, TooHeavy, NoSpace, MoneyLimit, Failed, Other });
 enum_from!(p::QuestRewardKind => npc::QuestRewardKind { Item, Money, Experience, StatPoints, SkillPoints, NationalPoints });
-enum_from!(p::PartyCode => npc::PartyCode { Ok, Declined, Blocked, Timeout, Self_, NotFound, Busy, Pending, Full, Level, Nation, Zone, Region, NotLeader, NotMember, NotAllowed, Other; Clan => Other, ClanZone => Other });
+enum_from!(p::PartyCode => npc::PartyCode { Ok, Declined, Blocked, Timeout, Self_, NotFound, Busy, Pending, Full, Level, Nation, Zone, Region, NotLeader, NotMember, NotAllowed, Other, Clan, ClanZone });
 enum_from!(p::PartyRemovedReason => npc::PartyRemovedReason { Left, Kicked, Zone, Offline });
 enum_from!(p::PartyDisbandedReason => npc::PartyDisbandedReason { Leader, TooFew, LeaderLeft, Gm });
 enum_from!(p::PartyLootMode => npc::PartyLootMode { Taker, RoundRobin, Random });
@@ -4308,5 +4308,260 @@ mod tests {
         };
         assert_eq!(front_request(rename, &mut dropped), None);
         assert_eq!(dropped.0.get("RenameCharacter"), Some(&1));
+    }
+
+    /// The wire values of one code list, as the protocol decodes them: every byte that decodes in the code's place
+    /// of a reply carrying it. `pair` holds two of its values, which find that place.
+    fn wire_values<T: Copy + std::fmt::Debug>(
+        carrier: impl Fn(T) -> p::ServerMessage,
+        field: impl Fn(p::ServerMessage) -> Option<T>,
+        pair: [T; 2],
+    ) -> Vec<T> {
+        let minor = p::PROTOCOL_VERSION.minor;
+        let id = carrier(pair[0]).id();
+        let [a, b] = pair.map(|code| carrier(code).encode(minor).unwrap());
+        assert_eq!(a.len(), b.len(), "{pair:?}");
+        let places: Vec<_> = (0..a.len()).filter(|&at| a[at] != b[at]).collect();
+        let [at] = *places.as_slice() else {
+            panic!("{pair:?} differ in {places:?}");
+        };
+        (0..=u8::MAX)
+            .filter_map(|value| {
+                let mut body = a.clone();
+                body[at] = value;
+                p::ServerMessage::decode(id, &body, minor).ok().and_then(&field)
+            })
+            .collect()
+    }
+
+    /// Each wire value with the client value it arrives as, both by name.
+    fn arrivals<W: Copy + std::fmt::Debug, L: From<W> + std::fmt::Debug>(
+        values: &[W],
+    ) -> Vec<(String, String)> {
+        values
+            .iter()
+            .map(|&value| (format!("{value:?}"), format!("{:?}", L::from(value))))
+            .collect()
+    }
+
+    /// Q-2492 (NQP-064, NQP-012): every value of each wire code list arrives as the client value of the same name,
+    /// so each shows its own text. The values come from the protocol's decoder, not from a typed list, so a code the
+    /// schema gains is checked too. Every other list in this file maps by name without a collapse.
+    #[test]
+    fn q_2492_every_wire_code_arrives_as_the_client_code_of_its_name() {
+        macro_rules! codes {
+            ($name:literal, $local:ty, $pair:expr, $message:ident { $field:ident $(, $rest:ident: $value:expr)* $(,)? }) => {
+                (
+                    $name,
+                    arrivals::<_, $local>(&wire_values(
+                        |code| p::ServerMessage::$message(p::$message { $field: code $(, $rest: $value)* }),
+                        |message| match message {
+                            p::ServerMessage::$message(message) => Some(message.$field),
+                            _ => None,
+                        },
+                        $pair,
+                    )),
+                )
+            };
+        }
+        // Collapses the spec intends, as (list, wire value, client value) with the spec line that allows each. There
+        // are none: every party refusal has its own text (NQP-064, Q-2492), and an object result's rows match the
+        // service `switch` (NQP-012; WAR-052 refuses a switch with it).
+        const COLLAPSES: [(&str, &str, &str); 0] = [];
+
+        use p::{ClassChangeOfferCode as Offer, ObjectService as Service};
+        let lists = [
+            codes!(
+                "SocialCode",
+                social::SocialCode,
+                [p::SocialCode::Ok, p::SocialCode::NotFound],
+                SymbolAllowed {
+                    code,
+                    version: 1,
+                    cost: 2
+                }
+            ),
+            codes!(
+                "ItemCode",
+                w::ItemCode,
+                [p::ItemCode::Ok, p::ItemCode::Stale],
+                MallClosed { code, detail: None }
+            ),
+            codes!(
+                "SkillCode",
+                w::SkillCode,
+                [p::SkillCode::Unknown, p::SkillCode::NotKnown],
+                SkillFailed {
+                    code,
+                    seq: None,
+                    cast: None,
+                    skill: 1,
+                    detail: None,
+                    caster: None
+                }
+            ),
+            codes!(
+                "SkillResetCode",
+                w::SkillResetCode,
+                [p::SkillResetCode::Ok, p::SkillResetCode::Money],
+                SkillResetResult {
+                    code,
+                    query: false,
+                    price: 0,
+                    free: 0
+                }
+            ),
+            codes!(
+                "ClassChangeOfferCode",
+                w::ClassChangeOfferCode,
+                [Offer::Offer, Offer::TooLow],
+                ClassChangeOffer {
+                    code,
+                    npc: 1,
+                    classes: Vec::new()
+                }
+            ),
+            codes!(
+                "ClassChangeResultCode",
+                w::ClassChangeResultCode,
+                [p::ClassChangeResultCode::Ok, p::ClassChangeResultCode::Money],
+                ClassChangeResult { code, class: 0 }
+            ),
+            codes!(
+                "StatResetCode",
+                npc::StatResetCode,
+                [p::StatResetCode::Ok, p::StatResetCode::NotEnoughMoney],
+                StatResetResult {
+                    code,
+                    query: false,
+                    price: 0,
+                    free_points: 0,
+                    detail: None
+                }
+            ),
+            codes!(
+                "WarpCode",
+                npc::WarpCode,
+                [p::WarpCode::Ok, p::WarpCode::Level],
+                WarpResult {
+                    code,
+                    id: 1,
+                    name: None,
+                    args: Vec::new(),
+                    detail: None
+                }
+            ),
+            codes!(
+                "ObjectService",
+                npc::ObjectService,
+                [Service::Bind, Service::Warp],
+                ObjectResult {
+                    service,
+                    event_id: 1,
+                    code: p::ObjectCode::Ok
+                }
+            ),
+            codes!(
+                "ObjectCode",
+                npc::ObjectCode,
+                [p::ObjectCode::Ok, p::ObjectCode::Failed],
+                ObjectResult {
+                    code,
+                    event_id: 1,
+                    service: Service::Bind
+                }
+            ),
+            codes!(
+                "QuestCode",
+                npc::QuestCode,
+                [p::QuestCode::Ok, p::QuestCode::NotAllowed],
+                QuestResult {
+                    code,
+                    seq: None,
+                    quest: 1,
+                    detail: None
+                }
+            ),
+            codes!(
+                "PartyCode",
+                npc::PartyCode,
+                [p::PartyCode::Ok, p::PartyCode::Declined],
+                PartyResult { code, detail: None }
+            ),
+            codes!(
+                "TownCode",
+                helper::TownCode,
+                [p::TownCode::Ok, p::TownCode::Dead],
+                TownResult { code, seq: 1 }
+            ),
+            codes!(
+                "WkcCode",
+                scenes::WkcCode,
+                [p::WkcCode::Ok, p::WkcCode::NotAllowed],
+                ReportResult { code }
+            ),
+            codes!(
+                "CompanionCode",
+                m13::CompanionCode,
+                [p::CompanionCode::Ok, p::CompanionCode::None],
+                CompanionCommandResult {
+                    code,
+                    seq: 1,
+                    companion: None,
+                    command: p::CompanionCommandKind::Stance,
+                    stance: None,
+                    detail: None
+                }
+            ),
+        ];
+
+        let schema =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cs-proto/protocol/messages.toml");
+        let schema: toml::Value = toml::from_str(&std::fs::read_to_string(schema).unwrap()).unwrap();
+        let schema_values = |name: &str| {
+            schema
+                .get("enums")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|definition| definition.get("name").and_then(toml::Value::as_str) == Some(name))
+                .and_then(|definition| definition.get("values"))
+                .and_then(toml::Value::as_array)
+                .map(Vec::len)
+        };
+        let mut swallowed = Vec::new();
+        for (name, arrivals) in &lists {
+            assert_eq!(
+                Some(arrivals.len()),
+                schema_values(name),
+                "{name}: every value decodes"
+            );
+            for (wire, local) in arrivals {
+                if wire != local && !COLLAPSES.contains(&(*name, wire.as_str(), local.as_str())) {
+                    swallowed.push(format!("{name}::{wire} arrives as {local}"));
+                }
+            }
+        }
+        assert_eq!(swallowed, Vec::<String>::new());
+
+        // Every other list maps by name: its match is exhaustive, so a code the schema gains must be named there,
+        // and a collapse (`; Wire => Client`) would only be allowed here.
+        let checked: Vec<_> = lists.iter().map(|(name, _)| *name).collect();
+        let mut unchecked = Vec::new();
+        for line in include_str!("mapping.rs").lines() {
+            let Some(rest) = line.strip_prefix("enum_from!(p::") else {
+                continue;
+            };
+            let (name, rest) = rest.split_once(' ').unwrap();
+            let values = rest.split_once('{').unwrap().1.split_once('}').unwrap().0;
+            if !checked.contains(&name) && (name.ends_with("Code") || values.contains(';')) {
+                unchecked.push(name);
+            }
+        }
+        assert_eq!(
+            unchecked,
+            Vec::<&str>::new(),
+            "code lists or collapses this test does not decode"
+        );
     }
 }

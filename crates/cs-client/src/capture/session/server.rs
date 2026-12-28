@@ -109,15 +109,31 @@ pub(super) struct Embedded {
     pub client_folders: Option<cs_platform::paths::RealmPaths>,
 }
 
+/// Setup a smoke server's storage takes before the server starts: the storage, the content it serves, the world and
+/// the accounts' password hash.
+pub(super) type Seed<'a> =
+    &'a dyn Fn(&SqliteStorage, &ContentBundle, u16, &password::EncodedPasswordHash) -> Result<()>;
+
 impl Embedded {
     /// Starts the replay server for `recording`; `reference` is the reference repository's root, which the setup's
     /// paths (a clan `symbol`, Q-1806; a `[[symbol_files]]` `from`, Q-2157) name files from.
     pub fn start(recording: &Recording, source: &Content, release: &Path, reference: &Path) -> Result<Self> {
-        Self::open(Some((recording, reference)), source, release, &[])
+        Self::open(Some((recording, reference)), source, release, &[], None)
     }
 
     pub fn start_smoke(source: &Content, release: &Path, accounts: &[String]) -> Result<Self> {
-        Self::open(None, source, release, accounts)
+        Self::open(None, source, release, accounts, None)
+    }
+
+    /// The smoke server with `seed` run on its storage after the accounts are created and before the server starts,
+    /// for setup the running server would not take later (TST-056: a clan, which the server loads at start).
+    pub fn start_smoke_seeded(
+        source: &Content,
+        release: &Path,
+        accounts: &[String],
+        setup: Seed<'_>,
+    ) -> Result<Self> {
+        Self::open(None, source, release, accounts, Some(setup))
     }
 
     pub fn content(&self) -> &ContentBundle {
@@ -137,6 +153,7 @@ impl Embedded {
         source: &Content,
         release: &Path,
         accounts: &[String],
+        setup: Option<Seed<'_>>,
     ) -> Result<Self> {
         let recording = replay.map(|(recording, _)| recording);
         let Content::Release { realm, .. } = source else {
@@ -477,6 +494,9 @@ impl Embedded {
             )?;
             (Some((character.id, zone)), ground, seeded, gm)
         } else {
+            if let Some(setup) = setup {
+                setup(&storage, &content, world, &hash)?;
+            }
             (None, None, Vec::new(), GmLevel::Player)
         };
         drop(storage);

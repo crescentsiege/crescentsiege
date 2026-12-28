@@ -342,6 +342,13 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         4294967295_i64.into(),
         "Duel colour.",
     ))?;
+    // WKC-071 (Q-2505): false: the `none` after the player's own No or Cancel prints nothing.
+    schema.register(binding(
+        "wkc.duel.own_answer_text",
+        ValueType::Bool,
+        true.into(),
+        "Duel own answer text.",
+    ))?;
     schema.register(binding(
         "wkc.arena.paging",
         ValueType::Bool,

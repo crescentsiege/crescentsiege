@@ -2065,10 +2065,20 @@ tested = ["cs-world/tests/zone_runtime.rs::t_zon_08_walk_through_overlapping_and
 file = "17-zones.md"
 # Q-1571 (spec dc24d1f): a `notice` keeps UIS-063 markup; a `chat` line drops the tags, as
 # `ui.markup.unknown = hide` would, and shows plain text.
-implemented = ["crates/cs-world/src/zone/areas.rs", "crates/cs-client/src/hud/notices.rs::area_actions", "crates/cs-client/src/hud/mod.rs::system_line_colour"]
+# Q-2491: a `chat` area's text is an information line (HUD-015), so on arriving in a zone it waits for the info box.
+implemented = [
+    "crates/cs-world/src/zone/areas.rs",
+    "crates/cs-client/src/hud/notices.rs::area_actions",
+    "crates/cs-client/src/hud/mod.rs::system_line_colour",
+    "crates/cs-client/src/hud/mod.rs::information_line", # Q-2491
+]
 tested = [
     "cs-world/tests/zone_runtime.rs::t_zon_08_walk_through_overlapping_and_repeated_codes",
     "cs-client/tests/hud_core/chat_acceptance.rs::zon_061_chat_areas_print_information_lines_in_their_colour",
+    # Q-2491: an area's line on zone arrival goes to the info box, in order; without one, to chat.
+    "cs-client/tests/world_session/info_lines.rs::hud_015_zon_061_q_2491_an_area_line_on_zone_arrival_goes_to_the_info_box",
+    "cs-client/tests/world_session/info_lines.rs::hud_015_zon_061_q_2491_lines_before_the_info_box_keep_their_order",
+    "cs-client/tests/world_session/info_lines.rs::hud_015_zon_061_q_2491_a_profile_without_an_info_box_prints_them_in_chat",
 ]
 
 [id."ZON-062"]
@@ -8471,6 +8481,8 @@ file = "26-ui-system.md"
 implemented = [
     "crates/cs-ui/src/windows.rs::open",
     "crates/cs-ui/src/windows.rs::place_never_focus", # Q-2253: where a newly shown never_focus window goes
+    "crates/cs-ui/src/windows.rs::show_by_engine", # Q-2253: an engine-shown window placed so, hiding nothing, focus unchanged
+    "crates/cs-client/src/m11/rooms_runtime.rs::project_social_room_titles", # Q-2253: the room titles are engine-shown
     "crates/cs-ui/src/windows.rs::refocus",
     "crates/cs-ui/src/windows.rs::hide_all",
     "crates/cs-client/src/input/routing.rs::restore_hud",
@@ -8496,6 +8508,8 @@ tested = [
     "cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_close_restores_no_empty_timer_or_strip_window",
     "cs-ui::windows::tests::uis_023_q_2253_never_focus_opens_over_the_hud", # Q-2253: in front of HUD-only windows
     "cs-ui::windows::tests::uis_023_q_2253_never_focus_opens_under_an_open_window", # Q-2253: behind the rearmost ordinary window
+    "cs-ui::windows::tests::uis_023_q_2253_an_engine_shown_never_focus_window_goes_under_the_open_window_and_over_the_hud", # Q-2253: engine-shown, over the HUD and under the open window, nothing hidden, focus kept
+    "cs-client/tests/world_session/m11/social_ui.rs::csc_153_q2253_a_room_title_shows_over_the_chat_and_under_an_open_inventory", # Q-2253: a room title over the chat, under an open inventory
     "cs-client/tests/input_routing.rs::t_uis_023_hide_all_restores_the_profile_set_without_opening_it",
     "cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_hides_all_and_restores_hud_and_previous_minimap",
     "cs-client::input::routing::tests::map_close_restores_only_eligible_windows_hidden_by_hide_all",
@@ -8580,9 +8594,32 @@ implemented = [
     # A map note tip shown on consecutive frames is not hidden in between, so its buttons keep their state.
     "crates/cs-client/src/m10/helper/world_map/notes.rs::note_input",
     "crates/cs-client/src/m10/helper/world_map/notes.rs::minimap_note_tip",
+    # Q-2474: a disabled button draws its disabled image (role 3) whichever behaviour disabled it, and normal again
+    # once enabled; a behaviour that only ignores presses for a while sets `ignores_input` and keeps the look.
+    "crates/cs-ui/src/controls/paint.rs",
+    "crates/cs-ui/src/controls/mod.rs::rest_disabled_button",
+    "crates/cs-ui/src/tree.rs",
+    "crates/cs-client/src/items/trade.rs::refresh",
+    "crates/cs-client/src/items/service.rs",
+    "crates/cs-client/src/items/inventory.rs::sync_panel_pointer",
+    "crates/cs-client/src/m11/whispers.rs",
+    # Q-2502: a leave ends the press and only a release inside a pressed button clicks; back inside while held, the
+    # button presses again once its time held inside reaches the repeat delay, message box buttons included.
+    "crates/cs-ui/src/controls/button.rs::mouse",
+    "crates/cs-ui/src/controls/mod.rs::push_button",
+    "crates/cs-ui/src/message_box.rs::mouse_answer",
+    "crates/cs-ui/src/lib.rs::button_timing",
 ]
 tested = [
     "cs-ui/tests/controls.rs::t_uis_011_button_edges_and_visuals",
+    # Q-2474: the disabled look, from the flag alone, with and without a role-3 image; a blocked button keeps its look.
+    "cs-ui::controls::tests::uis_030_q2474_a_disabled_button_draws_its_disabled_image",
+    "cs-client/tests/world_session/trade.rs::q2474_iwn_084_an_agreement_shows_on_both_sides_until_an_item_change",
+    "cs-client/tests/world_session/trade.rs::t_iwn_09_offer_timeout_unlocks_and_requests_inventory",
+    # Q-2502: push, toggle and repeating buttons left, released outside, missed leaves and the return past the delay.
+    "cs-ui::controls::tests::uis_030_q2502_leaving_ends_the_press_and_a_release_outside_does_not_click",
+    "cs-ui::controls::tests::uis_030_q2502_coming_back_held_presses_again_after_the_repeat_delay",
+    "cs-client/tests/world_session/item_windows/merchants.rs::uis_030_q2502_a_price_check_confirm_released_elsewhere_lists_nothing",
     "cs-ui/tests/controls.rs::uis_030_a_pass_that_reaches_the_button_as_the_cursor_crosses_out_gives_normal",
     "cs-ui/tests/controls.rs::q2041_a_pass_ending_at_an_earlier_control_misses_the_leave",
     "cs-ui/tests/controls.rs::q2041_the_hover_stays_while_the_cursor_moves_around_outside",
@@ -11286,8 +11323,22 @@ tested = [
 
 [id."HUD-015"]
 file = "29-hud.md"
-implemented = ["crates/cs-client/src/hud/runtime.rs::hud_line", "crates/cs-client/src/hud/chat/mod.rs::information"]
-tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_10_receive_pipeline_routes_own_echoes_and_system_styles"]
+implemented = [
+    "crates/cs-client/src/hud/runtime.rs::hud_line",
+    "crates/cs-client/src/hud/chat/mod.rs::information",
+    # Q-2491: the fallback to `chat` is for a profile that lists no `info_box`; a line that comes before the box is
+    # built (as on arriving in a zone) waits and goes there once it is, in order.
+    "crates/cs-client/src/hud/mod.rs::information_line",
+    "crates/cs-client/src/hud/mod.rs::post_early_information",
+]
+tested = [
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_10_receive_pipeline_routes_own_echoes_and_system_styles",
+    # Q-2491: an area's line on zone arrival waits for the info box, early lines keep their order, and a profile
+    # without an info box still prints them in chat.
+    "cs-client/tests/world_session/info_lines.rs::hud_015_zon_061_q_2491_an_area_line_on_zone_arrival_goes_to_the_info_box",
+    "cs-client/tests/world_session/info_lines.rs::hud_015_zon_061_q_2491_lines_before_the_info_box_keep_their_order",
+    "cs-client/tests/world_session/info_lines.rs::hud_015_zon_061_q_2491_a_profile_without_an_info_box_prints_them_in_chat",
+]
 
 [id."HUD-016"]
 file = "29-hud.md"
@@ -12079,8 +12130,21 @@ tested = [
 
 [id."HUD-130"]
 file = "29-hud.md"
-implemented = ["crates/cs-profile/src/engine/hud.rs", "crates/cs-profile/src/engine/hud/rows.rs", "crates/cs-client/src/hud/notices.rs::notice_kind"]
-tested = ["cs-client/tests/hud_core.rs::t_hud_14_notice_routes_and_zone_banners_on_the_client_clock", "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_13_notice_kinds_choose_word_filter"]
+# Q-2509: an `info` notice that comes before the info box is built waits for it in HUD-015's queue; only a profile
+# without an `info_box` shows it in the chat window.
+implemented = [
+    "crates/cs-profile/src/engine/hud.rs",
+    "crates/cs-profile/src/engine/hud/rows.rs",
+    "crates/cs-client/src/hud/notices.rs::notice_kind",
+    "crates/cs-client/src/hud/chat/mod.rs::notice_line", # Q-2509
+    "crates/cs-client/src/hud/mod.rs::post_early_information", # Q-2509
+]
+tested = [
+    "cs-client/tests/hud_core.rs::t_hud_14_notice_routes_and_zone_banners_on_the_client_clock",
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_13_notice_kinds_choose_word_filter",
+    # Q-2509: an early `info` notice ends up in the info box, not in chat; without an `info_box`, in chat.
+    "cs-client/tests/world_session/info_lines.rs::hud_130_q_2509_an_info_notice_before_the_info_box_waits_for_it",
+]
 
 [id."HUD-131"]
 file = "29-hud.md"
@@ -14038,6 +14102,11 @@ file = "2C-item-windows.md"
 implemented = ["crates/cs-client/src/items/tooltip.rs::present", "crates/cs-client/src/items/tooltip.rs::hovered", "crates/cs-client/src/items/status/runtime.rs::refresh_item_info", "crates/cs-client/src/items/tooltip/source.rs::hover_on_page", "crates/cs-client/src/items/runtime.rs::drawn_item_cells", "crates/cs-client/src/items/service.rs::drawn_cells", "crates/cs-client/src/items/core.rs::drawn_counts", "crates/cs-client/src/items/storage.rs::page_view", "crates/cs-client/src/items/loot.rs::cell_source"]
 tested = ["cs-client/tests/hud_core/items_acceptance.rs::t_iwn_06_live_item_quote_and_repair_tooltips", "cs-client::items::tooltip::tests::t_iwn_06_scripted_tooltip_extra_fills_rule_rows_by_part", "cs-client::items::tooltip::tests::iwn_050_after_a_drop_the_tooltip_shows_once_the_window_is_idle", "cs-client::items::tooltip::tests::iwn_050_q2179_after_a_right_click_the_tooltip_shows_what_the_cell_still_holds", "cs-client::items::tooltip::tests::iwn_050_a_copy_cell_emptied_by_right_click_staging_shows_no_tooltip", "cs-client::items::tooltip::tests::iwn_050_a_trade_bag_cell_emptied_by_an_offer_shows_no_tooltip", "cs-client::items::tooltip::tests::iwn_050_a_storage_cell_on_a_later_page_names_the_item_drawn_there", "cs-client::items::tooltip::tests::iwn_050_a_partly_staged_copy_cell_tooltip_counts_the_units_the_cell_draws", "cs-client::items::tooltip::tests::iwn_050_a_partly_offered_trade_bag_cell_tooltip_counts_the_units_the_cell_draws", "cs-client::items::tooltip::tests::t_iwn_12_loot_cell_tooltips_follow_the_money_cell_shift", "cs-client/tests/world_session/item_windows/extras.rs::iwn_050_q2013_an_information_right_click_leaves_the_tooltip", "cs-client/tests/world_session/item_windows/extras.rs::iwn_050_q2179_right_click_staging_shows_the_rest_of_the_stack_at_once", "cs-client/tests/world_session/item_windows/extras.rs::iwn_050_q2191_a_drop_into_storage_shows_the_moved_item_once_the_answer_places_it"]
 
+[id."IWN-050A"]
+file = "2C-item-windows.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."IWN-051"]
 file = "2C-item-windows.md"
 implemented = ["crates/cs-client/src/items/tooltip.rs::item", "crates/cs-client/src/items/tooltip.rs::tooltip_extra", "crates/cs-client/src/items/status/runtime.rs::refresh_item_info", "crates/cs-profile/src/engine/items_ui/rows.rs", "crates/cs-client/src/items/tooltip.rs::sell_price", "crates/cs-client/src/items/tooltip/source.rs::carried_item"]
@@ -14230,6 +14299,11 @@ tested = [
     "cs-client::items::tooltip::tests::iwn_050_a_storage_cell_on_a_later_page_names_the_item_drawn_there",
 ]
 
+[id."IWN-070A"]
+file = "2C-item-windows.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."IWN-071"]
 file = "2C-item-windows.md"
 implemented = [
@@ -14259,13 +14333,38 @@ tested = ["cs-client/tests/world_session/trade.rs::t_iwn_09_incoming_decline_aut
 
 [id."IWN-083"]
 file = "2C-item-windows.md"
-implemented = ["crates/cs-client/src/items/trade.rs::observe", "crates/cs-client/src/items/trade.rs::refresh", "crates/cs-client/src/items/trade.rs::input"]
-tested = ["cs-client/tests/world_session/trade.rs::t_iwn_09_submit_offers_clear_decisions_and_commit"]
+implemented = [
+    "crates/cs-client/src/items/trade.rs::observe",
+    "crates/cs-client/src/items/trade.rs::refresh",
+    "crates/cs-client/src/items/trade.rs::input",
+    # Q-2495: `btn_gold2`, an optional second coin button, is `btn_gold`: same action, disabled with it.
+    "crates/cs-profile/src/engine/items_ui/layouts.rs::requirement",
+]
+tested = [
+    "cs-client/tests/world_session/trade.rs::t_iwn_09_submit_offers_clear_decisions_and_commit",
+    # Q-2495: bound as an optional button; asks the amount, sends `MoneyMove` and is disabled with `btn_gold`.
+    "cs-profile::engine::items_ui::layouts::tests::iwn_083_q2495_the_trade_window_binds_an_optional_second_coin_button",
+    "cs-client/tests/world_session/trade.rs::iwn_083_q2495_the_second_coin_button_is_the_coin_button",
+]
 
 [id."IWN-084"]
 file = "2C-item-windows.md"
-implemented = ["crates/cs-client/src/items/trade.rs::input", "crates/cs-client/src/items/trade.rs::answer"]
-tested = ["cs-client/tests/world_session/trade.rs::t_iwn_09_submit_offers_clear_decisions_and_commit"]
+implemented = [
+    "crates/cs-client/src/items/trade.rs::input",
+    "crates/cs-client/src/items/trade.rs::answer",
+    # Q-2474: the decisions disable their buttons, which then draw disabled (UIS-030); both buttons are normal and
+    # unchecked when the window opens and when a decision is cleared.
+    "crates/cs-client/src/items/trade.rs::refresh",
+    "crates/cs-client/src/items/trade.rs::observe",
+    "crates/cs-client/src/items/trade.rs::reset_decisions",
+]
+tested = [
+    "cs-client/tests/world_session/trade.rs::t_iwn_09_submit_offers_clear_decisions_and_commit",
+    # Q-2474: with two players, the agreement draws disabled on both sides, an item change clears both, and every
+    # trade opens with the buttons normal and unchecked after "Yes", "No" or Escape.
+    "cs-client/tests/world_session/trade.rs::q2474_iwn_084_an_agreement_shows_on_both_sides_until_an_item_change",
+    "cs-client/tests/world_session/trade.rs::q2474_iwn_084_a_new_trade_opens_with_both_buttons_normal_and_unchecked",
+]
 
 [id."IWN-085"]
 file = "2C-item-windows.md"
@@ -15256,8 +15355,13 @@ file = "2E-npc-quest-party.md"
 implemented = [
     "crates/cs-client/src/m10/runtime/services.rs::nqp_object_result",
     "crates/cs-client/src/m10/runtime/services.rs::object_result",
+    "crates/cs-client/src/net/mapping.rs", # Q-2492: the wire service `switch` arrives as `switch`, not `none`
 ]
-tested = ["cs-client/tests/world_session/m10/audit.rs::t_nqp_012_switch_result_uses_service_text_and_colour"]
+tested = [
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_012_switch_result_uses_service_text_and_colour",
+    # Q-2492: every wire object service and code arrives as itself.
+    "cs-client::net::mapping::tests::q_2492_every_wire_code_arrives_as_the_client_code_of_its_name",
+]
 
 [id."NQP-013"]
 file = "2E-npc-quest-party.md"
@@ -15735,9 +15839,16 @@ tested = ["cs-client/tests/world_session/m10/party.rs::t_nqp_party_01_07_invitat
 
 [id."NQP-064"]
 file = "2E-npc-quest-party.md"
-implemented = ["crates/cs-client/src/m10/npc/party/runtime.rs::party_server_action", "crates/cs-client/src/m10/npc/party/runtime.rs::party_send_invite"]
-tested = ["cs-client/tests/world_session/m10/party.rs::t_nqp_064_quiet_invites_send_without_success_or_repeat_feedback"]
-source = "auto"
+implemented = [
+    "crates/cs-client/src/m10/npc/party/runtime.rs::party_server_action",
+    "crates/cs-client/src/m10/npc/party/runtime.rs::party_send_invite",
+    "crates/cs-client/src/net/mapping.rs", # Q-2492: `clan` and `clan_zone` arrive as themselves, not as `other`
+]
+tested = [
+    "cs-client/tests/world_session/m10/party.rs::t_nqp_064_quiet_invites_send_without_success_or_repeat_feedback",
+    # Q-2492: every wire code arrives as the client code of its name, so each shows its own text.
+    "cs-client::net::mapping::tests::q_2492_every_wire_code_arrives_as_the_client_code_of_its_name",
+]
 
 [id."NQP-065"]
 file = "2E-npc-quest-party.md"
@@ -16202,9 +16313,19 @@ source = "auto"
 
 [id."CSC-056"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/war.rs"]
-tested = ["cs-client::m11::war::tests::state_rows_use_first_matching_kind_phase_and_result"]
-source = "auto"
+# Q-2505: `clans.war.own_answer_text` (bool, default true): with false, the `declined` or `withdrawn` that follows the
+# player's own No or Cancel shows no row; one without an own answer shows as before.
+implemented = [
+    "crates/cs-client/src/m11/war.rs",
+    "crates/cs-client/src/m11/clan_runtime.rs::clan_war_state", # Q-2505
+    "crates/cs-client/src/m11/clan_runtime.rs::clan_box_answer", # Q-2505
+    "crates/cs-profile/src/engine/c6_client/profile/social.rs", # Q-2505: the key
+]
+tested = [
+    "cs-client::m11::war::tests::state_rows_use_first_matching_kind_phase_and_result",
+    # Q-2505: both settings, for the withdrawing challenger, the refuser, the other clan and a timeout.
+    "cs-client/tests/world_session/m11_clans.rs::csc_056_q_2505_own_answer_text_quiets_only_the_players_own_refusal",
+]
 
 [id."CSC-080"]
 file = "2F-clans-social.md"
@@ -16412,9 +16533,14 @@ tested = [
 
 [id."CSC-124"]
 file = "2F-clans-social.md"
+# Q-2479: showing a full whisper window (a partner chosen by command, menu or friends page, or `btn_open`) gives its
+# `edit_chat` the keyboard focus, which the chat entry's closing after a command leaves there.
+# Q-2480: Enter in a multi-line `edit_chat` sends as in a single-line one and inserts no line break; the text wraps.
 implemented = ["crates/cs-client/src/m11/whispers.rs"]
 tested = [
     "cs-client::m11::whispers::tests::t_csc_124_submit_routes_text_to_partner_and_toggles_empty_focus",
+    "cs-client/tests/world_session/m11/social_ui.rs::csc_124_q2479_typed_pm_then_a_sentence_whispers_from_a_single_line_entry", # Q-2479
+    "cs-client/tests/world_session/m11/social_ui.rs::csc_124_q2480_typed_pm_then_a_sentence_whispers_from_a_multi_line_entry", # Q-2480
 ]
 
 [id."CSC-125"]
@@ -16536,9 +16662,15 @@ tested = [
 
 [id."CSC-153"]
 file = "2F-clans-social.md"
+# Q-2477: each title is built from its layout (never a reversed copy, so the frame draws under `str_room_name`), and is
+# a window like any other for the pointer: it takes the press, and its own double click opens `room_enter`.
 implemented = ["crates/cs-client/src/m11/rooms_runtime.rs"]
 tested = [
     "cs-client::m11::rooms_runtime::tests::t_csc_153_room_titles_garble_raise_centre_and_enter_within_range",
+    "cs-client::m11::rooms_runtime::tests::csc_153_q2477_the_title_draws_over_its_frame_when_copies_reverse", # Q-2477
+    "cs-client/tests/world_session/m11/social_ui.rs::csc_153_q2477_owner_and_guest_join_an_open_room_by_a_double_click_on_its_title", # Q-2477
+    "cs-client/tests/world_session/m11/social_ui.rs::csc_153_q2477_owner_and_guest_join_a_locked_room_by_a_double_click_on_its_title", # Q-2477
+    "cs-client/tests/world_session/m11/social_ui.rs::t_csc_13_m11_tag_title_opens_password_dialog_within_range", # Q-2477
 ]
 
 [id."CSC-154"]
@@ -16601,8 +16733,20 @@ source = "auto"
 
 [id."WKC-002"]
 file = "2G-war-king-siege.md"
-implemented = ["crates/cs-profile/src/engine/c6_client/profile/war.rs"]
+# Q-2510: the code `ok` never uses `other`; without a row of its own it shows nothing. Q-2511: not
+# `wkc.unknown_result` either, also for a message without any table.
+implemented = [
+    "crates/cs-profile/src/engine/c6_client/profile/war.rs",
+    "crates/cs-client/src/m12/runtime.rs::war_result_to", # Q-2510
+]
 tested = [
+    # Q-2510: `ArenaResult` create, join and spectate `ok` without a row print nothing and still act.
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_002_q_2510_arena_ok_without_a_row_prints_nothing_and_still_acts",
+    # Q-2510: `ReportVoteResult` `ok` without a row prints nothing and asks for the page; `ReportResult`'s own
+    # `ok` row still shows.
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_002_q_2510_report_vote_ok_without_a_row_prints_nothing_and_an_ok_row_still_shows",
+    # Q-2510: `ok` of a table without an `ok` row shows nothing.
+    "cs-client/tests/world_session/m12_wave_b.rs::t_wkc_01_duel_catalogue_fallback_for_all_wave_b_codes",
     "cs-client/tests/world_session/m12_wave_a.rs::t_wkc_01_event_join_results_use_entry_other_and_unknown",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_01_ruler_results_resolve_code_other_and_unknown",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_01_siege_missing_approval_wait_timeout_and_sparse_replies",
@@ -16803,10 +16947,23 @@ tested = [
 
 [id."WKC-071"]
 file = "2G-war-king-siege.md"
-implemented = ["crates/cs-client/src/m12/duels.rs"]
+# Q-2505: `wkc.duel.own_answer_text` (bool, default true): with false, the `none` that follows the player's own No or
+# Cancel closes the boxes and prints nothing; a `none` without an own answer prints as before.
+implemented = [
+    "crates/cs-client/src/m12/duels.rs", # Q-2509: `ok` without a result is silent whatever the codes hold
+    "crates/cs-client/src/m12/competition.rs::duel_refused", # Q-2505
+    "crates/cs-profile/src/engine/c6_client/profile/war.rs", # Q-2505: the key
+]
 tested = [
     "cs-client/tests/world_session/m12_wave_b.rs::t_wkc_08_duel_decisions_results_party_gate_and_wait",
     "cs-client/tests/world_session/m12_wave_b.rs::t_wkc_01_duel_catalogue_fallback_for_all_wave_b_codes",
+    # Q-2490: `none, ok` without a result closes both boxes and prints nothing.
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_071_q_2490_duel_none_ok_without_a_result_closes_the_boxes_and_prints_nothing",
+    # Q-2505: both settings of `wkc.duel.own_answer_text`, for the withdrawing challenger, the refuser, the other
+    # player and a timeout.
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_071_q_2505_own_answer_text_quiets_only_the_players_own_refusal",
+    # Q-2509: with no `ok` row, `none, ok` still prints nothing (the `other` text isn't used); `declined` prints.
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_071_q_2509_none_ok_prints_nothing_without_an_ok_row",
 ]
 
 [id."WKC-072"]
@@ -19313,8 +19470,10 @@ file = "32-messages.md"
 # Q-1828: `NpcQuestList` (0x0A06) gains a trailing `extra option<list<NpcQuest, 32>>` after `more` (VER-003): entries
 # that follow `quests`, sent only by the NPC-less replay list past 32 entries; the client appends them.
 # Q-1938: `NpcQuestList` then gains a trailing `portrait option<u32>` after `extra` (absent or 0 = none).
+# Q-2492: every value of each wire code list (from the protocol's decoder) arrives as the client value of its name;
+# `PartyCode` `clan`/`clan_zone` and `ObjectService` `switch` no longer collapse.
 implemented = ["crates/cs-client/src/net/mapping.rs::received", "crates/cs-client/src/session/m10.rs::validate_message", "crates/cs-proto/protocol/messages.toml", "crates/cs-proto/protocol/codegen.rs", "crates/cs-proto/build.rs", "crates/cs-proto/src/constraints.rs::check_entity_spawn", "crates/cs-client/src/hud/plates.rs::npc_type", "crates/cs-client/src/hud/plates.rs::effective_npc_type", "crates/cs-world/src/entities/mod.rs::set_npc_type", "crates/cs-client/src/world/entities.rs::resolve", "crates/cs-client/src/net/mapping.rs::spawn", "crates/cs-client/src/world/entities.rs::apply"]
-tested = ["cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1749_entity_spawn_npc_type_is_trailing_and_npc_or_monster_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1753_self_stats_attack_reach_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1780_self_stats_attack_centre_limit_is_bounded_and_trailing", "cs-server/tests/unit_items/inventory.rs::q_1753_self_stats_attack_reach_on_entry_and_after_each_change", "cs-server/tests/unit_world/skills/statuses.rs::q_1753_a_status_that_changes_attack_reach_sends_it", "cs-server::world::stats::tests::q_1753_q_1762_wire_attack_reach_clamps_to_the_wire_range", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1828_npc_quest_list_extra_is_trailing_after_more", "cs-proto/tests/m10_messages.rs::q_1938_npc_quest_list_portrait_follows_extra", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection", "cs-proto/tests/m5_messages.rs::q_1718_event_effect_wire_shape_states_seed_and_bounds", "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states", "cs-client::hud::plates::type_tests::q_1749_plates_prefer_the_assigned_npc_type_until_a_spawn_without_it", "cs-client::front::pick::audit_tests::q_1749_interaction_prefers_the_assigned_npc_type", "cs-client::world::entities::npc_type_tests::q_1749_spawn_traits_prefer_the_assigned_npc_type", "cs-client::net::mapping::tests::q_1749_maps_the_wire_npc_type_with_and_without_it", "cs-client::net::mapping::tests::inp_064_q_1780_self_stats_maps_the_attack_centre_limit", "cs-client::hud::plates::type_tests::q_1749_a_typed_spawn_sets_the_plate_type_and_a_spawn_without_it_resets_it", "cs-client/tests/net_session/reference.rs::ref_020a_typed_npc_hooks_reach_the_character_client_npc_type", "cs-proto/tests/m10_messages.rs::q_2070_npc_dialog_pages_are_trailing_after_fallback_title", "cs-proto/tests/m11_messages.rs::q_2432_ranking_page_own_place_carries_its_change", "cs-proto/tests/m11_messages.rs::q_2425_clan_member_last_online_note_and_note_set_wire_shape", "cs-proto/tests/m11_messages.rs::q_2447_alliance_list_officers_notice_and_notice_set_wire_shape", "cs-server/tests/unit_server/world_sessions.rs::msg_001_a_second_inventory_request_within_five_seconds_is_ignored", "cs-server/tests/unit_server/zone_live.rs::msg_001_q_1473_an_entering_player_is_spawned_with_arrival_enter"]
+tested = ["cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1749_entity_spawn_npc_type_is_trailing_and_npc_or_monster_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1753_self_stats_attack_reach_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1780_self_stats_attack_centre_limit_is_bounded_and_trailing", "cs-server/tests/unit_items/inventory.rs::q_1753_self_stats_attack_reach_on_entry_and_after_each_change", "cs-server/tests/unit_world/skills/statuses.rs::q_1753_a_status_that_changes_attack_reach_sends_it", "cs-server::world::stats::tests::q_1753_q_1762_wire_attack_reach_clamps_to_the_wire_range", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1828_npc_quest_list_extra_is_trailing_after_more", "cs-proto/tests/m10_messages.rs::q_1938_npc_quest_list_portrait_follows_extra", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection", "cs-proto/tests/m5_messages.rs::q_1718_event_effect_wire_shape_states_seed_and_bounds", "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states", "cs-client::hud::plates::type_tests::q_1749_plates_prefer_the_assigned_npc_type_until_a_spawn_without_it", "cs-client::front::pick::audit_tests::q_1749_interaction_prefers_the_assigned_npc_type", "cs-client::world::entities::npc_type_tests::q_1749_spawn_traits_prefer_the_assigned_npc_type", "cs-client::net::mapping::tests::q_1749_maps_the_wire_npc_type_with_and_without_it", "cs-client::net::mapping::tests::inp_064_q_1780_self_stats_maps_the_attack_centre_limit", "cs-client::net::mapping::tests::q_2492_every_wire_code_arrives_as_the_client_code_of_its_name", "cs-client::hud::plates::type_tests::q_1749_a_typed_spawn_sets_the_plate_type_and_a_spawn_without_it_resets_it", "cs-client/tests/net_session/reference.rs::ref_020a_typed_npc_hooks_reach_the_character_client_npc_type", "cs-proto/tests/m10_messages.rs::q_2070_npc_dialog_pages_are_trailing_after_fallback_title", "cs-proto/tests/m11_messages.rs::q_2432_ranking_page_own_place_carries_its_change", "cs-proto/tests/m11_messages.rs::q_2425_clan_member_last_online_note_and_note_set_wire_shape", "cs-proto/tests/m11_messages.rs::q_2447_alliance_list_officers_notice_and_notice_set_wire_shape", "cs-server/tests/unit_server/world_sessions.rs::msg_001_a_second_inventory_request_within_five_seconds_is_ignored", "cs-server/tests/unit_server/zone_live.rs::msg_001_q_1473_an_entering_player_is_spawned_with_arrival_enter"]
 
 [id."MSG-002"]
 file = "32-messages.md"
@@ -21550,8 +21709,8 @@ tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-s
 [id."SKS-038"]
 # Q-2464: with `skills.ground_flight_hits = first` a ground cast's report naming an enemy (alive, `enemies`) within
 # `ground_hit_radius` + its WLD-080 radius of the line from the fire's origin to the aim point lands it at once on that one
-# alone (`Flight.first_hit`), the early test taking the flight time to it; the server keeps no entity position from the
-# fire, so its distance now from the origin stands in for its distance at fire (reported).
+# alone (`Flight.first_hit`), the early test taking the flight time to it: its distance now from the place of the fire
+# (Q-2489).
 # Q-2373 (SKC-052): an instant requested cast fires when the zone handles its request, part-way into the tick; its
 # landing is the first tick at or after that moment + the flight time, never shorter, and `SkillFire.landing` is the
 # time from that moment. A fire in a tick (a timed cast, an NPC's or an automatic cast) counts from the boundary.
@@ -23000,13 +23159,23 @@ tested = ["cs-server::t_war_10_event_join_gather_and_marks", "cs-server::t_war_1
 file = "4A-war-server.md"
 # Q-2410: a returning duelist is refilled (and a dead one revived) only once its placement's checks have passed
 # (ZoneEntry::DuelReturn in transfer_admitted or place_arrival); a refused return keeps its hp and mp and is retried.
-implemented = ["crates/cs-server/src/war/duels.rs", "crates/cs-server/src/war/entry.rs::draw_point", "crates/cs-server/src/zone/respawn.rs::return_duelist", "crates/cs-server/src/zone/respawn.rs::refill_returning_duelist"]
-tested = ["cs-server/tests/unit_server/war_duels.rs::war_081_duel_refusals_fight_draw_and_disconnect", "cs-server::t_war_10_duel_refusals_fight_and_timeouts", "cs-server::war_021_war_081_placement_replays_with_the_simulation_seed", "cs-server::war_081_duel_deadlines_follow_the_war_clock", "cs-server/tests/unit_server/war_duels.rs::war_081_a_fighter_who_disconnected_is_saved_back_and_healed_at_selection", "cs-server/tests/unit_server/war_duels.rs::war_081_q2410_a_refused_duel_return_keeps_hp_and_mp_and_a_return_refills"]
+# Q-2490: with `duel.mode = move` accepting moves the pair (`move_pair`) and keeps nothing; a challenger or target in a
+# zone of `duel.arenas`, trading or keeping a stall (`move_busy`, the zone's `PartyCandidate.trade_or_stall`) is busy;
+# `duel.max_seconds` or `duel.hostility` set in the profile beside `move` is refused at start, even at its default value.
+implemented = ["crates/cs-server/src/war/duels.rs", "crates/cs-server/src/zone/mod.rs::PartyCandidate", "crates/cs-profile/src/engine/c6/profile.rs", "crates/cs-server/src/war/entry.rs::draw_point", "crates/cs-server/src/zone/respawn.rs::return_duelist", "crates/cs-server/src/zone/respawn.rs::refill_returning_duelist"]
+tested = ["cs-server/tests/unit_server/war_duels.rs::war_081_duel_refusals_fight_draw_and_disconnect", "cs-server::t_war_10_duel_refusals_fight_and_timeouts", "cs-server::war_021_war_081_placement_replays_with_the_simulation_seed", "cs-server::war_081_duel_deadlines_follow_the_war_clock", "cs-server/tests/unit_server/war_duels.rs::war_081_a_fighter_who_disconnected_is_saved_back_and_healed_at_selection", "cs-server/tests/unit_server/war_duels.rs::war_081_q2410_a_refused_duel_return_keeps_hp_and_mp_and_a_return_refills", "cs-server/tests/unit_server/war_duels.rs::war_081_q_2490_duels_that_only_move_fight_by_the_zones_own_areas", "cs-server::war_081_082_q_2490_modes_that_only_move_and_their_startup_refusals", "cs-server::t_war_10_duels_and_clan_battles_that_only_move", "cs-server::t_war_16_m12_exit_bot_session"]
 
 [id."WAR-082"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/battles.rs", "crates/cs-server/src/war/clan_hooks.rs::reserve_battle", "crates/cs-server/src/war/clan_hooks.rs::war_conflict_started", "crates/cs-storage/src/migrations/015_battle_returns.sql", "crates/cs-server/src/war/mod.rs::begin_stop"]
-tested = ["cs-server/tests/unit_server/war_battles.rs::war_082_battle_rechecks_the_arena_and_sends_the_dead_to_the_stands", "cs-server/tests/unit_server/war_battles.rs::war_082_a_zone_without_areas_gathers_both_clans_at_its_start_point", "cs-server::war_082_battle_rechecks_reservation_and_returns_living_and_dead_rosters", "cs-server::war_082_interrupted_battle_draw_returns_online_and_offline_members", "cs-server::war_082_zones_without_areas_gather_clans_at_start_points", "cs-server::war_082_chief_departure_and_timeout_choose_the_result", "cs-storage/tests/storage_tests.rs::war_082_battle_returns_round_trip_and_acknowledgement", "cs-server::war_082_battle_start_time_follows_the_war_clock", "cs-server::war::battles::tests::war_082_departures_during_a_shutdown_decide_nothing"]
+# Q-2490: with `clan_battle.mode = move` an accepted battle records nothing and adds no relation (`answer_war`): the two get
+# `begun` and the next war tick moves them to the first zone's two places and the other idle members in the challenger's zone
+# (alive, in no party, trade, stall or open duel challenge) to its members place; any number share the place.
+# Q-2508: the places are metres, read and placed as `duel.areas` (`duels.rs::rectangle`, `two_rectangles`, `draw_home` at each
+# move): `clan_battle.places` two ordered rectangles (none, or an empty list: the start points) and `clan_battle.members_place`
+# one (unset: no other member moves), a point being one of size 0. Refused at start, whatever the value: `clan_battle.areas`
+# beside `move`, `places` or `members_place` beside `fight`; `stands` is ignored beside `move`. `fight` keeps its area codes.
+implemented = ["crates/cs-server/src/war/battles.rs", "crates/cs-server/src/war/clan_hooks.rs::reserve_battle", "crates/cs-server/src/war/clan_hooks.rs::war_conflict_started", "crates/cs-server/src/war/clan_hooks.rs::queue_battle_move", "crates/cs-server/src/clans/conflicts.rs::answer_war", "crates/cs-server/src/war/duels.rs::rectangle", "crates/cs-server/src/war/duels.rs::two_rectangles", "crates/cs-profile/src/engine/c6/profile.rs", "crates/cs-storage/src/migrations/015_battle_returns.sql", "crates/cs-server/src/war/mod.rs::begin_stop"]
+tested = ["cs-server/tests/unit_server/war_battles.rs::war_082_battle_rechecks_the_arena_and_sends_the_dead_to_the_stands", "cs-server/tests/unit_server/war_battles.rs::war_082_a_zone_without_areas_gathers_both_clans_at_its_start_point", "cs-server::war_082_battle_rechecks_reservation_and_returns_living_and_dead_rosters", "cs-server::war_082_interrupted_battle_draw_returns_online_and_offline_members", "cs-server::war_082_zones_without_areas_gather_clans_at_start_points", "cs-server::war_082_chief_departure_and_timeout_choose_the_result", "cs-storage/tests/storage_tests.rs::war_082_battle_returns_round_trip_and_acknowledgement", "cs-server::war_082_battle_start_time_follows_the_war_clock", "cs-server::war::battles::tests::war_082_departures_during_a_shutdown_decide_nothing", "cs-server/tests/unit_server/war_battles.rs::war_082_q_2490_clan_battles_that_only_move_bring_the_idle_members", "cs-server/tests/unit_server/war_battles.rs::war_082_q_2508_without_places_the_two_arrive_at_the_start_points_and_nobody_else_moves", "cs-server::war_081_082_q_2490_modes_that_only_move_and_their_startup_refusals", "cs-server::t_war_10_duels_and_clan_battles_that_only_move"]
 
 [id."WAR-083"]
 file = "4A-war-server.md"
@@ -24918,8 +25087,23 @@ status = "todo"
 
 [id."TST-056"]
 file = "60-testing.md"
-# Added with the spec pin; written on its own branch.
-status = "todo"
+implemented = [
+    "crates/cs-client/src/capture/session/smoke/two_players/mod.rs::run_two_players",
+    "crates/cs-client/src/capture/session/smoke/two_players/steps.rs",
+    "crates/cs-client/src/capture/session/smoke/two_players/screen.rs",
+    "crates/cs-testdata/src/smoke/two_players.rs::generate_two_players",
+]
+tested = [
+    "cs-testdata::smoke::two_players::tests::tst_056_two_player_package_registers_its_windows_and_the_client_set_styles",
+    "cs-testdata::smoke::two_players::tests::tst_056_styles_join_an_existing_list_or_start_one",
+    "cs-client/tests/two_players.rs::tst_056_player_menu",
+    "cs-client/tests/two_players.rs::tst_056_whisper",
+    "cs-client/tests/two_players.rs::tst_056_trade",
+    "cs-client/tests/two_players.rs::tst_056_stall",
+    "cs-client/tests/two_players.rs::tst_056_chat_room",
+    "cs-client/tests/two_players.rs::tst_056_clan_chat",
+    "cs-client/tests/two_players.rs::tst_056_party_board", # part 2, #192
+]
 
 [file."61-reference-captures.md"]
 side = "client"

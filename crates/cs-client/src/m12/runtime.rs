@@ -190,7 +190,12 @@ impl FrontRuntime {
             Some(op) => entry.and_then(|entry| field(entry, op)),
             None => entry,
         };
-        let entry = entry.and_then(|entry| field(entry, &name).or_else(|| field(entry, "other")));
+        let own = entry.and_then(|entry| field(entry, &name));
+        // WKC-002 (Q-2510): the code `ok` never uses `other`; without a row of its own it shows nothing.
+        if own.is_none() && code == WkcCode::Ok {
+            return;
+        }
+        let entry = own.or_else(|| entry.and_then(|entry| field(entry, "other")));
         let text = match entry {
             Some(entry) => field(entry, "text")
                 .and_then(profile_str)

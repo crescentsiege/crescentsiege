@@ -124,6 +124,7 @@ impl UiTree {
                 control: controls::initial_state(&source.kind),
                 hidden: source.hidden,
                 disabled: false,
+                ignores_input: false,
                 pointer_children: source.pointer_children,
                 right_click: false,
                 click_on_press: false,

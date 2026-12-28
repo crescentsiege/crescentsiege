@@ -1570,6 +1570,27 @@ impl WindowManager {
         self.order_by_style();
     }
 
+    /// UIS-023 "Shown by the engine" (Q-1787) and "Where a `never_focus` window goes" (Q-2253): shows a window the
+    /// engine shows itself rather than a behaviour opening it. It hides no window and changes no focus. A `never_focus`
+    /// window that wasn't showing goes directly behind the rearmost visible window that is neither `never_focus` nor
+    /// `keep_on_hide_all` (in front of the HUD windows behind that one; in front with no such window), any other in
+    /// front; `always_on_top` windows stay in front. A window already showing keeps its place. `silent` only skips
+    /// the `open` sound (UIS-024). Returns whether the window was shown now.
+    pub fn show_by_engine(&mut self, id: WindowId, silent: bool) -> bool {
+        if !self.show_without_opening(id, silent) {
+            return false;
+        }
+        if self
+            .window(id)
+            .is_some_and(|window| window.has_style(WindowStyle::NeverFocus))
+        {
+            self.place_never_focus(id);
+        } else {
+            self.raise(id);
+        }
+        true
+    }
+
     /// Show without changing focus or applying opening styles, behind the windows already shown (UIS-023's
     /// hide-all restore replays the previous front-to-back order with it). Start-up shows use
     /// [Self::show_silently].
@@ -2984,6 +3005,62 @@ styles = ['never_focus']
             front_to_back(&windows),
             ["top", "inventory", "minimap", "chat", "hp_bar"]
         );
+    }
+
+    // UIS-023 (Q-2253, Q-1787): a `never_focus` window the engine shows goes over the `keep_on_hide_all` HUD windows
+    // and directly under the rearmost open ordinary window, `always_on_top` windows staying in front; with no ordinary
+    // window it goes in front of the HUD. It hides nothing (not even a `hides_others` window, which an opening of a
+    // window that isn't `keep_on_hide_all` would hide), changes no focus, and one already showing keeps its place.
+    #[test]
+    fn uis_023_q_2253_an_engine_shown_never_focus_window_goes_under_the_open_window_and_over_the_hud() {
+        let registry = registry::read(
+            b"[hp_bar]\nlayout = 'ui/hp.cslayout'\nstyles = ['never_focus', 'keep_on_hide_all']\n\
+              [chat]\nlayout = 'ui/chat.cslayout'\nstyles = ['keep_on_hide_all']\n\
+              [top]\nlayout = 'ui/top.cslayout'\nstyles = ['always_on_top', 'never_focus', 'keep_on_hide_all']\n\
+              [inventory]\nlayout = 'ui/inventory.cslayout'\nstyles = ['hides_others']\n\
+              [sign]\nlayout = 'ui/sign.cslayout'\nstyles = ['never_focus']",
+        )
+        .unwrap();
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        for (asset, rect) in [
+            ("ui/hp.cslayout", [0, 0, 120, 40]),
+            ("ui/chat.cslayout", [0, 150, 120, 200]),
+            ("ui/top.cslayout", [250, 100, 350, 140]),
+            ("ui/inventory.cslayout", [0, 20, 200, 180]),
+            ("ui/sign.cslayout", [40, 60, 140, 80]),
+        ] {
+            insert_panel(&mut windows, asset, rect);
+        }
+        let [hp_bar, chat, top, inventory, sign] =
+            ["hp_bar", "chat", "top", "inventory", "sign"].map(|name| windows.create(name, 0).unwrap());
+        for id in [hp_bar, chat, top] {
+            assert!(windows.show_silently(id));
+        }
+        assert!(windows.show(inventory, false));
+        assert_eq!(windows.focused(), Some(inventory));
+        assert_eq!(front_to_back(&windows), ["top", "inventory", "chat", "hp_bar"]);
+
+        assert!(windows.show_by_engine(sign, true));
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "inventory", "sign", "chat", "hp_bar"]
+        );
+        assert_eq!(windows.focused(), Some(inventory));
+        // Already showing: it keeps its place, even after the open window is raised again.
+        windows.raise(inventory);
+        assert!(!windows.show_by_engine(sign, true));
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "inventory", "sign", "chat", "hp_bar"]
+        );
+
+        // With no ordinary window open it goes in front of the HUD, still behind `always_on_top`.
+        windows.hide(inventory);
+        windows.hide(sign);
+        let focus = windows.focused();
+        assert!(windows.show_by_engine(sign, true));
+        assert_eq!(front_to_back(&windows), ["top", "sign", "chat", "hp_bar"]);
+        assert_eq!(windows.focused(), focus);
     }
 
     // REF-020A (Q-1794): the listed shown windows go in front of the others in the given order, focus unchanged;

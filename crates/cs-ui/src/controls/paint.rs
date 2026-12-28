@@ -6,7 +6,7 @@ use crate::{
     NodeId,
     draw::{UiQuad, UiTexture},
     text::{TextError, TextFrame},
-    tree::{RuntimeDraw, UiTree},
+    tree::{ButtonVisual, RuntimeDraw, UiTree},
 };
 
 use super::{
@@ -113,7 +113,14 @@ impl Painter<'_> {
                 self.children(frame, children)?;
             }
             (NodeKind::Button { .. }, ControlState::Button(state)) => {
-                let role = state.role(node.button_visual, blink_period(self.settings));
+                // UIS-030 (Q-2474): a disabled button draws its disabled image (role 3) when it has one, whichever
+                // behaviour disabled it, and normal when it has none; enabled again it draws by its own state.
+                let visual = if node.disabled {
+                    ButtonVisual::Disabled
+                } else {
+                    node.button_visual
+                };
+                let role = state.role(visual, blink_period(self.settings));
                 let selected = image_role(tree, id, role)
                     .filter(|&child| tree.node(child).is_some_and(|node| !node.hidden))
                     .or_else(|| image_role(tree, id, 0));

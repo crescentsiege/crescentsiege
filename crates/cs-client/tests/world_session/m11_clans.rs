@@ -1293,6 +1293,124 @@ checks=[
     );
 }
 
+/// CSC-056 (Q-2505): with `clans.war.own_answer_text` false, the `withdrawn` that follows the player's own Cancel
+/// and the `declined` that follows its own No show no row; the other clan's refusal, and a `declined` that comes
+/// without an own answer (the time to answer ran out), show theirs as before. True, the default, shows all four.
+#[test]
+fn csc_056_q_2505_own_answer_text_quiets_only_the_players_own_refusal() {
+    use cs_client::session::messages::ClientMessage as World;
+    let state = |state, opponent: &str| Reply::ClanWarState {
+        kind: ClanWarKind::War,
+        state,
+        opponent: 2,
+        opponent_name: opponent.into(),
+        result: None,
+        by_surrender: false,
+        wins: 0,
+        losses: 0,
+    };
+    let challenged = |challenge, clan: &str| Reply::ClanWarChallenged {
+        challenge,
+        kind: ClanWarKind::War,
+        clan: clan.into(),
+        chief: "Parker".into(),
+    };
+    for own_answer_text in [true, false] {
+        let profile = SOCIAL.replace(
+            "[rankings]",
+            &format!(
+                "[clans.war]\nown_answer_text={own_answer_text}\nstates=[\n\
+                 {{kind='war',state='withdrawn',text='clan_test.war',show='line'}},\n\
+                 {{kind='war',state='declined',text='clan_test.war',show='line'}},\n]\n[rankings]"
+            ),
+        );
+        let trigger =
+            |script: WorldScript, action, reply| script.on_send(World::Emote { action }, [(0, reply)]);
+        let script = WorldScript::new(OWN)
+            .on_send(
+                Request::ClanWarWithdraw {},
+                [(0, state(ClanWarPhase::Withdrawn, "Withdrew"))],
+            )
+            .on_send(
+                Request::ClanWarAnswer {
+                    challenge: 17,
+                    accept: false,
+                },
+                [(0, state(ClanWarPhase::Declined, "Refused"))],
+            );
+        let script = trigger(script, 1, state(ClanWarPhase::Pending, "Withdrew"));
+        let script = trigger(script, 2, challenged(17, "Refused"));
+        let script = trigger(script, 3, state(ClanWarPhase::Pending, "Other"));
+        let script = trigger(script, 4, state(ClanWarPhase::Declined, "Other"));
+        let script = trigger(script, 5, challenged(18, "Late"));
+        let script = trigger(script, 6, state(ClanWarPhase::Declined, "Late"));
+        let (mut front, mut clock, recording) =
+            movement_session_from(script, &layout_source(&profile), tables);
+        let inject = |front: &mut FrontRuntime, clock: &mut FrameLoop, action| {
+            front.send_world(World::Emote { action }).unwrap();
+            clock.run(front);
+        };
+        let shown = |front: &FrontRuntime, clan: &str| {
+            let text = format!("Opponent {clan} 0/0");
+            front
+                .hud()
+                .unwrap()
+                .lines()
+                .iter()
+                .filter(|line| line.text == text)
+                .count()
+        };
+        let own = usize::from(own_answer_text);
+
+        // The challenging clan withdraws: the player's own Cancel.
+        inject(&mut front, &mut clock, 1);
+        assert_eq!(
+            box_text(&front, "clans.war.waiting").as_deref(),
+            Some("Waiting for Withdrew")
+        );
+        answer(&mut front, &mut clock, "clans.war.waiting", BoxAnswer::Cancel);
+        clock.run(&mut front);
+        assert_eq!(
+            shown(&front, "Withdrew"),
+            own,
+            "{own_answer_text}: withdrawing challenger"
+        );
+        assert!(box_text(&front, "clans.war.waiting").is_none());
+        // The challenged clan refuses: the player's own No.
+        inject(&mut front, &mut clock, 2);
+        assert!(box_text(&front, "clans.war.challenge").is_some());
+        answer(&mut front, &mut clock, "clans.war.challenge", BoxAnswer::No);
+        clock.run(&mut front);
+        assert_eq!(shown(&front, "Refused"), own, "{own_answer_text}: refuser");
+        assert!(box_text(&front, "clans.war.challenge").is_none());
+        // The other clan refuses this player's challenge.
+        inject(&mut front, &mut clock, 3);
+        inject(&mut front, &mut clock, 4);
+        assert_eq!(
+            shown(&front, "Other"),
+            1,
+            "{own_answer_text}: the other clan's refusal"
+        );
+        assert!(box_text(&front, "clans.war.waiting").is_none());
+        // The time to answer runs out without an answer of the player's own.
+        inject(&mut front, &mut clock, 5);
+        assert!(box_text(&front, "clans.war.challenge").is_some());
+        inject(&mut front, &mut clock, 6);
+        assert_eq!(shown(&front, "Late"), 1, "{own_answer_text}: timeout");
+        assert!(box_text(&front, "clans.war.challenge").is_none());
+        assert_eq!(
+            requests(&recording),
+            [
+                Request::ClanWarWithdraw {},
+                Request::ClanWarAnswer {
+                    challenge: 17,
+                    accept: false
+                }
+            ]
+        );
+    }
+}
+
 fn tag(duty: u8, tier: u8, cloak: u16, colour: u32) -> SocialTag {
     SocialTag {
         clan: Some(SocialClan {

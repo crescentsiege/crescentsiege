@@ -296,15 +296,15 @@ impl MessageBox {
     fn mouse_answer(
         &mut self,
         id: NodeId,
-        input: &UiInput,
-        previous_cursor: Option<CursorPosition>,
+        (input, previous_cursor): (&UiInput, Option<CursorPosition>),
+        (dt, repeat_delay): (f64, f64),
         events: &mut Vec<UiEvent>,
     ) -> (bool, Option<BoxAnswer>) {
         let Some(node) = self.tree.node_mut(id) else {
             return (false, None);
         };
         if node.disabled {
-            crate::controls::cancel_capture(&mut self.tree, id);
+            crate::controls::rest_disabled_button(&mut self.tree, id);
             return (false, None);
         }
         let over = input.cursor.is_some_and(|point| node.hit_test(point));
@@ -312,8 +312,8 @@ impl MessageBox {
             input,
             previous_cursor,
             rule: HoverRule::Edge,
-            dt: 0.0,
-            repeat_delay: f64::INFINITY,
+            dt,
+            repeat_delay,
         };
         let from = events.len();
         let used = crate::controls::push_button(node, id, pass, events);
@@ -357,9 +357,10 @@ impl MessageBox {
                     .node(node)
                     .is_some_and(|node| input.cursor.is_some_and(|point| node.hit_test(point)))
         };
-        // A pressed answer button keeps the mouse until its release.
+        // A held answer button keeps the mouse until its release, which answers only inside it (UIS-030, Q-2502).
+        let timing = behaviour.button_timing();
         if let Some(pressed) = self.pressed() {
-            let (_, answer) = self.mouse_answer(pressed, input, previous_cursor, events);
+            let (_, answer) = self.mouse_answer(pressed, (input, previous_cursor), timing, events);
             return (true, answer);
         }
         for id in self.tree.child_ids_front_to_back() {
@@ -367,7 +368,7 @@ impl MessageBox {
                 continue;
             }
             if self.answers.iter().any(|(_, node)| *node == id) {
-                let (used, answer) = self.mouse_answer(id, input, previous_cursor, events);
+                let (used, answer) = self.mouse_answer(id, (input, previous_cursor), timing, events);
                 if used {
                     return (true, answer);
                 }

@@ -509,6 +509,13 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         4294967040_i64.into(),
         "War colour.",
     ))?;
+    // CSC-056 (Q-2505): false: the `declined` or `withdrawn` after the player's own No or Cancel shows no row.
+    schema.register(binding(
+        "clans.war.own_answer_text",
+        ValueType::Bool,
+        true.into(),
+        "War own answer text.",
+    ))?;
     schema.register(binding(
         "clans.symbol.cache_max",
         uint(65536),

@@ -117,13 +117,34 @@ impl ClanService {
         if !conflict.battle {
             return Ok(None);
         }
-        self.0
-            .wars
-            .battles(self.0.world)
-            .ok_or(SocialCode::Unavailable)?
+        let battles = self.0.wars.battles(self.0.world).ok_or(SocialCode::Unavailable)?;
+        // WAR-082 (Q-2490): a battle that only moves shares its place with any number of others.
+        if battles.moves_only() {
+            return if battles.move_place() {
+                Ok(None)
+            } else {
+                Err(SocialCode::Unavailable)
+            };
+        }
+        battles
             .reserve(conflict.id, conflict.clans, zone)
             .map(Some)
             .map_err(|_| SocialCode::Unavailable)
+    }
+
+    /// WAR-082 (Q-2490): whether an accepted clan battle only moves its members.
+    pub(super) fn battle_moves_only(&self) -> bool {
+        self.0
+            .wars
+            .battles(self.0.world)
+            .is_some_and(|battles| battles.moves_only())
+    }
+
+    /// WAR-082 (Q-2490): the war spec moves `from`, `to` and the idle members of `clans`.
+    pub(super) fn queue_battle_move(&self, from: CharId, to: CharId, clans: [u32; 2]) {
+        if let Some(battles) = self.0.wars.battles(self.0.world) {
+            battles.queue_move(from, to, clans);
+        }
     }
 
     pub(super) fn war_conflict_started(

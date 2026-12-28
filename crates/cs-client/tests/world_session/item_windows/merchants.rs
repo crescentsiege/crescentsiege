@@ -2334,3 +2334,88 @@ fn t_mch_02_standing_player_opens_a_stall_without_a_movement_report() {
 
 #[path = "extras.rs"]
 mod extras;
+
+// UIS-030 (Q-2502), through a real window: in a stall's price check, pressing `btn_ok`, dragging off and releasing
+// elsewhere lists nothing; nor does coming back still held and releasing at once. Held inside past the repeat delay
+// after coming back, the button is pressed again and a release there lists the item.
+#[test]
+fn uis_030_q2502_a_price_check_confirm_released_elsewhere_lists_nothing() {
+    let listed = StallOwnPlace {
+        place: 0,
+        at: at(BAG, 0),
+        serial: 100,
+        count: 2,
+        price: 99,
+    };
+    let mut script = WorldScript::new(OWN).at(1, snapshot(100, 0, 100, vec![(at(BAG, 0), stack(100, 2))]));
+    script = on(script, M::StallOpen { seq: 0 }, stall_opened(0));
+    script = on(
+        script,
+        M::StallAdd {
+            seq: 1,
+            place: 0,
+            at: listed.at,
+            serial: 100,
+            count: 2,
+            price: 99,
+        },
+        vec![
+            own_places(StallState::SettingUp, vec![listed]),
+            ack(1, ItemCode::Ok),
+        ],
+    );
+    let (mut front, mut clock, recording) = start(script);
+    command(&mut front, &mut clock, "stall");
+    assert!(shown(&front, SETUP));
+    drag(&mut front, &mut clock, SETUP, "bag0", "stall0");
+    enter(&mut front, &mut clock, "stall_count", "edit_count", "2");
+    enter(&mut front, &mut clock, "stall_price", "edit_price", "99");
+    assert_eq!(
+        value(&front, "stall_confirm", "text_message"),
+        "List 2 Fixture wares at 99 for 198?"
+    );
+    let added = |recording: &Recording| {
+        sent(recording)
+            .iter()
+            .filter(|message| matches!(message, M::StallAdd { .. }))
+            .count()
+    };
+    let ok = point(&front, "stall_confirm", "btn_ok");
+    let away = CursorPosition { x: 700.0, y: 500.0 };
+    let move_to = |front: &mut FrontRuntime, clock: &mut FrameLoop, at: CursorPosition| {
+        front.queue_input(InputEvent::CursorMoved(at));
+        clock.run(front);
+    };
+    let left = |front: &mut FrontRuntime, clock: &mut FrameLoop, state: ButtonState, at: CursorPosition| {
+        mouse(front, clock, MouseButton::Left, state, at);
+    };
+
+    // Pressed, dragged off and released elsewhere.
+    move_to(&mut front, &mut clock, ok);
+    left(&mut front, &mut clock, ButtonState::Pressed, ok);
+    move_to(&mut front, &mut clock, away);
+    left(&mut front, &mut clock, ButtonState::Released, away);
+    frames(&mut front, &mut clock, 3);
+    assert_eq!(added(&recording), 0, "released elsewhere");
+    assert!(shown(&front, "stall_confirm"));
+
+    // Pressed, dragged off, back and released at once.
+    move_to(&mut front, &mut clock, ok);
+    left(&mut front, &mut clock, ButtonState::Pressed, ok);
+    move_to(&mut front, &mut clock, away);
+    move_to(&mut front, &mut clock, ok);
+    left(&mut front, &mut clock, ButtonState::Released, ok);
+    frames(&mut front, &mut clock, 3);
+    assert_eq!(added(&recording), 0, "back and released at once");
+    assert!(shown(&front, "stall_confirm"));
+
+    // Pressed, dragged off, back and held there past the repeat delay: the release inside lists it.
+    left(&mut front, &mut clock, ButtonState::Pressed, ok);
+    move_to(&mut front, &mut clock, away);
+    move_to(&mut front, &mut clock, ok);
+    frames(&mut front, &mut clock, 20);
+    left(&mut front, &mut clock, ButtonState::Released, ok);
+    frames(&mut front, &mut clock, 3);
+    assert_eq!(added(&recording), 1, "held back inside past the delay");
+    assert!(!shown(&front, "stall_confirm"));
+}

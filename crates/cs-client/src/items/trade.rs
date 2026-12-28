@@ -10,6 +10,7 @@ use cs_profile::{
 };
 use cs_ui::{
     BoxAnswer, UiEvent, UiFrame,
+    controls::ControlState,
     input::{ButtonState, KeyboardEvent, LogicalKey, NamedKey},
     windows::{WindowId, WindowManager},
 };
@@ -37,6 +38,10 @@ const ASKING: &str = "items.trade.asking";
 const WAITING: &str = "items.trade.waiting";
 const ASKED: &str = "items.trade.asked";
 pub(crate) const CONFIRM: &str = "items.trade.confirm";
+/// IWN-084: the two decision buttons, `btn_trade_my` a toggle in some layouts.
+const DECISIONS: [&str; 2] = ["btn_trade_my", "btn_trade_other"];
+/// IWN-083 (Q-2495): `btn_gold` and the optional second coin button beside the offered money, the same button.
+const GOLD: [&str; 2] = ["btn_gold", "btn_gold2"];
 
 #[derive(Debug, Default)]
 pub struct Trade {
@@ -128,6 +133,14 @@ impl Trade {
                 if let Some(partner) = partner {
                     self.partner = Some(partner.clone());
                 }
+                // IWN-084 (Q-2474): a decision the server clears while the trade stays open leaves both buttons
+                // normal and unchecked.
+                if *state == TradePhase::Open
+                    && previous == TradePhase::Open
+                    && ((self.decided_self && !*decided_self) || (self.decided_partner && !*decided_partner))
+                {
+                    reset_decisions(ui, windows);
+                }
                 self.decided_self = *decided_self;
                 if *state != TradePhase::Open || *decided_self {
                     self.deciding = false;
@@ -142,6 +155,9 @@ impl Trade {
                         if let Some(id) = windows.id(NAME) {
                             ui.show(id, false);
                         }
+                        // IWN-084 (Q-2474): every trade opens with both buttons normal and unchecked; a hide keeps a
+                        // toggle's checked state (UIS-030), so the last trade's would show.
+                        reset_decisions(ui, windows);
                         vec![Effect::DismissBox(WAITING), Effect::DismissBox(ASKED)]
                     }
                     TradePhase::None => {
@@ -236,6 +252,10 @@ impl Trade {
                 };
                 if old.items == *items && old.money == *money {
                     return Vec::new();
+                }
+                if self.decided_self || self.decided_partner || self.deciding {
+                    // IWN-084 (Q-2474): the cleared decisions leave both buttons normal and unchecked.
+                    reset_decisions(ui, windows);
                 }
                 self.decided_self = false;
                 self.decided_partner = false;
@@ -408,17 +428,22 @@ impl Trade {
             "string_money_inv",
             data.money(available_money(&core.copy)),
         );
+        // IWN-084: a decision disables its button, which then draws its disabled image (UIS-030). A pending request
+        // or the sent cancel only blocks presses: the buttons keep their look (Q-2474), and `input` ignores the window
+        // meanwhile.
         let locked = core.locked(id) || self.closing;
-        for (control, disabled) in [
-            ("btn_trade_my", locked || self.decided_self),
-            ("btn_trade_other", self.decided_partner),
-            ("btn_gold", locked || self.decided_self),
-            ("btn_close", locked),
+        for (control, disabled, blocked) in [
+            ("btn_trade_my", self.decided_self, locked),
+            ("btn_trade_other", self.decided_partner, false),
+            (GOLD[0], self.decided_self, locked),
+            (GOLD[1], self.decided_self, locked),
+            ("btn_close", false, locked),
         ] {
             if let Some(node) = windows.control(ui, NAME, control)
                 && let Some(node) = ui.window_mut(id).and_then(|window| window.tree.node_mut(node))
             {
                 node.disabled = disabled;
+                node.ignores_input = blocked;
             }
         }
         for cell in Self::cells(ui, windows, data, core) {
@@ -495,7 +520,7 @@ impl Trade {
             self.deciding = true;
             return vec![Effect::YesNo { id: CONFIRM, text }];
         }
-        if core.hand.is_none() && clicked("btn_gold") {
+        if core.hand.is_none() && GOLD.into_iter().any(clicked) {
             let available = available_money(&core.copy);
             if available > 0 {
                 core.open_count(
@@ -719,6 +744,21 @@ fn request(id: WindowId, seq: u16, message: ClientMessage, sound: Option<String>
         seq,
         preview: Changes::new(),
         sound,
+    }
+}
+
+/// IWN-084 (Q-2474): both decision buttons normal and unchecked, as each trade opens and when a decision is cleared.
+fn reset_decisions(ui: &mut WindowManager, windows: &Windows) {
+    let Some(id) = windows.id(NAME) else { return };
+    for control in DECISIONS {
+        if let Some(node) = windows.control(ui, NAME, control)
+            && let Some(tree) = ui.window_mut(id).map(|window| &mut window.tree)
+        {
+            if let Some(ControlState::Button(button)) = tree.node_mut(node).map(|node| &mut node.control) {
+                button.set_checked(false);
+            }
+            tree.reset_button(node);
+        }
     }
 }
 

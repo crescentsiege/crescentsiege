@@ -961,12 +961,19 @@ impl Session {
     }
 
     fn ready(&self) -> bool {
-        self.request.is_none()
-            && self.playback.is_none()
-            && self.row.inputs.iter().all(|input| {
-                self.staged.keys().filter(|cell| cell.role == input.role).count()
-                    >= usize::from(input.required)
-            })
+        !self.busy() && self.filled()
+    }
+
+    /// IWN-088: a request is pending or a run plays.
+    fn busy(&self) -> bool {
+        self.request.is_some() || self.playback.is_some()
+    }
+
+    /// IWN-088: every role's `required` cells are filled.
+    fn filled(&self) -> bool {
+        self.row.inputs.iter().all(|input| {
+            self.staged.keys().filter(|cell| cell.role == input.role).count() >= usize::from(input.required)
+        })
     }
 
     fn text_visible(&self, core: &Core, data: &Data<'_>) -> bool {
@@ -1344,20 +1351,22 @@ impl Service {
             && !session.result_cells(ui, windows).is_empty();
         set_visible(ui, "btn_start", rolls);
         set_visible(ui, "btn_stop", rolls);
+        // IWN-088: a pending request or a playing run only blocks presses, so the buttons keep their look then
+        // (UIS-030, Q-2474); missing inputs or a roulette disable them.
+        let busy = session.busy();
+        let filled = session.filled();
         for (button, enabled) in [
-            ("btn_ok", session.ready() && !roulette),
-            ("btn_review", session.ready() && !roulette),
-            ("btn_start", session.ready()),
-            (
-                "btn_cancel",
-                session.request.is_none() && session.playback.is_none(),
-            ),
+            ("btn_ok", filled && !roulette),
+            ("btn_review", filled && !roulette),
+            ("btn_start", filled),
+            ("btn_cancel", true),
         ] {
             if let Some(node) = windows
                 .control(ui, name, button)
                 .and_then(|id| ui.window_mut(session.window)?.tree.node_mut(id))
             {
                 node.disabled = !enabled;
+                node.ignores_input = busy;
             }
         }
         // IWN-089A (Q-2414): a run replaces the covers and frame rows, which stay hidden. Outside a run its group and

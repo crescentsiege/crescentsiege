@@ -254,8 +254,7 @@ impl Zone {
         {
             return None;
         }
-        // Q: the spec counts the entity's distance at fire; the server keeps no position of it
-        // from then, so its distance now from the fire's origin stands in.
+        // Q-2489: the flight time is the entity's distance now from the place of the fire.
         let delay = flight_ticks(flight.origin, position, flight.speed, flight.offset, self.hz);
         Some((target, flight.fired.saturating_add(delay)))
     }

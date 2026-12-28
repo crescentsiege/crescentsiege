@@ -130,6 +130,7 @@ symbol.nation_images = []
 war.colour = 4294967040
 war.checks = []
 war.states = []
+war.own_answer_text = true
 
 [friends]
 cross_nation = true

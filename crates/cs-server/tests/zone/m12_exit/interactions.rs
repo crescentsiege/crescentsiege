@@ -733,6 +733,120 @@ async fn duel_state(bot: &mut Bot, state: p::DuelPhase, result: Option<p::DuelRe
     assert_eq!((reply.state, reply.code, reply.result), (state, Code::Ok, result));
 }
 
+/// The centre of an area of `zone` whose `hostility_areas` row lets every player strike every other.
+fn fighting_area(content: &ContentBundle, zone: ZoneId) -> Option<[f32; 2]> {
+    use cs_formats::table::Value as Cell;
+    use cs_formats::zone::{AreaShape, Zone};
+    let row = rows(content, "zones").find(|row| number::<ZoneId>(*row, "id") == Some(zone))?;
+    let Some(Cell::Asset(asset)) = row.get("zone") else {
+        return None;
+    };
+    let map = Zone::from_slice(&content.resolver.read(&asset.parse().ok()?).ok()?).ok()?;
+    let fighting: Vec<u16> = rows(content, "hostility_areas")
+        .filter(|row| scenario::text(*row, "players") == Some("all"))
+        .filter_map(|row| number(row, "code"))
+        .collect();
+    map.areas
+        .iter()
+        .find(|area| fighting.contains(&area.code))
+        .map(|area| match area.shape {
+            AreaShape::Circle { center, .. } => center,
+            AreaShape::Rectangle(rect) => [
+                rect.min[0].midpoint(rect.max[0]),
+                rect.min[1].midpoint(rect.max[1]),
+            ],
+        })
+}
+
+/// WAR-081 (Q-2490), `duel.mode = move`: both get `DuelState { none, ok }` at once and stand on
+/// their `duel.areas` points; they walk (the helper places them) to an area where the zone lets them
+/// strike each other, and one kills the other there. A death like any other: no result, and nobody
+/// is moved back, refilled or told anything once `duel.max_seconds` would have passed.
+async fn duel_move(realm: &Realm, guide: &mut Bot, [a, b]: [&mut Bot; 2], arena: ZoneId) {
+    let areas: Vec<[f32; 4]> = realm
+        .content()
+        .profile
+        .list("duel.areas")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|area| {
+            let cs_profile::ProfileValue::List(values) = area else {
+                return None;
+            };
+            let numbers: Vec<f32> = values
+                .iter()
+                .filter_map(|value| match value {
+                    cs_profile::ProfileValue::Int(value) => Some(*value as f32),
+                    cs_profile::ProfileValue::Float(value) => Some(*value as f32),
+                    _ => None,
+                })
+                .collect();
+            numbers.try_into().ok()
+        })
+        .collect();
+    assert_eq!(areas.len(), 2, "duel.areas");
+    for (bot, [x, z, end_x, end_z]) in [(&mut *a, areas[0]), (&mut *b, areas[1])] {
+        let start = bot.peer.trace.len();
+        bot.transfer(arena).await;
+        if !bot.peer.trace[start..]
+            .iter()
+            .any(|msg| matches!(msg, S::DuelState(_)))
+        {
+            duel_state(bot, p::DuelPhase::None, None).await;
+        } else {
+            assert!(
+                bot.peer.trace[start..]
+                    .iter()
+                    .any(|msg| matches!(msg, S::DuelState(row)
+                if row.state == p::DuelPhase::None && row.code == Code::Ok && row.result.is_none()))
+            );
+        }
+        let [px, _, pz] = bot.position;
+        assert!(
+            (x..=end_x).contains(&px) && (z..=end_z).contains(&pz),
+            "duel area point {:?}",
+            bot.position
+        );
+        realm.unprotect(bot).await;
+    }
+    let env = realm.scenario.env;
+    let Some(ring) = env
+        .point("DUEL_STRIKE_XZ")
+        .or_else(|| fighting_area(realm.content(), arena))
+    else {
+        skip(
+            realm.label,
+            "duel strike",
+            "no area of the duel zone lets every player strike",
+        );
+        return;
+    };
+    realm.place(guide, a, arena, ring).await;
+    realm.place(guide, b, arena, ring).await;
+    realm.unprotect(a).await;
+    realm.unprotect(b).await;
+    realm.kill(a, b.entity, true).await;
+    let since = [a.peer.trace.len(), b.peer.trace.len()];
+    let limit = i64::from(int::<u32>(realm.content(), "duel.max_seconds"));
+    realm.clock.set(realm.clock.now() + limit + 1);
+    assert!(realm.server.war_tick_for_test().await);
+    realm.command(arena, Cmd::AdvanceTicks(10)).await;
+    for (bot, since) in [(&mut *a, since[0]), (&mut *b, since[1])] {
+        bot.peer.finish_stream().await;
+        assert!(
+            !bot.peer.trace[since..]
+                .iter()
+                .any(|msg| matches!(msg, S::DuelState(_) | S::ZoneChange(_))),
+            "a duel that only moves ended or moved back"
+        );
+        assert_eq!(bot.zone, arena);
+    }
+    let Reply::PlayerVitals { hp, .. } = realm.command(arena, Cmd::PlayerVitals(b.entity)).await else {
+        unreachable!()
+    };
+    assert_eq!(hp, 0, "the dead duelist was refilled");
+}
+
 pub(super) async fn duel(realm: &Realm, guide: &mut Bot, bots: &mut [Bot]) -> bool {
     let Some(arena) = realm.scenario.duel else {
         skip(realm.label, "duel", "no duel.arenas");
@@ -783,6 +897,14 @@ pub(super) async fn duel(realm: &Realm, guide: &mut Bot, bots: &mut [Bot]) -> bo
         .bot
         .send(C::DuelAnswer(p::DuelAnswer { accept: true }))
         .unwrap();
+    if realm.content().profile.str("duel.mode") == Some("move") {
+        duel_move(realm, guide, [a, b], arena).await;
+        println!(
+            "T-WAR-16 {} duel that only moves, zone {arena} passed",
+            realm.label
+        );
+        return true;
+    }
     // The sender's transfer and the Fighting reply can arrive in either order.
     for bot in [&mut *a, &mut *b] {
         let start = bot.peer.trace.len();

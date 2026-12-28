@@ -113,6 +113,54 @@ return {
 "#;
 
 pub(super) fn synthetic() -> BuiltRelease {
+    release(WAR, false)
+}
+
+/// As [`synthetic`], with duels that only move (`duel.mode = move`, Q-2490). The duel zone 4 has
+/// its own zone asset: its middle (area 31, around both `duel.areas`) is a safe area, and its ring
+/// (area 32, about (12, 4)) lets everyone strike everyone (`hostility_areas`).
+pub(super) fn synthetic_move() -> BuiltRelease {
+    let war = WAR.replace(
+        "same_zone = true\nhostility = 4\n",
+        "same_zone = true\nmode = \"move\"\n",
+    );
+    assert_ne!(war, WAR, "the duel section moved");
+    release(&war, true)
+}
+
+fn duel_zone() -> Vec<u8> {
+    use cs_formats::zone::{Area, AreaAction, AreaShape, Rect};
+    let mut zone = Zone::from_slice(&minimal_valid_zone_bytes()).unwrap();
+    zone.header.sub_cell_size = 32.0;
+    let area = |code, shape| Area {
+        code,
+        shape,
+        action: AreaAction::None,
+        colour: 0,
+        timing: [0.0; 3],
+        keep_effect: false,
+        text: String::new(),
+    };
+    zone.areas = vec![
+        area(
+            31,
+            AreaShape::Rectangle(Rect {
+                min: [3.0, 3.0],
+                max: [6.0, 5.0],
+            }),
+        ),
+        area(
+            32,
+            AreaShape::Circle {
+                center: [12.0, 4.0],
+                radius: 1.5,
+            },
+        ),
+    ];
+    zone.to_bytes().unwrap()
+}
+
+fn release(war: &str, moving: bool) -> BuiltRelease {
     let homes = HOMES.replace("20, 4, 20, 4", "20, 4, 21, 5");
     let zones = zone_rows().replacen("id = 1", "id = 1\nhome_nation = 1\ntax_nation = 1", 1)
         + r#"
@@ -134,82 +182,102 @@ zone = "zones/synthetic.cszone"
 environment = "environment/synthetic.csenv"
 server = "zones/duel.cszsrv"
 "#;
+    let zones = if moving {
+        // The last row is the duel zone's.
+        let (head, duel) = zones.rsplit_once("[[row]]").unwrap();
+        format!(
+            "{head}[[row]]{}",
+            duel.replace("zones/synthetic.cszone", "zones/duel.cszone")
+        )
+    } else {
+        zones
+    };
+    let mut extra_files = BTreeMap::from([
+        (
+            "profile/profile.toml",
+            "name='synthetic'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['looks','war','npc','items']",
+        ),
+        ("profile/war.toml", war),
+        ("profile/npc.toml", "corpse_time = 0.0"),
+        (
+            "profile/items.toml",
+            "[inventory]\nmoney_max=100000\n[npc]\nwindow_range=5",
+        ),
+        ("profile/rules/exit.luau", RULES),
+        ("profile/rules/regen.luau", NO_REGEN),
+        ("tables/nation_homes.toml", homes.as_str()),
+        // The names of the creation tables below (GST-110).
+        ("strings/en/exit.toml", "'exit.one' = 'One'\n'exit.two' = 'Two'\n"),
+        (
+            "tables/nations.toml",
+            "[[row]]\nid=1\nname='exit.one'\n[[row]]\nid=2\nname='exit.two'",
+        ),
+        (
+            "tables/hostility.toml",
+            "[[row]]\nid=2\nplayers='other_nation'\n[[row]]\nid=3\nplayers='not_alliance'\n[[row]]\nid=4\nplayers='all'\nnpcs='never'",
+        ),
+        (
+            "tables/timer_kinds.toml",
+            "[[row]]\nid=1\nformat='minutes_seconds'",
+        ),
+        (
+            "tables/clan_duties.toml",
+            "[[row]]\nid=1\nchief=true\n[[row]]\nid=2\n[[row]]\nid=3\nexternal=true",
+        ),
+        ("tables/rankings.toml", RANKING),
+        (
+            "tables/levels.toml",
+            "[[row]]\nlevel=1\nexperience=10\n[[row]]\nlevel=2\nexperience=20",
+        ),
+        (
+            "tables/npc_templates.csv",
+            "id,kind,nation,attackable\n1,npc,0,false\n2,npc,0,false\n3,npc,0,false\n4,monster,2,true\n5,npc,0,false\n",
+        ),
+        (
+            "tables/npc_combat.csv",
+            "id,hp_max,aggression,menu,feature,shop\n1,10,peaceful,1,board,\n2,10,peaceful,,treasury,\n3,10,peaceful,,,1\n4,20,peaceful,,,\n5,10,peaceful,,arenas,\n",
+        ),
+        (
+            "tables/npc_menus.toml",
+            "[[row]]\nid=1\nchoices=[{control='board',action='board'},{control='election',action='election'},{control='guard',action='castle_guard',arg=1},{control='more',action='menu',arg=2}]\n[[row]]\nid=2\nchoices=[{control='admin',action='castle_admin',arg=1}]",
+        ),
+        (
+            "tables/war_objectives.csv",
+            "id,war,index,kind,zone,link,nation\n1,8,0,monument,2,10,2",
+        ),
+        (
+            "tables/items.toml",
+            "[[row]]\nid=2001\nname='exit.supply'\ncategory='other'\nstack_max=100",
+        ),
+        (
+            "tables/inventory_areas.toml",
+            "[[row]]\nid=0\nkey='worn'\nkind='worn'\n[[row]]\nid=1\nkey='bag'\nkind='bag'\nsize=4",
+        ),
+        ("tables/shops.toml", "[[row]]\nid=1"),
+        (
+            "tables/shop_items.toml",
+            "[[row]]\nshop=1\nitem=2001\npage=0\nplace=0\nprice=100",
+        ),
+        ("zones/synthetic.cszsrv", SERVICES),
+        ("zones/town.cszsrv", SERVICES),
+        ("zones/synthetic-second.cszsrv", MONUMENT),
+        (
+            "zones/duel.cszsrv",
+            "format=1\nstart={position=[4,0,4],heading=0}",
+        ),
+    ]);
+    let mut extra_assets = BTreeMap::new();
+    if moving {
+        extra_files.insert(
+            "tables/hostility_areas.toml",
+            "[[row]]\ncode=31\nplayers='never'\nnpcs='never'\n[[row]]\ncode=32\nplayers='all'\nnpcs='never'",
+        );
+        extra_assets.insert("zones/duel.cszone", (AssetKind::Zone, Role::Both, duel_zone()));
+    }
     build_synthetic_release(ReleaseOverrides {
         zone_rows: Some(zones),
-        extra_files: BTreeMap::from([
-            (
-                "profile/profile.toml",
-                "name='synthetic'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['looks','war','npc','items']",
-            ),
-            ("profile/war.toml", WAR),
-            ("profile/npc.toml", "corpse_time = 0.0"),
-            (
-                "profile/items.toml",
-                "[inventory]\nmoney_max=100000\n[npc]\nwindow_range=5",
-            ),
-            ("profile/rules/exit.luau", RULES),
-            ("profile/rules/regen.luau", NO_REGEN),
-            ("tables/nation_homes.toml", homes.as_str()),
-            // The names of the creation tables below (GST-110).
-            ("strings/en/exit.toml", "'exit.one' = 'One'\n'exit.two' = 'Two'\n"),
-            (
-                "tables/nations.toml",
-                "[[row]]\nid=1\nname='exit.one'\n[[row]]\nid=2\nname='exit.two'",
-            ),
-            (
-                "tables/hostility.toml",
-                "[[row]]\nid=2\nplayers='other_nation'\n[[row]]\nid=3\nplayers='not_alliance'\n[[row]]\nid=4\nplayers='all'\nnpcs='never'",
-            ),
-            (
-                "tables/timer_kinds.toml",
-                "[[row]]\nid=1\nformat='minutes_seconds'",
-            ),
-            (
-                "tables/clan_duties.toml",
-                "[[row]]\nid=1\nchief=true\n[[row]]\nid=2\n[[row]]\nid=3\nexternal=true",
-            ),
-            ("tables/rankings.toml", RANKING),
-            (
-                "tables/levels.toml",
-                "[[row]]\nlevel=1\nexperience=10\n[[row]]\nlevel=2\nexperience=20",
-            ),
-            (
-                "tables/npc_templates.csv",
-                "id,kind,nation,attackable\n1,npc,0,false\n2,npc,0,false\n3,npc,0,false\n4,monster,2,true\n5,npc,0,false\n",
-            ),
-            (
-                "tables/npc_combat.csv",
-                "id,hp_max,aggression,menu,feature,shop\n1,10,peaceful,1,board,\n2,10,peaceful,,treasury,\n3,10,peaceful,,,1\n4,20,peaceful,,,\n5,10,peaceful,,arenas,\n",
-            ),
-            (
-                "tables/npc_menus.toml",
-                "[[row]]\nid=1\nchoices=[{control='board',action='board'},{control='election',action='election'},{control='guard',action='castle_guard',arg=1},{control='more',action='menu',arg=2}]\n[[row]]\nid=2\nchoices=[{control='admin',action='castle_admin',arg=1}]",
-            ),
-            (
-                "tables/war_objectives.csv",
-                "id,war,index,kind,zone,link,nation\n1,8,0,monument,2,10,2",
-            ),
-            (
-                "tables/items.toml",
-                "[[row]]\nid=2001\nname='exit.supply'\ncategory='other'\nstack_max=100",
-            ),
-            (
-                "tables/inventory_areas.toml",
-                "[[row]]\nid=0\nkey='worn'\nkind='worn'\n[[row]]\nid=1\nkey='bag'\nkind='bag'\nsize=4",
-            ),
-            ("tables/shops.toml", "[[row]]\nid=1"),
-            (
-                "tables/shop_items.toml",
-                "[[row]]\nshop=1\nitem=2001\npage=0\nplace=0\nprice=100",
-            ),
-            ("zones/synthetic.cszsrv", SERVICES),
-            ("zones/town.cszsrv", SERVICES),
-            ("zones/synthetic-second.cszsrv", MONUMENT),
-            (
-                "zones/duel.cszsrv",
-                "format=1\nstart={position=[4,0,4],heading=0}",
-            ),
-        ]),
+        extra_files,
+        extra_assets,
         ..Default::default()
     })
 }

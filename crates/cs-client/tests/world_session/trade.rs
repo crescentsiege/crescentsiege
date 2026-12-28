@@ -7,7 +7,7 @@ use cs_client::session::messages::{
 use cs_formats::layout::NodeKind;
 use cs_platform::input::{NamedKey, TextEvent};
 use cs_profile::ProfileSource;
-use cs_ui::{BoxAnswer, message_box::BoxStyle};
+use cs_ui::{BoxAnswer, controls::ControlState, message_box::BoxStyle};
 
 const TRADE: &str = "trade";
 const DIALOG: &str = "count_dialog";
@@ -135,11 +135,27 @@ asking_colour = 0xff123456
             ("string_money_other", "[165,35,220,55]", text),
             ("string_money_inv", "[10,105,65,125]", text),
             ("btn_gold", "[70,95,100,125]", "kind='button'"),
-            ("btn_trade_my", "[105,95,135,125]", "kind='button'"),
-            ("btn_trade_other", "[140,95,170,125]", "kind='button'"),
+            ("btn_trade_my", "[105,95,135,125]", "kind='button'\nmode='toggle'"),
+            (
+                "btn_trade_other",
+                "[140,95,170,125]",
+                "kind='button'\nmode='toggle'",
+            ),
             ("btn_close", "[175,95,205,125]", "kind='button'"),
+            ("btn_gold2", "[210,95,240,125]", "kind='button'"),
         ] {
             children += &node("root.children", id, rect, kind);
+            // UIS-030: the decision buttons have an image per role, `ui/<id>_<role>.ktx2`.
+            if id.starts_with("btn_trade_") {
+                for role in 0..4 {
+                    children += &node(
+                        "root.children.children",
+                        "",
+                        "[0,0,30,30]",
+                        &format!("kind='image'\nrole={role}\ntexture='ui/{id}_{role}.ktx2'\nuv=[0,0,1,1]"),
+                    );
+                }
+            }
         }
         content.layouts.insert(
             "ui/trade-test.cslayout".into(),
@@ -901,7 +917,9 @@ fn t_iwn_09_offer_timeout_unlocks_and_requests_inventory() {
     let (mut front, mut clock, recording) = open_incoming(script);
     trade_mouse(&mut front, &mut clock, "bag1", ButtonState::Pressed);
     trade_mouse(&mut front, &mut clock, "own0", ButtonState::Released);
-    assert!(control_node(&front, TRADE, "btn_close").disabled);
+    // The pending offer only blocks presses: `btn_close` is not disabled and keeps its look (Q-2474).
+    assert!(control_node(&front, TRADE, "btn_close").ignores_input);
+    assert!(!control_node(&front, TRADE, "btn_close").disabled);
     assert_eq!(
         sent(&recording).last(),
         Some(&ClientMessage::TradeOffer {
@@ -913,7 +931,7 @@ fn t_iwn_09_offer_timeout_unlocks_and_requests_inventory() {
     );
     advance(&mut front, &mut clock, 24);
     assert!(visible(&front, TRADE));
-    assert!(!control_node(&front, TRADE, "btn_close").disabled);
+    assert!(!control_node(&front, TRADE, "btn_close").ignores_input);
     assert_eq!(sent(&recording).last(), Some(&ClientMessage::InventoryRequest));
     assert!(item_core(&front).copy.trade_own.items.is_empty());
     assert!(item_core(&front).item(Source::TradeBag((BAG, 1))).is_some());
@@ -998,3 +1016,336 @@ fn t_iwn_09_server_ends_trade_on_failure_timeout_and_departure() {
         notice(&front, "Entity 11 left the trade");
     }
 }
+
+/// A decision button's look: the roles whose image (`ui/<control>_<role>.ktx2`) the UI draws, and whether it is
+/// checked.
+fn decision_look(front: &mut FrontRuntime, control: &str) -> (Vec<u32>, bool) {
+    let mut list = UiDrawList::default();
+    front.draw_ui(&mut list);
+    let roles = (0..4)
+        .filter(|role| {
+            let asset = format!("ui/{control}_{role}.ktx2");
+            list.quads
+                .iter()
+                .any(|quad| quad.texture.asset_id() == Some(asset.as_str()))
+        })
+        .collect();
+    let checked = matches!(
+        &control_node(front, TRADE, control).control,
+        ControlState::Button(button) if button.checked()
+    );
+    (roles, checked)
+}
+
+/// Both decision buttons' looks, `btn_trade_my` first.
+fn decision_looks(front: &mut FrontRuntime) -> [(Vec<u32>, bool); 2] {
+    ["btn_trade_my", "btn_trade_other"].map(|control| decision_look(front, control))
+}
+
+fn normal() -> [(Vec<u32>, bool); 2] {
+    [(vec![0], false), (vec![0], false)]
+}
+
+/// Moves the cursor off the buttons, onto `text_id_my`, so that a button's look is not its hover (UIS-030).
+fn rest_cursor(front: &mut FrontRuntime, clock: &mut FrameLoop) {
+    front.queue_input(InputEvent::CursorMoved(point(front, TRADE, "text_id_my")));
+    advance(front, clock, 2);
+}
+
+/// The partner asks again and the player accepts: a second trade opens.
+fn reopen(front: &mut FrontRuntime, clock: &mut FrameLoop) {
+    front.send_world(select_partner()).unwrap();
+    advance(front, clock, 2);
+    assert_box(front, ASKED, "Entity 11 asked Test Player", BoxStyle::YesNo);
+    answer(front, clock, ASKED, BoxAnswer::Yes);
+    assert!(visible(front, TRADE));
+    rest_cursor(front, clock);
+}
+
+/// The replies that open one more trade the partner asks for ([reopen]).
+fn again(script: WorldScript) -> WorldScript {
+    script.on_send(select_partner(), invitation()).on_send(
+        ClientMessage::TradeAnswer { accept: true },
+        [(0, state(TradePhase::Open, false, false))],
+    )
+}
+
+// UIS-030, IWN-084 (Q-2474), with two players: when A agrees, A's own button and B's partner button are disabled
+// and draw their disabled image (role 3), the other two stay normal; a pending request only blocks presses and keeps
+// the look; an item change clears both decisions and both buttons are normal and unchecked; the next trade opens
+// with all four normal and unchecked, though B clicked the partner's toggle and both agreed before the first ended.
+#[test]
+fn q2474_iwn_084_an_agreement_shows_on_both_sides_until_an_item_change() {
+    let agreed_then_done = [
+        (0, state(TradePhase::Open, true, true)),
+        (4, end(TradeReason::Done, None)),
+    ];
+    // A agrees, then B's item change reaches A as the partner's offer.
+    let a = base()
+        .on_send(select_partner(), invitation())
+        .on_send(
+            ClientMessage::TradeAnswer { accept: true },
+            [(0, state(TradePhase::Open, false, false))],
+        )
+        .on_send(
+            ClientMessage::TradeDecide,
+            [
+                (0, state(TradePhase::Open, true, false)),
+                (10, offers(TradeSide::Partner, 200, 1, 0)),
+            ],
+        )
+        .on_send(ClientMessage::TradeDecide, agreed_then_done.clone());
+    let a = again(a);
+    // B sees A's agreement, then changes an item.
+    let b = base()
+        .on_send(select_partner(), invitation())
+        .on_send(
+            ClientMessage::TradeAnswer { accept: true },
+            [
+                (0, state(TradePhase::Open, false, false)),
+                (4, state(TradePhase::Open, false, true)),
+            ],
+        )
+        .on_send(
+            ClientMessage::TradeOffer {
+                seq: 0,
+                at: at(BAG, 1),
+                serial: 200,
+                count: 1,
+            },
+            [
+                (6, offers(TradeSide::Own, 200, 1, 0)),
+                (6, result(0, ItemCode::Ok)),
+            ],
+        )
+        .on_send(ClientMessage::TradeDecide, agreed_then_done);
+    let b = again(b);
+    let (mut a, mut a_clock, a_sent) = open_incoming(a);
+    let (mut b, mut b_clock, b_sent) = open_incoming(b);
+    assert_eq!(decision_looks(&mut a), normal(), "A opens");
+    assert_eq!(decision_looks(&mut b), normal(), "B opens");
+
+    trade_click(&mut a, &mut a_clock, "btn_trade_my");
+    answer(&mut a, &mut a_clock, CONFIRM, BoxAnswer::Yes);
+    advance(&mut b, &mut b_clock, 6);
+    assert!(control_node(&a, TRADE, "btn_trade_my").disabled);
+    assert!(control_node(&b, TRADE, "btn_trade_other").disabled);
+    assert_eq!(
+        decision_looks(&mut a),
+        [(vec![3], true), (vec![0], false)],
+        "A agreed: A's own button"
+    );
+    assert_eq!(
+        decision_looks(&mut b),
+        [(vec![0], false), (vec![3], false)],
+        "A agreed: B's partner button"
+    );
+
+    // B's offer waits for its reply: B's own button only ignores presses and keeps its look.
+    trade_mouse(&mut b, &mut b_clock, "bag1", ButtonState::Pressed);
+    trade_mouse(&mut b, &mut b_clock, "own0", ButtonState::Released);
+    let mine = control_node(&b, TRADE, "btn_trade_my");
+    assert!(mine.ignores_input && !mine.disabled);
+    assert_eq!(
+        decision_looks(&mut b),
+        [(vec![0], false), (vec![3], false)],
+        "B's request pending"
+    );
+    trade_click(&mut b, &mut b_clock, "btn_trade_my");
+    assert!(b.ui.messages.focused().is_none(), "a blocked press posts nothing");
+    assert_eq!(decision_look(&mut b, "btn_trade_my"), (vec![0], false));
+
+    // The item change clears both decisions, on both sides.
+    advance(&mut b, &mut b_clock, 10);
+    advance(&mut a, &mut a_clock, 12);
+    rest_cursor(&mut a, &mut a_clock);
+    rest_cursor(&mut b, &mut b_clock);
+    assert_eq!(decision_looks(&mut a), normal(), "A after the change");
+    assert_eq!(decision_looks(&mut b), normal(), "B after the change");
+    assert!(!control_node(&a, TRADE, "btn_trade_my").disabled);
+    assert!(!control_node(&b, TRADE, "btn_trade_other").disabled);
+
+    // B presses the partner's button, which sends nothing and only toggles; both agree and the trade completes.
+    trade_click(&mut b, &mut b_clock, "btn_trade_other");
+    assert_eq!(decision_look(&mut b, "btn_trade_other"), (vec![1], true));
+    for (front, clock) in [(&mut a, &mut a_clock), (&mut b, &mut b_clock)] {
+        trade_click(front, clock, "btn_trade_my");
+        answer(front, clock, CONFIRM, BoxAnswer::Yes);
+        advance(front, clock, 6);
+        assert_closed(front);
+        assert!(matches!(
+            &control_node(front, TRADE, "btn_trade_my").control,
+            ControlState::Button(button) if button.checked()
+        ));
+    }
+
+    for (front, clock, who) in [(&mut a, &mut a_clock, "A"), (&mut b, &mut b_clock, "B")] {
+        reopen(front, clock);
+        assert_eq!(decision_looks(front), normal(), "{who}'s second trade");
+    }
+    assert_eq!(
+        sent(&a_sent),
+        [
+            ClientMessage::TradeAnswer { accept: true },
+            ClientMessage::TradeDecide,
+            ClientMessage::TradeDecide,
+            ClientMessage::TradeAnswer { accept: true },
+        ]
+    );
+    assert_eq!(
+        sent(&b_sent),
+        [
+            ClientMessage::TradeAnswer { accept: true },
+            ClientMessage::TradeOffer {
+                seq: 0,
+                at: at(BAG, 1),
+                serial: 200,
+                count: 1,
+            },
+            ClientMessage::TradeDecide,
+            ClientMessage::TradeAnswer { accept: true },
+        ]
+    );
+}
+
+// IWN-084 (Q-2474): a hide keeps a toggle's checked state (UIS-030), yet each trade opens with both buttons normal
+// and unchecked, whether the last one ended by agreeing ("yes"), by "No" or by Escape on the confirmation.
+#[test]
+fn q2474_iwn_084_a_new_trade_opens_with_both_buttons_normal_and_unchecked() {
+    for cause in ["yes", "no", "escape"] {
+        let script = base()
+            .on_send(select_partner(), invitation())
+            .on_send(
+                ClientMessage::TradeAnswer { accept: true },
+                [(0, state(TradePhase::Open, false, false))],
+            )
+            .on_send(
+                ClientMessage::TradeDecide,
+                [
+                    (0, state(TradePhase::Open, true, false)),
+                    (2, end(TradeReason::Done, None)),
+                ],
+            )
+            .on_send(
+                ClientMessage::TradeCancel,
+                [(0, end(TradeReason::Cancelled, None))],
+            );
+        let (mut front, mut clock, recording) = open_incoming(again(script));
+        assert_eq!(decision_looks(&mut front), normal(), "{cause}: first trade");
+        trade_click(&mut front, &mut clock, "btn_trade_other");
+        trade_click(&mut front, &mut clock, "btn_trade_my");
+        assert_eq!(
+            decision_looks(&mut front),
+            [(vec![1], true), (vec![1], true)],
+            "{cause}: both pressed"
+        );
+        match cause {
+            "yes" => answer(&mut front, &mut clock, CONFIRM, BoxAnswer::Yes),
+            "no" => answer(&mut front, &mut clock, CONFIRM, BoxAnswer::No),
+            _ => named_key(&mut front, &mut clock, KeyCode::Escape, NamedKey::Escape),
+        }
+        advance(&mut front, &mut clock, 5);
+        assert_closed(&front);
+        for control in ["btn_trade_my", "btn_trade_other"] {
+            assert!(
+                matches!(
+                    &control_node(&front, TRADE, control).control,
+                    ControlState::Button(button) if button.checked()
+                ),
+                "{cause}: {control} stays checked while hidden"
+            );
+        }
+        reopen(&mut front, &mut clock);
+        assert_eq!(decision_looks(&mut front), normal(), "{cause}: second trade");
+        let last = if cause == "yes" {
+            ClientMessage::TradeDecide
+        } else {
+            ClientMessage::TradeCancel
+        };
+        assert_eq!(
+            sent(&recording),
+            [
+                ClientMessage::TradeAnswer { accept: true },
+                last,
+                ClientMessage::TradeAnswer { accept: true },
+            ],
+            "{cause}"
+        );
+    }
+}
+
+// IWN-083 (Q-2495): `btn_gold2` is the same button as `btn_gold`: it asks the money amount and sends `MoneyMove`,
+// takes no press while the request is pending (keeping its look, Q-2474), and is disabled whenever `btn_gold` is.
+#[test]
+fn iwn_083_q2495_the_second_coin_button_is_the_coin_button() {
+    let money = ClientMessage::MoneyMove {
+        seq: 0,
+        from: MoneyPlace::Carried,
+        to: MoneyPlace::Trade,
+        amount: 15,
+    };
+    let script = base()
+        .on_send(select_partner(), invitation())
+        .on_send(
+            ClientMessage::TradeAnswer { accept: true },
+            [(0, state(TradePhase::Open, false, false))],
+        )
+        .on_send(
+            money.clone(),
+            [
+                (
+                    6,
+                    ServerMessage::TradeOffers {
+                        side: TradeSide::Own,
+                        items: Vec::new(),
+                        money: 15,
+                    },
+                ),
+                (6, result(0, ItemCode::Ok)),
+            ],
+        )
+        .on_send(
+            ClientMessage::TradeDecide,
+            [(0, state(TradePhase::Open, true, false))],
+        );
+    let (mut front, mut clock, recording) = open_incoming(script);
+    let gold = |front: &FrontRuntime| {
+        TRADE_GOLD.map(|control| {
+            let node = control_node(front, TRADE, control);
+            (node.disabled, node.ignores_input)
+        })
+    };
+    assert_eq!(gold(&front), [(false, false); 2]);
+    trade_click(&mut front, &mut clock, "btn_gold2");
+    assert!(visible(&front, DIALOG));
+    assert_eq!(
+        control_node(&front, DIALOG, "edit_trade").text.as_deref(),
+        Some("15")
+    );
+    dialog_enter(&mut front, &mut clock);
+    advance(&mut front, &mut clock, 1);
+    assert_eq!(sent(&recording).last(), Some(&money));
+    assert_eq!(gold(&front), [(false, true); 2], "the request pending");
+    trade_click(&mut front, &mut clock, "btn_gold2");
+    assert!(!visible(&front, DIALOG));
+    advance(&mut front, &mut clock, 10);
+    assert_eq!(gold(&front), [(false, false); 2], "the reply arrived");
+
+    trade_click(&mut front, &mut clock, "btn_trade_my");
+    answer(&mut front, &mut clock, CONFIRM, BoxAnswer::Yes);
+    assert_eq!(gold(&front), [(true, false); 2], "decided");
+    for control in TRADE_GOLD {
+        trade_click(&mut front, &mut clock, control);
+        assert!(!visible(&front, DIALOG), "{control}");
+    }
+    assert_eq!(
+        sent(&recording),
+        [
+            ClientMessage::TradeAnswer { accept: true },
+            money,
+            ClientMessage::TradeDecide,
+        ]
+    );
+}
+
+const TRADE_GOLD: [&str; 2] = ["btn_gold", "btn_gold2"];

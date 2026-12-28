@@ -942,3 +942,285 @@ async fn war_082_zones_without_areas_gather_clans_at_start_points() {
     change_zone(&mut b, 2).await;
     fixture.server.shutdown().await.unwrap();
 }
+
+/// Duels and clan battles that only move (Q-2490) in zone 2. Its middle (area 11, a circle of 3 m
+/// about (16, 16)) is safe; its ring (area 12, 2 m about (24, 16)) lets everyone strike everyone.
+/// The duel areas are points in the middle, 1 m apart; a clan battle's challenger goes to the point
+/// (6, 4), the accepting member to (8, 4) and the idle members to (10, 4), `clan_battle.places` and
+/// `.members_place` rectangles of size 0 that no area names (Q-2508).
+#[cfg(feature = "test-hooks")]
+fn moving_release() -> BuiltRelease {
+    use cs_formats::zone::{Area, AreaAction, AreaShape};
+    let mut zone = Zone::from_slice(&minimal_valid_zone_bytes()).unwrap();
+    zone.header.sub_cell_size = 32.0;
+    zone.areas = [(11, [16.0, 16.0], 3.0), (12, [24.0, 16.0], 2.0)]
+        .map(|(code, center, radius)| Area {
+            code,
+            shape: AreaShape::Circle { center, radius },
+            action: AreaAction::None,
+            colour: 0,
+            timing: [0.0; 3],
+            keep_effect: false,
+            text: String::new(),
+        })
+        .into();
+    build_synthetic_release(ReleaseOverrides {
+        profile_values: Some((
+            "war",
+            "[duel]\nmode = 'move'\nzones = [1, 2]\narenas = [2]\nsame_zone = true\n\
+             areas = [[15.5,16,15.5,16],[16.5,16,16.5,16]]\n\
+             [clan_battle]\nmode = 'move'\nzones = [2]\nplaces = [[6,4,6,4],[8,4,8,4]]\n\
+             members_place = [10,4,10,4]\n",
+        )),
+        extra_files: BTreeMap::from([
+            (
+                "tables/hostility_areas.toml",
+                "[[row]]\ncode=11\nplayers='never'\nnpcs='never'\n[[row]]\ncode=12\nplayers='all'\nnpcs='never'",
+            ),
+            (
+                "profile/rules/duel.luau",
+                r#"return {
+                hit_chance = function() return "normal" end,
+                damage = function() return {hp = 1000, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+                party_level_ok = function() return true end,
+            }"#,
+            ),
+        ]),
+        replace_assets: BTreeMap::from([("zones/synthetic.cszone", zone.to_bytes().unwrap())]),
+        ..Default::default()
+    })
+}
+
+/// T-WAR-10 (WAR-081, WAR-082, Q-2490, Q-2508): with `duel.mode` and `clan_battle.mode` = `move`, two duel
+/// pairs accept at once and all four arrive at their points with `DuelState { none, ok }`; a strike
+/// there follows the zone's row and areas alone (refused in the safe middle, landing in the ring);
+/// one dies as anywhere, and nobody is moved back after 300 s. A clan challenge brings the two chiefs
+/// to their places and the idle members to the members place, three points no area names (Q-2508),
+/// and leaves out one in a party, one trading and one in another zone.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn t_war_10_duels_and_clan_battles_that_only_move() {
+    use super::super::clans::{Fixture, seed_clan};
+    use cs_server::server::{CombatTestCommand, CombatTestReply};
+    use p::{DuelPhase as Phase, WkcCode as Code};
+    const START: i64 = 1_000_000;
+    let release = moving_release();
+    let mut clock = None;
+    let fixture = Fixture::launch_release(
+        &release,
+        &[
+            ("Admin", 1, 1),
+            ("Alice", 1, 1),
+            ("Bobby", 1, 1),
+            ("Cecil", 1, 1),
+            ("Doris", 1, 1),
+            ("Carol", 1, 1),
+            ("Cyril", 1, 1),
+            ("Clara", 1, 1),
+            ("Ollie", 1, 1),
+            ("Darryl", 1, 1),
+            ("Dina", 1, 1),
+            ("Dave", 1, 2),
+            ("Tess", 1, 1),
+        ],
+        |db, ids, _| {
+            admin(db, "Admin");
+            seed_clan(db, &[ids[5], ids[6], ids[7]], "Cedar");
+            seed_clan(db, &[ids[9], ids[10], ids[11]], "Dogwood");
+        },
+        |config| clock = Some(config.war.set_clock_for_test(START)),
+        None,
+    )
+    .await;
+    let clock = clock.unwrap();
+    let mut bots = Vec::new();
+    for (index, name) in [
+        "Admin", "Alice", "Bobby", "Cecil", "Doris", "Carol", "Cyril", "Clara", "Ollie", "Darryl", "Dina",
+        "Dave", "Tess",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bots.push(fixture.enter(name, index).await);
+    }
+    let [
+        (mut gm, _),
+        (mut alice, _),
+        (mut bobby, bobby_entered),
+        (mut cecil, _),
+        (mut doris, _),
+        (mut carol, _),
+        (mut cyril, _),
+        (mut clara, _),
+        (mut ollie, _),
+        (mut darryl, _),
+        (mut dina, _),
+        (mut dave, _),
+        (mut tess, tess_entered),
+    ]: [(Bot, _); 13] = bots.try_into().unwrap_or_else(|_| unreachable!());
+    let duel_reply = async |bot: &mut Bot, phase: Phase, code: Code| {
+        let S::DuelState(reply) = next(bot, |m| matches!(m, S::DuelState(_))).await else {
+            unreachable!()
+        };
+        assert_eq!((reply.state, reply.code, reply.result), (phase, code, None));
+    };
+    let arrival = async |bot: &mut Bot, zone: u16, [x, z]: [f32; 2]| {
+        let S::ZoneChange(change) = next(bot, |m| matches!(m, S::ZoneChange(_))).await else {
+            unreachable!()
+        };
+        assert_eq!(
+            (change.zone, change.position[0], change.position[2]),
+            (zone, x, z)
+        );
+        timeout(WAIT, bot.zone_ready(zone)).await.unwrap().unwrap();
+    };
+
+    // Two duels accepted at once: each of the four gets `none, ok` and arrives at its point.
+    for (from, to, name) in [(&alice, &mut bobby, "Bobby"), (&cecil, &mut doris, "Doris")] {
+        from.send(C::DuelChallenge(p::DuelChallenge { target: name.into() }))
+            .unwrap();
+        duel_reply(to, Phase::Challenged, Code::Ok).await;
+    }
+    duel_reply(&mut alice, Phase::Waiting, Code::Ok).await;
+    duel_reply(&mut cecil, Phase::Waiting, Code::Ok).await;
+    for bot in [&bobby, &doris] {
+        bot.send(C::DuelAnswer(p::DuelAnswer { accept: true })).unwrap();
+    }
+    for (bot, point) in [
+        (&mut alice, [15.5, 16.0]),
+        (&mut bobby, [16.5, 16.0]),
+        (&mut cecil, [15.5, 16.0]),
+        (&mut doris, [16.5, 16.0]),
+    ] {
+        // The move and the reply can arrive in either order.
+        let (mut told, mut changed) = (false, false);
+        while !(told && changed) {
+            match next(bot, |m| matches!(m, S::DuelState(_) | S::ZoneChange(_))).await {
+                S::DuelState(reply) => {
+                    assert_eq!(
+                        (reply.state, reply.code, reply.result),
+                        (Phase::None, Code::Ok, None)
+                    );
+                    told = true;
+                }
+                S::ZoneChange(change) => {
+                    assert_eq!(
+                        (change.zone, change.position[0], change.position[2]),
+                        (2, point[0], point[1])
+                    );
+                    changed = true;
+                }
+                _ => unreachable!(),
+            }
+        }
+        timeout(WAIT, bot.zone_ready(2)).await.unwrap().unwrap();
+    }
+    let vitals = async |entity| match fixture
+        .server
+        .test_combat(WORLD, 2, CombatTestCommand::PlayerVitals(entity))
+        .await
+    {
+        Some(CombatTestReply::PlayerVitals { hp, .. }) => hp,
+        other => panic!("{other:?}"),
+    };
+    // The middle is safe.
+    let before = vitals(bobby_entered.entity).await;
+    alice.attack_start(bobby_entered.entity).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        vitals(bobby_entered.entity).await,
+        before,
+        "a strike landed in the safe middle"
+    );
+    alice.attack_stop().unwrap();
+    // The ring is not: Bobby dies there, a death like any other.
+    gm.gm_command("goto 2 24 16").unwrap();
+    next(
+        &mut gm,
+        |m| matches!(m, S::ZoneChange(change) if change.zone == 2),
+    )
+    .await;
+    timeout(WAIT, gm.zone_ready(2)).await.unwrap().unwrap();
+    for (bot, name) in [(&mut alice, "Alice"), (&mut bobby, "Bobby")] {
+        assert!(command(&mut gm, &format!("summon {name}")).await.0);
+        next(
+            bot,
+            |m| matches!(m, S::Teleport(point) if point.position[0] == 24.0),
+        )
+        .await;
+    }
+    alice.attack_start(bobby_entered.entity).unwrap();
+    next(
+        &mut bobby,
+        |m| matches!(m, S::Death(death) if death.id == bobby_entered.entity),
+    )
+    .await;
+    clock.set(START + 301);
+    for bot in [&mut alice, &mut bobby] {
+        assert!(
+            timeout(
+                Duration::from_millis(300),
+                next(bot, |m| matches!(m, S::DuelState(_) | S::ZoneChange(_)))
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert_eq!(vitals(bobby_entered.entity).await, 0);
+
+    // Clara is in a party, Dina trades, Dave is in zone 2.
+    clara
+        .party_invite(p::PartyInvite { name: "Ollie".into() })
+        .unwrap();
+    let S::PartyInvited(invitation) = next(&mut ollie, |m| matches!(m, S::PartyInvited(_))).await else {
+        unreachable!()
+    };
+    ollie
+        .party_answer(p::PartyAnswer {
+            from: invitation.from,
+            accept: true,
+            blocked: false,
+        })
+        .unwrap();
+    next(
+        &mut clara,
+        |m| matches!(m, S::PartyMember(member) if member.member.name == "Ollie"),
+    )
+    .await;
+    dina.ask_trade(tess_entered.entity).unwrap();
+    next(&mut tess, |m| matches!(m, S::TradeAsked(_))).await;
+    tess.answer_trade(true).unwrap();
+    next(
+        &mut dina,
+        |m| matches!(m, S::TradeState(state) if state.state == p::TradePhase::Open),
+    )
+    .await;
+    let cd = challenge(&carol, &mut darryl, "Darryl", p::ClanWarKind::Battle).await;
+    darryl
+        .clan_war_answer(p::ClanWarAnswer {
+            challenge: cd,
+            accept: true,
+        })
+        .unwrap();
+    for bot in [&mut carol, &mut darryl] {
+        next(
+            bot,
+            |m| matches!(m, S::ClanWarState(state) if state.state == p::ClanWarPhase::Begun),
+        )
+        .await;
+    }
+    arrival(&mut carol, 2, [6.0, 4.0]).await;
+    arrival(&mut darryl, 2, [8.0, 4.0]).await;
+    arrival(&mut cyril, 2, [10.0, 4.0]).await;
+    for bot in [&mut clara, &mut dina, &mut dave] {
+        assert!(
+            timeout(
+                Duration::from_millis(300),
+                next(bot, |m| matches!(m, S::ZoneChange(_) | S::Teleport(_)))
+            )
+            .await
+            .is_err()
+        );
+    }
+    fixture.server.shutdown().await.unwrap();
+}

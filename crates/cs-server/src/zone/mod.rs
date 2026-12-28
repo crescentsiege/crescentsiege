@@ -612,12 +612,15 @@ fn strip_familiar_places(state: &mut CharacterState, area: Option<u8>) {
     }
 }
 
-/// NQS-061 step 5 (Q-1441): what the party module needs of a character from its zone.
+/// NQS-061 step 5 (Q-1441): what the party module, and a duel or clan battle that only moves (Q-2490),
+/// needs of a character from its zone.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PartyCandidate {
     pub(crate) alive: bool,
     /// A trade open, a stall that is not none or a browse session.
     pub(crate) busy: bool,
+    /// A trade open or a stall that is not none (WAR-081, WAR-082, Q-2490).
+    pub(crate) trade_or_stall: bool,
 }
 
 enum Command {
@@ -2088,6 +2091,7 @@ impl Zone {
                     let candidate = self.resident_in_zone(character).map(|player| PartyCandidate {
                         alive: player.alive(),
                         busy: player.party_busy(),
+                        trade_or_stall: player.inventory.trading() || player.inventory.stall.is_some(),
                     });
                     let _ = reply.send(candidate);
                 }

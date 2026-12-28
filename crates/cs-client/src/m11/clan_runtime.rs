@@ -84,6 +84,9 @@ pub(super) struct State {
     sent: BTreeMap<&'static str, f64>,
     invite_until: Option<f64>,
     decisions: BTreeMap<&'static str, Decision>,
+    /// CSC-056 (Q-2505): the player's own No to a challenge or Cancel of its own, sent; the `declined` or
+    /// `withdrawn` that follows it has not come yet.
+    war_refused: bool,
     page: Option<&'static str>,
     areas: std::collections::BTreeSet<u16>,
     /// CSC-025 (Q-2425): the clan window.
@@ -571,12 +574,19 @@ impl FrontRuntime {
             ("wins", Value::UInt(u64::from(wins))),
             ("losses", Value::UInt(u64::from(losses))),
         ];
+        let mut own_refusal = false;
         if !matches!(state, ClanWarPhase::Pending | ClanWarPhase::Record) {
+            own_refusal = std::mem::take(&mut self.clan.war_refused);
             self.close_box(war::WAITING);
             self.close_box(war::CHALLENGE);
             self.clan.decisions.remove(war::CHALLENGE);
         }
-        if let Some(row) = war::state_row(&self.content.profile, kind, state, result) {
+        // CSC-056 (Q-2505): with `clans.war.own_answer_text` false, the `declined` or `withdrawn` that follows
+        // the player's own No or Cancel shows no row; one without an own answer (time ran out) shows as before.
+        let quiet = own_refusal
+            && matches!(state, ClanWarPhase::Declined | ClanWarPhase::Withdrawn)
+            && !war::own_answer_text(&self.content.profile);
+        if let Some(row) = war::state_row(&self.content.profile, kind, state, result).filter(|_| !quiet) {
             let (id, show, channel, colour) = (
                 row.text.to_owned(),
                 row.show.to_owned(),
@@ -1058,8 +1068,8 @@ impl FrontRuntime {
             return true;
         }
         if role == war::WAITING {
-            if answer == BoxAnswer::Cancel {
-                self.clan_send(Request::ClanWarWithdraw {});
+            if answer == BoxAnswer::Cancel && self.clan_send(Request::ClanWarWithdraw {}) {
+                self.clan.war_refused = true;
             }
             return true;
         }
@@ -1084,7 +1094,9 @@ impl FrontRuntime {
                 }
             }
             Decision::WarChallenge(challenge) => {
-                self.clan_send(Request::ClanWarAnswer { challenge, accept });
+                if self.clan_send(Request::ClanWarAnswer { challenge, accept }) {
+                    self.clan.war_refused = !accept;
+                }
             }
             Decision::Donation { amount, step } if accept => self.clan_confirm_donation(amount, step),
             Decision::Donation { .. } => self.clan_clear_entry("clan_points", "edit_point"),

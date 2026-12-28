@@ -226,19 +226,13 @@ sounds = { hover = "sound/hover.ogg", click = "sound/click.ogg" }
     );
     let list = ui.draw();
     assert_eq!(ui.canvas.pixel(&list, [12, 12]), GREEN);
-    assert!(ui.step([100.0, 90.0], 0.49, hold()).is_empty());
-    assert_eq!(
-        ui.step([100.0, 90.0], 0.01, hold()),
-        [UiEvent::Repeat { node: id }]
-    );
-    assert_eq!(
-        ui.step([100.0, 90.0], 0.0, hold()),
-        [UiEvent::Repeat { node: id }]
-    );
+    // Held inside it repeats; a leave would end the press (Q-2502).
+    assert!(ui.step(over, 0.49, hold()).is_empty());
+    assert_eq!(ui.step(over, 0.01, hold()), [UiEvent::Repeat { node: id }]);
+    assert_eq!(ui.step(over, 0.0, hold()), [UiEvent::Repeat { node: id }]);
     assert_eq!(
         ui.step(over, 0.0, release()),
         [
-            sound("sound/hover.ogg"),
             UiEvent::Toggled {
                 node: id,
                 checked: true
@@ -3676,11 +3670,15 @@ fn uis_051_box_buttons_show_hover_and_pressed_images_and_play_their_sounds() {
     assert_eq!(ui.ok_image(), OK_HOVER);
     assert_eq!(ui.step([100.0, 60.0], 0.0, press()), [sound("sound/click.ogg")]);
     assert_eq!(ui.ok_image(), OK_PRESSED);
-    // Held outside the button: still pressed, and the box keeps the mouse.
+    // Held outside the button: the press ends (Q-2502), and the box keeps the mouse.
     assert!(ui.step([75.0, 45.0], 0.0, hold()).is_empty());
-    assert_eq!(ui.ok_image(), OK_PRESSED);
+    assert_eq!(ui.ok_image(), OK_NORMAL);
+    // Back over it, still held: normal until held there for `ui.repeat_delay`, then pressed again.
     ui.step([100.0, 60.0], 0.0, hold());
-    // Back over it and released: the answer, and no button event (the closed box also lets its textures go).
+    assert_eq!(ui.ok_image(), OK_NORMAL);
+    ui.step([100.0, 60.0], 0.5, hold());
+    assert_eq!(ui.ok_image(), OK_PRESSED);
+    // Released over it: the answer, and no button event (the closed box also lets its textures go).
     let mut events = ui.step([100.0, 60.0], 0.0, release());
     events.retain(|event| !matches!(event, UiEvent::TextureHold { .. }));
     assert_eq!(events, [answered(BoxAnswer::Ok)]);

@@ -7,7 +7,7 @@ use std::{
 };
 
 use cs_formats::zone::AreaShape;
-use cs_profile::{Profile, ProfileValue};
+use cs_profile::{Origin, Profile, ProfileValue};
 use cs_storage::{BattleReturn, CharId, StorageHandle, WorldId, ZoneId};
 use tokio::time::Instant;
 
@@ -17,7 +17,7 @@ use crate::{
     zone::{Placement, ZoneMap, ZoneSession},
 };
 
-use super::{Context, Error, Wars, World};
+use super::{Context, Error, Wars, World, data::Home, entry::draw_home};
 
 // Clan conflict IDs are positive. An arena movement has a return but no clan conflict to close.
 pub(super) const ARENA_RETURN: ClanConflictId = 0;
@@ -28,6 +28,25 @@ pub(super) struct Settings {
     areas: Option<[u16; 3]>,
     gather_any: bool,
     max_seconds: u64,
+    /// WAR-082 (Q-2490, Q-2508): `clan_battle.mode = move`, with its places.
+    moves: Option<MovePlaces>,
+}
+
+/// The places of a clan battle that only moves (Q-2508), rectangles in metres read and placed as
+/// `duel.areas` are: the two sides (`clan_battle.places`, else the zone's start points as Q-1010 finds
+/// them) and the other idle members (`clan_battle.members_place`; without it no other member moves).
+#[derive(Clone, Copy)]
+struct MovePlaces {
+    sides: Option<[[f32; 4]; 2]>,
+    members: Option<[f32; 4]>,
+}
+
+/// An accepted challenge of a clan battle that only moves, to carry out at the next war tick.
+#[derive(Clone, Copy)]
+struct Move {
+    /// The challenging member and the accepting one.
+    pair: [CharId; 2],
+    clans: [ClanId; 2],
 }
 
 impl Settings {
@@ -44,6 +63,51 @@ impl Settings {
                 .collect::<Vec<_>>()
         };
         let zones = list("clan_battle.zones");
+        let gather_any = profile.str("clan_battle.gather") == Some("any");
+        let max_seconds = profile
+            .int("clan_battle.max_seconds")
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .unwrap_or(1800);
+        let set = |key| matches!(profile.origin(key), Some(Origin::File(_)));
+        if profile.str("clan_battle.mode") == Some("move") {
+            // WAR-082 (Q-2508): `clan_battle.areas` holds the area codes of `fight` and is refused
+            // beside `move` whatever its value; the stands have no use when nobody fights for a result.
+            if set("clan_battle.areas") {
+                return Err(ContentError::Profile(
+                    "clan_battle.areas cannot be set beside clan_battle.mode = move".into(),
+                ));
+            }
+            // An empty list (the key's default) is no places: the start points.
+            let sides = match profile.list("clan_battle.places").unwrap_or_default() {
+                [] => None,
+                _ => Some(
+                    super::duels::two_rectangles(profile, "clan_battle.places").ok_or_else(|| {
+                        ContentError::Profile("clan_battle.places requires two ordered rectangles".into())
+                    })?,
+                ),
+            };
+            let members = match profile.get("clan_battle.members_place") {
+                None | Some(ProfileValue::Unset) => None,
+                Some(value) => Some(super::duels::rectangle(value).ok_or_else(|| {
+                    ContentError::Profile("clan_battle.members_place requires an ordered rectangle".into())
+                })?),
+            };
+            return Ok(Self {
+                zones,
+                areas: None,
+                gather_any,
+                max_seconds,
+                moves: Some(MovePlaces { sides, members }),
+            });
+        }
+        // WAR-082 (Q-2508): the places in metres are `move`'s, refused beside `fight` whatever their value.
+        for key in ["clan_battle.places", "clan_battle.members_place"] {
+            if set(key) {
+                return Err(ContentError::Profile(format!(
+                    "{key} cannot be set beside clan_battle.mode = fight"
+                )));
+            }
+        }
         let areas = match (
             list("clan_battle.areas").as_slice(),
             profile
@@ -63,11 +127,9 @@ impl Settings {
         Ok(Self {
             zones,
             areas,
-            gather_any: profile.str("clan_battle.gather") == Some("any"),
-            max_seconds: profile
-                .int("clan_battle.max_seconds")
-                .and_then(|seconds| u64::try_from(seconds).ok())
-                .unwrap_or(1800),
+            gather_any,
+            max_seconds,
+            moves: None,
         })
     }
 }
@@ -102,6 +164,10 @@ struct State {
     fighting: BTreeMap<CharId, ClanConflictId>,
     returns: BTreeMap<CharId, PendingReturn>,
     interrupted: BTreeSet<ClanConflictId>,
+    moves: Vec<Move>,
+    /// WAR-082 (Q-2490): a clan battle that only moves has its place, the first zone of
+    /// `clan_battle.zones`, hosted (and with its start points when there are no `clan_battle.places`).
+    move_hosted: bool,
 }
 
 /// Where a battle zone puts each side, and where its dead go when `clan_battle.stands` is set (WAR-082).
@@ -187,15 +253,23 @@ impl Places {
 
 impl Wars {
     pub(super) fn prepare_battle_places(&self, ctx: &Context<'_>, world: &World) {
-        let areas = self.data.battles.areas;
-        let arenas = self
-            .data
-            .battles
+        let settings = &self.data.battles;
+        if let Some(places) = settings.moves {
+            // Q-2508: the places are drawn at each move, as `duel.areas` are.
+            let hosted = settings
+                .zones
+                .first()
+                .and_then(|zone| ctx.maps.get(zone))
+                .is_some_and(|map| places.sides.is_some() || start_points(map).is_some());
+            world.battles.lock().move_hosted = hosted;
+            return;
+        }
+        let arenas = settings
             .zones
             .iter()
             .filter_map(|&zone| {
                 let map = ctx.maps.get(&zone)?;
-                let arena = match areas {
+                let arena = match settings.areas {
                     Some([a, b, stands]) => Arena {
                         sides: [battle_position(map, a)?, battle_position(map, b)?],
                         stands: Some(battle_position(map, stands)?),
@@ -311,6 +385,10 @@ impl Wars {
         let Some(clans) = clans else {
             return;
         };
+        let moves = std::mem::take(&mut world.battles.lock().moves);
+        for job in moves {
+            self.move_clans(ctx, world, clans, job).await;
+        }
         let queued = std::mem::take(&mut world.battles.lock().queued);
         for (id, mut battle) in queued {
             if places.scores(id).is_some() {
@@ -331,9 +409,115 @@ impl Wars {
     }
 }
 
+impl Wars {
+    /// WAR-082 (Q-2490, Q-2508): an accepted clan battle that only moves. In the first zone of
+    /// `clan_battle.zones` the challenging member goes to the first of `clan_battle.places`, the
+    /// accepting one to the second (without places, the zone's start points), and every other online
+    /// member of either clan who is in the challenger's zone, alive, in no party, trade, stall or open
+    /// challenge, to `clan_battle.members_place` (none when it is unset). Each point is drawn in its
+    /// rectangle as a duel's is. Nothing is kept.
+    async fn move_clans(&self, ctx: &Context<'_>, world: &World, clans: &ClanService, job: Move) {
+        let (Some(&zone), Some(places)) = (self.data.battles.zones.first(), self.data.battles.moves) else {
+            return;
+        };
+        let Some(map) = ctx.maps.get(&zone) else {
+            return;
+        };
+        let draw = |area| {
+            draw_home(
+                Home {
+                    zone,
+                    area,
+                    heading: 0.0,
+                },
+                ctx.maps,
+                world,
+            )
+        };
+        let sides = match places.sides {
+            Some(areas) => areas.map(draw),
+            None => start_points(map).map_or([None; 2], |points| points.map(Some)),
+        };
+        let pair = job
+            .pair
+            .map(|id| ctx.simulation.session_by_character(ctx.world, id));
+        let source = pair[0].as_ref().and_then(ZoneSession::resident_zone);
+        let mut gathered = Vec::new();
+        if let (Some(source), Some(members)) = (source, places.members)
+            && let Some((_, rosters)) = clans.battle_rosters(job.clans)
+        {
+            for player in rosters.into_iter().flatten() {
+                if job.pair.contains(&player.char_id)
+                    || player.resident_zone() != Some(source)
+                    || player.state.borrow().hp == 0
+                    || self.occupied_duel(world, player.char_id)
+                    || self.arena_protects_dead(ctx.world, player.char_id)
+                    || self.arena_spectator(ctx.world, player.entity)
+                    || ctx
+                        .simulation
+                        .parties(ctx.world)
+                        .is_some_and(|parties| parties.party_id(player.char_id).is_some())
+                {
+                    continue;
+                }
+                {
+                    let state = world.battles.lock();
+                    if state.fighting.contains_key(&player.char_id)
+                        || state.returns.contains_key(&player.char_id)
+                    {
+                        continue;
+                    }
+                }
+                if ctx
+                    .simulation
+                    .party_candidate(ctx.world, &player)
+                    .await
+                    .is_none_or(|candidate| candidate.trade_or_stall)
+                {
+                    continue;
+                }
+                gathered.push((player, draw(members)));
+            }
+        }
+        let sides = pair
+            .into_iter()
+            .zip(sides)
+            .filter_map(|(player, side)| Some((player?, side)));
+        for (player, destination) in sides.chain(gathered) {
+            let placed = match destination {
+                Some(destination) => place(ctx, &player, destination).await,
+                None => false,
+            };
+            if !placed {
+                tracing::debug!(character = %player.char_id, zone, "clan battle move was not placed");
+            }
+        }
+    }
+}
+
 impl Battles<'_> {
     pub(crate) fn configured(&self) -> bool {
         !self.settings.zones.is_empty()
+    }
+
+    /// WAR-082 (Q-2490): whether an accepted clan battle only moves its members.
+    pub(crate) fn moves_only(&self) -> bool {
+        self.settings.moves.is_some()
+    }
+
+    /// WAR-082 (Q-2490): whether a clan battle that only moves has its place: the first zone of
+    /// `clan_battle.zones`, hosted. Any number of battles share it.
+    pub(crate) fn move_place(&self) -> bool {
+        self.places.lock().move_hosted
+    }
+
+    /// WAR-082 (Q-2490): moves the challenging member `from`, the accepting one `to` and the idle
+    /// members of `clans` at the next war tick.
+    pub(crate) fn queue_move(&self, from: CharId, to: CharId, clans: [ClanId; 2]) {
+        self.places.lock().moves.push(Move {
+            pair: [from, to],
+            clans,
+        });
     }
 
     pub(crate) fn place_available(&self, zone: ZoneId) -> bool {

@@ -2408,8 +2408,6 @@ impl FrontRuntime {
         let gm = self.world_gm();
         let merchant = self.merchant_own_open();
         let room_holds_movement = self.social_room_movement();
-        let used_room_title =
-            self.click_social_room_title(self.input.frame.mouse.cursor, self.input.frame.mouse.left.double);
         let mut contacts = world.characters().to_vec();
         let mut entity_contacts = Vec::new();
         let controls = self.world_controls.as_mut()?;
@@ -2485,10 +2483,8 @@ impl FrontRuntime {
             input.mouse.right = Default::default();
             input.mouse.drag_delta = [0.0; 2];
         }
-        if used_room_title || room_holds_movement {
-            input.mouse.left = Default::default();
-        }
         if room_holds_movement {
+            input.mouse.left = Default::default();
             // The room holds the movement keys as released (CSS-134), not behind a gate.
             input.movement = None;
             input.actions.retain(|action| {

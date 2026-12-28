@@ -1,5 +1,9 @@
 //! Original, deterministic assets for the T-TST-03 playtest fixture.
 
+mod two_players;
+
+pub use two_players::{DUO_CLAN, DUO_HERB, generate_two_players};
+
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 use cs_formats::{

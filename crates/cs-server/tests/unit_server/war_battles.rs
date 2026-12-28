@@ -190,3 +190,186 @@ async fn war_082_a_zone_without_areas_gathers_both_clans_at_its_start_point() {
     assert_eq!(moved(&f, &mut b, 2).await, start);
     f.world.harness.shutdown().await.unwrap();
 }
+
+/// Clan battles that only move (Q-2490, Q-2508) in zone 2, which has no `[[area]]`. With `places`, the
+/// challenging member goes to the point (6, 4), the accepting one to (8, 4) and the other idle members
+/// to (10, 4), each a `clan_battle.places` or `.members_place` rectangle of size 0; without, the two go
+/// to the zone's start points and nobody else moves. Parties and trades are on.
+fn moving_content(places: bool) -> Content {
+    let places = if places {
+        "places=[[6,4,6,4],[8,4,8,4]]\nmembers_place=[10,4,10,4]\n"
+    } else {
+        ""
+    };
+    Content::new()
+        .part("quests_party", "")
+        .part(
+            "war",
+            &format!("[clan_battle]\nmode = 'move'\nzones=[2]\nmax_seconds=60\n{places}"),
+        )
+        .part("items", "[trade]\nask_interval = 0.0\nanswer_timeout = 30.0\n")
+        .rules("return { party_level_ok = function() return true end }")
+}
+
+/// Nothing `bot` was sent up to a session round trip moved it.
+async fn stayed(bot: &mut Bot) {
+    let seen = session_barrier(bot).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|m| matches!(m, S::ZoneChange(_) | S::Teleport(_))),
+        "{seen:?}"
+    );
+}
+
+/// WAR-082 (Q-2490, Q-2508, T-WAR-10): with `clan_battle.mode = move`, two clan challenges accepted at
+/// once both start (never `unavailable` for the place). Each challenging member goes to the first of
+/// `clan_battle.places`, each accepting one to the second, both get `ClanWarState { begun }` and nobody
+/// else does; the idle members of both clans in the challenger's zone go to `clan_battle.members_place`,
+/// and one in a party, one trading and one in another zone stay where they are. No area names any of
+/// the three points. Nothing is recorded: the same clans can challenge each other again at once.
+#[tokio::test]
+async fn war_082_q_2490_clan_battles_that_only_move_bring_the_idle_members() {
+    let _timed = Timed::start("war_082_q_2490_move");
+    let f = Social::launch(
+        moving_content(true),
+        &[
+            ("Alice", 1, 1),
+            ("Abel", 1, 1),
+            ("Anna", 1, 1),
+            ("Bobby", 1, 1),
+            ("Bella", 1, 1),
+            ("Boris", 1, 1),
+            ("Bert", 1, 2),
+            ("Carol", 1, 1),
+            ("Darryl", 1, 1),
+            ("Ollie", 1, 1),
+            ("Tess", 1, 1),
+        ],
+        |db, ids| {
+            seed_clan(db, &[ids[0], ids[1], ids[2]], "Amber");
+            seed_clan(db, &[ids[3], ids[4], ids[5], ids[6]], "Birch");
+            seed_clan(db, &[ids[7]], "Cedar");
+            seed_clan(db, &[ids[8]], "Dogwood");
+        },
+    )
+    .await;
+    let mut bots = Vec::new();
+    for index in 0..11 {
+        bots.push(f.enter(index).await);
+    }
+    let [
+        (mut alice, _),
+        (mut abel, _),
+        (mut anna, _),
+        (mut bobby, _),
+        (mut bella, _),
+        (mut boris, _),
+        (mut bert, _),
+        (mut carol, _),
+        (mut darryl, _),
+        (mut ollie, _),
+        (mut tess, tess_entered),
+    ]: [(Bot, _); 11] = bots.try_into().unwrap_or_else(|_| unreachable!());
+
+    // Anna is in a party, Boris trades.
+    anna.party_invite(p::PartyInvite { name: "Ollie".into() })
+        .unwrap();
+    let S::PartyInvited(invitation) = ticking(&f, &mut ollie, |m| matches!(m, S::PartyInvited(_))).await
+    else {
+        unreachable!()
+    };
+    ollie
+        .party_answer(p::PartyAnswer {
+            from: invitation.from,
+            accept: true,
+            blocked: false,
+        })
+        .unwrap();
+    ticking(
+        &f,
+        &mut anna,
+        |m| matches!(m, S::PartyMember(member) if member.member.name == "Ollie"),
+    )
+    .await;
+    boris.ask_trade(tess_entered.entity).unwrap();
+    ticking(&f, &mut tess, |m| matches!(m, S::TradeAsked(_))).await;
+    tess.answer_trade(true).unwrap();
+    ticking(
+        &f,
+        &mut boris,
+        |m| matches!(m, S::TradeState(state) if state.state == p::TradePhase::Open),
+    )
+    .await;
+
+    let ab = challenge(&f, &alice, &mut bobby, "Bobby").await;
+    let cd = challenge(&f, &carol, &mut darryl, "Darryl").await;
+    accept(&bobby, ab);
+    accept(&darryl, cd);
+    for bot in [&mut alice, &mut bobby, &mut carol, &mut darryl] {
+        ticking(
+            &f,
+            bot,
+            |m| matches!(m, S::ClanWarState(state) if state.state == p::ClanWarPhase::Begun),
+        )
+        .await;
+    }
+    for (bot, point) in [
+        (&mut alice, [6.0, 4.0]),
+        (&mut bobby, [8.0, 4.0]),
+        (&mut carol, [6.0, 4.0]),
+        (&mut darryl, [8.0, 4.0]),
+        (&mut abel, [10.0, 4.0]),
+        (&mut bella, [10.0, 4.0]),
+    ] {
+        let [x, _, z] = moved(&f, bot, 2).await;
+        assert_eq!([x, z], point);
+    }
+    for bot in [&mut anna, &mut boris, &mut bert] {
+        stayed(bot).await;
+    }
+    // Only the two were told; no member is in a battle.
+    for bot in [&mut abel, &mut bella, &mut anna, &mut bert] {
+        let seen = session_barrier(bot).await;
+        assert!(!seen.iter().any(|m| matches!(m, S::ClanWarState(_))), "{seen:?}");
+    }
+    // No record, no relation: the same clans may challenge each other again.
+    assert_ne!(challenge(&f, &alice, &mut bobby, "Bobby").await, ab);
+    f.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-082 (Q-2508): a clan battle that only moves without `clan_battle.places` brings the two to the
+/// zone's start points, as `fight` does, and without `clan_battle.members_place` no other member moves.
+#[tokio::test]
+async fn war_082_q_2508_without_places_the_two_arrive_at_the_start_points_and_nobody_else_moves() {
+    let _timed = Timed::start("war_082_q_2508_start_points");
+    let f = Social::launch(
+        moving_content(false),
+        &[("Alice", 1, 1), ("Abel", 1, 1), ("Bobby", 1, 1), ("Bella", 1, 1)],
+        |db, ids| {
+            seed_clan(db, &[ids[0], ids[1]], "Amber");
+            seed_clan(db, &[ids[2], ids[3]], "Birch");
+        },
+    )
+    .await;
+    let (mut alice, _) = f.enter(0).await;
+    let (mut abel, _) = f.enter(1).await;
+    let (mut bobby, _) = f.enter(2).await;
+    let (mut bella, _) = f.enter(3).await;
+    let ab = challenge(&f, &alice, &mut bobby, "Bobby").await;
+    accept(&bobby, ab);
+    for bot in [&mut alice, &mut bobby] {
+        ticking(
+            &f,
+            bot,
+            |m| matches!(m, S::ClanWarState(state) if state.state == p::ClanWarPhase::Begun),
+        )
+        .await;
+    }
+    let start = moved(&f, &mut alice, 2).await;
+    assert_eq!(moved(&f, &mut bobby, 2).await, start);
+    for bot in [&mut abel, &mut bella] {
+        stayed(bot).await;
+    }
+    f.world.harness.shutdown().await.unwrap();
+}

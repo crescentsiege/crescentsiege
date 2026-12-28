@@ -4072,6 +4072,9 @@ mod target_frames;
 #[path = "world_session/headless.rs"]
 mod headless;
 
+#[path = "world_session/info_lines.rs"]
+mod info_lines;
+
 #[test]
 fn t_ent_03_reported_npc_step_uses_message_speed_instead_of_template_speed() {
     use cs_world::movement::Mode;

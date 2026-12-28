@@ -28,6 +28,11 @@ pub(crate) fn colour(profile: &Profile) -> u32 {
     super::clan::number(profile, "clans.war.colour", 0xffffff00) as u32
 }
 
+/// CSC-056 (Q-2505): whether the player who refused or withdrew reads the state's row too.
+pub(crate) fn own_answer_text(profile: &Profile) -> bool {
+    profile.bool("clans.war.own_answer_text").unwrap_or(true)
+}
+
 pub(crate) fn state_row(
     profile: &Profile,
     kind: ClanWarKind,

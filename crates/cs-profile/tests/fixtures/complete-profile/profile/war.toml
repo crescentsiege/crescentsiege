@@ -22,6 +22,9 @@ strip_cloak = false
 areas = [1, 2]
 gather = "challenger_zone"
 max_seconds = 1800
+members_place = [4.0, 0.0, 5.0, 1.0]
+mode = "fight"
+places = [[0.0, 0.0, 1.0, 1.0], [2.0, 0.0, 3.0, 1.0]]
 stands = 3
 zones = [1]
 
@@ -35,6 +38,7 @@ areas = [[0.0, 0.0, 1.0, 1.0]]
 arenas = [1]
 hostility = 1
 max_seconds = 300
+mode = "fight"
 no_party = true
 same_zone = false
 zones = [1]

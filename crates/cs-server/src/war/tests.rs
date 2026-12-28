@@ -1395,3 +1395,102 @@ fn war_014_banish_takes_the_war_zones_and_enemy_homes_without_another_crossing()
     wars.worlds[&1].state().set_instance(row(8, WarPhase::Open));
     assert!(!wars.banish_from(1, war, 1, 4));
 }
+
+/// WAR-081, WAR-082 (Q-2490, Q-2508): `duel.mode` and `clan_battle.mode` default to `fight`, as before. A
+/// duel that only moves needs no shared hostility row, and `duel.max_seconds` or `duel.hostility` set
+/// beside `move` is refused at start, even at its default value. A clan battle that only moves takes two
+/// ordered `clan_battle.places` rectangles in metres or none and one `clan_battle.members_place` or none
+/// (a point being a rectangle of size 0), ignores the stands and refuses `clan_battle.areas` whatever its
+/// value; `fight` refuses `places` and `members_place` whatever their value and keeps its area codes.
+#[test]
+fn war_081_082_q_2490_modes_that_only_move_and_their_startup_refusals() {
+    use cs_profile::{MANIFEST_ID, MemorySource, Profile, engine};
+    let schema = engine::profile_schema().unwrap();
+    let tables = engine::engine_tables().unwrap();
+    let load = |war: &str| {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='move_test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['war']",
+            )
+            .with("profile/war.toml", war);
+        Profile::load(&source, &schema, &tables).unwrap()
+    };
+    let defaults = load("");
+    assert_eq!(defaults.str("duel.mode"), Some("fight"));
+    assert_eq!(defaults.str("clan_battle.mode"), Some("fight"));
+    assert_eq!(
+        defaults.get("clan_battle.places"),
+        Some(&cs_profile::ProfileValue::List(Vec::new()))
+    );
+    assert_eq!(
+        defaults.get("clan_battle.members_place"),
+        Some(&cs_profile::ProfileValue::Unset)
+    );
+    let duels = |text: &str| super::duels::Settings::load(&load(text), None).map(|_| ());
+    let arena = "[duel]\narenas = [2]\nareas = [[4,4,5,5],[6,4,7,5]]\n";
+    // `fight` still needs a shared row with players = all (none in this profile) or `duel.hostility`.
+    assert!(duels(arena).is_err());
+    assert!(duels(&format!("{arena}mode = 'fight'\n")).is_err());
+    assert!(duels(&format!("{arena}mode = 'move'\n")).is_ok());
+    for (key, value) in [("max_seconds", "300"), ("max_seconds", "60"), ("hostility", "4")] {
+        let error = duels(&format!("{arena}mode = 'move'\n{key} = {value}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("duel.{key}")) && error.contains("duel.mode = move"),
+            "{error}"
+        );
+    }
+    let battles = |text: &str| {
+        super::battles::Settings::load(&load(&format!("[clan_battle]\nzones = [2]\n{text}"))).map(|_| ())
+    };
+    let refusal = |text: &str| battles(text).unwrap_err().to_string();
+    // `move`: the area codes of `fight` are refused whatever their value, an empty list included.
+    for areas in ["[7, 8]", "[7]", "[]"] {
+        let error = refusal(&format!("mode = 'move'\nareas = {areas}\n"));
+        assert!(
+            error.contains("clan_battle.areas") && error.contains("clan_battle.mode = move"),
+            "{error}"
+        );
+    }
+    // `fight`: areas and stands as a pair, as before.
+    assert!(battles("areas = [7, 8]\n").is_err());
+    assert!(battles("areas = [7, 8]\nstands = 9\n").is_ok());
+    assert!(battles("").is_ok());
+    // `fight`, by default or named: the places in metres are refused whatever their value.
+    for mode in ["", "mode = 'fight'\n"] {
+        for (key, value) in [
+            ("places", "[[6, 4, 6, 4], [8, 4, 8, 4]]"),
+            ("places", "[]"),
+            ("members_place", "[10, 4, 10, 4]"),
+        ] {
+            for areas in ["", "areas = [7, 8]\nstands = 9\n"] {
+                let error = refusal(&format!("{mode}{areas}{key} = {value}\n"));
+                assert!(
+                    error.contains(&format!("clan_battle.{key}"))
+                        && error.contains("clan_battle.mode = fight"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    for text in [
+        "",
+        "places = []\n",
+        "places = [[6, 4, 6, 4], [8.5, 4, 9, 4.5]]\n",
+        "places = [[6, 4, 6, 4], [8, 4, 8, 4]]\nmembers_place = [10, 4, 10, 4]\n",
+        "members_place = [10.0, 4.0, 11.5, 5.0]\n",
+        "stands = 9\n",
+    ] {
+        assert!(battles(&format!("mode = 'move'\n{text}")).is_ok(), "{text}");
+    }
+    for (text, key) in [
+        ("places = [[6, 4, 6, 4]]\n", "clan_battle.places"),
+        ("places = [[6, 4, 5, 4], [8, 4, 8, 4]]\n", "clan_battle.places"),
+        ("members_place = [10, 4, 9, 4]\n", "clan_battle.members_place"),
+    ] {
+        let error = refusal(&format!("mode = 'move'\n{text}"));
+        assert!(error.contains(key), "{text}: {error}");
+    }
+}

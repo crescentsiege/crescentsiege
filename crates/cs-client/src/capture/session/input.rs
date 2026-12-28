@@ -168,7 +168,7 @@ pub(super) struct Hidden {
 /// resolves in the front box, which is drawn last and takes a click before any box below it. The layout path is tried
 /// first, then the path as a canonical control ID through the window's ID map (REF-033, HUD-002), so a step may name
 /// either the layout's ID or the one the window's rules use. A control that is not shown fails with [`NotShown`].
-fn position(
+pub(super) fn position(
     windows: &WindowManager,
     messages: &MessageBoxes,
     ids: IdMaps<'_>,

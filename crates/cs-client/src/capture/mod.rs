@@ -35,6 +35,10 @@ pub use session::sequence::{events::Event as SequenceEvent, record::EventRecorde
 pub(crate) use session::smoke::observe_item_icon;
 #[cfg(feature = "dev")]
 pub use session::smoke::{
+    Feature as TwoPlayerFeature, TwoPlayerContent, TwoPlayerReport, TwoPlayerStep, run_two_players,
+};
+#[cfg(feature = "dev")]
+pub use session::smoke::{
     SmokeReport, run_smoke, run_smoke_create, run_smoke_front_end, run_smoke_with_routes,
     run_smoke_without_item_spawns, run_smoke_world_entry,
 };

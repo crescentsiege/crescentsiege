@@ -6,7 +6,7 @@ use cs_formats::{
 };
 use cs_profile::engine::hud::{self, HudSettings};
 use cs_ui::{
-    NodeId, UiEvent, UiFrame, controls::ControlState, text::TextMetrics, tree::ButtonVisual,
+    KeyRoute, NodeId, UiEvent, UiFrame, controls::ControlState, text::TextMetrics, tree::ButtonVisual,
     windows::WindowId,
 };
 
@@ -32,6 +32,8 @@ struct Pair {
     lines: VecDeque<(String, u32)>,
     scrollback: usize,
     local_echo: VecDeque<String>,
+    /// Whether `edit_chat` had the keys when the last frame ended, so this frame's keys went to it (Q-2480).
+    had_keys: bool,
 }
 
 impl Whispers {
@@ -178,9 +180,16 @@ impl FrontRuntime {
                 .windows
                 .window_mut(open)
                 .and_then(|window| window.tree.node_mut(node))
-            && let NodeKind::Entry(entry) = &mut entry.kind
+            && let NodeKind::Entry(spec) = &mut entry.kind
         {
-            entry.max_bytes = max_input;
+            spec.max_bytes = max_input;
+            // CSC-124 (Q-2480): a multi-line entry keeps its wrap, but Enter inserts no line break there (it sends,
+            // `whisper_input`), and neither does a pasted one.
+            if spec.multi_line
+                && let ControlState::Entry(state) = &mut entry.control
+            {
+                state.newline = Some(String::new());
+            }
         }
         if let Some(node) = self.whisper_node(open, "exit_chat")
             && let Some(node) = self
@@ -209,6 +218,7 @@ impl FrontRuntime {
             lines: VecDeque::new(),
             scrollback: 0,
             local_echo: VecDeque::new(),
+            had_keys: false,
         });
         self.advance_whispers();
         Some(index)
@@ -234,14 +244,25 @@ impl FrontRuntime {
     }
 
     fn unfold_whisper(&mut self, index: usize) {
-        if let Some(pair) = self.social.whispers.pairs.get_mut(index) {
-            pair.expanded = true;
-            pair.flashing = None;
-            self.ui.windows.hide_immediately(pair.bar);
-            if !self.social.whispers.suppressed {
-                self.ui.windows.show(pair.open, true);
-                self.ui.windows.focus(pair.open);
-            }
+        let Some(pair) = self.social.whispers.pairs.get_mut(index) else {
+            return;
+        };
+        pair.expanded = true;
+        pair.flashing = None;
+        let open = pair.open;
+        self.ui.windows.hide_immediately(pair.bar);
+        if self.social.whispers.suppressed {
+            return;
+        }
+        self.ui.windows.show(open, true);
+        self.ui.windows.focus(open);
+        // CSC-124 (Q-2479): a full window shown by choosing a partner (a command, a menu, the friends page) or by
+        // `btn_open` gives its input the keyboard focus, so what the player types next is the whisper, not key
+        // commands. The chat entry that ran a command closes only its own entry's focus.
+        if let Some(entry) = self.whisper_node(open, "edit_chat")
+            && let Some(window) = self.ui.windows.window_mut(open)
+        {
+            window.tree.focus_entry(Some(entry));
         }
     }
 
@@ -347,8 +368,9 @@ impl FrontRuntime {
                     && let Some(window) = self.ui.windows.window_mut(id)
                 {
                     let rect = window.tree.node_mut(bar).map(|node| {
-                        // The bar has button artwork but uses the root drag gesture.
-                        node.disabled = true;
+                        // The bar has button artwork but uses the root drag gesture. It leaves the presses to the
+                        // window without being disabled, so it keeps the look CSC-125 gives it (UIS-030, Q-2474).
+                        node.ignores_input = true;
                         node.rect
                     });
                     if let Some(root) = window.tree.root().and_then(|node| window.tree.node_mut(node)) {
@@ -408,7 +430,7 @@ impl FrontRuntime {
             let Some(pair) = self.social.whispers.pairs.get(index) else {
                 continue;
             };
-            let (open, bar) = (pair.open, pair.bar);
+            let (open, bar, had_keys) = (pair.open, pair.bar, pair.had_keys);
             let clicked = |id, path| {
                 self.whisper_node(id, path)
                     .is_some_and(|node| frame.events.contains(&UiEvent::Click { node }))
@@ -432,7 +454,8 @@ impl FrontRuntime {
             };
             let is_submit = clicked(open, "btn_chat")
                 || frame.events.contains(&UiEvent::Submit { node: entry })
-                || self.ui.windows.focused() == Some(open) && super::unhandled_enter(frame);
+                || self.ui.windows.focused() == Some(open) && super::unhandled_enter(frame)
+                || had_keys && self.multi_line_whisper_enter(open, entry, frame);
             let is_window_click = frame.input.left.press
                 && self.ui.windows.focused() == Some(open)
                 && frame.input.cursor.is_some_and(|point| {
@@ -458,7 +481,53 @@ impl FrontRuntime {
             }
             self.copy_whisper_line(index, entry, frame);
         }
+        // Read at the next frame: a window shown this frame (by a command whose Enter the chat entry took, say) has
+        // not had the keys yet, so that Enter is not its own.
+        for index in 0..self.social.whispers.pairs.len() {
+            let had_keys = self.social.whispers.pairs.get(index).is_some_and(|pair| {
+                pair.expanded
+                    && self.ui.windows.keyboard_target() == Some(pair.open)
+                    && self.whisper_node(pair.open, "edit_chat").is_some_and(|entry| {
+                        self.ui
+                            .windows
+                            .window(pair.open)
+                            .is_some_and(|window| window.tree.focused_entry() == Some(entry))
+                    })
+            });
+            if let Some(pair) = self.social.whispers.pairs.get_mut(index) {
+                pair.had_keys = had_keys;
+            }
+        }
         self.advance_whispers();
+    }
+
+    /// CSC-124 (Q-2480): Enter in a focused multi-line `edit_chat` sends, as in a single-line one. The entry takes the
+    /// key (UIS-034) and reports no `enter` of its own, inserting nothing ([`Self::whisper_pair`]); a layout with
+    /// such an entry may have no `btn_chat`. The caller also requires that the entry had the keys when the frame
+    /// began (`Pair::had_keys`).
+    fn multi_line_whisper_enter(&self, open: WindowId, entry: NodeId, frame: &UiFrame) -> bool {
+        use cs_ui::input::{ButtonState, KeyboardEvent, LogicalKey, NamedKey};
+        let Some(window) = self.ui.windows.window(open) else {
+            return false;
+        };
+        let multi_line = window
+            .tree
+            .node(entry)
+            .is_some_and(|node| matches!(&node.kind, NodeKind::Entry(spec) if spec.multi_line));
+        multi_line
+            && window.tree.focused_entry() == Some(entry)
+            && self.ui.windows.keyboard_target() == Some(open)
+            && frame
+                .input
+                .keyboard
+                .iter()
+                .zip(&frame.key_routes)
+                .any(|(event, route)| {
+                    *route == KeyRoute::Ui
+                        && matches!(event, KeyboardEvent::Key(key) if key.state == ButtonState::Pressed
+                            && !key.synthetic
+                            && key.logical == LogicalKey::Named(NamedKey::Enter))
+                })
     }
 
     fn submit_whisper(&mut self, index: usize, entry: NodeId) {

@@ -12,7 +12,12 @@ pub struct Button {
     pub(super) hovered: bool,
     /// Hover follows the cursor every frame instead of UIS-030's edge (a tree's row button, UIS-039).
     pub(super) level_hover: bool,
+    /// UIS-030 (Q-2502): the left button is held since a press on this button, with the time it was held while the
+    /// cursor was inside. It keeps the hold across a leave so that a return can press it again.
     pub(crate) held: Option<f64>,
+    /// The hold shows pressed and a release inside clicks: from the press until the cursor leaves, and again once the
+    /// held time reaches `ui.repeat_delay` with the cursor back inside. Meaningful only while `held`.
+    pressed: bool,
     blink_time: f64,
 }
 
@@ -24,6 +29,12 @@ impl Button {
 
     pub fn set_checked(&mut self, checked: bool) {
         self.checked = checked;
+    }
+
+    /// UIS-030 (Q-2502): held and pressed, not merely held with the cursor away or not yet back for long enough.
+    #[must_use]
+    pub fn pressed(&self) -> bool {
+        self.held.is_some() && self.pressed
     }
 
     /// UIS-030 (Q-2088): a hide ends the hover and any press. The checked state stays; a blinking button keeps its
@@ -48,9 +59,10 @@ impl Button {
                 u32::from(self.blink_time.rem_euclid(cycle) < period) + 1
             }
             ButtonVisual::Pressed => 1,
-            _ if self.held.is_some() || self.checked => 1,
+            _ if self.pressed() || self.checked => 1,
             ButtonVisual::Hover => 2,
-            _ if self.hovered => 2,
+            // UIS-030 (Q-2502): back inside while still held but not pressed again, it shows its hover-free image.
+            _ if self.hovered && self.held.is_none() => 2,
             _ => 0,
         }
     }
@@ -76,7 +88,15 @@ impl Button {
         }
         if let Some(held) = &mut self.held {
             if input.left.release {
+                // UIS-030 (Q-2502): only a release inside a pressed button clicks; a release outside, also after a
+                // missed leave, or back inside before the hold pressed it again, is nothing, and a toggle keeps its
+                // state.
+                let click = self.pressed && over;
                 self.held = None;
+                self.pressed = false;
+                if !click {
+                    return false;
+                }
                 if mode == ButtonMode::Toggle {
                     self.checked = !self.checked;
                     events.push(UiEvent::Toggled {
@@ -88,16 +108,25 @@ impl Button {
                 return true;
             }
             if input.left.held {
+                // UIS-030 (Q-2502): a leave ends the press; the held time counts only while the cursor is inside,
+                // and reaching the repeat delay there presses the button again.
+                if !over {
+                    self.pressed = false;
+                    return false;
+                }
                 *held += dt;
                 if *held >= repeat_delay {
+                    self.pressed = true;
                     events.push(UiEvent::Repeat { node: id });
                 }
                 return true;
             }
             self.held = None;
+            self.pressed = false;
         }
         if over && input.left.press {
             self.held = Some(0.0);
+            self.pressed = true;
             sound(&sounds.click, events);
             events.push(UiEvent::Down { node: id });
             return true;
