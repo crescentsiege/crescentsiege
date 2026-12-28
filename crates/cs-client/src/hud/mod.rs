@@ -1935,4 +1935,344 @@ mod tests {
             Some(HudString::TargetDamaged)
         );
     }
+
+    /// The own character (1) in the world beside a monster (7, "Wolf"), with skill 30 (impact effect 20) in the
+    /// tables, the HUD up and `hud.target.damaged` = "{name} takes {amount} damage".
+    fn ticking_front() -> crate::front::FrontRuntime {
+        use std::sync::Arc;
+
+        use cs_formats::table::{RowInput, TableBuilder};
+
+        use crate::{
+            front::{FrontOptions, FrontRuntime, roles::FrontContent, stub::StubConfig},
+            session::messages::EntityKind,
+            world::entities::WorldEntities,
+        };
+
+        let schemas = engine_tables().unwrap();
+        let profile = Profile::defaults(&profile_schema().unwrap(), &schemas);
+        let mut content = FrontContent::empty(profile.clone()).unwrap();
+        let mut skills = TableBuilder::new(schemas.get("skills").unwrap());
+        assert!(
+            skills.push_row(
+                RowInput::new(())
+                    .with("id", 30u32)
+                    .with("name", "skills.fixture")
+                    .with("target_effect", 20u32)
+            )
+        );
+        content.tables.insert(
+            "skills".into(),
+            Table::from_bytes(skills.finish(&NoResolver).unwrap().bytes()).unwrap(),
+        );
+        let source = strings::parse_source(
+            "en",
+            "hud",
+            b"'hud.target.damaged'='{name} takes {amount} damage'",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/hud.csstr", strings::write(&source).unwrap())
+            .unwrap();
+        content.strings = Arc::new(catalog);
+        let options = FrontOptions {
+            language: "en".into(),
+            ..FrontOptions::default()
+        };
+        let mut front = FrontRuntime::new(
+            options,
+            profile,
+            Ok(content),
+            Box::new(StubConfig::default().into_port(3, "|").unwrap()),
+        )
+        .unwrap();
+        let character = CharState {
+            id: 1,
+            name: "Fixture".into(),
+            race: 1,
+            class: 1,
+            nation: 1,
+            level: 1,
+            zone: 1,
+            appearance: vec![],
+            equipment: vec![],
+            hp: 100,
+            hp_max: 100,
+            mp: 0,
+            mp_max: 0,
+            stats: vec![],
+            experience: 0,
+            experience_next: 1,
+            flags: 0,
+            social: None,
+        };
+        let mut world = WorldEntities::new(&front.content.profile, 1);
+        for message in [
+            ServerMessage::EnterWorld {
+                zone: 1,
+                position: [3.0, 0.0, 3.0],
+                heading: 0.0,
+                character: Box::new(character.clone()),
+                tick: 0,
+                tick_rate: 20,
+                time_of_day: 12.0,
+                entity: 1,
+            },
+            ServerMessage::ZoneEntered { zone: 1 },
+            ServerMessage::EntitySpawn {
+                id: 7,
+                kind: EntityKind::Monster,
+                template: 0,
+                name: "Wolf".into(),
+                position: [5.0, 0.0, 3.0],
+                heading: 0.0,
+                nation: 0,
+                level: 3,
+                hp_pct: 100,
+                state: 0,
+                appearance: Vec::new(),
+                equipment: Vec::new(),
+                zone_object: None,
+                form: None,
+                player: None,
+                wear: None,
+                social: None,
+                standing: None,
+                companion: None,
+                reach_radius: None,
+                arrival: None,
+                npc_type: None,
+            },
+        ] {
+            assert!(world.observe(&message, &front.content, 0.0), "{message:?}");
+        }
+        front.world_entities = Some(world);
+        front.hud = Some(Box::new(Hud::new(&front.content.profile, &character, 1, 0)));
+        front
+    }
+
+    /// The HUD's lines that are damage lines of the wolf.
+    fn wolf_damage_lines(front: &crate::front::FrontRuntime) -> Vec<String> {
+        front
+            .hud
+            .as_ref()
+            .unwrap()
+            .lines()
+            .iter()
+            .filter(|line| line.text.starts_with("Wolf takes "))
+            .map(|line| line.text.clone())
+            .collect()
+    }
+
+    /// An entry on the wolf losing `hp` (`hp` 0: the entry of a tick its immunity made 0, SKS-054).
+    fn wolf_entry(hp: i32) -> crate::session::messages::SkillHit {
+        crate::session::messages::SkillHit {
+            target: 7,
+            result: crate::session::messages::SkillHitResult::Hit,
+            hp,
+            mp: 0,
+            hp_pct: 50,
+        }
+    }
+
+    /// SKC-054, HUD-090 (SKS-054): every entry the HUD is handed prints its own damage line, also when it is an
+    /// over-time tick of a cast whose first entry already printed one: the landing's hit and three ticks about 2 s
+    /// apart give four `hud.target.damaged` lines, each with its own amount, one per message. A tick entry with hp 0
+    /// (immune) prints none.
+    #[test]
+    fn skc_054_hud_090_each_over_time_tick_entry_prints_its_own_damage_line() {
+        let mut front = ticking_front();
+        let text = Text {
+            profile: &front.content.profile,
+            catalog: &front.content.strings,
+            language: "en",
+        };
+        let store = &front.world_entities.as_ref().unwrap().store;
+        let hud = front.hud.as_mut().unwrap();
+        let mut seen = Vec::new();
+        for (at, hp) in [(10.0, -20), (12.0, -6), (14.0, -7), (16.0, -8), (18.0, 0)] {
+            hud.skill_hit_feedback(
+                &mut front.ui.windows,
+                text,
+                store,
+                None,
+                &[wolf_entry(hp)],
+                (true, at),
+            );
+            seen.push(
+                hud.lines()
+                    .iter()
+                    .filter(|line| line.text.starts_with("Wolf takes "))
+                    .count(),
+            );
+        }
+        assert_eq!(
+            seen,
+            [1, 2, 3, 4, 4],
+            "one line per message, none for the immune tick"
+        );
+        assert_eq!(
+            wolf_damage_lines(&front),
+            [
+                "Wolf takes 20 damage",
+                "Wolf takes 6 damage",
+                "Wolf takes 7 damage",
+                "Wolf takes 8 damage"
+            ]
+        );
+    }
+
+    /// SKC-054, HUD-090 (SKS-054): each `SkillEffect` of the own cast prints its damage lines, the over-time ticks the
+    /// server sends later under the same cast and skill included. The cast fires and lands on the wolf, then three
+    /// ticks arrive about 2 s apart: four `hud.target.damaged` lines, one per message, each with its own amount. A
+    /// fifth tick whose entry is 0 (immune) prints none.
+    #[test]
+    fn skc_054_hud_090_every_skill_effect_of_a_landed_cast_prints_its_damage_line() {
+        let mut front = ticking_front();
+        let effect = |hp| ServerMessage::SkillEffect {
+            cast: 40,
+            skill: 30,
+            caster: Some(1),
+            point: None,
+            blocked: false,
+            entries: vec![wolf_entry(hp)],
+        };
+        front.time.now = 10.0;
+        front.observe_skills(&ServerMessage::SkillFire {
+            caster: 1,
+            cast: 40,
+            skill: 30,
+            target: Some(7),
+            point: None,
+            item: None,
+            landing: 0.0,
+            seq: Some(3),
+            cooldown: None,
+        });
+        let mut seen = Vec::new();
+        for (at, hp) in [(10.0, -20), (12.0, -6), (14.0, -7), (16.0, -8), (18.0, 0)] {
+            front.time.now = at;
+            front.observe_skills(&effect(hp));
+            // The frame's casts and landings, then the wait a landing may take for its caster's hit event.
+            front.advance_skill_casts();
+            front.advance_skill_landings();
+            front.time.now = at + 1.5;
+            front.advance_skill_landings();
+            seen.push(wolf_damage_lines(&front).len());
+        }
+        assert_eq!(
+            seen,
+            [1, 2, 3, 4, 4],
+            "one line per message, none for the immune tick"
+        );
+        assert_eq!(
+            wolf_damage_lines(&front),
+            [
+                "Wolf takes 20 damage",
+                "Wolf takes 6 damage",
+                "Wolf takes 7 damage",
+                "Wolf takes 8 damage"
+            ]
+        );
+    }
+
+    /// SKC-054 (Q-2450, Q-2451): a later `SkillEffect` of a landed cast (an over-time tick, SKS-054) changes the
+    /// wolf's hp and prints its line, but plays no `target_effect` (nor its shake), starts no `hit` overlay and
+    /// touches nothing of the cast's presentation: for the landing and three ticks, one stop of the cast's
+    /// projectiles, one impact effect, one flinch, four hp changes and four lines.
+    #[test]
+    fn skc_054_q_2451_a_tick_of_a_landed_cast_plays_no_impact_flinch_or_second_stop() {
+        use std::sync::Arc;
+
+        use cs_formats::character::clips::{Clip, ClipTable};
+        use cs_world::entities::anim::Model;
+
+        use crate::skills::cast::CastVisual;
+
+        let mut front = ticking_front();
+        // The wolf's look has a `hit` clip, so a flinch shows as a new overlay.
+        let clips = ClipTable::new(vec![Clip::new("idle", 0.0, 10.0), Clip::new("hit", 0.0, 10.0)]).unwrap();
+        let model = Model {
+            asset: Arc::from("synthetic wolf"),
+            clips: Arc::new(clips),
+            look: None,
+            weapon: Arc::from("none"),
+            upper: false,
+            placeholder: false,
+            turns: true,
+            scale: 1.0,
+            remove_on_death: false,
+        };
+        let world = front.world_entities.as_mut().unwrap();
+        world.store.attach_model(7, model, None, false, 0.0);
+        front.time.now = 10.0;
+        front.observe_skills(&ServerMessage::SkillFire {
+            caster: 1,
+            cast: 40,
+            skill: 30,
+            target: Some(7),
+            point: None,
+            item: None,
+            landing: 0.0,
+            seq: Some(3),
+            cooldown: None,
+        });
+        front.take_skill_visuals();
+        let wolf = |front: &crate::front::FrontRuntime| {
+            let wolf = front.world_entities.as_ref().unwrap().store.get(7).unwrap();
+            (wolf.hp_pct, wolf.animation_overlay_serial())
+        };
+        assert_eq!(wolf(&front), (100, None), "no flinch before the landing");
+        let mut visuals = Vec::new();
+        let mut seen = Vec::new();
+        for (at, hp, hp_pct) in [(10.0, -20, 80), (12.0, -6, 74), (14.0, -6, 68), (16.0, -6, 62)] {
+            front.time.now = at;
+            front.observe_skills(&ServerMessage::SkillEffect {
+                cast: 40,
+                skill: 30,
+                caster: Some(1),
+                point: None,
+                blocked: false,
+                entries: vec![crate::session::messages::SkillHit {
+                    hp_pct,
+                    ..wolf_entry(hp)
+                }],
+            });
+            front.advance_skill_casts();
+            front.advance_skill_landings();
+            front.time.now = at + 1.5;
+            front.advance_skill_landings();
+            visuals.extend(front.take_skill_visuals());
+            seen.push(wolf(&front));
+        }
+        let flinch = seen[0].1;
+        assert!(flinch.is_some(), "the landing flinches the wolf");
+        assert_eq!(
+            seen,
+            [(80, flinch), (74, flinch), (68, flinch), (62, flinch)],
+            "each tick takes the hp; none flinches again"
+        );
+        let stops = visuals
+            .iter()
+            .filter(|visual| {
+                matches!(
+                    visual,
+                    CastVisual::Stop {
+                        flight_only: true,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let impacts: Vec<_> = visuals
+            .iter()
+            .filter_map(|visual| match visual {
+                CastVisual::Land { effect, .. } => Some(*effect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((stops, impacts), (1, vec![20]), "{visuals:?}");
+        assert_eq!(wolf_damage_lines(&front).len(), 4);
+    }
 }

@@ -4694,6 +4694,7 @@ values = [
     { name = "RoomSay", value = 32, since = 0 },
     { name = "NameChange", value = 33, since = 0 },
     { name = "Ranking", value = 34, since = 0 },
+    { name = "AllianceNotice", value = 35, since = 0 },
 ]
 
 [[structs]]
@@ -4752,6 +4753,14 @@ fields = [
     { name = "name", type = "ClanName", since = 0 },
     { name = "members", type = "u16", since = 0 },
     { name = "symbol", type = "u16", since = 0 },
+    { name = "officers", type = "list<AllianceOfficer, 8>", since = 0, doc = "The clan's members with a duty in `alliances.officer_duties`, in order (CSS-072A, Q-2447)." },
+]
+
+[[structs]]
+name = "AllianceOfficer"
+fields = [
+    { name = "name", type = "Name", since = 0 },
+    { name = "duty", type = "u8", since = 0 },
 ]
 
 [[structs]]
@@ -5204,6 +5213,19 @@ since = 0
 fields = [
     { name = "leader", type = "ClanId", since = 0 },
     { name = "clans", type = "list<AllianceClan, 16>", since = 0 },
+    { name = "notice", type = "Text1k", since = 0, doc = "The alliance's notice, empty for none (CSS-072A, Q-2447)." },
+]
+
+[[messages]]
+id = 0x0B37
+name = "AllianceNoticeSet"
+direction = "client_to_server"
+states = ["in_world"]
+reliable = true
+class = "social"
+since = 0
+fields = [
+    { name = "text", type = "Text1k", since = 0, doc = "The alliance's notice; empty clears it (CSS-072A)." },
 ]
 
 # Social: Symbols

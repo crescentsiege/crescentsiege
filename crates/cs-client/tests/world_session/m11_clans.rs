@@ -715,6 +715,8 @@ list_interval=0",
         level: 18,
         class: 1,
         online: true,
+        last_online: None,
+        note: String::new(),
     };
     let script = WorldScript::new(OWN)
         .at(0, clan(2, 2, 0, false, ""))
@@ -776,6 +778,8 @@ fn t_csc_03_pages_selection_shared_scroll_and_refresh_gate() {
             level: 23,
             class: 1,
             online: i != 1,
+            last_online: None,
+            note: String::new(),
         })
         .collect();
     let script = WorldScript::new(OWN)
@@ -1059,7 +1063,9 @@ fn t_csc_05_donation_method_transfer_and_alliance_pages() {
                         name: "Beacon".into(),
                         members: 9,
                         symbol: 1,
+                        officers: vec![],
                     }],
+                    notice: String::new(),
                 },
             )],
         )

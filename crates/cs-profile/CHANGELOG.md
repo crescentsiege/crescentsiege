@@ -4,6 +4,34 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Profile API 3.0: `clans.window` in `profile/social.toml` (optional, default unset: the clan pages alone) =
+  `{ rows, tabs, class_pictures, online_text, last_text, notice, note }` shows the clan in the window `clan_window`
+  in place of the `clan` and `clan_alt` pages (CSC-025, Q-2425): `rows` 1 to 32 `{ group, select, duty, name, level,
+  note, last, picture }` (control paths; `note`, `last` and the picture prefix `picture` optional), `tabs` at most 16
+  window buttons each naming a `status` tab control, `class_pictures` at most 64 `{ classes = [], nations = [], suffix
+  }`, `online_text` a string ID, `last_text` `{ online, hours, days, unknown }` string IDs, and the editors `notice`
+  and `note`, each `{ button, group, entry, count, ok, cancel }` (`count` optional). With it `clan_window` is a social
+  window whose rows, tabs and editors are required and whose page fields and buttons are optional. New
+  `ui_bindings::social::{CLAN_WINDOW, ClanWindow, ClanRow, ClassPicture, LastText, ClanEditor, clan_window}`.
+- `nation_image_{nation}` of `vote_board` may be any control, a text standing for the nation's picture (WKC-001,
+  Q-2427); the other windows' stay images. New `ui_bindings::world::nation_image_kind`.
+- Profile API 3.0: `alliances.window` in `profile/social.toml` (optional, default unset: the alliance pages alone) =
+  `{ tabs, clan_tab, clans, count, count_text, notice_text, notice, remove_confirm }` shows the alliance in the window
+  `alliance_window` in place of the `alliance_leader` and `alliance_member` pages (CSC-052, Q-2447): `clans` 1 to 16
+  `{ group, select, name, officers }` with `officers` at most 8 `{ group, duty, name }`, `tabs` as `clans.window`'s,
+  `clan_tab`, `count` and `notice_text` control paths, `count_text` a string ID, `notice` an editor as
+  `clans.window`'s and `remove_confirm` `{ group, text, message, ok, cancel }` (`message` a string ID); only `clans`
+  is required. Its window is a social window whose named controls are required and whose `alliance_leader` fields,
+  `btn_close` and `scrollbar_notice` are optional. New `ui_bindings::social::{ALLIANCE_WINDOW, ALLIANCE_FIELDS,
+  AllianceWindow, AllianceRow, OfficerRow, RemoveConfirm, alliance_window}`.
+- Profile API 3.0: `rankings.board` in `profile/social.toml` (optional, default unset: no such window) = `{ window,
+  titles, top, places, rows, own, own_none, change, arrows, scroll, chooser }` is one window for several rankings
+  (CSC-090A, Q-2432): `titles` 1 to 16 `{ ranking, title, info }` (`info` at most 3 string IDs), `top` and `arrows`
+  3 control paths each, `rows` and `places` 1 to 32 each and as many, `own` `{ control, text }`, `own_none` a string
+  ID, `change` and `scroll` control paths, `chooser` `{ button, group, list, current }`. Its window is a social
+  window whose named controls are required and whose `btn_close` and `information_0` to `_2` are optional. New
+  `ui_bindings::social::{RankingBoard, BoardTitle, BoardOwn, BoardChooser, BOARD_INFORMATION, ranking_board,
+  board_window}`.
 - Profile API 3.0: `windows.<window>.rows` in `profile/hud.toml` (default `{}`) for every window with a list binding,
   wherever its ids live, binds that list to ready row controls: `{ rows = [{ label, button, group }], select }`, 1 to
   32 rows of control paths, `button`, `group` and `select` optional (UIS-035A, Q-2408). A list so bound needs the

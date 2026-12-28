@@ -452,6 +452,14 @@ async fn t_css_01_clan_profile_defaults_bounds_and_tier_limit() {
         ("[clans]\ninvite_timeout=4\n", "clans.invite_timeout"),
         ("[clans]\ntransfer_rows=9\n", "clans.transfer_rows"),
         ("[clans]\nmember_cap=9\n", "member_cap"),
+        // CSS-072A (Q-2447).
+        ("[alliances]\nofficers=9\n", "alliances.officers"),
+        ("[alliances]\nnotice_max=1025\n", "alliances.notice_max"),
+        ("[alliances]\nofficer_duties=[0]\n", "alliances.officer_duties"),
+        (
+            "[alliances]\nofficer_duties=[1, 2, 3, 4, 5, 6, 7, 8, 9]\n",
+            "alliances.officer_duties",
+        ),
     ] {
         let problems = profile_problems(text);
         assert!(problems.contains(key), "{text}: {problems}");
@@ -459,6 +467,16 @@ async fn t_css_01_clan_profile_defaults_bounds_and_tier_limit() {
     assert_eq!(profile_problems("[clans]\nmember_max=1\nnotice_max=1\n"), "");
     assert_eq!(profile_problems("[clans]\nnote_max=0\n"), "");
     assert_eq!(profile_problems("[clans]\nnote_max=32\n"), "");
+    assert_eq!(
+        profile_problems("[alliances]\nofficers=0\nnotice_max=0\nofficer_duties=[]\n"),
+        ""
+    );
+    assert_eq!(
+        profile_problems(
+            "[alliances]\nofficers=8\nnotice_max=1024\nofficer_duties=[1, 2, 3, 4, 5, 6, 7, 254]\n"
+        ),
+        ""
+    );
 }
 
 /// The problems the real profile loader reports for the synthetic profile with `social` as its

@@ -28,6 +28,8 @@ pub(crate) enum Request {
     AllianceLeave,
     AllianceRemove(u32),
     AllianceList,
+    /// CSS-072A: the alliance's notice.
+    AllianceNotice(String),
     WarDeclare(cs_proto::ClanWarDeclare),
     WarAnswer(cs_proto::ClanWarAnswer),
     WarWithdraw,
@@ -63,6 +65,7 @@ impl Request {
             C::AllianceLeave(_) => Self::AllianceLeave,
             C::AllianceRemove(q) => Self::AllianceRemove(q.clan),
             C::AllianceListRequest(_) => Self::AllianceList,
+            C::AllianceNoticeSet(q) => Self::AllianceNotice(q.text.clone()),
             C::ClanWarDeclare(q) => Self::WarDeclare(q.clone()),
             C::ClanWarAnswer(q) => Self::WarAnswer(q.clone()),
             C::ClanWarWithdraw(_) => Self::WarWithdraw,
@@ -102,6 +105,7 @@ impl Request {
             Self::AllianceAnswer(q) if q.accept => A::AllianceJoin,
             Self::AllianceRemove(_) => A::AllianceRemove,
             Self::AllianceLeave => A::AllianceLeave,
+            Self::AllianceNotice(_) => A::AllianceNotice,
             Self::AllianceAnswer(_) | Self::AllianceList => return None,
             Self::WarDeclare(q) => conflicts::action(q.kind == cs_proto::ClanWarKind::Battle),
             Self::WarAnswer(_) | Self::WarWithdraw | Self::WarSurrender => A::ClanWar,
@@ -165,6 +169,8 @@ pub(crate) enum ChangeReply {
     Notice,
     /// CSS-050A: the actor's note changed; it is answered with the new member list only.
     Note,
+    /// CSS-072A: the alliance's notice changed; it is answered with the new alliance list only.
+    AllianceNotice,
     Cloak,
     CloakPurchase(i64),
     /// NQS-022 `clan_tier` (Q-2213): a tier set by an event, maybe with its alliance left and
@@ -310,6 +316,7 @@ impl Planned {
                 }
             }
             ChangeReply::Alliance { action, .. } => *action,
+            ChangeReply::AllianceNotice => A::AllianceNotice,
             ChangeReply::Conflict { battle, .. } => conflicts::action(*battle),
             _ => return None,
         })
@@ -525,9 +532,10 @@ impl ClanService {
             Request::AllianceLeave => self.leave_alliance(state, id, None).map(Some),
             Request::AllianceRemove(clan) => self.leave_alliance(state, id, Some(clan)).map(Some),
             Request::AllianceList => {
-                state.alliance_list(id, now);
+                state.alliance_list(settings, id, now);
                 Ok(None)
             }
+            Request::AllianceNotice(text) => self.alliance_notice(state, id, &text).map(Some),
             Request::WarDeclare(q) => self.declare(state, actor, q, now, utc).map(|()| None),
             Request::WarAnswer(q) => self.answer_war(state, id, q, now, utc),
             Request::WarWithdraw => self.withdraw_war(state, id).map(|()| None),
@@ -1511,6 +1519,17 @@ impl ClanService {
                     state.send(id, ServerMessage::ClanMembers(member_list(state, settings, id)));
                 }
             }
+            // CSS-072A: no event and no result; the sender gets the new alliance list whatever the
+            // 3 s of CSS-072, which this neither starts nor resets. The others see the notice with
+            // their next list.
+            ChangeReply::AllianceNotice => {
+                if let Some(id) = id {
+                    state.send(
+                        id,
+                        ServerMessage::AllianceList(state.alliance_reply(settings, id)),
+                    );
+                }
+            }
             ChangeReply::Notice => {
                 state.event(clan, None, event(ClanEventKind::Notice, None, None, None));
                 self.update_info(state, plan, None);
@@ -1632,6 +1651,10 @@ impl State {
             let alliance = group.record.alliance;
             group.record = change.clan.clone();
             group.record.alliance = alliance;
+            // CSS-072A: a notice ends with the alliance, also one this change's record still carries.
+            if alliance != id {
+                group.record.alliance_notice.clear();
+            }
             for peer in &change.remove {
                 group.members.remove(peer);
             }
@@ -1711,14 +1734,7 @@ fn member_list(state: &State, settings: &Settings, id: CharId) -> ClanMembers {
     if let Some(group) = state.group(id) {
         reply.max = settings.member_max(group.record.tier);
         let mut members: Vec<_> = group.members.values().collect();
-        members.sort_by_key(|member| {
-            (
-                settings.sort(member.duty),
-                !state.online.contains_key(&member.character),
-                member.joined,
-                member.character,
-            )
-        });
+        members.sort_by_key(|member| member_order(state, settings, member));
         reply.members.extend(members.into_iter().take(256).map(|m| {
             let peer = state.online.get(&m.character);
             cs_proto::ClanMember {
@@ -1736,6 +1752,17 @@ fn member_list(state: &State, settings: &Settings, id: CharId) -> ClanMembers {
         }));
     }
     reply
+}
+
+/// CSS-037: where `member` comes in its clan's member list: by its duty's `sort`, then online
+/// first, then by join time, then by character id. CSS-072A orders a clan's officers so too.
+pub(super) fn member_order(state: &State, settings: &Settings, member: &Member) -> (u8, bool, i64, CharId) {
+    (
+        settings.sort(member.duty),
+        !state.online.contains_key(&member.character),
+        member.joined,
+        member.character,
+    )
 }
 
 fn invite_finished(state: &State, invite: &Invite, code: SocialCode) {

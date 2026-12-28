@@ -179,6 +179,106 @@ impl InventoryPreview {
 /// ranges, ends included, absent = every shop.
 pub const SHOP_TITLES: &str = "iwn.shop.titles";
 
+/// IWN-063A (Q-2413): the shop's basket, `{ cells, buy, sell }`; absent, the shop buys and sells by IWN-063 alone.
+pub const SHOP_BASKET: &str = "iwn.shop.basket";
+
+/// IWN-063A (Q-2413): the most basket cells `iwn.shop.basket.cells` lists.
+pub const SHOP_BASKET_CELLS: usize = 28;
+
+/// IWN-063A (Q-2413): `iwn.shop.basket`. `cells` are the basket's cell controls in order; `buy` and `sell` name each
+/// mode's controls.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ShopBasket {
+    pub cells: Vec<String>,
+    pub buy: BasketMode,
+    pub sell: BasketMode,
+}
+
+/// IWN-063A (Q-2413): one mode's controls in the shop basket, as control paths. `tab` is the button that leads into
+/// this mode and may lie in the other mode's `group`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BasketMode {
+    pub group: String,
+    pub tab: String,
+    pub commit: String,
+    pub total: String,
+    #[serde(default)]
+    pub clear: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub info: Option<String>,
+}
+
+impl ShopBasket {
+    /// IWN-063A: the profile's basket, or none when `iwn.shop.basket` is absent.
+    pub fn from_profile(profile: &Profile) -> Option<Self> {
+        read(profile, SHOP_BASKET)
+    }
+
+    fn schema() -> V {
+        let path = V::string(255);
+        let mode = record(
+            &[
+                ("group", path.clone()),
+                ("tab", path.clone()),
+                ("commit", path.clone()),
+                ("total", path.clone()),
+            ],
+            &[
+                ("clear", path.clone()),
+                ("label", path.clone()),
+                ("info", path.clone()),
+            ],
+        );
+        optional(record(
+            &[
+                ("cells", V::list(path, 1, SHOP_BASKET_CELLS as u32)),
+                ("buy", mode.clone()),
+                ("sell", mode),
+            ],
+            &[],
+        ))
+    }
+
+    /// IWN-063A: every path names a control, and no cell is listed twice.
+    fn validate(&self, problems: &mut Vec<Problem>) {
+        let path = |value: &str| !value.trim().is_empty() && valid_control_path(value);
+        let mut seen = BTreeSet::new();
+        for (index, cell) in self.cells.iter().enumerate() {
+            if !path(cell) || !seen.insert(cell.to_ascii_lowercase()) {
+                invalid(
+                    problems,
+                    &format!("{SHOP_BASKET}.cells[{index}]"),
+                    "invalid or repeated control path",
+                );
+            }
+        }
+        for (name, mode) in [("buy", &self.buy), ("sell", &self.sell)] {
+            let required = [
+                ("group", Some(&mode.group)),
+                ("tab", Some(&mode.tab)),
+                ("commit", Some(&mode.commit)),
+                ("total", Some(&mode.total)),
+            ];
+            let extra = [
+                ("clear", mode.clear.as_ref()),
+                ("label", mode.label.as_ref()),
+                ("info", mode.info.as_ref()),
+            ];
+            for (field, value) in required.into_iter().chain(extra) {
+                if value.is_some_and(|value| !path(value)) {
+                    invalid(
+                        problems,
+                        &format!("{SHOP_BASKET}.{name}.{field}"),
+                        "invalid control path",
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
     register_scalars(schema)?;
     let positive = V::float(f64::from(f32::from_bits(1)), f32::MAX.into());
@@ -305,6 +405,7 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ),
             EMPTY,
         ),
+        (SHOP_BASKET, ShopBasket::schema(), ProfileValue::Unset),
         (
             "iwn.hotkey.accept",
             CONDITION,
@@ -515,6 +616,9 @@ pub(crate) fn validate(
     }
     if profile.structured_file(FILE).is_some() {
         strings::validate(source, problems);
+    }
+    if let Some(basket) = ShopBasket::from_profile(profile) {
+        basket.validate(problems);
     }
     let rows = Rows::from_profile(profile);
     rows::validate(&rows, problems);

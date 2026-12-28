@@ -1053,10 +1053,11 @@ mode = "grid"
         );
         let children = match name {
             "war_timer" => vec![label("STR_TIME"), button("str_note", vec![])],
+            // WKC-001 (Q-2427): a vote board's nation picture may be a text standing for it.
             "vote_board" => vec![
                 group("ranked", vec![label("row_id_0")]),
                 image("own_nation"),
-                image("other_nation"),
+                label("other_nation"),
             ],
             "arena_list" => vec![
                 group("PANEL", vec![button("ROW1", vec![]), label("text_Manager01")]),

@@ -24,7 +24,7 @@ use super::{
 use crate::session::messages::{ClientMessage, EntityId, NpcWindow, TradePhase};
 
 use shop::Shop;
-pub(crate) use shop::{NAME as SHOP, SELL_CONFIRM};
+pub(crate) use shop::{COMMIT_BUY, COMMIT_SELL, NAME as SHOP, SELL_CONFIRM};
 
 const MENU_REFUSED: &str = "items.menu.refused";
 

@@ -1,5 +1,8 @@
 //! CSC-090 to CSC-092: ranking windows, request reuse and top-clan emblems.
 
+#[path = "ranking_board.rs"]
+pub(super) mod board;
+
 use std::{collections::BTreeMap, num::NonZeroU8, sync::Arc};
 
 use cs_formats::strings::format::{Formatter, Value};
@@ -25,6 +28,8 @@ pub(super) struct State {
     sent: Option<f64>,
     top: Option<Top>,
     top_due: Option<f64>,
+    /// CSC-090A (Q-2432): the ranking board.
+    pub(super) board: board::State,
 }
 
 #[derive(Debug)]
@@ -91,6 +96,7 @@ impl FrontRuntime {
     }
 
     pub(super) fn observe_rankings(&mut self, message: &Reply) {
+        self.board_observe(message);
         match message {
             Reply::ZoneEntered { .. } if self.clan.rankings.top.is_some() => {
                 self.clan.rankings.top_due = Some(self.time.now);
@@ -147,6 +153,7 @@ impl FrontRuntime {
         else {
             return;
         };
+        self.board_tick();
         let now = self.time.now;
         for index in 0..self.clan.rankings.windows.len() {
             let Some(window) = self.clan.rankings.windows.get(index) else {
@@ -209,22 +216,36 @@ impl FrontRuntime {
         }
     }
 
-    fn request_ranking(&mut self, ranking: u8) -> bool {
+    /// CSC-091: a request through the gate `ranking` (1 s, never below `rankings.request_interval`), shared by every
+    /// ranking request; false when the gate holds it back.
+    fn send_ranking(&mut self, ranking: u8, nation: u8, page: u16) -> bool {
         let profile = &self.content.profile;
-        let refresh = profile.float("rankings.top_refresh").unwrap_or(600.0);
         let minimum = profile.float("rankings.request_interval").unwrap_or(1.0);
         let gate = profile.float("social.gates.ranking").unwrap_or(1.0).max(minimum);
         let now = self.time.now;
         if self.clan.rankings.sent.is_some_and(|last| now < last + gate)
             || !self.clan_send(Request::RankingRequest {
                 ranking,
-                nation: 0,
-                page: 0,
+                nation,
+                page,
             })
         {
             return false;
         }
         self.clan.rankings.sent = Some(now);
+        true
+    }
+
+    fn request_ranking(&mut self, ranking: u8) -> bool {
+        let refresh = self
+            .content
+            .profile
+            .float("rankings.top_refresh")
+            .unwrap_or(600.0);
+        let now = self.time.now;
+        if !self.send_ranking(ranking, 0, 0) {
+            return false;
+        }
         if self
             .clan
             .rankings

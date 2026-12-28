@@ -372,8 +372,11 @@ impl Funding {
         let mut pair = self.seat.lock();
         if let Phase::Funding(cancelled) = pair.phase {
             if outcome.is_ok() {
+                // ISV-074: stamped on the zone's tick clock, the one `reserve_asker` checks it
+                // against (as a local ask's is).
+                let next = zone.tick_at + self.interval;
                 if let Some(player) = zone.residents.get_mut(&pair.asker.peer.id) {
-                    player.inventory.next_trade_ask = Some(Instant::now() + self.interval);
+                    player.inventory.next_trade_ask = Some(next);
                 }
                 pair.phase = Phase::Waiting(Instant::now() + self.deadline);
                 // Without a cancel the owner is told from its own zone (BLS-006, `ask`).

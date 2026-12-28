@@ -230,6 +230,9 @@ pub fn window_names(profile: &Profile) -> impl Iterator<Item = &str> {
         .iter()
         .flat_map(|group| group.iter().map(|spec| spec.name))
         .chain(rows(profile).map(|(name, _)| name))
+        .chain(clan_window(profile).map(|_| CLAN_WINDOW))
+        .chain(alliance_window(profile).map(|_| ALLIANCE_WINDOW))
+        .chain(board_window(profile))
 }
 
 fn specs(profile: &Profile) -> BTreeMap<String, Spec> {
@@ -243,9 +246,24 @@ fn specs(profile: &Profile) -> BTreeMap<String, Spec> {
         windows.insert(spec.name.into(), window);
     }
     clan_controls(&mut windows, profile);
+    if let Some(window) = clan_window(profile) {
+        let spec = windows.entry(CLAN_WINDOW.into()).or_default();
+        spec.controls
+            .extend(window.controls().map(|(path, kind, _)| (path, kind)));
+    }
+    if let Some(window) = alliance_window(profile) {
+        let spec = windows.entry(ALLIANCE_WINDOW.into()).or_default();
+        spec.controls
+            .extend(window.controls().map(|(path, kind, _)| (path, kind)));
+    }
     letters_controls(&mut windows);
     symbols_controls(&mut windows, profile);
     rankings_controls(&mut windows, profile);
+    if let Some(board) = ranking_board(profile) {
+        let spec = windows.entry(board.window.clone()).or_default();
+        spec.controls
+            .extend(board.controls().map(|(path, kind, _)| (path, kind)));
+    }
     windows
 }
 
@@ -253,7 +271,7 @@ fn canonical_kind(path: &str) -> Kind {
     let id = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     match id.as_str() {
         "exit_room_secret" => Kind::Entry,
-        "scroll" | "scrollbar_list" | "scr_main" | "scr_id" => Kind::Scrollbar,
+        "scroll" | "scrollbar_list" | "scrollbar_notice" | "scr_main" | "scr_id" => Kind::Scrollbar,
         _ if id.starts_with("area_") => Kind::Area,
         _ if id.starts_with("btn") || id.starts_with("bt_") => Kind::Button,
         _ if id.starts_with("edit_") => Kind::Entry,
@@ -357,6 +375,382 @@ pub fn tab_ids(profile: &Profile) -> [[&str; 2]; 2] {
 
 pub fn transfer_rows(profile: &Profile) -> usize {
     number(profile, "clans.transfer_rows", 3) as usize
+}
+
+/// CSC-025 (Q-2425): the window that shows the clan in place of the `clan` and `clan_alt` pages.
+pub const CLAN_WINDOW: &str = "clan_window";
+
+/// CSC-025 (Q-2425): `clans.window`, the clan in a window of its own. Control paths are the window's.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ClanWindow {
+    /// A tab button of the window and the `status` tab control it shows.
+    #[serde(default)]
+    pub tabs: BTreeMap<String, String>,
+    pub rows: Vec<ClanRow>,
+    #[serde(default)]
+    pub class_pictures: Vec<ClassPicture>,
+    /// `Text_clan_online`'s string, `{count}` the members online.
+    #[serde(default)]
+    pub online_text: Option<String>,
+    #[serde(default)]
+    pub last_text: Option<LastText>,
+    #[serde(default)]
+    pub notice: Option<ClanEditor>,
+    #[serde(default)]
+    pub note: Option<ClanEditor>,
+}
+
+/// CSC-025: one member row; `select` is the button that selects it and `picture` the prefix of its class pictures.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ClanRow {
+    pub group: String,
+    pub select: String,
+    pub duty: String,
+    pub name: String,
+    pub level: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub last: Option<String>,
+    #[serde(default)]
+    pub picture: Option<String>,
+}
+
+/// CSC-025: a class picture row; an empty list matches every class or nation.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ClassPicture {
+    #[serde(default)]
+    pub classes: Vec<u16>,
+    #[serde(default)]
+    pub nations: Vec<u8>,
+    pub suffix: String,
+}
+
+impl ClassPicture {
+    pub fn matches(&self, class: u16, nation: u8) -> bool {
+        (self.classes.is_empty() || self.classes.contains(&class))
+            && (self.nations.is_empty() || self.nations.contains(&nation))
+    }
+}
+
+/// CSC-025: the strings of a row's last login.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct LastText {
+    pub online: String,
+    pub hours: String,
+    pub days: String,
+    pub unknown: String,
+}
+
+/// CSC-025: the notice or note editor, a group of the window.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ClanEditor {
+    pub button: String,
+    pub group: String,
+    pub entry: String,
+    #[serde(default)]
+    pub count: Option<String>,
+    pub ok: String,
+    pub cancel: String,
+}
+
+impl ClanEditor {
+    fn controls(&self) -> impl Iterator<Item = (&str, Kind)> {
+        [
+            Some((self.button.as_str(), Kind::Button)),
+            Some((self.group.as_str(), Kind::Window)),
+            Some((self.entry.as_str(), Kind::Entry)),
+            self.count.as_deref().map(|path| (path, Kind::Text)),
+            Some((self.ok.as_str(), Kind::Button)),
+            Some((self.cancel.as_str(), Kind::Button)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// CSC-025 (Q-2425): `clans.window`, when set.
+pub fn clan_window(profile: &Profile) -> Option<ClanWindow> {
+    crate::engine::profile_fields::read(profile, "clans.window")
+}
+
+impl ClanWindow {
+    /// CSC-025: the class picture suffixes, each once, in row order.
+    pub fn picture_suffixes(&self) -> Vec<&str> {
+        let mut suffixes: Vec<&str> = Vec::new();
+        for row in &self.class_pictures {
+            if !suffixes.contains(&row.suffix.as_str()) {
+                suffixes.push(&row.suffix);
+            }
+        }
+        suffixes
+    }
+
+    /// CSC-025: the window's controls, their kinds and whether each is optional. The page's fields and buttons
+    /// (CSC-021, CSC-023) by the same names, `Text_clan_online`, `btn_close` and the class pictures are optional; the
+    /// tabs, the rows and the editors the profile names are required. The four lists of the pages are not used.
+    pub fn controls(&self) -> impl Iterator<Item = (String, Kind, bool)> + '_ {
+        let page = PAGE
+            .iter()
+            .copied()
+            .filter(|path| canonical_kind(path) != Kind::List)
+            .chain(["Text_clan_online", "btn_close"])
+            .map(|path| (path.to_owned(), canonical_kind(path), true));
+        let tabs = self
+            .tabs
+            .keys()
+            .map(|button| (button.clone(), Kind::Button, false));
+        let rows = self.rows.iter().flat_map(|row| {
+            [
+                Some((row.group.as_str(), Kind::Window)),
+                Some((row.select.as_str(), Kind::Button)),
+                Some((row.duty.as_str(), Kind::Text)),
+                Some((row.name.as_str(), Kind::Text)),
+                Some((row.level.as_str(), Kind::Text)),
+                row.note.as_deref().map(|path| (path, Kind::Text)),
+                row.last.as_deref().map(|path| (path, Kind::Text)),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|(path, kind)| (path.to_owned(), kind, false))
+        });
+        let suffixes = self.picture_suffixes();
+        let pictures = self
+            .rows
+            .iter()
+            .filter_map(|row| row.picture.as_deref())
+            .flat_map(move |prefix| {
+                suffixes
+                    .clone()
+                    .into_iter()
+                    .map(move |suffix| (format!("{prefix}{suffix}"), Kind::Image, true))
+            });
+        let editors = [&self.notice, &self.note]
+            .into_iter()
+            .flatten()
+            .flat_map(|editor| {
+                editor
+                    .controls()
+                    .map(|(path, kind)| (path.to_owned(), kind, false))
+            });
+        page.chain(tabs).chain(rows).chain(pictures).chain(editors)
+    }
+}
+
+/// CSC-052 (Q-2447): the window that shows the alliance in place of the `alliance_leader` and `alliance_member` pages.
+pub const ALLIANCE_WINDOW: &str = "alliance_window";
+
+/// CSC-052: the fields the window shares with the `alliance_leader` page, each optional, and its close button.
+pub const ALLIANCE_FIELDS: &[&str] = &[
+    "text_knightsname",
+    "text_knights_duty",
+    "text_knightsgrade",
+    "img_symbol",
+    "btn_refresh",
+    "btn_knights",
+    "btn_remove",
+    "btn_knights_leave",
+    "btn_close",
+    "scrollbar_notice",
+];
+
+/// CSC-052 (Q-2447): `alliances.window`, the alliance in a window of its own. Control paths are the window's.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct AllianceWindow {
+    /// A tab button of the window and the `status` tab control it shows, as CSC-025's.
+    #[serde(default)]
+    pub tabs: BTreeMap<String, String>,
+    /// A button that returns to the clan, as `btn_knights` does.
+    #[serde(default)]
+    pub clan_tab: Option<String>,
+    /// 1 to 16 clan entries, the leading clan's first.
+    pub clans: Vec<AllianceRow>,
+    #[serde(default)]
+    pub count: Option<String>,
+    /// `count`'s string, `{count}` the clans in the alliance.
+    #[serde(default)]
+    pub count_text: Option<String>,
+    /// The text that shows the alliance's notice, scrolled by `scrollbar_notice`.
+    #[serde(default)]
+    pub notice_text: Option<String>,
+    #[serde(default)]
+    pub notice: Option<ClanEditor>,
+    #[serde(default)]
+    pub remove_confirm: Option<RemoveConfirm>,
+}
+
+/// CSC-052: one clan entry; `select` selects its clan and `officers` are its officer rows.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct AllianceRow {
+    pub group: String,
+    pub select: String,
+    pub name: String,
+    #[serde(default)]
+    pub officers: Vec<OfficerRow>,
+}
+
+/// CSC-052: an officer row of a clan entry.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct OfficerRow {
+    pub group: String,
+    pub duty: String,
+    pub name: String,
+}
+
+/// CSC-052: the group that asks before a clan is removed; `message` (`{clan}`) is written in `text`.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct RemoveConfirm {
+    pub group: String,
+    pub text: String,
+    pub message: String,
+    pub ok: String,
+    pub cancel: String,
+}
+
+/// CSC-052 (Q-2447): `alliances.window`, when set.
+pub fn alliance_window(profile: &Profile) -> Option<AllianceWindow> {
+    crate::engine::profile_fields::read(profile, "alliances.window")
+}
+
+impl AllianceWindow {
+    /// CSC-052: the window's controls, their kinds and whether each is optional. The fields it shares with
+    /// `alliance_leader` and `btn_close` are optional; every control the profile names is required.
+    pub fn controls(&self) -> impl Iterator<Item = (String, Kind, bool)> + '_ {
+        let fields = ALLIANCE_FIELDS
+            .iter()
+            .map(|path| ((*path).to_owned(), canonical_kind(path), true));
+        let buttons = self
+            .tabs
+            .keys()
+            .chain(&self.clan_tab)
+            .map(|button| (button.clone(), Kind::Button, false));
+        let clans = self.clans.iter().flat_map(|row| {
+            [
+                (row.group.clone(), Kind::Window),
+                (row.select.clone(), Kind::Button),
+                (row.name.clone(), Kind::Text),
+            ]
+            .into_iter()
+            .chain(row.officers.iter().flat_map(|officer| {
+                [
+                    (officer.group.clone(), Kind::Window),
+                    (officer.duty.clone(), Kind::Text),
+                    (officer.name.clone(), Kind::Text),
+                ]
+            }))
+            .map(|(path, kind)| (path, kind, false))
+        });
+        let texts = [&self.count, &self.notice_text]
+            .into_iter()
+            .flatten()
+            .map(|path| (path.clone(), Kind::Text, false));
+        let notice = self.notice.iter().flat_map(|editor| {
+            editor
+                .controls()
+                .map(|(path, kind)| (path.to_owned(), kind, false))
+        });
+        let confirm = self.remove_confirm.iter().flat_map(|confirm| {
+            [
+                (confirm.group.clone(), Kind::Window, false),
+                (confirm.text.clone(), Kind::Text, false),
+                (confirm.ok.clone(), Kind::Button, false),
+                (confirm.cancel.clone(), Kind::Button, false),
+            ]
+        });
+        fields
+            .chain(buttons)
+            .chain(clans)
+            .chain(texts)
+            .chain(notice)
+            .chain(confirm)
+    }
+}
+
+/// CSC-090A (Q-2432): `rankings.board`, one window for several rankings. Control paths are the window's.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct RankingBoard {
+    pub window: String,
+    /// 1 to 16 titles, the first chosen at first.
+    pub titles: Vec<BoardTitle>,
+    /// The names of places 1 to 3.
+    pub top: [String; 3],
+    /// The place controls, one for each row.
+    pub places: Vec<String>,
+    /// The name controls of the scrolled rows.
+    pub rows: Vec<String>,
+    pub own: BoardOwn,
+    /// The own place's text without one.
+    pub own_none: String,
+    /// The places moved since the last computing, without a sign.
+    pub change: String,
+    /// The up, same and down images.
+    pub arrows: [String; 3],
+    pub scroll: String,
+    pub chooser: BoardChooser,
+}
+
+/// CSC-090A: a ranking of the board, its title and up to three information strings.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct BoardTitle {
+    pub ranking: u8,
+    pub title: String,
+    #[serde(default)]
+    pub info: Vec<String>,
+}
+
+/// CSC-090A: the own place's control and its string, `{place}` the place.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct BoardOwn {
+    pub control: String,
+    pub text: String,
+}
+
+/// CSC-090A: `button` shows or hides `group`, whose `list` has the titles; `current` shows the chosen one.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct BoardChooser {
+    pub button: String,
+    pub group: String,
+    pub list: String,
+    pub current: String,
+}
+
+/// CSC-090A: the controls a chosen title's information strings are written to.
+pub const BOARD_INFORMATION: [&str; 3] = ["information_0", "information_1", "information_2"];
+
+/// CSC-090A (Q-2432): `rankings.board`, when set.
+pub fn ranking_board(profile: &Profile) -> Option<RankingBoard> {
+    crate::engine::profile_fields::read(profile, "rankings.board")
+}
+
+/// CSC-090A: the name of the board's window, when `rankings.board` is set.
+pub fn board_window(profile: &Profile) -> Option<&str> {
+    string_field(profile.get("rankings.board"), "window")
+}
+
+impl RankingBoard {
+    /// CSC-090A: the window's controls, their kinds and whether each is optional: `btn_close` and the information
+    /// texts are optional, every control the profile names is required.
+    pub fn controls(&self) -> impl Iterator<Item = (String, Kind, bool)> + '_ {
+        let texts = self
+            .top
+            .iter()
+            .chain(&self.places)
+            .chain(&self.rows)
+            .chain([&self.own.control, &self.change, &self.chooser.current])
+            .map(|path| (path.clone(), Kind::Text, false));
+        let arrows = self.arrows.iter().map(|path| (path.clone(), Kind::Image, false));
+        let others = [
+            (self.scroll.clone(), Kind::Scrollbar, false),
+            (self.chooser.button.clone(), Kind::Button, false),
+            (self.chooser.group.clone(), Kind::Window, false),
+            (self.chooser.list.clone(), Kind::List, false),
+            ("btn_close".to_owned(), Kind::Button, true),
+        ];
+        let information = BOARD_INFORMATION
+            .into_iter()
+            .map(|path| (path.to_owned(), Kind::Text, true));
+        texts.chain(arrows).chain(others).chain(information)
+    }
 }
 
 pub fn number(profile: &Profile, key: &str, default: u64) -> u64 {
@@ -723,11 +1117,62 @@ pub fn expand_for<T: Tree>(tree: &T, profile: &Profile, name: &str, nation: u32)
             }
         }
     }
+    // CSC-025: a control the window names both as optional and as required is required.
+    let window_optional: std::collections::BTreeSet<String> = match clan_window(profile) {
+        Some(window) if name == CLAN_WINDOW => {
+            let required: std::collections::BTreeSet<_> = window
+                .controls()
+                .filter(|(_, _, optional)| !optional)
+                .map(|(path, _, _)| path)
+                .collect();
+            window
+                .controls()
+                .filter(|(path, _, optional)| *optional && !required.contains(path))
+                .map(|(path, _, _)| path)
+                .collect()
+        }
+        _ => Default::default(),
+    };
+    // CSC-052: likewise for the alliance window.
+    let alliance_optional: std::collections::BTreeSet<String> = match alliance_window(profile) {
+        Some(window) if name == ALLIANCE_WINDOW => {
+            let required: std::collections::BTreeSet<_> = window
+                .controls()
+                .filter(|(_, _, optional)| !optional)
+                .map(|(path, _, _)| path)
+                .collect();
+            window
+                .controls()
+                .filter(|(path, _, optional)| *optional && !required.contains(path))
+                .map(|(path, _, _)| path)
+                .collect()
+        }
+        _ => Default::default(),
+    };
+    // CSC-090A: likewise for the ranking board.
+    let board_optional: std::collections::BTreeSet<String> = match ranking_board(profile) {
+        Some(board) if board.window == name => {
+            let required: std::collections::BTreeSet<_> = board
+                .controls()
+                .filter(|(_, _, optional)| !optional)
+                .map(|(path, _, _)| path)
+                .collect();
+            board
+                .controls()
+                .filter(|(path, _, optional)| *optional && !required.contains(path))
+                .map(|(path, _, _)| path)
+                .collect()
+        }
+        _ => Default::default(),
+    };
     for (path, kind) in controls {
         let requirement = match name {
             "clan" | "clan_alt" if OPTIONAL_CLAN_CONTROLS.contains(&path.as_str()) => {
                 Optional { rule: "CSC-001" }
             }
+            CLAN_WINDOW if window_optional.contains(&path) => Optional { rule: "CSC-025" },
+            ALLIANCE_WINDOW if alliance_optional.contains(&path) => Optional { rule: "CSC-052" },
+            _ if board_optional.contains(&path) => Optional { rule: "CSC-090A" },
             "alliance_leader" | "alliance_member"
                 if matches!(
                     path.as_str(),
@@ -819,4 +1264,261 @@ pub fn expand_for<T: Tree>(tree: &T, profile: &Profile, name: &str, nation: u32)
     result.apply_mappings(|path| id_mapping(field(binding, "ids"), path, nation));
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::ui_bindings::LayoutTree;
+
+    #[allow(clippy::unwrap_used)]
+    fn load(social: &str) -> Result<Profile, crate::LoadError> {
+        let source = crate::MemorySource::new()
+            .with(
+                crate::MANIFEST_ID,
+                "name='clan-window'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['social']",
+            )
+            .with("profile/social.toml", social);
+        Profile::load(
+            &source,
+            &crate::engine::profile_schema().unwrap(),
+            &crate::engine::engine_tables().unwrap(),
+        )
+    }
+
+    const WINDOW: &str = "[clans]\nwindow = {tabs = {btn_state = 'btn_status'}, rows = [{group = 'grp_row', \
+                          select = 'grp_row/btn_select', duty = 'grp_row/text_duty', name = 'grp_row/text_name', \
+                          level = 'grp_row/text_level', picture = 'grp_row/img_class_'}], class_pictures = \
+                          [{classes = [1], suffix = '0'}, {suffix = '5'}, {nations = [2], suffix = '0'}], \
+                          notice = {button = 'btn_notice', group = 'group_notice', entry = 'group_notice/edit_text', \
+                          ok = 'group_notice/btn_ok', cancel = 'group_notice/btn_cancel'}}";
+
+    /// CSC-025 (Q-2425): with `clans.window` the clan window is a social window: its tabs, rows and editors are
+    /// required, its page fields and buttons and its class pictures (each suffix once) optional, and the pages' four
+    /// lists are not bound. Without the key there is no clan window.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn csc_025_q2425_the_clan_window_binds_its_rows_tabs_and_editors() {
+        let plain = load("").unwrap();
+        assert!(!window_names(&plain).any(|name| name == CLAN_WINDOW));
+        assert_eq!(clan_window(&plain), None);
+
+        let profile = load(WINDOW).unwrap();
+        assert!(window_names(&profile).any(|name| name == CLAN_WINDOW));
+        let root = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n".as_slice(),
+        )
+        .unwrap()
+        .root;
+        let tree = LayoutTree::new(&root);
+        let result = expand_for(&tree, &profile, CLAN_WINDOW, 1);
+        let mut required: Vec<_> = result.missing_required().collect();
+        required.sort_unstable();
+        assert_eq!(
+            required,
+            [
+                "btn_notice",
+                "btn_state",
+                "group_notice",
+                "group_notice/btn_cancel",
+                "group_notice/btn_ok",
+                "group_notice/edit_text",
+                "grp_row",
+                "grp_row/btn_select",
+                "grp_row/text_duty",
+                "grp_row/text_level",
+                "grp_row/text_name",
+            ]
+        );
+        let optional: Vec<_> = result.missing_optional().collect();
+        for path in [
+            "Text_ClansName",
+            "Text_clan_online",
+            "btn_close",
+            "btn_clan_refresh",
+            "scrollbar_list",
+            "grp_row/img_class_0",
+            "grp_row/img_class_5",
+        ] {
+            assert!(optional.contains(&(path, "CSC-025")), "{path}: {optional:?}");
+        }
+        assert!(
+            !result
+                .bindings
+                .iter()
+                .any(|entry| entry.path.starts_with("List_clan_") || entry.path == "grp_row/img_class_"),
+            "the four lists and the bare prefix are not bound"
+        );
+        let window = clan_window(&profile).unwrap();
+        assert_eq!(window.picture_suffixes(), ["0", "5"]);
+        assert!(window.class_pictures[0].matches(1, 2) && !window.class_pictures[0].matches(2, 1));
+        assert!(window.class_pictures[1].matches(9, 9));
+    }
+
+    /// CSC-025: an invalid or repeated control path is refused.
+    #[test]
+    fn csc_025_q2425_invalid_or_repeated_window_paths_are_refused() {
+        let repeated = WINDOW.replace("select = 'grp_row/btn_select'", "select = 'grp_row'");
+        let invalid = WINDOW.replace("picture = 'grp_row/img_class_'", "picture = 'grp_row//img_'");
+        for (social, key) in [
+            (repeated, "clans.window.rows.0.select"),
+            (invalid, "clans.window.rows.0.picture"),
+        ] {
+            let problems = load(&social)
+                .err()
+                .map(|error| error.problems)
+                .unwrap_or_default();
+            assert!(
+                problems.iter().any(|problem| problem.key.as_deref() == Some(key)),
+                "{key}: {problems:?}"
+            );
+        }
+    }
+
+    const BOARD: &str = "[rankings]\nboard = {window = 'ranking_board', titles = [{ranking = 2, title = 'rank.title'}], \
+                         top = ['str_top_1', 'str_top_2', 'str_top_3'], places = ['str_place_0'], rows = ['str_name_0'], \
+                         own = {control = 'str_own', text = 'rank.own'}, own_none = 'rank.none', change = 'str_change', \
+                         arrows = ['img_up', 'img_same', 'img_down'], scroll = 'scroll_rank', chooser = {button = \
+                         'btn_title', group = 'base_titles', list = 'base_titles/list_titles', current = 'str_title'}}";
+
+    /// CSC-090A (Q-2432): with `rankings.board` its window is a social window whose named controls are required and
+    /// whose `btn_close` and information texts are optional; a repeated control, a row without its place or a window
+    /// of another social window is refused. Without the key there is no board.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn csc_090a_q2432_the_ranking_board_binds_its_controls_and_refuses_repeats() {
+        let plain = load("").unwrap();
+        assert_eq!(ranking_board(&plain), None);
+        assert!(!window_names(&plain).any(|name| name == "ranking_board"));
+
+        let profile = load(BOARD).unwrap();
+        assert!(window_names(&profile).any(|name| name == "ranking_board"));
+        let root = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n".as_slice(),
+        )
+        .unwrap()
+        .root;
+        let tree = LayoutTree::new(&root);
+        let result = expand_for(&tree, &profile, "ranking_board", 1);
+        let mut required: Vec<_> = result.missing_required().collect();
+        required.sort_unstable();
+        assert_eq!(
+            required,
+            [
+                "base_titles",
+                "base_titles/list_titles",
+                "btn_title",
+                "img_down",
+                "img_same",
+                "img_up",
+                "scroll_rank",
+                "str_change",
+                "str_name_0",
+                "str_own",
+                "str_place_0",
+                "str_title",
+                "str_top_1",
+                "str_top_2",
+                "str_top_3",
+            ]
+        );
+        let optional: Vec<_> = result.missing_optional().collect();
+        for path in ["btn_close", "information_0", "information_1", "information_2"] {
+            assert!(optional.contains(&(path, "CSC-090A")), "{path}: {optional:?}");
+        }
+        let board = ranking_board(&profile).unwrap();
+        assert_eq!(board.titles[0].ranking, 2);
+        assert!(board.titles[0].info.is_empty());
+
+        for (social, key) in [
+            (
+                BOARD.replace("change = 'str_change'", "change = 'str_own'"),
+                "rankings.board",
+            ),
+            (
+                BOARD.replace("rows = ['str_name_0']", "rows = ['str_name_0', 'str_name_1']"),
+                "rankings.board.places",
+            ),
+            (
+                BOARD.replace("window = 'ranking_board'", "window = 'friends'"),
+                "rankings.board.window",
+            ),
+        ] {
+            let problems = load(&social)
+                .err()
+                .map(|error| error.problems)
+                .unwrap_or_default();
+            assert!(
+                problems.iter().any(|problem| problem.key.as_deref() == Some(key)),
+                "{key}: {problems:?}"
+            );
+        }
+    }
+
+    const ALLIANCE_CONFIG: &str = "[alliances]\nwindow = {tabs = {btn_state = 'btn_status'}, clan_tab = 'btn_clan', clans = \
+                            [{group = 'grp_clan_0', select = 'grp_clan_0/btn_select', name = 'grp_clan_0/text_name', \
+                            officers = [{group = 'grp_clan_0/grp_officer_0', duty = 'grp_clan_0/grp_officer_0/text_duty', \
+                            name = 'grp_clan_0/grp_officer_0/text_name'}]}], count = 'text_count', \
+                            remove_confirm = {group = 'group_purge', text = 'group_purge/str_purge', message = \
+                            'alliance.purge', ok = 'group_purge/btn_ok', cancel = 'group_purge/btn_cancel'}}";
+
+    /// CSC-052 (Q-2447): with `alliances.window` the alliance window is a social window: its tabs, clan entries,
+    /// officers, count and confirm are required, the fields of `alliance_leader`, `btn_close` and `scrollbar_notice`
+    /// optional. A repeated clan group is refused, and without the key there is no alliance window.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn csc_052_q2447_the_alliance_window_binds_its_clans_and_officers() {
+        let plain = load("").unwrap();
+        assert_eq!(alliance_window(&plain), None);
+        assert!(!window_names(&plain).any(|name| name == ALLIANCE_WINDOW));
+
+        let profile = load(ALLIANCE_CONFIG).unwrap();
+        assert!(window_names(&profile).any(|name| name == ALLIANCE_WINDOW));
+        let root = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n".as_slice(),
+        )
+        .unwrap()
+        .root;
+        let tree = LayoutTree::new(&root);
+        let result = expand_for(&tree, &profile, ALLIANCE_WINDOW, 1);
+        let mut required: Vec<_> = result.missing_required().collect();
+        required.sort_unstable();
+        assert_eq!(
+            required,
+            [
+                "btn_clan",
+                "btn_state",
+                "group_purge",
+                "group_purge/btn_cancel",
+                "group_purge/btn_ok",
+                "group_purge/str_purge",
+                "grp_clan_0",
+                "grp_clan_0/btn_select",
+                "grp_clan_0/grp_officer_0",
+                "grp_clan_0/grp_officer_0/text_duty",
+                "grp_clan_0/grp_officer_0/text_name",
+                "grp_clan_0/text_name",
+                "text_count",
+            ]
+        );
+        let optional: Vec<_> = result.missing_optional().collect();
+        for path in ALLIANCE_FIELDS {
+            assert!(optional.contains(&(*path, "CSC-052")), "{path}: {optional:?}");
+        }
+        let window = alliance_window(&profile).unwrap();
+        assert_eq!(window.clans[0].officers.len(), 1);
+        assert_eq!(window.notice, None);
+
+        let repeated = ALLIANCE_CONFIG.replace("select = 'grp_clan_0/btn_select'", "select = 'btn_clan'");
+        let problems = load(&repeated)
+            .err()
+            .map(|error| error.problems)
+            .unwrap_or_default();
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.key.as_deref() == Some("alliances.window")),
+            "{problems:?}"
+        );
+    }
 }

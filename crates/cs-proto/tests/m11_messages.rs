@@ -29,6 +29,13 @@ fn alliance_clan(sample: Sample) -> AllianceClan {
         name: sample.text(48, 0),
         members: if sample == Sample::Full { u16::MAX } else { 0 },
         symbol: if sample == Sample::Full { u16::MAX } else { 0 },
+        officers: vec![
+            AllianceOfficer {
+                name: sample.text(32, 0),
+                duty: if sample == Sample::Full { u8::MAX } else { 0 },
+            };
+            sample.count(8, 0)
+        ],
     }
 }
 
@@ -284,6 +291,9 @@ fn client_messages(sample: Sample) -> Vec<ClientMessage> {
         }),
         ClientMessage::AllianceLeave(AllianceLeave {}),
         ClientMessage::AllianceListRequest(AllianceListRequest {}),
+        ClientMessage::AllianceNoticeSet(AllianceNoticeSet {
+            text: sample.text(1024, 0),
+        }),
         ClientMessage::SymbolCheck(SymbolCheck {}),
         ClientMessage::SymbolUpload(SymbolUpload {
             width: if sample == Sample::Full { 64 } else { 8 },
@@ -411,6 +421,7 @@ fn server_messages(sample: Sample) -> Vec<ServerMessage> {
         ServerMessage::AllianceList(AllianceList {
             leader: if sample == Sample::Full { u32::MAX } else { 0 },
             clans: vec![alliance_clan(sample); sample.count(16, 0)],
+            notice: sample.text(1024, 0),
         }),
         ServerMessage::SymbolAllowed(SymbolAllowed {
             code: SocialCode::Other,
@@ -698,6 +709,7 @@ fn t_msg_41_m11_rejects_wire_errors_before_allocating() {
         (0x0c30, vec![1, 0, b'x', 33, 0, 0]),
         (0x0b01, 49u16.to_le_bytes().to_vec()),
         (0x0b0a, 1025u16.to_le_bytes().to_vec()),
+        (0x0b37, 1025u16.to_le_bytes().to_vec()),
         (0x0b13, 129u16.to_le_bytes().to_vec()),
         (0x0c33, 513u16.to_le_bytes().to_vec()),
     ];
@@ -1187,4 +1199,109 @@ fn q_2432_ranking_page_own_place_carries_its_change() {
         })
     );
     assert_eq!(ServerMessage::RankingPage(decoded).encode(0).unwrap(), &seed[4..]);
+}
+
+/// MSG-001, CSS-072, CSS-072A (Q-2447): each `AllianceList` clan ends with `officers
+/// list<{name Name, duty u8}, 8>` (u16 LE count, then each name as u16 LE length and bytes and its
+/// duty), and the list ends with `notice Text1k` (u16 LE length, then the bytes);
+/// `AllianceNoticeSet` is 0x0B37, client to server, reliable, class `social`, accepted in
+/// `in_world` only, its body the notice as a `Text1k`. The named seeds decode to these and
+/// re-encode byte for byte; a ninth officer and a 1,025-byte notice fail.
+#[test]
+fn q_2447_alliance_list_officers_notice_and_notice_set_wire_shape() {
+    use SessionState::*;
+    let officer = AllianceOfficer {
+        name: "officer".into(),
+        duty: 3,
+    };
+    let list = ServerMessage::AllianceList(AllianceList {
+        leader: 1,
+        clans: vec![AllianceClan {
+            clan: 2,
+            name: "name".into(),
+            members: 4,
+            symbol: 5,
+            officers: vec![officer.clone()],
+        }],
+        notice: "notice".into(),
+    });
+    let body = list.encode(0).unwrap();
+    let mut expected = vec![1, 0, 0, 0, 1, 0, 2, 0, 0, 0, 4, 0];
+    expected.extend(b"name");
+    expected.extend([4, 0, 5, 0, 1, 0, 7, 0]);
+    expected.extend(b"officer");
+    expected.extend([3, 6, 0]);
+    expected.extend(b"notice");
+    assert_eq!(body, expected);
+    let seed = include_bytes!("../fuzz/corpus/message_decode/m11_0b36_alliance_list");
+    assert_eq!(seed[..4], [0x36, 0x0b, 0, 0]);
+    assert_eq!(&seed[4..], body.as_slice());
+    assert_eq!(ServerMessage::decode(0x0b36, &seed[4..], 0).unwrap(), list);
+    // The old shape, without officers and notice, no longer decodes.
+    assert!(ServerMessage::decode(0x0b36, &body[..body.len() - 8 - 2 - 7 - 1 - 2], 0).is_err());
+
+    // Outside an alliance: leader 0, no clans and the empty notice.
+    let none = ServerMessage::AllianceList(AllianceList {
+        leader: 0,
+        clans: Vec::new(),
+        notice: String::new(),
+    });
+    assert_eq!(none.encode(0).unwrap(), [0, 0, 0, 0, 0, 0, 0, 0]);
+
+    let set = ClientMessage::AllianceNoticeSet(AllianceNoticeSet {
+        text: "notice".into(),
+    });
+    assert_eq!(set.id(), 0x0b37);
+    let set_body = set.encode(0).unwrap();
+    assert_eq!(set_body, [&[6, 0][..], b"notice"].concat());
+    assert_eq!(set.max_body_len(), 2 + 1024);
+    let info = client_message_info(0x0b37).unwrap();
+    assert_eq!(info.name, "AllianceNoticeSet");
+    assert!(info.reliable);
+    assert_eq!(info.class, MessageClass::Social);
+    assert_eq!(info.states, &[InWorld]);
+    assert!(server_message_info(0x0b37).is_none());
+    let seed = include_bytes!("../fuzz/corpus/message_decode/m11_0b37_alliance_notice_set");
+    assert_eq!(seed[..4], [0x37, 0x0b, 0, 0]);
+    assert_eq!(&seed[4..], set_body.as_slice());
+    assert_eq!(ClientMessage::decode(0x0b37, &seed[4..], 0).unwrap(), set);
+
+    let longest = ClientMessage::AllianceNoticeSet(AllianceNoticeSet {
+        text: "n".repeat(1024),
+    });
+    assert_eq!(
+        ClientMessage::decode(0x0b37, &longest.encode(0).unwrap(), 0).unwrap(),
+        longest
+    );
+    assert!(
+        ClientMessage::AllianceNoticeSet(AllianceNoticeSet {
+            text: "n".repeat(1025)
+        })
+        .encode(0)
+        .is_err()
+    );
+    let mut wire = 1025u16.to_le_bytes().to_vec();
+    wire.extend(b"n".repeat(1025));
+    assert!(ClientMessage::decode(0x0b37, &wire, 0).is_err());
+
+    let list_with = |officers: usize, notice: usize| {
+        ServerMessage::AllianceList(AllianceList {
+            leader: 1,
+            clans: vec![AllianceClan {
+                clan: 2,
+                name: "name".into(),
+                members: 4,
+                symbol: 5,
+                officers: vec![officer.clone(); officers],
+            }],
+            notice: "n".repeat(notice),
+        })
+    };
+    let full = list_with(8, 1024);
+    assert_eq!(
+        ServerMessage::decode(0x0b36, &full.encode(0).unwrap(), 0).unwrap(),
+        full
+    );
+    assert!(list_with(9, 0).encode(0).is_err());
+    assert!(list_with(0, 1025).encode(0).is_err());
 }

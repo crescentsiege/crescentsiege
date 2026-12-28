@@ -273,6 +273,13 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             "Eligible duty IDs.",
         );
     }
+    // CSS-072A (Q-2447): the duties whose members `AllianceList` lists as their clan's officers.
+    bind(
+        "alliances.officer_duties",
+        array(ValueType::int(1, 254), 8),
+        empty(),
+        "Officer duty IDs.",
+    );
     bind(
         "clans.cloak_hidden_zones",
         array(uint(U16), 32),
@@ -677,6 +684,10 @@ const INTEGERS: &[(&str, i64, i64, i64, &str)] = &[
     ("clans.donate_min_counter", 0, i64::MAX, 0, "Donate min counter."),
     ("clans.donate_max", 1, i64::MAX, 1000000000, "Donate max."),
     ("alliances.max_clans", 1, 16, 4, "Max clans."),
+    // CSS-072A (Q-2447): officers listed per clan in `AllianceList`, and the bytes of the alliance's notice
+    // (0 refuses notices).
+    ("alliances.officers", 0, 8, 4, "Officers."),
+    ("alliances.notice_max", 0, 1024, 0, "Notice max."),
     ("clans.war.record_days", 0, U16, 7, "Record days."),
     ("clans.symbol.cost", 0, i64::MAX, 0, "Cost."),
     ("clans.symbol.send_rate", 1, 200, 20, "Send rate."),

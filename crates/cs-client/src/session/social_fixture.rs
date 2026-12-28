@@ -19,6 +19,8 @@ pub(super) fn validate_request(message: &ClientMessage) -> Result<(), String> {
             check((1..=254).contains(duty), "ClanSetDuty.duty must be in 1..=254")
         }
         ClanNoticeSet { text } => text_len("ClanNoticeSet.text", text, 1024),
+        ClanMemberNoteSet { text } => text_len("ClanMemberNoteSet.text", text, 128),
+        AllianceNoticeSet { text } => text_len("AllianceNoticeSet.text", text, 1024),
         ClanDonate { amount } => check(*amount > 0, "ClanDonate.amount must be positive"),
         AllianceRemove { clan } => check(*clan > 0, "AllianceRemove.clan must be positive"),
         SymbolUpload {
@@ -107,6 +109,7 @@ pub(super) fn validate_message(message: &ServerMessage) -> Result<(), String> {
             limit("ClanMembers.members", members.len(), 256)?;
             for member in members {
                 name(&member.name)?;
+                text_len("ClanMembers.members.note", &member.note, 128)?;
             }
         }
         ClanInfo { clan: Some(clan), .. } => {
@@ -131,10 +134,15 @@ pub(super) fn validate_message(message: &ServerMessage) -> Result<(), String> {
                 name(&entry.name)?;
             }
         }
-        AllianceList { clans, .. } => {
+        AllianceList { clans, notice, .. } => {
             limit("AllianceList.clans", clans.len(), 16)?;
+            text_len("AllianceList.notice", notice, 1024)?;
             for clan in clans {
                 clan_name(&clan.name)?;
+                limit("AllianceList.clans.officers", clan.officers.len(), 8)?;
+                for officer in &clan.officers {
+                    name(&officer.name)?;
+                }
             }
         }
         ClanSymbol {

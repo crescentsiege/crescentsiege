@@ -66,6 +66,16 @@ strings! { ItemString {
     ShopSold, "items.shop.sold", ["item", "count", "price"], true;
     ShopSellConfirm, "items.shop.sell_confirm", ["item"], true;
     ShopTooMany, "items.shop.too_many", [], true;
+    // IWN-063A (Q-2413)
+    ShopModeBuy, "items.shop.mode_buy", [], true;
+    ShopModeSell, "items.shop.mode_sell", [], true;
+    ShopNoSellMode, "items.shop.no_sell_mode", [], true;
+    ShopTotalBuy, "items.shop.total_buy", [], true;
+    ShopTotalSell, "items.shop.total_sell", [], true;
+    ShopBasketBuy, "items.shop.basket_buy", [], true;
+    ShopBasketSell, "items.shop.basket_sell", [], true;
+    ShopCommitBuy, "items.shop.commit_buy", [], true;
+    ShopCommitSell, "items.shop.commit_sell", [], true;
     LootTooHeavy, "items.code.loot_take.too_heavy", [], true;
     RepairTitle, "items.repair.title", [], true;
     RepairMax, "items.repair.max", ["durability_max"], true;

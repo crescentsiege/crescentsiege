@@ -44,6 +44,8 @@ mod declared_args;
 mod release;
 use release::{Content, REALM, Release};
 
+#[path = "unit_server/alliance_notices.rs"]
+mod alliance_notices;
 #[path = "unit_server/anywhere_window.rs"]
 mod anywhere_window;
 #[path = "unit_server/audit_files.rs"]
@@ -124,6 +126,8 @@ mod parties;
 mod quest_runs;
 #[path = "unit_server/quests.rs"]
 mod quests;
+#[path = "unit_server/remote_trades.rs"]
+mod remote_trades;
 #[path = "unit_server/replay_state.rs"]
 mod replay_state;
 #[path = "unit_server/runtime.rs"]

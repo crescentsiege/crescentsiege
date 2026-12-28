@@ -638,6 +638,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("AllianceRemove", "SocialResult(NotInClan)", "=", "="),
     ("AllianceLeave", "SocialResult(NotInClan)", "=", "="),
     ("AllianceListRequest", "AllianceList", "=", "="),
+    ("AllianceNoticeSet", "SocialResult(NotInClan)", "=", "="),
     ("SymbolCheck", "SymbolAllowed(NoPermission)", "=", "="),
     ("SymbolUpload", "SocialResult(NoPermission)", "=", "="),
     ("SymbolRequest", "ClanSymbol", "=", "="),

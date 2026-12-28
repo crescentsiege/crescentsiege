@@ -24,6 +24,9 @@ pub struct Clan {
     pub wins: u32,
     pub losses: u32,
     pub last_transfer: Option<i64>,
+    /// CSS-072A: the notice of the alliance this clan leads, empty for none and for a clan that leads
+    /// none. It is stored on the leader's alliance row and goes with the alliance.
+    pub alliance_notice: String,
 }
 
 impl Clan {
@@ -49,6 +52,7 @@ impl Clan {
             wins: 0,
             losses: 0,
             last_transfer: None,
+            alliance_notice: String::new(),
         }
     }
 }

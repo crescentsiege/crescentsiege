@@ -1143,6 +1143,9 @@ pub enum ServerMessage {
     AllianceList {
         leader: ClanId,
         clans: Vec<AllianceClan>,
+        /// CSC-052, CSS-072A (Q-2447): the alliance's notice.
+        #[serde(default)]
+        notice: String,
     },
     SymbolAllowed {
         code: SocialCode,

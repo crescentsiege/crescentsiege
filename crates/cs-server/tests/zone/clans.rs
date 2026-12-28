@@ -461,7 +461,7 @@ fn link_alliance(path: &std::path::Path, leader: u32, other: u32) {
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO alliances VALUES (?1, ?1, 0), (?2, ?1, 0)",
+        "INSERT INTO alliances (clan, alliance, joined) VALUES (?1, ?1, 0), (?2, ?1, 0)",
         [leader, other],
     )
     .unwrap();

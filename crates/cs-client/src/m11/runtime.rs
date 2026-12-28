@@ -564,7 +564,8 @@ impl FrontRuntime {
         }
     }
 
-    fn social_utc(&self) -> u64 {
+    /// The server's UTC seconds now (`ServerClock`), else the machine's.
+    pub(super) fn social_utc(&self) -> u64 {
         self.social.clock.map_or_else(
             || {
                 std::time::SystemTime::now()

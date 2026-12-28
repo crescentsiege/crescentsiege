@@ -788,6 +788,7 @@ fn t_csc_08_hold_toggle_reuse_top_clans_and_shared_marks() {
                     Some(OwnRank {
                         place: 5,
                         score: 8500,
+                        change: 0,
                     }),
                 ),
             )],

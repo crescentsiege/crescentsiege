@@ -36,6 +36,10 @@ pub enum ClientMessage {
     },
     ClanMembersRequest {},
     ClanTransferCandidatesRequest {},
+    /// CSC-025 (Q-2425): sets the player's own note (CSS-050A).
+    ClanMemberNoteSet {
+        text: String,
+    },
     ClanTransfer {
         name: Name,
     },
@@ -64,6 +68,10 @@ pub enum ClientMessage {
     },
     AllianceLeave {},
     AllianceListRequest {},
+    /// CSC-052, CSS-072A (Q-2447): sets the alliance's notice; an empty text clears it.
+    AllianceNoticeSet {
+        text: String,
+    },
 
     // Symbols.
     SymbolCheck {},

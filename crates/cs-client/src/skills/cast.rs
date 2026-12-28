@@ -117,6 +117,10 @@ struct Landing {
     until: f64,
     overlay: Option<u64>,
     melee_target: Option<EntityId>,
+    /// SKC-054 (Q-2450, Q-2451): a later `SkillEffect` of a cast that has already landed (an over-time tick,
+    /// SKS-054): its entries change hp, the target bar and the HUD lines, but it plays no `target_effect`, no shake
+    /// and no `hit` overlay.
+    repeat: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -568,19 +572,26 @@ impl FrontRuntime {
                     (active.id == Some(*cast) && caster.is_none_or(|caster| active.caster == caster))
                         .then_some(token)
                 });
+                // SKC-054 (Q-2450, Q-2451): a cast that has landed still lands each later `SkillEffect` (its over-time
+                // ticks, SKS-054), which touches nothing of the cast's presentation: only the first changes the cast
+                // and stops its projectiles.
+                let mut repeat = false;
                 if let Some(active) = token.and_then(|token| world.skills.active.get_mut(&token)) {
-                    if matches!(active.phase, Phase::Landed | Phase::Cancelled) {
+                    if active.phase == Phase::Cancelled {
                         return;
                     }
-                    active.phase = Phase::Landed;
-                    if *blocked
-                        && entries.is_empty()
-                        && let Some(serial) = active.overlay
-                    {
-                        world.store.set_skill_strike_target(active.caster, serial, None);
+                    repeat = active.phase == Phase::Landed;
+                    if !repeat {
+                        active.phase = Phase::Landed;
+                        if *blocked
+                            && entries.is_empty()
+                            && let Some(serial) = active.overlay
+                        {
+                            world.store.set_skill_strike_target(active.caster, serial, None);
+                        }
                     }
                 }
-                if let Some(token) = token {
+                if let Some(token) = token.filter(|_| !repeat) {
                     world.skills.visuals.push(CastVisual::Stop {
                         token,
                         flight_only: true,
@@ -600,6 +611,7 @@ impl FrontRuntime {
                         overlay,
                         melee_target,
                         until: now + self.content.profile.float("skills.landing_wait").unwrap_or(1.0),
+                        repeat,
                     });
                 }
                 self.update_skill_lock();
@@ -1210,8 +1222,10 @@ impl FrontRuntime {
     }
 
     fn present_skill_landing(&mut self, landing: Landing) {
+        // SKC-054 (Q-2451): an over-time tick plays no `target_effect` and no shake.
         let visual = self
             .skill(landing.skill)
+            .filter(|_| !landing.repeat)
             .and_then(|skill| self.skill_landing_visual(skill, &landing));
         // TST-051A item 4 (Q-2386): an entry of a skill that takes hp as it lands is a blow.
         let damaging = takes_hp(self.content.tables.get("skill_effects"), landing.skill);
@@ -1221,7 +1235,8 @@ impl FrontRuntime {
         let own = landing.caster.is_some() && world.store.own() == landing.caster;
         for hit in &landing.entries {
             let _ = world.store.set_hp(hit.target, hit.hp_pct);
-            if hit.hp < 0 && landing.melee_target != Some(hit.target) {
+            // SKC-054 (Q-2451): nor does a tick start the `hit` overlay.
+            if hit.hp < 0 && !landing.repeat && landing.melee_target != Some(hit.target) {
                 world.store.react_to_skill(hit.target);
             }
         }

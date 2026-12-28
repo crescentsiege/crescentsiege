@@ -159,6 +159,50 @@ pub fn jitter(rng: &mut Rng, mean: Duration) -> Duration {
     mean.mul_f64(0.5 + f64::from(rng.unit()))
 }
 
+/// How a bot retries a login, or a registration, that the server refused `RateLimited`
+/// (engine#176): the realm's password-hashing pool was full, which passes. The bot waits, logs in
+/// again on a new connection, and is a failure only once its retries are spent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginBackoff {
+    /// The wait before the first retry, doubling for each next one.
+    pub first: Duration,
+    /// The longest wait.
+    pub max: Duration,
+    /// Retries before the bot gives up.
+    pub retries: u32,
+}
+
+impl Default for LoginBackoff {
+    /// 1 s doubling to 8 s, five retries: about 23 s of waiting in all.
+    fn default() -> Self {
+        Self {
+            first: Duration::from_secs(1),
+            max: Duration::from_secs(8),
+            retries: 5,
+        }
+    }
+}
+
+impl LoginBackoff {
+    /// The wait before retry `retry` (0 for the first): `first` doubled per earlier retry, at
+    /// most `max`, and at least the server's `retry_after` (seconds). `None` once the retries are
+    /// spent, or when the server asks for a longer wait than `max`: a lockout, not a busy pool.
+    pub fn delay(&self, retry: u32, retry_after: Option<u32>) -> Option<Duration> {
+        if retry >= self.retries {
+            return None;
+        }
+        let asked = Duration::from_secs(u64::from(retry_after.unwrap_or(0)));
+        if asked > self.max {
+            return None;
+        }
+        let doubled = self
+            .first
+            .saturating_mul(1_u32.checked_shl(retry).unwrap_or(u32::MAX))
+            .min(self.max);
+        Some(doubled.max(asked))
+    }
+}
+
 /// How a soak session ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEnd {
@@ -1320,6 +1364,34 @@ mod tests {
             "logins: 2 timed, p50 0.2 ms p95 1.8 ms p99 1.8 ms max 1.8 ms mean 1.0 ms"
         );
         assert_eq!(latency_line("logins", &mut []), "logins: none timed");
+    }
+
+    #[test]
+    fn srv_010_a_rate_limited_login_backs_off_doubling_to_a_cap_and_gives_up() {
+        let backoff = LoginBackoff::default();
+        let waits: Vec<_> = (0..6).map(|retry| backoff.delay(retry, None)).collect();
+        let secs = |s: u64| Some(Duration::from_secs(s));
+        assert_eq!(waits, [secs(1), secs(2), secs(4), secs(8), secs(8), None]);
+        // The server's `retry_after` is a floor up to the cap; past the cap it is a lockout.
+        assert_eq!(backoff.delay(0, Some(1)), secs(1));
+        assert_eq!(backoff.delay(0, Some(3)), secs(3));
+        assert_eq!(backoff.delay(3, Some(2)), secs(8));
+        assert_eq!(backoff.delay(0, Some(8)), secs(8));
+        assert_eq!(backoff.delay(0, Some(900)), None);
+        // A long run of retries never overflows.
+        let long = LoginBackoff {
+            retries: u32::MAX,
+            ..backoff
+        };
+        assert_eq!(long.delay(40, None), secs(8));
+        assert_eq!(
+            LoginBackoff {
+                retries: 0,
+                ..backoff
+            }
+            .delay(0, None),
+            None
+        );
     }
 
     #[test]

@@ -2216,6 +2216,47 @@ value_text='fixture.work'
         assert!(!missing.contains(&"nation_image_1"));
     }
 
+    /// WKC-001 (Q-2427): the vote board's nation pictures may be texts standing for them: the own nation's text is
+    /// bound and the other's is kept to be hidden. Another window's nation pictures stay images.
+    #[test]
+    fn wkc_001_q2427_vote_board_nation_pictures_may_be_texts() {
+        let ids = "nation_image_1 = 'str_first'\nnation_image_2 = 'str_second'\n";
+        let profile = profile(
+            &[(
+                "profile/wkc.toml",
+                &format!("[wkc.windows.vote_board.ids]\n{ids}[wkc.windows.election.ids]\n{ids}"),
+            )],
+            "'wkc'",
+        );
+        let mut children = String::new();
+        for id in ["str_first", "str_second"] {
+            children.push_str(&fixture_control(id, "text"));
+        }
+        let root = fixture(&children);
+        let tables = BTreeMap::new();
+        let board = expand(&profile, "vote_board", 1, &root, &tables);
+        assert_eq!(resolved_path(&board, "nation_image_1"), Some(&[0][..]));
+        assert_eq!(resolved_path(&board, "nation_image_2"), Some(&[1][..]));
+        let other = board
+            .bindings
+            .iter()
+            .find(|entry| entry.path == "nation_image_2")
+            .map(|entry| entry.requirement);
+        assert_eq!(other, Some(Requirement::HideOnly));
+        let tree = LayoutTree::new(&root);
+        let lookup = world::Lookup::for_nation(&tree, &profile, "vote_board", 1).unwrap();
+        assert_eq!(
+            world::nation_images(&lookup)
+                .map(|(nation, _)| nation)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let election = expand(&profile, "election", 1, &root, &tables);
+        assert_eq!(resolved_path(&election, "nation_image_1"), None);
+        let lookup = world::Lookup::for_nation(&tree, &profile, "election", 1).unwrap();
+        assert_eq!(world::nation_images(&lookup).count(), 0);
+    }
+
     #[test]
     fn optional_bindings_cite_their_spec_rule() {
         let profile = profile(&[], "");

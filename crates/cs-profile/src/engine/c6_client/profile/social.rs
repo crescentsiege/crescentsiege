@@ -230,6 +230,69 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         ProfileValue::List(vec![]),
         "Mark wide.",
     ))?;
+    // CSC-025 (Q-2425): the clan in a window of its own; unset keeps the clan pages.
+    let path = || ValueType::string(256);
+    let editor = || {
+        record(
+            &[
+                ("button", path()),
+                ("group", path()),
+                ("entry", path()),
+                ("ok", path()),
+                ("cancel", path()),
+            ],
+            &[("count", path())],
+        )
+    };
+    let member_row = record(
+        &[
+            ("group", path()),
+            ("select", path()),
+            ("duty", path()),
+            ("name", path()),
+            ("level", path()),
+        ],
+        &[("note", path()), ("last", path()), ("picture", path())],
+    );
+    schema.register(binding(
+        "clans.window",
+        optional(record(
+            &[("rows", ValueType::list(member_row, 1, 32))],
+            &[
+                ("tabs", map(path(), path(), 16)),
+                (
+                    "class_pictures",
+                    array(
+                        record(
+                            &[("suffix", ValueType::string(64))],
+                            &[
+                                ("classes", array(uint(65535), 64)),
+                                ("nations", array(uint(255), 16)),
+                            ],
+                        ),
+                        64,
+                    ),
+                ),
+                ("online_text", ValueType::StringId),
+                (
+                    "last_text",
+                    record(
+                        &[
+                            ("online", ValueType::StringId),
+                            ("hours", ValueType::StringId),
+                            ("days", ValueType::StringId),
+                            ("unknown", ValueType::StringId),
+                        ],
+                        &[],
+                    ),
+                ),
+                ("notice", editor()),
+                ("note", editor()),
+            ],
+        )),
+        ProfileValue::Unset,
+        "The clan window shown in place of the clan pages: its tabs, member rows, class pictures, texts and editors.",
+    ))?;
     schema.register(binding(
         "clans.tab",
         record(
@@ -470,6 +533,42 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         ProfileValue::Unset,
         "Count text member.",
     ))?;
+    // CSC-052 (Q-2447): the alliance in a window of its own; unset keeps the alliance pages.
+    let officer = record(&[("group", path()), ("duty", path()), ("name", path())], &[]);
+    let alliance_clan = record(
+        &[("group", path()), ("select", path()), ("name", path())],
+        &[("officers", array(officer, 8))],
+    );
+    schema.register(binding(
+        "alliances.window",
+        optional(record(
+            &[("clans", ValueType::list(alliance_clan, 1, 16))],
+            &[
+                ("tabs", map(path(), path(), 16)),
+                ("clan_tab", path()),
+                ("count", path()),
+                ("count_text", ValueType::StringId),
+                ("notice_text", path()),
+                ("notice", editor()),
+                (
+                    "remove_confirm",
+                    record(
+                        &[
+                            ("group", path()),
+                            ("text", path()),
+                            ("message", ValueType::StringId),
+                            ("ok", path()),
+                            ("cancel", path()),
+                        ],
+                        &[],
+                    ),
+                ),
+            ],
+        )),
+        ProfileValue::Unset,
+        "The alliance window shown in place of the alliance pages: its tabs, clans with their officers, count, notice, \
+         notice editor and remove confirmation.",
+    ))?;
     schema.register(binding(
         "clans.points.fields",
         array(
@@ -601,6 +700,53 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         ),
         ProfileValue::List(vec![]),
         "Windows.",
+    ))?;
+    // CSC-090A (Q-2432): one window for several rankings; unset leaves no such window.
+    schema.register(binding(
+        "rankings.board",
+        optional(record(
+            &[
+                ("window", path()),
+                (
+                    "titles",
+                    ValueType::list(
+                        record(
+                            &[("ranking", uint(255)), ("title", ValueType::StringId)],
+                            &[("info", array(ValueType::StringId, 3))],
+                        ),
+                        1,
+                        16,
+                    ),
+                ),
+                ("top", ValueType::list(path(), 3, 3)),
+                ("places", ValueType::list(path(), 1, 32)),
+                ("rows", ValueType::list(path(), 1, 32)),
+                (
+                    "own",
+                    record(&[("control", path()), ("text", ValueType::StringId)], &[]),
+                ),
+                ("own_none", ValueType::StringId),
+                ("change", path()),
+                ("arrows", ValueType::list(path(), 3, 3)),
+                ("scroll", path()),
+                (
+                    "chooser",
+                    record(
+                        &[
+                            ("button", path()),
+                            ("group", path()),
+                            ("list", path()),
+                            ("current", path()),
+                        ],
+                        &[],
+                    ),
+                ),
+            ],
+            &[],
+        )),
+        ProfileValue::Unset,
+        "The ranking board: its window, titles, top three, rows, own place, change, arrows, scroll bar and title \
+         chooser.",
     ))?;
     schema.register(binding(
         "rankings.top_clans",

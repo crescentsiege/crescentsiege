@@ -799,3 +799,64 @@ fn css_050a_a_member_note_is_stored_with_the_membership_and_goes_with_it() {
     write(&db, vec![with(other, 2, "")], vec![]);
     assert_eq!(notes(&db), [(chief, String::new()), (other, String::new())]);
 }
+
+/// CSS-072A (Q-2447): the alliance's notice is stored on the leader's alliance row from its
+/// record's `alliance_notice` and loaded back with it; a clan that leads no alliance stores none
+/// (it has no such row) and loads ''; ending the alliance deletes the row and the notice with it,
+/// and an alliance the clan forms again starts without one.
+#[test]
+fn css_072a_the_alliance_notice_is_stored_on_the_leaders_row_and_ends_with_the_alliance() {
+    let (db, _) = store();
+    let accounts = account(&db, "Allies");
+    let chief = character(&db, accounts, WORLD, 0, "Leader", 1, 0);
+    let other = character(&db, accounts, WORLD, 1, "Partner", 1, 0);
+    let lead = created(create(&db, "Lanterns", chief, None));
+    let ally = created(create(&db, "Kites", other, None));
+    let write = |db: &SqliteStorage, id: u32, notice: &str, alliances: Vec<(u32, u32)>| {
+        let mut update = change(record(db, id));
+        update.clan.alliance_notice = notice.into();
+        update.alliances = alliances;
+        clan(
+            db,
+            Request::Change {
+                actor: None,
+                change: update,
+            },
+        );
+    };
+    let notices = |db: &SqliteStorage| -> Vec<(u32, String)> {
+        let mut rows: Vec<_> = load(db)
+            .clans
+            .into_iter()
+            .map(|clan| (clan.id, clan.alliance_notice))
+            .collect();
+        rows.sort();
+        rows
+    };
+    // Outside an alliance a notice has nowhere to go.
+    write(&db, lead, "Ignored", vec![]);
+    assert_eq!(notices(&db), [(lead, String::new()), (ally, String::new())]);
+
+    write(&db, lead, "", vec![(lead, lead), (ally, lead)]);
+    write(&db, lead, "Hold the\nbridge", vec![]);
+    assert_eq!(
+        notices(&db),
+        [(lead, "Hold the\nbridge".to_owned()), (ally, String::new())]
+    );
+    assert_eq!(
+        number(&db, "SELECT count(*) FROM alliances WHERE notice != ''"),
+        1
+    );
+    // A member clan's record carries none and writes none.
+    write(&db, ally, "Not mine", vec![]);
+    assert_eq!(notices(&db)[0], (lead, "Hold the\nbridge".to_owned()));
+    assert_eq!(notices(&db)[1], (ally, String::new()));
+
+    // The alliance ends: every row goes, the notice with them, whatever the record still says.
+    write(&db, ally, "", vec![(lead, 0), (ally, 0)]);
+    assert_eq!(number(&db, "SELECT count(*) FROM alliances"), 0);
+    write(&db, lead, "Stale", vec![]);
+    assert_eq!(notices(&db), [(lead, String::new()), (ally, String::new())]);
+    write(&db, lead, "", vec![(lead, lead), (ally, lead)]);
+    assert_eq!(notices(&db), [(lead, String::new()), (ally, String::new())]);
+}

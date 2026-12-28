@@ -197,7 +197,7 @@ impl NpcWindows {
             .menu_input(core, ui, windows, frame)
             .into_iter()
             .collect::<Vec<_>>();
-        effects.extend(self.npc.shop.buttons(core, ui, windows, frame));
+        effects.extend(self.npc.shop.buttons(core, ui, windows, data, frame));
         effects.extend(self.storage.buttons(core, ui, windows, data, frame));
         if !effects.is_empty() || core.count.is_some() {
             return Some(effects);
@@ -245,6 +245,15 @@ impl NpcWindows {
             Gesture::Drop(hand) if let Some(cell) = cell.filter(|cell| !core.locked(cell.window)) => {
                 effects.extend(self.npc_drop(core, ui, windows, data, hand, cell));
             }
+            // IWN-063A (Q-2413): a basket item dragged out of the basket, onto no cell, leaves it.
+            Gesture::Drop(Hand {
+                cell:
+                    Cell {
+                        source: Source::Basket(index),
+                        ..
+                    },
+                ..
+            }) => self.npc.shop.take_out(core, index),
             Gesture::Right(cell, item) => {
                 let hand = Hand {
                     cell,
@@ -254,6 +263,8 @@ impl NpcWindows {
                 let profile = data.profile;
                 if Some(hand.cell.window) == shop {
                     match hand.cell.source {
+                        // IWN-063A (Q-2413): a right press on a basket cell takes its item out.
+                        Source::Basket(index) => self.npc.shop.take_out(core, index),
                         Source::Shop(..) if profile.bool("iwn.shop.right_click_buy").unwrap_or(true) => {
                             effects.extend(self.npc.shop.buy(core, ui, windows, data, hand, None));
                         }
@@ -292,6 +303,14 @@ impl NpcWindows {
                 .any(|area| area.id == id && area.kind == AreaKind::Bag)
         };
         match (hand.cell.source, cell.source) {
+            // IWN-063A (Q-2413): dropped back on the basket it stays; dropped anywhere else it leaves the basket.
+            (Source::Basket(_), Source::Basket(_)) => Vec::new(),
+            (Source::Basket(index), _) => {
+                self.npc.shop.take_out(core, index);
+                Vec::new()
+            }
+            (Source::Shop(..), Source::Basket(_)) => self.npc.shop.buy(core, ui, windows, data, hand, None),
+            (Source::Place(_), Source::Basket(_)) => self.npc.shop.sell(core, ui, windows, data, hand, false),
             (Source::Place(from), Source::Place(to)) if bag(from.0) && bag(to.0) => {
                 Inventory::send_move(core, ui, data, hand.cell.window, from, to)
             }

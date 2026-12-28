@@ -58,6 +58,7 @@ pub(crate) fn action_key(action: SocialAction) -> Option<&'static str> {
         SocialAction::SymbolCheck => "symbol_check",
         SocialAction::SymbolUpload => "symbol_upload",
         SocialAction::Ranking => "ranking",
+        SocialAction::AllianceNotice => "alliance_notice",
         _ => return None,
     })
 }

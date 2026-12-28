@@ -269,6 +269,8 @@ fn replies(pixels: &str) -> Vec<(String, Reply)> {
                     level: 7,
                     class: 3,
                     online: true,
+                    last_online: None,
+                    note: String::new(),
                 }],
             },
         ),
@@ -357,7 +359,9 @@ fn replies(pixels: &str) -> Vec<(String, Reply)> {
                     name: "Harbor".into(),
                     members: 4,
                     symbol: 8,
+                    officers: vec![],
                 }],
+                notice: String::new(),
             },
         ),
         (
@@ -552,7 +556,11 @@ fn replies(pixels: &str) -> Vec<(String, Reply)> {
                     score: -3,
                     change: -1,
                 }],
-                own: Some(OwnRank { place: 7, score: -7 }),
+                own: Some(OwnRank {
+                    place: 7,
+                    score: -7,
+                    change: 0,
+                }),
             },
         ),
     ];

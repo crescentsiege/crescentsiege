@@ -40,6 +40,12 @@ pub struct ClanMember {
     pub level: u16,
     pub class: u16,
     pub online: bool,
+    /// CSC-025 (Q-2425): UTC seconds of a member's last time in the world, only for a member not online.
+    #[serde(default)]
+    pub last_online: Option<super::scenes::UtcTime>,
+    /// CSC-025 (Q-2425): the member's own note (CSS-050A).
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -64,6 +70,17 @@ pub struct AllianceClan {
     pub name: ClanName,
     pub members: u16,
     pub symbol: u16,
+    /// CSC-052, CSS-072A (Q-2447): the clan's officers, at most 8.
+    #[serde(default)]
+    pub officers: Vec<AllianceOfficer>,
+}
+
+/// CSC-052, CSS-072A (Q-2447): an officer of an allied clan and its duty.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllianceOfficer {
+    pub name: Name,
+    pub duty: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -130,6 +147,9 @@ pub struct RankClan {
 pub struct OwnRank {
     pub place: u32,
     pub score: i64,
+    /// CSC-090A (Q-2432): the places moved since the last computing, as an entry's `change` (CSS-091).
+    #[serde(default)]
+    pub change: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -263,6 +283,8 @@ pub enum SocialAction {
     RoomSay,
     NameChange,
     Ranking,
+    /// CSS-072A (Q-2447): a refused alliance notice.
+    AllianceNotice,
     Unknown(u8),
 }
 

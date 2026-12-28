@@ -905,6 +905,30 @@ impl FrontRuntime {
             }
             return true;
         }
+        // IWN-063A (Q-2413): the shop basket's commit question.
+        if role == crate::items::npc::COMMIT_BUY || role == crate::items::npc::COMMIT_SELL {
+            if let Some(hud) = &mut self.hud {
+                let options = Options::from_profile(&self.content.profile);
+                let data = data(
+                    &self.content,
+                    &self.options.language,
+                    &hud.items.player,
+                    &hud.items.rows,
+                    &options,
+                );
+                let effects = hud.items.npc_windows.npc.shop.commit_answer(
+                    &mut hud.items.core,
+                    &self.ui.windows,
+                    &hud.item_windows,
+                    &data,
+                    answer,
+                );
+                self.item_effects(effects);
+                self.item_notices();
+                self.refresh_inventory();
+            }
+            return true;
+        }
         if role != inventory::DROP_CONFIRM {
             return false;
         }
@@ -1129,7 +1153,9 @@ impl FrontRuntime {
     fn post_item_confirmation(&mut self, id: &'static str, text: String) {
         let owner = match id {
             trade::CONFIRM => Some(trade::NAME),
-            crate::items::npc::SELL_CONFIRM => Some(crate::items::npc::SHOP),
+            crate::items::npc::SELL_CONFIRM
+            | crate::items::npc::COMMIT_BUY
+            | crate::items::npc::COMMIT_SELL => Some(crate::items::npc::SHOP),
             _ => None,
         };
         if let Some(owner) = owner
@@ -1182,7 +1208,14 @@ impl FrontRuntime {
         }
         tree.node_mut(message)?.text = Some(text);
         self.ui.windows.show(window, false);
-        if role == crate::items::npc::SELL_CONFIRM {
+        // IWN-063 (Q-1412): the shop's own questions sit on it as the count dialog does.
+        if [
+            crate::items::npc::SELL_CONFIRM,
+            crate::items::npc::COMMIT_BUY,
+            crate::items::npc::COMMIT_SELL,
+        ]
+        .contains(&role)
+        {
             let above = crate::items::core::count_dialog_above(&self.content.profile);
             crate::items::core::place_count_dialog(&mut self.ui.windows, owner, window, above);
         }

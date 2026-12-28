@@ -47,6 +47,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("reports", "close_reason", "NULL: open"),
     // CSS-050A (Q-2425): a member's own note; a member stored before notes has none.
     ("clan_members", "note", "'': no note"),
+    // CSS-072A (Q-2447): the alliance's notice on its leader's row; an alliance stored before notices has none.
+    ("alliances", "notice", "'': no notice"),
 ];
 
 /// Tables whose rows the release wrote must stay as they were, but that a migration may add

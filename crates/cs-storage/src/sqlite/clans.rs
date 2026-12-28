@@ -9,7 +9,9 @@ use super::*;
 
 const CLANS: &str = "id, nation, name, chief, tier, grade, ranking, points, method, created,
     notice, notice_setter, notice_time, symbol_version, symbol_width, symbol_height, symbol_pixels,
-    symbol_setter, symbol_time, alliance, cloak, cloak_colour, wins, losses, last_transfer";
+    symbol_setter, symbol_time, alliance, cloak, cloak_colour, wins, losses, last_transfer,
+    coalesce((SELECT a.notice FROM alliances a WHERE a.clan = clans.id AND a.alliance = clans.id
+        AND clans.alliance = clans.id), '')";
 
 fn character(row: &Row<'_>, column: usize) -> rusqlite::Result<CharId> {
     let value: i64 = row.get(column)?;
@@ -58,6 +60,7 @@ fn clan_row(row: &Row<'_>) -> rusqlite::Result<Clan> {
         wins: row.get(22)?,
         losses: row.get(23)?,
         last_transfer: row.get(24)?,
+        alliance_notice: row.get(25)?,
     })
 }
 
@@ -472,6 +475,13 @@ pub(super) fn write_change(tx: &Transaction<'_>, change: &Change) -> Result<Vec<
             .map_err(map_sqlite_err)?;
         }
     }
+    // CSS-072A: the notice of the alliance the clan leads goes on its own alliance row; a clan that leads
+    // none (or whose alliance this change ended, its rows deleted above) has no such row.
+    tx.execute(
+        "UPDATE alliances SET notice = ?2 WHERE clan = ?1 AND alliance = ?1",
+        params![clan.id, clan.alliance_notice],
+    )
+    .map_err(map_sqlite_err)?;
     let mut entries = Vec::with_capacity(change.pending.len());
     for pending in &change.pending {
         let id = tx.query_row(

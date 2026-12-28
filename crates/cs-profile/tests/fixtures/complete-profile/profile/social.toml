@@ -1,9 +1,13 @@
 [alliances]
 invite.question = "fixture.help_body"
 max_clans = 4
+notice_max = 512
+officer_duties = [1]
+officers = 4
 share_cloak = true
 count_text = ""
 count_text_member = ""
+window = { tabs = { btn_state = "btn_status" }, clan_tab = "btn_clan", clans = [{ group = "grp_clan_0", select = "grp_clan_0/btn_select", name = "grp_clan_0/text_name", officers = [{ group = "grp_clan_0/grp_officer_0", duty = "grp_clan_0/grp_officer_0/text_duty", name = "grp_clan_0/grp_officer_0/text_name" }] }], count = "text_union_count", count_text = "fixture.help_body", notice_text = "text_notice", notice = { button = "btn_notice", group = "group_notice", entry = "group_notice/edit_notice", count = "group_notice/text_byte", ok = "group_notice/btn_ok", cancel = "group_notice/btn_cancel" }, remove_confirm = { group = "group_purge", text = "group_purge/str_purge", message = "fixture.help_body", ok = "group_purge/btn_ok", cancel = "group_purge/btn_cancel" } }
 
 [blocks]
 hide_chat = false
@@ -105,6 +109,7 @@ tab = {control = "btn_clan", alt_control = "btn_knights", active = "btn_clan_act
 list_rows = 40
 member_colours = {online = 4278255360, offline = 4286611584}
 offline_duty = ""
+window = {tabs = {btn_state = "btn_status"}, rows = [{group = "group_row_0", select = "group_row_0/btn_select", duty = "group_row_0/text_duty", name = "group_row_0/text_name", level = "group_row_0/text_level", note = "group_row_0/text_note", last = "group_row_0/text_last", picture = "group_row_0/img_class_"}], class_pictures = [{classes = [1], nations = [1], suffix = "1"}], online_text = "fixture.help_body", last_text = {online = "fixture.help_body", hours = "fixture.help_body", days = "fixture.help_body", unknown = "fixture.help_body"}, notice = {button = "btn_notice", group = "group_notice", entry = "group_notice/edit_notice", count = "group_notice/text_count", ok = "group_notice/btn_ok", cancel = "group_notice/btn_cancel"}, note = {button = "btn_note", group = "group_note", entry = "group_note/edit_note", count = "group_note/text_count", ok = "group_note/btn_ok", cancel = "group_note/btn_cancel"}}
 buttons = [{control = "btn_clan_admit", shown_when = "me:clan_perm:invite"}, {control = "Btn_clan_Appoint", shown_when = "me:clan_perm:appoint & !me:selected_self"}, {control = "Btn_clan_Remove", shown_when = "me:clan_perm:remove"}, {control = "Btn_clan_transfer", shown_when = "me:clan_perm:transfer & me:selected_self"}, {control = "btn_union", shown_when = "me:clan_feature:alliance | me:in_alliance"}, {control = "btn_clan_save", shown_when = "me:clan_feature:donate"}, {control = "btn_clan_point", shown_when = "me:clan_feature:donate"}]
 appoint_duty = 2
 confirm_remove = true
@@ -202,6 +207,7 @@ request_interval = 1.0
 mark_textures = []
 mark_wide = []
 windows = []
+board = { window = "ranking_board", titles = [{ ranking = 1, title = "fixture.help_body", info = ["fixture.help_body"] }], top = ["str_top_1", "str_top_2", "str_top_3"], places = ["str_place_0"], rows = ["str_name_0"], own = { control = "str_own", text = "fixture.help_body" }, own_none = "fixture.help_body", change = "str_change", arrows = ["img_up", "img_same", "img_down"], scroll = "scroll", chooser = { button = "btn_title", group = "base_titles", list = "base_titles/list_titles", current = "str_title" } }
 top_clans = ""
 top_refresh = 600.0
 

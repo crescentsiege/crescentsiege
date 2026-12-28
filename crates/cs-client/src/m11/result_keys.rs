@@ -38,6 +38,7 @@ pub(crate) fn action_key(value: crate::session::social::SocialAction) -> &'stati
         RoomSay => "room_say",
         NameChange => "name_change",
         Ranking => "ranking",
+        AllianceNotice => "alliance_notice",
         Unknown(_) => "unknown",
     }
 }
@@ -128,7 +129,7 @@ mod tests {
                        clan_transfer clan_donate clan_method alliance_invite alliance_join alliance_remove \
                        alliance_leave symbol_check symbol_upload clan_war clan_battle friend_add friend_remove \
                        block_add block_remove mail_send mail_take mail_delete mail_read room_create room_enter \
-                       room_leave room_password room_kick room_say name_change ranking";
+                       room_leave room_password room_kick room_say name_change ranking alliance_notice";
         let mut clan_actions = 0;
         for name in actions.split_whitespace() {
             let action: SocialAction = serde::Deserialize::deserialize(toml::Value::from(name)).unwrap();
@@ -138,7 +139,7 @@ mod tests {
                 clan_actions += 1;
             }
         }
-        assert_eq!(clan_actions, 20);
+        assert_eq!(clan_actions, 21);
         assert_eq!(super::action_key(SocialAction::Unknown(200)), "unknown");
     }
 }

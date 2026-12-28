@@ -96,6 +96,11 @@ impl Bot {
         self.send(ClientMessage::AllianceLeave(cs_proto::AllianceLeave {}))
     }
 
+    /// CSS-072A: set the notice of the alliance the sender's clan leads.
+    pub fn alliance_notice_set(&self, request: cs_proto::AllianceNoticeSet) -> Result<(), BotError> {
+        self.send(ClientMessage::AllianceNoticeSet(request))
+    }
+
     pub fn alliance_list_request(&self) -> Result<(), BotError> {
         self.send(ClientMessage::AllianceListRequest(
             cs_proto::AllianceListRequest {},

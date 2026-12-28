@@ -2098,3 +2098,6 @@ fn t_iwn_12_loot_from_corpse_and_bundle() {
     assert!(!shown(&front, "loot"));
     assert!(item_core(&front).copy.loot.is_none());
 }
+
+#[path = "shop_basket.rs"]
+mod shop_basket;

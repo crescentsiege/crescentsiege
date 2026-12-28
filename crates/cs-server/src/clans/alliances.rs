@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use cs_proto::{AllianceAnswer, AllianceClan, AllianceInvited, AllianceList, EntityId};
+use cs_proto::{AllianceAnswer, AllianceClan, AllianceInvited, AllianceList, AllianceOfficer, EntityId};
 
-use super::{api::ClanService, *};
+use super::{api::ClanService, requests::member_order, settings::clean, *};
 
 #[derive(Debug)]
 pub(crate) struct Invitation {
@@ -254,6 +254,41 @@ impl ClanService {
     }
 }
 
+impl ClanService {
+    /// CSS-072A: `AllianceNoticeSet` from `id` sets the notice of the alliance its clan leads:
+    /// cleaned as a clan's notice (CSS-050, line breaks kept), at most `alliances.notice_max`
+    /// bytes, empty clearing it. The refusals come in the order `not_in_clan`, `not_member` (the
+    /// clan is in no alliance), `no_permission` (the clan does not lead it, or the duty lacks
+    /// `alliance`), `not_allowed` (`notice_max` 0), `too_long`; a clan write in flight is refused
+    /// `busy` after them all, when the write begins.
+    pub(super) fn alliance_notice(
+        &self,
+        state: &State,
+        id: CharId,
+        raw: &str,
+    ) -> Result<Planned, SocialCode> {
+        let settings = &self.0.settings;
+        let group = state.group(id).ok_or(SocialCode::NotInClan)?;
+        let member = group.members.get(&id).ok_or(SocialCode::NotInClan)?;
+        if group.record.alliance == 0 {
+            return Err(SocialCode::NotMember);
+        }
+        if group.record.alliance != group.record.id || !settings.permits(member.duty, "alliance") {
+            return Err(SocialCode::NoPermission);
+        }
+        if settings.alliance_notice_max == 0 {
+            return Err(SocialCode::NotAllowed);
+        }
+        let text = clean(raw, true);
+        if text.len() > settings.alliance_notice_max {
+            return Err(SocialCode::TooLong);
+        }
+        let mut change = group.change();
+        change.clan.alliance_notice = text;
+        Ok(Planned::update(Some(id), change, ChangeReply::AllianceNotice))
+    }
+}
+
 impl State {
     pub(super) fn alliance_clans(&self, alliance: u32) -> impl Iterator<Item = &Group> {
         self.alliances
@@ -268,6 +303,10 @@ impl State {
             if let Some(group) = self.clans.get_mut(&clan) {
                 let old = group.record.alliance;
                 group.record.alliance = alliance;
+                if old != alliance {
+                    // CSS-072A: the notice of an alliance the clan led ends with it.
+                    group.record.alliance_notice.clear();
+                }
                 if let Some(group) = self.alliances.get_mut(&old) {
                     group.remove(&clan);
                     if group.is_empty() {
@@ -311,25 +350,66 @@ impl State {
         peers
     }
 
-    pub(super) fn alliance_list(&mut self, id: CharId, now: Instant) {
+    /// CSS-072: `AllianceListRequest` is answered at most once per 3 s per connection.
+    pub(super) fn alliance_list(&mut self, settings: &Settings, id: CharId, now: Instant) {
         if !self.admit_interval(id, RequestInterval::AllianceList, now, Duration::from_secs(3)) {
             return;
         }
+        self.send(id, ServerMessage::AllianceList(self.alliance_reply(settings, id)));
+    }
+
+    /// CSS-072, CSS-072A: the alliance list `id` is sent: the leader and every clan with its member
+    /// count, symbol version and officers, and the alliance's notice; leader 0, no clans and no
+    /// notice for a requester outside an alliance.
+    pub(super) fn alliance_reply(&self, settings: &Settings, id: CharId) -> AllianceList {
         let leader = self.group(id).map_or(0, |group| group.record.alliance);
-        let clans = if leader == 0 {
-            Vec::new()
-        } else {
-            self.alliance_clans(leader)
-                .take(16)
-                .map(|group| AllianceClan {
-                    clan: group.record.id,
-                    name: group.record.name.clone(),
-                    members: group.member_count(),
-                    symbol: group.record.symbol.version,
-                })
-                .collect()
-        };
-        self.send(id, ServerMessage::AllianceList(AllianceList { leader, clans }));
+        if leader == 0 {
+            return AllianceList {
+                leader,
+                clans: Vec::new(),
+                notice: String::new(),
+            };
+        }
+        let clans = self
+            .alliance_clans(leader)
+            .take(16)
+            .map(|group| AllianceClan {
+                clan: group.record.id,
+                name: group.record.name.clone(),
+                members: group.member_count(),
+                symbol: group.record.symbol.version,
+                officers: self.officers(settings, group),
+            })
+            .collect();
+        let notice = self
+            .clans
+            .get(&leader)
+            .and_then(|group| wire_notice(&group.record.alliance_notice))
+            .unwrap_or_default();
+        AllianceList {
+            leader,
+            clans,
+            notice,
+        }
+    }
+
+    /// CSS-072A: the members of `group` whose duty is in `alliances.officer_duties`, online or
+    /// not, in the member list's order (the duty's `sort` first), the first `alliances.officers`.
+    fn officers(&self, settings: &Settings, group: &Group) -> Vec<AllianceOfficer> {
+        let mut officers: Vec<_> = group
+            .members
+            .values()
+            .filter(|member| settings.officer_duties.contains(&member.duty))
+            .collect();
+        officers.sort_by_key(|member| member_order(self, settings, member));
+        officers
+            .into_iter()
+            .take(settings.officers.min(8))
+            .map(|member| AllianceOfficer {
+                name: member.name.clone(),
+                duty: member.duty,
+            })
+            .collect()
     }
 
     fn take_alliance_invite(&mut self, key: u32) -> Option<Invitation> {
@@ -377,4 +457,11 @@ impl State {
             }
         }
     }
+}
+
+/// `AllianceList.notice` is a `Text1k`, and `alliances.notice_max` allows no more; a stored
+/// notice the wire cannot carry (written under another profile) is sent as none, never cut.
+fn wire_notice(notice: &str) -> Option<String> {
+    const NOTICE_BYTES: usize = 1024;
+    (notice.len() <= NOTICE_BYTES).then(|| notice.to_owned())
 }

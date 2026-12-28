@@ -10,6 +10,7 @@ use cs_ui::{
 };
 
 use super::*;
+use cs_profile::engine::ui_bindings::social::{ALLIANCE_WINDOW, CLAN_WINDOW};
 
 const MEMBER_COLUMNS: [&str; 4] = [
     "List_clan_Grade",
@@ -31,7 +32,11 @@ const DIALOGS: [&str; 6] = [
 
 impl State {
     pub(in crate::front) fn escape(&self, ui: &mut WindowManager) -> bool {
-        if Self::dismiss_dialog(ui) {
+        if Self::dismiss_dialog(ui)
+            || self.window.escape(ui)
+            || self.ally_window.escape(ui)
+            || self.rankings.board.escape(ui)
+        {
             return true;
         }
         if self.page.is_some()
@@ -63,6 +68,10 @@ impl State {
 
 impl FrontRuntime {
     pub(in crate::front) fn open_clan_page(&mut self) {
+        // CSC-025 (Q-2425): with `clans.window` the clan window shows in place of the pages.
+        if self.clan_window_open() {
+            return;
+        }
         let page = self.clan_page();
         if self.clan_switch_tab(page) {
             self.clan_sync_page();
@@ -75,6 +84,9 @@ impl FrontRuntime {
             .as_ref()
             .and_then(|hud| hud.item_info.status.tab())
             .map(str::to_owned);
+        self.clan_window_sync(tab.as_deref().is_some_and(|name| CLAN_PAGES.contains(&name)));
+        // CSC-052 (Q-2447): with `alliances.window` the alliance window shows in place of the pages.
+        self.alliance_window_sync(tab.as_deref().is_some_and(|name| ALLIANCE_PAGES.contains(&name)));
         let mut page = tab.as_deref().filter(|name| {
             self.clan_visible("status") && (CLAN_PAGES.contains(name) || ALLIANCE_PAGES.contains(name))
         });
@@ -132,7 +144,7 @@ impl FrontRuntime {
         }
     }
 
-    fn clan_can_view_alliance(&self) -> bool {
+    pub(super) fn clan_can_view_alliance(&self) -> bool {
         self.clan_feature("alliance")
             || self
                 .clan
@@ -242,10 +254,10 @@ impl FrontRuntime {
         }))
     }
 
-    fn clan_render_page(&mut self, window: &str) {
+    pub(super) fn clan_render_page(&mut self, window: &str) {
         let text = self.clan_text();
         let record = self.clan.record.as_ref();
-        let alliance = ALLIANCE_PAGES.contains(&window);
+        let alliance = ALLIANCE_PAGES.contains(&window) || window == ALLIANCE_WINDOW;
         let tier = record.and_then(|record| row(&self.content.tables, "clan_tiers", record.tier));
         let duty = record.and_then(|_| row(&self.content.tables, "clan_duties", self.clan.duty));
         let grade = record.map(|record| record.grade);
@@ -345,6 +357,10 @@ impl FrontRuntime {
         } else {
             self.clan_image(window, "img_symbol", asset);
         }
+        if window == ALLIANCE_WINDOW {
+            // CSC-052: the window's buttons follow its own rules (`alliance_window_render`).
+            return;
+        }
         if alliance {
             for button in clan::ALLIANCE.iter().filter(|name| name.starts_with("btn_")) {
                 let show = match *button {
@@ -371,6 +387,9 @@ impl FrontRuntime {
                 self.clan_button_shown(button)
             };
             self.clan_control_show(window, button, show);
+        }
+        if window == CLAN_WINDOW {
+            self.clan_window_fields();
         }
     }
 
@@ -470,6 +489,11 @@ impl FrontRuntime {
                 self.clan.member_scroll.first,
             );
         }
+        self.clan_window_rows();
+        // CSC-025: a member list refreshes the shown window's counts at once.
+        if self.clan_visible(CLAN_WINDOW) {
+            self.clan_render_page(CLAN_WINDOW);
+        }
     }
 
     pub(super) fn clan_refresh_symbol_views(&mut self) {
@@ -515,6 +539,7 @@ impl FrontRuntime {
             self.clan_list_position(window, &ALLIANCE_COLUMNS, self.clan.ally_selected, 0);
             self.clan_alliance_symbols(window);
         }
+        self.alliance_window_render();
     }
 
     pub(super) fn clan_set_rows<const N: usize>(
@@ -593,7 +618,20 @@ impl FrontRuntime {
     }
 
     pub(super) fn clan_scrollbar(&mut self, window: &str, first: usize, max: usize, hide_empty: bool) {
-        let Some(bar) = self.clan_node(window, "scrollbar_list") else {
+        self.clan_slider(window, "scrollbar_list", first, max, hide_empty);
+    }
+
+    /// The scroll bar `control` of `window` at `first` of 0 to `max`, hidden with `hide_empty` when there is nothing
+    /// to scroll.
+    pub(super) fn clan_slider(
+        &mut self,
+        window: &str,
+        control: &str,
+        first: usize,
+        max: usize,
+        hide_empty: bool,
+    ) {
+        let Some(bar) = self.clan_node(window, control) else {
             return;
         };
         let Some(tree) = self.clan_tree(window) else {
@@ -677,14 +715,14 @@ impl FrontRuntime {
                 self.clan.selected = None;
                 self.clan.member_scroll = Scroll::default();
                 self.clan_render_members();
-                for page in CLAN_PAGES {
+                for page in CLAN_PAGES.into_iter().chain([CLAN_WINDOW]) {
                     self.clan_render_page(page);
                 }
             }
         }
     }
 
-    fn clan_alliance_request(&mut self) {
+    pub(super) fn clan_alliance_request(&mut self) {
         if self.clan_gate("alliance_list", 3.0) {
             self.clan_send(Request::AllianceListRequest {});
         }
@@ -697,6 +735,7 @@ impl FrontRuntime {
             .clan
             .page
             .is_some_and(|page| ALLIANCE_PAGES.contains(&page) && self.clan_visible(page))
+            || self.clan_visible(ALLIANCE_WINDOW)
         {
             self.clan_alliance_request();
         }
@@ -734,6 +773,8 @@ impl FrontRuntime {
     }
 
     pub(super) fn clan_page_input(&mut self, frame: &UiFrame) {
+        self.clan_window_input(frame);
+        self.alliance_window_input(frame);
         if let Some(window) = self.clan.page.filter(|window| self.clan_visible(window)) {
             let member = CLAN_PAGES.contains(&window);
             for event in &frame.events {
@@ -795,7 +836,7 @@ impl FrontRuntime {
         }
     }
 
-    fn clan_page_button(&mut self, button: &str) {
+    pub(super) fn clan_page_button(&mut self, button: &str) {
         match button {
             "btn_clan_refresh" => self.clan_members_request(true),
             "btn_clan_admit" => self.clan_invite(false),
@@ -824,8 +865,13 @@ impl FrontRuntime {
                 }
             }
             "btn_union" => {
-                if self.clan_can_view_alliance() && self.clan_switch_tab(self.clan_alliance_page()) {
-                    self.clan_sync_page();
+                // CSC-052 (Q-2447): the alliance window opens in the place of the window the press came from.
+                if self.clan_can_view_alliance() && !self.alliance_window_open() {
+                    // CSC-025: from the clan window the alliance page shows in `status` where the window was.
+                    self.clan_window_leave();
+                    if self.clan_switch_tab(self.clan_alliance_page()) {
+                        self.clan_sync_page();
+                    }
                 }
             }
             "btn_clan_save" => {

@@ -64,12 +64,18 @@ fn fixture_with(
     layouts: &[(&str, &[&str])],
     edit: impl FnOnce(&mut cs_profile::MemorySource),
 ) -> Fixture {
+    // CSC-025's tests set their own list length.
+    let list_rows = if extra.contains("clans.list_rows") {
+        ""
+    } else {
+        "clans.list_rows = 2"
+    };
     let config = format!(
         r#"
 clans.create_tier = 2
 clans.create_cost = 75
 clans.create_level = 12
-clans.list_rows = 2
+{list_rows}
 clans.offline_duty = "clans.offline"
 clans.invite.box_timeout = 0.5
 clans.donate_min_counter = 5
@@ -1136,14 +1142,17 @@ fn t_csc_050_alliance_pages_show_role_specific_actions_and_counts() {
                 name: "Paper Lanterns".into(),
                 members: 12,
                 symbol: 0,
+                officers: vec![],
             },
             p::AllianceClan {
                 clan: 11,
                 name: "Glass Kites".into(),
                 members: 8,
                 symbol: 0,
+                officers: vec![],
             },
         ],
+        notice: String::new(),
     }));
     f.front.advance_clan();
     assert_eq!(f.text("alliance_leader", "text_membercount"), "Leading 2");
@@ -1760,3 +1769,6 @@ fn t_csc_180_a_text_key_the_profile_binds_formats_the_bound_string() {
     f.front.advance_clan();
     assert_eq!(f.text("clan", "Text_clan_MemberCount"), "Roster on its way");
 }
+
+#[path = "clan_window_tests.rs"]
+mod window;

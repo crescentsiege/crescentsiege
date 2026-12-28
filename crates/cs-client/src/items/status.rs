@@ -389,6 +389,42 @@ impl Status {
         ui.show(page, true);
     }
 
+    /// Hides the shown tab's page and makes `window` the tab, as a press on its tab control does.
+    fn switch_tab(&mut self, windows: &Windows, ui: &mut WindowManager, window: &str) {
+        if self.tab.as_deref() != Some(window) {
+            if let Some(id) = self.m11_page.take().or_else(|| {
+                self.tab
+                    .as_deref()
+                    .and_then(|old| Self::page_id(windows, ui, old))
+            }) {
+                ui.hide(id);
+            }
+            self.tab = Some(window.to_owned());
+        }
+    }
+
+    /// CSC-025 (Q-2425): selects the tab whose control (or active image) is `control`, as a press on it would, for a
+    /// tab of the clan window; false when no tab has it.
+    pub(crate) fn select_tab_control(
+        &mut self,
+        windows: &Windows,
+        ui: &mut WindowManager,
+        rows: &Rows,
+        control: &str,
+    ) -> bool {
+        let Some(tab) = rows.status_tabs.iter().find(|tab| {
+            tab.control.eq_ignore_ascii_case(control)
+                || tab
+                    .active
+                    .as_deref()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(control))
+        }) else {
+            return false;
+        };
+        self.switch_tab(windows, ui, &tab.window);
+        true
+    }
+
     pub(crate) fn pages(&mut self, windows: &Windows, ui: &mut WindowManager, rows: &Rows, nation: u8) {
         let frame = windows.id(FRAME);
         let window = frame.and_then(|id| ui.window(id));
@@ -479,16 +515,7 @@ impl Status {
                         .and_then(|id| windows.control(ui, FRAME, id))
                         == Some(node)
             }) {
-                if self.tab.as_deref() != Some(&tab.window) {
-                    if let Some(id) = self.m11_page.take().or_else(|| {
-                        self.tab
-                            .as_deref()
-                            .and_then(|old| Self::page_id(windows, ui, old))
-                    }) {
-                        ui.hide(id);
-                    }
-                    self.tab = Some(tab.window.clone());
-                }
+                self.switch_tab(windows, ui, &tab.window);
                 continue;
             }
             if self.tab.as_deref() == Some(PAGE)

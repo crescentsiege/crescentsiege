@@ -285,6 +285,9 @@ pub fn samples(ids: Ids) -> Vec<ClientMessage> {
         C::AllianceRemove(AllianceRemove { clan: NONE }),
         C::AllianceLeave(AllianceLeave {}),
         C::AllianceListRequest(AllianceListRequest {}),
+        C::AllianceNoticeSet(AllianceNoticeSet {
+            text: "notice".to_owned(),
+        }),
         C::SymbolCheck(SymbolCheck {}),
         C::SymbolUpload(SymbolUpload {
             width: 8,

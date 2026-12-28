@@ -54,7 +54,7 @@ enum_from!(p::RoomEventKind => social::RoomEventKind { Joined, Left, Kicked, Clo
 enum_from!(p::NameChangeKind => social::NameChangeKind { Character, Clan });
 enum_from!(p::NameChangeReason => social::NameChangeReason { Start, Taken, Invalid });
 enum_from!(p::SocialCode => social::SocialCode { Ok, NotFound, Offline, Dead, OtherNation, AlreadyInClan, AlreadyAllied, NotInClan, NotMember, NoPermission, ClanFull, SelfTarget, Declined, WrongZone, WrongPlace, LevelTooLow, NotEnoughMoney, MoneyLimit, NameTaken, NameInvalid, TooLong, NameTooLong, TooSoon, Limit, Duplicate, TooFar, Busy, NotAllowed, TierTooLow, PointsTooLow, AmountTooHigh, AmountTooLow, NoTarget, InProgress, NotInProgress, Password, Full, MailboxFull, ItemNotAllowed, NoSpace, TooHeavy, Stale, PriceChanged, Expired, Unavailable, Other });
-enum_from!(p::SocialAction => social::SocialAction { ClanCreate, ClanInvite, ClanJoin, ClanLeave, ClanRemove, ClanDuty, ClanDisband, ClanNotice, ClanTransfer, ClanDonate, ClanMethod, AllianceInvite, AllianceJoin, AllianceRemove, AllianceLeave, SymbolCheck, SymbolUpload, ClanWar, ClanBattle, FriendAdd, FriendRemove, BlockAdd, BlockRemove, MailSend, MailTake, MailDelete, MailRead, RoomCreate, RoomEnter, RoomLeave, RoomPassword, RoomKick, RoomSay, NameChange, Ranking });
+enum_from!(p::SocialAction => social::SocialAction { ClanCreate, ClanInvite, ClanJoin, ClanLeave, ClanRemove, ClanDuty, ClanDisband, ClanNotice, ClanTransfer, ClanDonate, ClanMethod, AllianceInvite, AllianceJoin, AllianceRemove, AllianceLeave, SymbolCheck, SymbolUpload, ClanWar, ClanBattle, FriendAdd, FriendRemove, BlockAdd, BlockRemove, MailSend, MailTake, MailDelete, MailRead, RoomCreate, RoomEnter, RoomLeave, RoomPassword, RoomKick, RoomSay, NameChange, Ranking, AllianceNotice });
 
 enum_from!(f::SessionRole => p::Role { Login, World });
 enum_from!(f::ClientPlatform => p::Platform { Windows, Linux, Macos, Other });
@@ -767,6 +767,8 @@ pub(super) fn m11_request(request: m11::ClientMessage) -> p::ClientMessage {
             P::ClanTransferCandidatesRequest(p::ClanTransferCandidatesRequest {})
         }
         C::ClanTransfer { name } => P::ClanTransfer(p::ClanTransfer { name }),
+        // CSC-025 (Q-2425): 0x0B13, written by the server's protocol change.
+        C::ClanMemberNoteSet { text } => P::ClanMemberNoteSet(p::ClanMemberNoteSet { text }),
         C::ClanPointsRequest {} => P::ClanPointsRequest(p::ClanPointsRequest {}),
         C::ClanDonate { amount } => P::ClanDonate(p::ClanDonate { amount }),
         C::ClanMethodSet { method } => P::ClanMethodSet(p::ClanMethodSet {
@@ -778,6 +780,7 @@ pub(super) fn m11_request(request: m11::ClientMessage) -> p::ClientMessage {
         C::AllianceRemove { clan } => P::AllianceRemove(p::AllianceRemove { clan }),
         C::AllianceLeave {} => P::AllianceLeave(p::AllianceLeave {}),
         C::AllianceListRequest {} => P::AllianceListRequest(p::AllianceListRequest {}),
+        C::AllianceNoticeSet { text } => P::AllianceNoticeSet(p::AllianceNoticeSet { text }),
         C::SymbolCheck {} => P::SymbolCheck(p::SymbolCheck {}),
         C::SymbolUpload {
             width,
@@ -1840,6 +1843,7 @@ pub(super) fn received(
         p::ServerMessage::AllianceList(value) => world(W::AllianceList {
             leader: value.leader,
             clans: value.clans.into_iter().map(Into::into).collect(),
+            notice: value.notice,
         }),
         p::ServerMessage::SymbolAllowed(value) => world(W::SymbolAllowed {
             code: value.code.into(),
@@ -2348,6 +2352,9 @@ impl From<p::ClanMember> for social::ClanMember {
             level: value.level,
             class: value.class,
             online: value.online,
+            // CSC-025 (Q-2425): the fields the server's protocol change adds.
+            last_online: value.last_online,
+            note: value.note,
         }
     }
 }
@@ -2402,6 +2409,14 @@ impl From<p::AllianceClan> for social::AllianceClan {
             name: value.name,
             members: value.members,
             symbol: value.symbol,
+            officers: value
+                .officers
+                .into_iter()
+                .map(|officer| social::AllianceOfficer {
+                    name: officer.name,
+                    duty: officer.duty,
+                })
+                .collect(),
         }
     }
 }
@@ -2478,6 +2493,7 @@ impl From<p::OwnRank> for social::OwnRank {
         Self {
             place: value.place,
             score: value.score,
+            change: value.change,
         }
     }
 }

@@ -1031,3 +1031,60 @@ fn isv_081_booleans_and_lists_only_test_equality() {
         assert_eq!(mixed(text), expected, "{text}");
     }
 }
+
+// IWN-063A (Q-2413): `iwn.shop.basket` has no default; when set it loads the cells in order and each mode's controls,
+// and it refuses an empty or oversized cell list, a repeated cell and a path with an empty part.
+#[test]
+fn iwn_063a_q2413_shop_basket_loads_typed_controls_and_rejects_bad_paths() {
+    use items_ui::{BasketMode, ShopBasket};
+    assert_eq!(ShopBasket::from_profile(&load(&source("")).unwrap()), None);
+    let basket = |cells: &str, tab: &str| {
+        format!(
+            "[iwn.shop.basket]\ncells = {cells}\n\
+             buy = {{ group = 'base_buy', tab = '{tab}', commit = 'btn_buy', total = 'text_total', clear = 'btn_clear' }}\n\
+             sell = {{ group = 'base_sell', tab = 'base_buy/btn_to_sell', commit = 'btn_sell', total = 'text_total', label = 'text_label', info = 'text_info' }}\n"
+        )
+    };
+    let profile = load(&source(&basket("['cell_a', 'cell_b']", "base_sell/btn_to_buy"))).unwrap();
+    assert_eq!(
+        ShopBasket::from_profile(&profile),
+        Some(ShopBasket {
+            cells: vec!["cell_a".into(), "cell_b".into()],
+            buy: BasketMode {
+                group: "base_buy".into(),
+                tab: "base_sell/btn_to_buy".into(),
+                commit: "btn_buy".into(),
+                total: "text_total".into(),
+                clear: Some("btn_clear".into()),
+                label: None,
+                info: None,
+            },
+            sell: BasketMode {
+                group: "base_sell".into(),
+                tab: "base_buy/btn_to_sell".into(),
+                commit: "btn_sell".into(),
+                total: "text_total".into(),
+                clear: None,
+                label: Some("text_label".into()),
+                info: Some("text_info".into()),
+            },
+        })
+    );
+    let too_many = format!(
+        "[{}]",
+        (0..29)
+            .map(|index| format!("'cell_{index}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (cells, tab) in [
+        ("[]", "btn_to_buy"),
+        (too_many.as_str(), "btn_to_buy"),
+        ("['cell_a', 'CELL_A']", "btn_to_buy"),
+        ("['cell_a', 'group//cell_b']", "btn_to_buy"),
+        ("['cell_a']", "base_sell//btn_to_buy"),
+    ] {
+        let error = load(&source(&basket(cells, tab))).unwrap_err().to_string();
+        assert!(error.contains("iwn.shop.basket"), "{cells} {tab}: {error}");
+    }
+}

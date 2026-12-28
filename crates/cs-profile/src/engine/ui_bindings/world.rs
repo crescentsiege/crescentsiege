@@ -462,6 +462,8 @@ pub struct Lookup<'a, T: Tree> {
     ids: Option<&'a ProfileValue>,
     padded: bool,
     nation: u32,
+    /// WKC-001 (Q-2427): the kind the window's nation pictures must have.
+    nation_kind: Kind,
 }
 
 impl<'a, T: Tree> Lookup<'a, T> {
@@ -512,6 +514,7 @@ impl<'a, T: Tree> Lookup<'a, T> {
                 .and_then(|binding| field(binding, "number"))
                 .and_then(profile_str)
                 == Some("02"),
+            nation_kind: nation_image_kind(name),
         })
     }
 
@@ -558,10 +561,21 @@ fn sections(controls: &mut Controls, table: Option<&Table>, padded: bool) {
     }
 }
 
+/// WKC-001: the kind a window's nation pictures must have. The vote board's may be any control, a text standing for
+/// the nation's picture and showing its own string (Q-2427); the other windows' are images.
+pub fn nation_image_kind(window: &str) -> Kind {
+    if window == "vote_board" {
+        Kind::Any
+    } else {
+        Kind::Image
+    }
+}
+
 pub fn nation_images<T: Tree>(lookup: &Lookup<'_, T>) -> impl Iterator<Item = (u32, T::Id)> {
     (1..=u32::from(u8::MAX)).filter_map(|nation| {
         let node = lookup.find(&format!("nation_image_{nation}"))?;
-        Kind::Image
+        lookup
+            .nation_kind
             .matches(lookup.tree.node(node)?.kind)
             .then_some((nation, node))
     })
@@ -643,14 +657,15 @@ pub fn expand<T: Tree>(
     }
     // WKC-001: use the selected nation's picture when the layout has one.
     let nation_image = Optional { rule: "WKC-001" };
+    let nation_kind = nation_image_kind(name);
     if nation != 0 {
-        controls.add_kind(&format!("nation_image_{nation}"), Kind::Image, nation_image);
+        controls.add_kind(&format!("nation_image_{nation}"), nation_kind, nation_image);
     }
     for (other, _) in nation_images(&lookup) {
         if other != nation {
             controls.add_kind(
                 &format!("nation_image_{other}"),
-                Kind::Image,
+                nation_kind,
                 Requirement::HideOnly,
             );
         }

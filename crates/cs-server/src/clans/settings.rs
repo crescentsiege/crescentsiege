@@ -88,6 +88,11 @@ pub(crate) struct Settings {
     pub(crate) chat_zone: bool,
     pub(crate) share_cloak: bool,
     pub(super) alliance_max: usize,
+    /// CSS-072A: the duties whose members `AllianceList` lists as officers, how many per clan, and
+    /// the bytes of the alliance's notice (0 refuses it, `not_allowed`).
+    pub(super) officer_duties: BTreeSet<u8>,
+    pub(super) officers: usize,
+    pub(super) alliance_notice_max: usize,
     pub(crate) blocks_max: usize,
     pub(crate) points_counter: Option<String>,
     pub(super) ranks: super::rankings::Settings,
@@ -304,6 +309,9 @@ impl Settings {
             chat_zone: p.str("clans.chat_scope") == Some("zone"),
             share_cloak: boolean("alliances.share_cloak", true),
             alliance_max: int("alliances.max_clans", 4) as usize,
+            officer_duties: list(p, "alliances.officer_duties"),
+            officers: int("alliances.officers", 4) as usize,
+            alliance_notice_max: int("alliances.notice_max", 0) as usize,
             blocks_max: int("blocks.max", 50) as usize,
             points_counter: p.str("clans.points_counter").map(str::to_owned),
         })

@@ -6,7 +6,7 @@ use tracing::info;
 use crate::StorageError;
 
 /// Latest schema version supported by this crate.
-pub const LATEST_SCHEMA_VERSION: u32 = 22;
+pub const LATEST_SCHEMA_VERSION: u32 = 23;
 
 /// One numbered, forward-only schema migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +208,11 @@ CREATE TABLE kv (
         version: 22,
         name: "clan_member_notes",
         sql: include_str!("migrations/022_clan_member_notes.sql"),
+    },
+    Migration {
+        version: 23,
+        name: "alliance_notices",
+        sql: include_str!("migrations/023_alliance_notices.sql"),
     },
 ];
 
@@ -474,7 +479,7 @@ mod tests {
             ),
             ("clan_name_holds", &["world", "name_folded", "held_until"]),
             ("character_name_holds", &["world", "name_folded", "held_until"]),
-            ("alliances", &["clan", "alliance", "joined"]),
+            ("alliances", &["clan", "alliance", "joined", "notice"]),
             (
                 "clan_wars",
                 &[

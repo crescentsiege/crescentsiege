@@ -841,6 +841,14 @@ impl FrontRuntime {
             self.note_window_refusal(name, "window is unavailable during a trade");
             return;
         }
+        // CSC-090A (Q-2432): the ranking board asks for its ranking when it opens.
+        if self.ranking_board_window(name, toggle) {
+            return;
+        }
+        // CSC-052 (Q-2447): with `alliances.window`, `window:alliance` shows the alliance window.
+        if name == "alliance" && self.alliance_window_action(toggle) {
+            return;
+        }
         if name == "preview" {
             self.toggle_item_preview(toggle);
             return;

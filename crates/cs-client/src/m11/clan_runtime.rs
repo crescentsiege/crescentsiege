@@ -1,5 +1,7 @@
 //! Client-side clan session, confirmations and commands.
 
+#[path = "alliance_window.rs"]
+mod alliance;
 #[path = "clan_page.rs"]
 mod page;
 #[path = "clan_points.rs"]
@@ -8,6 +10,8 @@ mod points;
 mod rankings;
 #[path = "symbols_runtime.rs"]
 pub(crate) mod symbols;
+#[path = "clan_window.rs"]
+mod window;
 
 use std::collections::BTreeMap;
 
@@ -82,6 +86,10 @@ pub(super) struct State {
     decisions: BTreeMap<&'static str, Decision>,
     page: Option<&'static str>,
     areas: std::collections::BTreeSet<u16>,
+    /// CSC-025 (Q-2425): the clan window.
+    window: window::State,
+    /// CSC-052 (Q-2447): the alliance window.
+    ally_window: alliance::State,
 }
 
 #[derive(Debug, Default)]
@@ -134,10 +142,13 @@ impl FrontRuntime {
     pub(super) fn observe_clan(&mut self, message: &Reply) {
         if let Reply::EnterWorld { character, .. } = message {
             let previous_symbols = std::mem::take(&mut self.clan.symbols);
+            // CSC-090A: the board's title last used stays for the session.
+            let board = self.clan.rankings.board.carry();
             self.clan = State::default();
             self.clan.symbols = previous_symbols;
             self.reset_symbols(self.settings_world);
             self.reset_rankings();
+            self.clan.rankings.board = board;
             self.observe_symbols(message);
             if let Some(tag) = &character.social {
                 self.clan_apply_tag(tag);
@@ -252,6 +263,7 @@ impl FrontRuntime {
                     self.clan.selected = (!rows.is_empty()).then_some(0);
                     self.clan.members = Some((members.len(), *max, rows));
                     self.clan.member_scroll = Scroll::default();
+                    self.clan_window_members(members);
                     self.clan_render_members();
                 }
             }
@@ -310,9 +322,14 @@ impl FrontRuntime {
             }
             Reply::ClanDonations { entries } => self.clan_donation_list(entries),
             Reply::ClanTransferCandidates { names } => self.clan_transfer_rows(names),
-            Reply::AllianceList { clans, .. } if self.clan.record.is_some() => {
+            Reply::AllianceList {
+                leader,
+                clans,
+                notice,
+            } if self.clan.record.is_some() => {
                 self.clan.ally_selected = None;
                 self.clan.alliance = Some(clans.clone());
+                self.alliance_window_list(*leader, notice);
                 self.clan_render_alliances();
             }
             Reply::ClanWarState {
@@ -366,6 +383,8 @@ impl FrontRuntime {
                             );
                         }
                     }
+                    SocialAction::ClanNotice => self.clan_note_answer(*code),
+                    SocialAction::AllianceNotice => self.alliance_notice_answer(*code),
                     SocialAction::ClanDonate => self.clan_hide("clan_points"),
                     SocialAction::ClanMethod => {
                         let method = self.clan.pending_method.take();
@@ -410,6 +429,7 @@ impl FrontRuntime {
             self.clan.points = None;
             self.clan.method = None;
             self.clan.pending_method = None;
+            self.clan_editor_close();
             for window in [
                 "clan_points",
                 "clan_points_menu",
@@ -421,11 +441,13 @@ impl FrontRuntime {
             }
         }
         let previous = self.clan.record.as_ref();
-        if previous.map(|r| (r.id, r.alliance)) != next.map(|r| (r.id, r.alliance)) {
+        let moved = previous.map(|r| (r.id, r.alliance)) != next.map(|r| (r.id, r.alliance));
+        self.clan.notice_dirty |= previous.map(|r| &r.notice) != next.map(|r| &r.notice);
+        if moved {
             self.clan.alliance = None;
             self.clan.ally_selected = None;
+            self.alliance_window_reset();
         }
-        self.clan.notice_dirty |= previous.map(|r| &r.notice) != next.map(|r| &r.notice);
         self.clan.record = record;
         self.clan.duty = duty;
         self.clan_render_members();
@@ -529,7 +551,8 @@ impl FrontRuntime {
         }
         self.clan_sync_page();
         if std::mem::take(&mut self.clan.event_refresh)
-            && self.clan.page.is_some_and(|page| self.clan_visible(page))
+            && (self.clan.page.is_some_and(|page| self.clan_visible(page))
+                || self.clan_visible(cs_profile::engine::ui_bindings::social::CLAN_WINDOW))
         {
             self.clan_members_request(false);
         }
@@ -1367,6 +1390,7 @@ impl FrontRuntime {
         if self.screen == Screen::World {
             self.clan_page_input(frame);
             self.clan_points_input(frame);
+            self.ranking_board_input(frame);
             for event in &frame.events {
                 match *event {
                     cs_ui::UiEvent::Click { node } if self.clan_hit("clan_name", "btn_no", node) => {

@@ -881,6 +881,10 @@ impl Inventory {
         from: Place,
         to: Place,
     ) -> Vec<Effect> {
+        // IWN-063A (Q-2413): a bag item in the shop's sell basket stays in its place.
+        if core.reserved_place(from) || core.reserved_place(to) {
+            return Vec::new();
+        }
         match moves::plan_move(data, &core.copy, from, to) {
             Ok(Some(plan)) => {
                 let Some(item) = core.copy.slots.get(&from) else {

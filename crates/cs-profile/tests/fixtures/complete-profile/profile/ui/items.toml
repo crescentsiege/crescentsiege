@@ -76,6 +76,11 @@ titles = [
     { control = "title_store" },
 ]
 
+[iwn.shop.basket]
+cells = ["basket_0", "basket_1", "basket_2"]
+buy = { group = "base_buy", tab = "base_sell/btn_to_buy", commit = "btn_buy", total = "text_total", clear = "btn_clear", label = "text_label", info = "text_info" }
+sell = { group = "base_sell", tab = "base_buy/btn_to_sell", commit = "btn_sell", total = "text_total" }
+
 [iwn.storage]
 right_click_move = true
 swap = false

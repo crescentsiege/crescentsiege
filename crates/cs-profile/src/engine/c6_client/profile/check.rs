@@ -18,6 +18,9 @@ pub(crate) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Pro
     check_nation_ids(profile, complete, problems, &at);
     check_window_tables(profile, problems, &at);
     check_viewer_sections(profile, problems, &at);
+    check_clan_window(profile, problems);
+    check_ranking_board(profile, problems);
+    check_alliance_window(profile, problems);
     let faq = profile
         .get("nqp.helper.faq_view")
         .filter(|value| matches!(value, V::Record(_)));
@@ -410,6 +413,179 @@ fn check_viewer_sections(profile: &Profile, problems: &mut Vec<Problem>, at: &Ch
                 ),
             );
         }
+    }
+}
+
+/// CSC-025 (Q-2425): the clan window names its tabs, rows, class pictures and editors by control paths; a picture
+/// prefix and a suffix together form one, and no row group, select button or tab button is named twice.
+fn check_clan_window(profile: &Profile, problems: &mut Vec<Problem>) {
+    use crate::engine::ui_bindings::social::{ClanEditor, clan_window};
+    let Some(window) = clan_window(profile) else {
+        return;
+    };
+    let at = Check::root("profile/social.toml").at("clans.window");
+    let valid = |path: &str| {
+        !path.is_empty() && crate::engine::front::valid_control_path(path) && path.split('/').count() <= 16
+    };
+    let mut seen = BTreeSet::new();
+    for (button, tab) in &window.tabs {
+        let entry = at.at("tabs").at(button.as_str());
+        push(
+            problems,
+            entry.require(
+                valid(button) && seen.insert(button.to_ascii_lowercase()),
+                "invalid or repeated control path",
+            ),
+        );
+        push(problems, entry.require(valid(tab), "invalid status tab control"));
+    }
+    for (index, row) in window.rows.iter().enumerate() {
+        let entry = at.at("rows").at(index);
+        for (field, path) in [("group", &row.group), ("select", &row.select)] {
+            push(
+                problems,
+                entry.at(field).require(
+                    valid(path) && seen.insert(path.to_ascii_lowercase()),
+                    "invalid or repeated control path",
+                ),
+            );
+        }
+        for (field, path) in [
+            ("duty", Some(&row.duty)),
+            ("name", Some(&row.name)),
+            ("level", Some(&row.level)),
+            ("note", row.note.as_ref()),
+            ("last", row.last.as_ref()),
+        ] {
+            if let Some(path) = path {
+                push(
+                    problems,
+                    entry.at(field).require(valid(path), "invalid control path"),
+                );
+            }
+        }
+        if let Some(prefix) = &row.picture {
+            for suffix in window.picture_suffixes() {
+                push(
+                    problems,
+                    entry.at("picture").require(
+                        valid(&format!("{prefix}{suffix}")),
+                        &format!("invalid control path with the suffix {suffix:?}"),
+                    ),
+                );
+            }
+        }
+    }
+    let editor = |name: &str, editor: &ClanEditor, problems: &mut Vec<Problem>| {
+        let entry = at.at(name);
+        for (field, path) in [
+            ("button", Some(&editor.button)),
+            ("group", Some(&editor.group)),
+            ("entry", Some(&editor.entry)),
+            ("count", editor.count.as_ref()),
+            ("ok", Some(&editor.ok)),
+            ("cancel", Some(&editor.cancel)),
+        ] {
+            if let Some(path) = path {
+                push(
+                    problems,
+                    entry.at(field).require(valid(path), "invalid control path"),
+                );
+            }
+        }
+    };
+    if let Some(notice) = &window.notice {
+        editor("notice", notice, problems);
+    }
+    if let Some(note) = &window.note {
+        editor("note", note, problems);
+    }
+}
+
+/// CSC-052 (Q-2447): the alliance window names its controls by paths; no tab, clan group, select button or officer
+/// group is named twice.
+fn check_alliance_window(profile: &Profile, problems: &mut Vec<Problem>) {
+    use crate::engine::ui_bindings::social::alliance_window;
+    let Some(window) = alliance_window(profile) else {
+        return;
+    };
+    let at = Check::root("profile/social.toml").at("alliances.window");
+    let valid = |path: &str| {
+        !path.is_empty() && crate::engine::front::valid_control_path(path) && path.split('/').count() <= 16
+    };
+    let mut seen = BTreeSet::new();
+    for (path, _, optional) in window.controls() {
+        if optional {
+            continue;
+        }
+        push(
+            problems,
+            at.require(valid(&path), &format!("invalid control path {path:?}")),
+        );
+    }
+    let once = window
+        .tabs
+        .keys()
+        .chain(&window.clan_tab)
+        .chain(window.clans.iter().flat_map(|row| {
+            [&row.group, &row.select]
+                .into_iter()
+                .chain(row.officers.iter().map(|officer| &officer.group))
+        }));
+    for path in once {
+        push(
+            problems,
+            at.require(
+                seen.insert(path.to_ascii_lowercase()),
+                &format!("repeated control path {path:?}"),
+            ),
+        );
+    }
+}
+
+/// CSC-090A (Q-2432): the ranking board is a window of its own, not another social window, and names its controls by
+/// paths, no control twice; `places` has a control for each row.
+fn check_ranking_board(profile: &Profile, problems: &mut Vec<Problem>) {
+    use crate::engine::ui_bindings::social::{CLAN_WINDOW, ranking_board, rows};
+    let Some(board) = ranking_board(profile) else {
+        return;
+    };
+    let at = Check::root("profile/social.toml").at("rankings.board");
+    let taken = crate::engine::ui_bindings::social::window_names(profile)
+        .filter(|name| *name == board.window)
+        .count()
+        > 1
+        || board.window == CLAN_WINDOW
+        || rows(profile).any(|(name, _)| name == board.window);
+    push(
+        problems,
+        at.at("window").require(
+            !board.window.is_empty() && !taken,
+            "the board's window must be one of its own",
+        ),
+    );
+    push(
+        problems,
+        at.at("places").require(
+            board.places.len() == board.rows.len(),
+            "one place control for each row",
+        ),
+    );
+    let valid = |path: &str| {
+        !path.is_empty() && crate::engine::front::valid_control_path(path) && path.split('/').count() <= 16
+    };
+    let mut seen = BTreeSet::new();
+    for (path, _, optional) in board.controls() {
+        if optional {
+            continue;
+        }
+        push(
+            problems,
+            at.require(
+                valid(&path) && seen.insert(path.to_ascii_lowercase()),
+                &format!("invalid or repeated control path {path:?}"),
+            ),
+        );
     }
 }
 

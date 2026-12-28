@@ -95,6 +95,8 @@ pub enum Source {
     EmptyLoot,
     Shop(u8, u8),
     Merchant(WindowId, u16),
+    /// IWN-063A (Q-2413): a shop basket cell, by its index in `iwn.shop.basket.cells`.
+    Basket(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +147,11 @@ pub struct Core {
     pub copy: Copy,
     merchant_icons: HashMap<WindowId, BTreeMap<u16, ItemInst>>,
     shop_icons: BTreeMap<(u8, u8), ItemInst>,
+    /// IWN-063A (Q-2413): the goods each shop basket cell shows, by cell index.
+    basket_icons: BTreeMap<u8, ItemInst>,
+    /// IWN-063A (Q-2413): the serials of the bag items in the shop's sell basket; they stay in place, drawn as locked,
+    /// and cannot be picked, moved or used.
+    reserved: HashSet<u64>,
     pub hand: Option<Hand>,
     pub count: Option<CountDialog>,
     pub cursor: Option<CursorPosition>,
@@ -177,7 +184,7 @@ impl Copy {
                 }
                 return (item.count > 0).then_some(item);
             }
-            Source::Shop(..) | Source::Merchant(..) | Source::EmptyLoot => return None,
+            Source::Shop(..) | Source::Merchant(..) | Source::Basket(_) | Source::EmptyLoot => return None,
             Source::LootMoney(item) => {
                 return Some(ItemInst {
                     serial: 0,
@@ -229,6 +236,9 @@ impl Core {
         if let Source::Shop(page, place) = source {
             return self.shop_icons.get(&(page, place)).cloned();
         }
+        if let Source::Basket(index) = source {
+            return self.basket_icons.get(&index).cloned();
+        }
         if let Source::Merchant(window, index) = source {
             return self.merchant_icons.get(&window)?.get(&index).cloned();
         }
@@ -259,6 +269,36 @@ impl Core {
             if old.get(&(page, place)) != icons.get(&(page, place)))
         });
         self.shop_icons = icons;
+    }
+
+    /// IWN-063A (Q-2413): the shop basket's goods by cell, and the serials of the bag items it holds for sale.
+    pub(crate) fn set_basket(&mut self, icons: BTreeMap<u8, ItemInst>, reserved: HashSet<u64>) {
+        let old = std::mem::take(&mut self.basket_icons);
+        if old != icons {
+            self.changed(
+                |source| matches!(source, Source::Basket(index) if old.get(&index) != icons.get(&index)),
+            );
+        }
+        self.basket_icons = icons;
+        self.reserved = reserved;
+    }
+
+    /// IWN-063A (Q-2413): whether the bag item `source` shows is held in the shop's sell basket.
+    pub fn reserved(&self, source: Source) -> bool {
+        match source {
+            Source::Place(at) | Source::TradeBag(at) => self.reserved_place(at),
+            _ => false,
+        }
+    }
+
+    /// IWN-063A (Q-2413): whether the item at `at` is held in the shop's sell basket.
+    pub fn reserved_place(&self, at: Place) -> bool {
+        !self.reserved.is_empty()
+            && self
+                .copy
+                .slots
+                .get(&at)
+                .is_some_and(|item| self.reserved.contains(&item.serial))
     }
 
     pub(crate) fn has_pending_requests(&self) -> bool {
@@ -758,7 +798,8 @@ impl Core {
         pick: bool,
     ) -> Gesture {
         self.cursor = input.cursor;
-        let active = cell.filter(|cell| !self.locked(cell.window));
+        // IWN-063A (Q-2413): a bag item in the shop's sell basket is not picked or right-clicked.
+        let active = cell.filter(|cell| !self.locked(cell.window) && !self.reserved(cell.source));
         if input.right.press {
             self.right_press = active
                 .as_ref()
@@ -884,13 +925,14 @@ impl Core {
             && let Some(node) = window.tree.node(cell.node)
             && let Some(item) = self.item(cell.source)
         {
+            // IWN-063A (Q-2413): a bag item held in the shop's sell basket is drawn as locked.
             data.draw_cell_icon(
                 list,
                 &item,
                 window.name(),
                 Some(cell.role),
                 node.rect.map(|n| n as f32),
-                false,
+                self.reserved(cell.source),
             );
         }
     }

@@ -111,6 +111,10 @@ struct Counters {
     chats: AtomicU64,
     trade_asks: AtomicU64,
     errors: Mutex<BTreeMap<String, u64>>,
+    /// Logins (and registrations) refused `RateLimited` and tried again after a wait, and the bots
+    /// that got in after at least one such retry (engine#176). Not failures.
+    login_retries: AtomicU64,
+    retried_bots: AtomicU64,
     /// The round trip of each accepted `Login`, in microseconds: mostly the server's password
     /// hash check (Argon2id), plus its hashing queue.
     logins: Mutex<Vec<u64>>,
@@ -456,6 +460,11 @@ fn report(
         "bots: {} failed before entering, {} disconnected early",
         counters.failed.load(Ordering::Relaxed),
         counters.disconnected.load(Ordering::Relaxed)
+    );
+    println!(
+        "logins: {} retried after RateLimited, {} bots got in after retrying",
+        count(&counters.login_retries),
+        count(&counters.retried_bots)
     );
     println!("measured: {:.1} s", measured.as_secs_f64());
     println!(
@@ -827,31 +836,82 @@ fn hello(shared: &Shared, role: Role) -> cs_bot::proto::Hello {
 /// What a bot plays as: the character's ID and name.
 type Character = (CharId, String);
 
-/// Logs in (registering the account if the server allows it), takes a world ticket, and enters the
-/// world with the account's first character, creating one if there is none.
-async fn enter(index: usize, shared: &Shared) -> Result<(Bot, EnterWorld, ZoneEntry, Character), String> {
+/// One login connection's attempt: logged in, or refused `RateLimited` (the refusal as an error,
+/// and the server's `retry_after`).
+enum Attempt {
+    In(Bot),
+    Limited(String, Option<u32>),
+}
+
+/// Connects to the login listener and logs in as `name`, registering the account if the server
+/// allows it and does not know the name.
+async fn log_in(index: usize, shared: &Shared, name: &str) -> Result<Attempt, String> {
     let args = &shared.args;
-    let name = format!("{}{:03}", args.prefix, index + 1);
     let password = shared.password.as_str();
     let mut login = step("login connect", connect(shared, index, args.addr)).await?;
     let hello_ok = step("login hello", login.hello(hello(shared, Role::Login)))
         .await?
         .map_err(|reject| format!("login hello refused: {:?}", reject.reason))?;
+    let limited = |login: Bot, refusal: &str, retry_after| {
+        login.close(DisconnectReason::Other);
+        Ok(Attempt::Limited(refusal.to_owned(), retry_after))
+    };
     let asked = Instant::now();
-    match step("login", login.login(&name, password)).await? {
+    match step("login", login.login(name, password)).await? {
         Ok(_) => shared.counters.login(asked.elapsed()),
         Err(fail) if fail.reason == LoginFailReason::BadCredentials && hello_ok.registration => {
-            let created = step("register", login.create_account(&name, password)).await?;
-            if created.result != CreateAccountReason::Ok {
-                return Err(format!("register refused: {:?}", created.result));
+            let created = step("register", login.create_account(name, password)).await?;
+            match created.result {
+                CreateAccountReason::Ok => {}
+                CreateAccountReason::RateLimited => {
+                    return limited(login, "register refused: RateLimited", None);
+                }
+                result => return Err(format!("register refused: {result:?}")),
             }
             let asked = Instant::now();
-            step("login after register", login.login(&name, password))
-                .await?
-                .map_err(|fail| format!("login refused after register: {:?}", fail.reason))?;
-            shared.counters.login(asked.elapsed());
+            match step("login after register", login.login(name, password)).await? {
+                Ok(_) => shared.counters.login(asked.elapsed()),
+                Err(fail) if fail.reason == LoginFailReason::RateLimited => {
+                    return limited(
+                        login,
+                        "login refused after register: RateLimited",
+                        fail.retry_after,
+                    );
+                }
+                Err(fail) => return Err(format!("login refused after register: {:?}", fail.reason)),
+            }
+        }
+        Err(fail) if fail.reason == LoginFailReason::RateLimited => {
+            return limited(login, "login refused: RateLimited", fail.retry_after);
         }
         Err(fail) => return Err(format!("login refused: {:?}", fail.reason)),
+    }
+    Ok(Attempt::In(login))
+}
+
+/// Logs in (registering the account if the server allows it), takes a world ticket, and enters the
+/// world with the account's first character, creating one if there is none. A login refused
+/// `RateLimited` is tried again on a new connection after [`load::LoginBackoff`]'s wait.
+async fn enter(index: usize, shared: &Shared) -> Result<(Bot, EnterWorld, ZoneEntry, Character), String> {
+    let args = &shared.args;
+    let name = format!("{}{:03}", args.prefix, index + 1);
+    let backoff = load::LoginBackoff::default();
+    let mut retry = 0;
+    let mut login = loop {
+        match log_in(index, shared, &name).await? {
+            Attempt::In(login) => break login,
+            Attempt::Limited(refusal, retry_after) => {
+                let Some(wait) = backoff.delay(retry, retry_after) else {
+                    return Err(format!("{refusal} (gave up after {retry} retries)"));
+                };
+                retry += 1;
+                Counters::add(&shared.counters.login_retries);
+                sleep(wait).await;
+            }
+        }
+    };
+    if retry > 0 {
+        Counters::add(&shared.counters.retried_bots);
     }
     let ticket = step("select server", login.select_server(args.world)).await?;
     let world_addr = SocketAddr::new(args.addr.ip(), args.world_port.unwrap_or(ticket.port));

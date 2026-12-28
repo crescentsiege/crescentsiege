@@ -1,9 +1,9 @@
-//! Published shop quotes, sale confirmation and count entry.
+//! Published shop quotes, sale confirmation, count entry and the shop basket (IWN-063A).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use cs_formats::strings::format::Value as Format;
-use cs_profile::engine::items_ui::CellRole;
+use cs_profile::engine::items_ui::{BasketMode, CellRole, ShopBasket};
 use cs_ui::{
     BoxAnswer, UiFrame,
     windows::{WindowId, WindowManager},
@@ -26,6 +26,10 @@ use super::{
 
 pub(crate) const NAME: &str = "shop";
 pub(crate) const SELL_CONFIRM: &str = "items.shop.sell_confirm";
+/// IWN-063A (Q-2413): the yes/no question before the buy basket is bought.
+pub(crate) const COMMIT_BUY: &str = "items.shop.commit_buy";
+/// IWN-063A (Q-2413): the yes/no question before the sell basket is sold.
+pub(crate) const COMMIT_SELL: &str = "items.shop.commit_sell";
 
 #[derive(Debug, Default)]
 pub(crate) struct Shop {
@@ -33,6 +37,174 @@ pub(crate) struct Shop {
     pub(crate) page: u8,
     staged: Option<Stage>,
     order: Option<(u16, Order)>,
+    /// IWN-063A (Q-2413): the basket, while a shop is open and the profile has `iwn.shop.basket`.
+    basket: Option<Basket>,
+}
+
+/// IWN-063A (Q-2413): which of the shop's two groups is shown, and so what the basket holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Buy,
+    Sell,
+}
+
+impl Mode {
+    fn controls(self, layout: &ShopBasket) -> &BasketMode {
+        match self {
+            Self::Buy => &layout.buy,
+            Self::Sell => &layout.sell,
+        }
+    }
+
+    fn commit(self) -> &'static str {
+        match self {
+            Self::Buy => COMMIT_BUY,
+            Self::Sell => COMMIT_SELL,
+        }
+    }
+
+    fn texts(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Buy => (
+                "items.shop.mode_buy",
+                "items.shop.total_buy",
+                "items.shop.basket_buy",
+            ),
+            Self::Sell => (
+                "items.shop.mode_sell",
+                "items.shop.total_sell",
+                "items.shop.basket_sell",
+            ),
+        }
+    }
+}
+
+/// IWN-063A (Q-2413): what a basket cell holds: a shop entry to buy, or a bag item to sell, left in its place.
+#[derive(Debug, Clone, Copy)]
+enum Good {
+    Buy(ShopEntry),
+    Sell { at: Place, serial: u64 },
+}
+
+#[derive(Debug, Clone)]
+struct Line {
+    good: Good,
+    /// The icon the cell draws.
+    item: ItemInst,
+    count: u32,
+    /// The unit price: the entry's for a purchase, `sell_price` for a sale.
+    price: u64,
+    /// The unit weight a purchase adds; 0 for a sale.
+    weight: u64,
+}
+
+#[derive(Debug)]
+struct Basket {
+    layout: ShopBasket,
+    mode: Mode,
+    cells: Vec<Option<Line>>,
+    /// The cell whose `ShopBuy` or `ShopSell` waits for its reply while the basket is committed.
+    sending: Option<usize>,
+    /// The commit question while it is asked.
+    asking: Option<&'static str>,
+}
+
+impl Basket {
+    fn new(layout: ShopBasket) -> Self {
+        let cells = vec![None; layout.cells.len()];
+        Self {
+            layout,
+            mode: Mode::Buy,
+            cells,
+            sending: None,
+            asking: None,
+        }
+    }
+
+    fn lines(&self) -> impl Iterator<Item = &Line> {
+        self.cells.iter().flatten()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines().next().is_none()
+    }
+
+    fn empty(&mut self) {
+        self.cells.fill(None);
+    }
+
+    fn free(&self) -> Option<usize> {
+        self.cells.iter().position(Option::is_none)
+    }
+
+    /// IWN-063A: the sum of price × count over the basket.
+    fn total(&self) -> u64 {
+        self.lines().fold(0, |sum: u64, line| {
+            sum.saturating_add(line.price.saturating_mul(line.count.into()))
+        })
+    }
+
+    fn weight(&self) -> u64 {
+        self.lines().fold(0, |sum: u64, line| {
+            sum.saturating_add(line.weight.saturating_mul(line.count.into()))
+        })
+    }
+
+    /// The cell holding the shop entry at (`page`, `place`), whose stackable good a new count joins.
+    fn entry_cell(&self, page: u8, place: u8) -> Option<usize> {
+        self.cells.iter().position(|cell| {
+            matches!(cell, Some(Line { good: Good::Buy(quote), .. }) if quote.page == page && quote.place == place)
+        })
+    }
+
+    fn holds(&self, serial: u64) -> bool {
+        self.lines()
+            .any(|line| matches!(line.good, Good::Sell { serial: held, .. } if held == serial))
+    }
+
+    fn icons(&self) -> BTreeMap<u8, ItemInst> {
+        self.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cell)| Some((u8::try_from(index).ok()?, cell.as_ref()?.item.clone())))
+            .collect()
+    }
+
+    /// IWN-063A (Q-2418): a refresh takes out the lines to buy whose entry changed, except the awaited one.
+    fn refresh(&mut self, entries: &BTreeMap<(u8, u8), ShopEntry>) {
+        for (index, cell) in self.cells.iter_mut().enumerate() {
+            let Some(line) = cell.take() else { continue };
+            let awaited = self.sending == Some(index);
+            *cell = refreshed_line(line.clone(), entries).or_else(|| awaited.then_some(line));
+        }
+    }
+
+    fn reserved(&self) -> HashSet<u64> {
+        self.lines()
+            .filter_map(|line| match line.good {
+                Good::Sell { serial, .. } => Some(serial),
+                Good::Buy(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// IWN-063A (Q-2418): at a refresh (a `ShopOpen` for the NPC and shop already open, idle or during a commit), a line
+/// to buy stays while its page and place still offer the same item at the same price, whatever the stock, and takes
+/// the fresh entry; a line to sell stays. The caller keeps the line whose reply is awaited until that reply.
+fn refreshed_line(line: Line, entries: &BTreeMap<(u8, u8), ShopEntry>) -> Option<Line> {
+    match line.good {
+        Good::Buy(quote) => {
+            let entry = entries
+                .get(&(quote.page, quote.place))
+                .filter(|entry| entry.item == quote.item && entry.price == quote.price)?;
+            Some(Line {
+                good: Good::Buy(*entry),
+                ..line
+            })
+        }
+        Good::Sell { .. } => Some(line),
+    }
 }
 
 #[derive(Debug)]
@@ -191,6 +363,14 @@ impl Shop {
                 if let Some(window) = ui.window_mut(id) {
                     show_shop_title(data.profile, &mut window.tree, Some(*shop));
                 }
+                // IWN-063A: another NPC or shop opens in buy mode with an empty basket; the same one's is a refresh
+                // (Q-2418).
+                if !same {
+                    self.basket = ShopBasket::from_profile(data.profile).map(Basket::new);
+                } else if let Some(basket) = &mut self.basket {
+                    basket.refresh(&session.entries);
+                }
+                self.sync_basket(core);
                 self.session = Some(session);
                 if !same {
                     if let Some(skills) = ui.named_window("skills") {
@@ -220,8 +400,12 @@ impl Shop {
             ServerMessage::ItemResult { seq, code, .. } => {
                 if self.order.as_ref().is_some_and(|(pending, _)| pending == seq)
                     && let Some((_, order)) = self.order.take()
-                    && *code == ItemCode::Ok
                 {
+                    // IWN-063A: the first refusal (printed by IWN-014) stops the commit; the rest stay.
+                    let sent = self.basket.as_mut().and_then(|basket| basket.sending.take());
+                    if *code != ItemCode::Ok {
+                        return Vec::new();
+                    }
                     let name = controls::item_name(data, order.item);
                     let id = if order.bought {
                         "items.shop.bought"
@@ -238,6 +422,18 @@ impl Shop {
                     );
                     if let Some(text) = text {
                         core.notice_from(id, text, data.integer("iwn.shop.notice_colour", u32::MAX));
+                    }
+                    // IWN-063A: an accepted item leaves the basket, and the next cell's request follows.
+                    if let Some(index) = sent {
+                        if let Some(cell) = self
+                            .basket
+                            .as_mut()
+                            .and_then(|basket| basket.cells.get_mut(index))
+                        {
+                            *cell = None;
+                        }
+                        self.sync_basket(core);
+                        return self.send_next(core, ui, windows, data);
                     }
                 }
                 Vec::new()
@@ -259,6 +455,11 @@ impl Shop {
         let related = self.staged.is_some();
         let mut effects = self.cancel(core, ui);
         self.order = None;
+        // IWN-063A: closing empties the basket.
+        if let Some(asking) = self.basket.take().and_then(|basket| basket.asking) {
+            effects.push(Effect::DismissBox(asking));
+        }
+        self.sync_basket(core);
         core.set_shop_icons(BTreeMap::new());
         if let Some(id) = windows.id(NAME) {
             controls::close(core, ui, id, related);
@@ -288,6 +489,10 @@ impl Shop {
         }
         if self.order.as_ref().is_some_and(|(seq, _)| !core.pending(*seq)) {
             self.order = None;
+            // IWN-063A: a request that timed out stops the commit; the rest stay.
+            if let Some(basket) = &mut self.basket {
+                basket.sending = None;
+            }
         }
         if let Some(stage) = self.staged
             && (core.hand.is_none()
@@ -300,7 +505,9 @@ impl Shop {
 
     /// The merchant cells that show and quote entries and that buying picks from: those below `page_size`.
     pub fn cells(&self, ui: &WindowManager, windows: &Windows, data: &Data<'_>, core: &Core) -> Vec<Cell> {
-        self.grid(ui, windows, data, core, false)
+        let mut cells = self.grid(ui, windows, data, core, false);
+        cells.extend(self.basket_cells(ui, windows));
+        cells
     }
 
     /// The cells a held icon is dropped on. IWN-063: a bag icon dropped anywhere on the shop grid sells, so every
@@ -312,7 +519,42 @@ impl Shop {
         data: &Data<'_>,
         core: &Core,
     ) -> Vec<Cell> {
-        self.grid(ui, windows, data, core, true)
+        let mut cells = self.grid(ui, windows, data, core, true);
+        cells.extend(self.basket_cells(ui, windows));
+        cells
+    }
+
+    /// IWN-063A (Q-2413): the basket's cells, `iwn.shop.basket.cells` in order.
+    fn basket_cells(&self, ui: &WindowManager, windows: &Windows) -> Vec<Cell> {
+        let (Some(basket), Some(id)) = (&self.basket, windows.id(NAME)) else {
+            return Vec::new();
+        };
+        let Some(window) = ui.window(id) else {
+            return Vec::new();
+        };
+        basket
+            .layout
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| {
+                Some(Cell {
+                    window: id,
+                    node: window.tree.find(path.split('/'))?,
+                    count: None,
+                    role: CellRole::Copy,
+                    source: Source::Basket(u8::try_from(index).ok()?),
+                })
+            })
+            .collect()
+    }
+
+    /// IWN-063A (Q-2413): Core draws the basket's goods and locks the bag items it holds for sale.
+    fn sync_basket(&self, core: &mut Core) {
+        match &self.basket {
+            Some(basket) => core.set_basket(basket.icons(), basket.reserved()),
+            None => core.set_basket(BTreeMap::new(), HashSet::new()),
+        }
     }
 
     fn grid(
@@ -392,6 +634,61 @@ impl Shop {
                 node.tooltip_colour = None;
             }
         }
+        self.refresh_basket(core, ui, windows, data);
+    }
+
+    /// IWN-063A (Q-2413): only the mode's group shows; money and weight go into every group that has the control;
+    /// the mode's `total`, `label` and `info` texts; `commit` is disabled while the basket is empty.
+    fn refresh_basket(&self, core: &Core, ui: &mut WindowManager, windows: &Windows, data: &Data<'_>) {
+        let (Some(basket), Some(session)) = (&self.basket, &self.session) else {
+            return;
+        };
+        let money = if session.currency == 0 {
+            data.carried_money(&core.copy)
+        } else {
+            data.money(session.balance(core, data))
+        };
+        let weight = data.carried_weight(&core.copy);
+        let total = data.money(basket.total());
+        let (_, label, info) = basket.mode.texts();
+        let label = data.text(label, &[]);
+        let info = data.text(info, &[]);
+        let empty = basket.is_empty();
+        let Some(window) = windows.id(NAME).and_then(|id| ui.window_mut(id)) else {
+            return;
+        };
+        let tree = &mut window.tree;
+        fn find(tree: &cs_ui::tree::UiTree, path: &str) -> Option<cs_ui::NodeId> {
+            tree.find(path.split('/'))
+        }
+        fn set(tree: &mut cs_ui::tree::UiTree, node: Option<cs_ui::NodeId>, text: &str) {
+            if let Some(node) = node.and_then(|node| tree.node_mut(node)) {
+                node.text = Some(text.to_owned());
+            }
+        }
+        for mode in [Mode::Buy, Mode::Sell] {
+            let controls = mode.controls(&basket.layout);
+            if let Some(group) = find(tree, &controls.group) {
+                tree.set_hidden(group, mode != basket.mode);
+                for (control, text) in [("string_item_name", &money), ("text_weight", &weight)] {
+                    for node in named_below(tree, group, control) {
+                        set(tree, Some(node), text);
+                    }
+                }
+            }
+            if let Some(node) = find(tree, &controls.commit).and_then(|node| tree.node_mut(node)) {
+                node.disabled = empty;
+            }
+        }
+        let controls = basket.mode.controls(&basket.layout);
+        let node = find(tree, &controls.total);
+        set(tree, node, &total);
+        for (path, text) in [(&controls.label, &label), (&controls.info, &info)] {
+            if let (Some(path), Some(text)) = (path, text) {
+                let node = find(tree, path);
+                set(tree, node, text);
+            }
+        }
     }
 
     pub fn buttons(
@@ -399,6 +696,7 @@ impl Shop {
         core: &mut Core,
         ui: &mut WindowManager,
         windows: &Windows,
+        data: &Data<'_>,
         frame: &UiFrame,
     ) -> Vec<Effect> {
         let Some(id) = windows.id(NAME).filter(|id| !core.locked(*id)) else {
@@ -410,8 +708,162 @@ impl Shop {
         if controls::clicked(frame, windows.control(ui, NAME, "btn_close")) {
             return self.close(core, ui, windows, true);
         }
+        if let Some(effects) = self.basket_buttons(core, ui, windows, data, frame) {
+            return effects;
+        }
         self.step_page(core, id, controls::page_button(windows, ui, frame, NAME));
         Vec::new()
+    }
+
+    /// IWN-063A (Q-2413): the basket's tabs, `clear` and `commit`; none when no basket button was pressed.
+    fn basket_buttons(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        frame: &UiFrame,
+    ) -> Option<Vec<Effect>> {
+        enum Press {
+            Tab(Mode),
+            Clear,
+            Commit,
+        }
+        let id = windows.id(NAME)?;
+        let tree = &ui.window(id)?.tree;
+        let basket = self.basket.as_ref()?;
+        let pressed = |path: Option<&String>| {
+            path.and_then(|path| tree.find(path.split('/')))
+                .is_some_and(|node| controls::clicked(frame, Some(node)))
+        };
+        let current = basket.mode.controls(&basket.layout);
+        let press = [Mode::Buy, Mode::Sell]
+            .into_iter()
+            .find(|&mode| mode != basket.mode && pressed(Some(&mode.controls(&basket.layout).tab)))
+            .map(Press::Tab)
+            .or_else(|| pressed(current.clear.as_ref()).then_some(Press::Clear))
+            .or_else(|| pressed(Some(&current.commit)).then_some(Press::Commit))?;
+        let currency = self.session.as_ref().map_or(0, |session| session.currency);
+        let basket = self.basket.as_mut()?;
+        Some(match press {
+            // A points shop stays in buy mode.
+            Press::Tab(Mode::Sell) if currency != 0 => {
+                core.line(data, "items.shop.no_sell_mode", data.fail_colour());
+                Vec::new()
+            }
+            Press::Tab(mode) => {
+                basket.mode = mode;
+                basket.empty();
+                if core.hand.as_ref().is_some_and(|hand| hand.cell.window == id) {
+                    core.return_hand();
+                }
+                core.line(
+                    data,
+                    mode.texts().0,
+                    data.integer("iwn.shop.notice_colour", u32::MAX),
+                );
+                self.sync_basket(core);
+                Vec::new()
+            }
+            Press::Clear => {
+                basket.empty();
+                self.sync_basket(core);
+                Vec::new()
+            }
+            Press::Commit => {
+                let question = basket.mode.commit();
+                match data.text(question, &[]) {
+                    Some(text) if !basket.is_empty() => {
+                        basket.asking = Some(question);
+                        vec![Effect::YesNo { id: question, text }]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+        })
+    }
+
+    /// IWN-063A (Q-2413): the answer to the commit question; yes sends the first cell's request.
+    pub fn commit_answer(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        answer: BoxAnswer,
+    ) -> Vec<Effect> {
+        let asked = self.basket.as_mut().and_then(|basket| basket.asking.take());
+        if asked.is_none() || answer != BoxAnswer::Yes {
+            return Vec::new();
+        }
+        self.send_next(core, ui, windows, data)
+    }
+
+    /// IWN-063A (Q-2413): a right press on a basket cell, or dragging its item out of the basket, takes it out.
+    pub fn take_out(&mut self, core: &mut Core, index: u8) {
+        if let Some(basket) = self.basket.as_mut().filter(|basket| basket.sending.is_none())
+            && let Some(cell) = basket.cells.get_mut(usize::from(index))
+        {
+            *cell = None;
+            self.sync_basket(core);
+        }
+    }
+
+    /// IWN-063A (Q-2413): `ShopBuy` or `ShopSell` for the basket's first cell in order, the window locked until its
+    /// reply. A local refusal prints by IWN-014 and stops the rest, which stay.
+    fn send_next(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+    ) -> Vec<Effect> {
+        let Some((index, line)) = self.basket.as_ref().and_then(|basket| {
+            basket
+                .cells
+                .iter()
+                .enumerate()
+                .find_map(|(index, cell)| Some((index, cell.clone()?)))
+        }) else {
+            return Vec::new();
+        };
+        let Some(id) = windows
+            .id(NAME)
+            .filter(|id| !core.locked(*id) && controls::showing(ui, *id))
+        else {
+            return Vec::new();
+        };
+        let bag = windows.id("inventory").unwrap_or(id);
+        if core.locked(bag) || !controls::ready(core, data) {
+            return Vec::new();
+        }
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        let seq = core.sequence();
+        let outcome = match line.good {
+            Good::Buy(quote) => basket_buy_message(session, core, data, seq, quote, line.count),
+            Good::Sell { at, serial } => sell_message(session, core, data, seq, at, serial, line.count),
+        };
+        match outcome {
+            Ok((message, order)) => {
+                let sound = data.item_sound(ui, id, &line.item);
+                self.order = Some((seq, order));
+                if let Some(basket) = &mut self.basket {
+                    basket.sending = Some(index);
+                }
+                vec![Effect::WindowRequest {
+                    message,
+                    seq,
+                    windows: involved(windows, id, bag),
+                    sound,
+                }]
+            }
+            Err(code) => {
+                core.fail(data, code);
+                Vec::new()
+            }
+        }
     }
 
     pub fn step_page(&mut self, core: &mut Core, id: WindowId, delta: i16) {
@@ -438,6 +890,13 @@ impl Shop {
         let Some(&quote) = session.entries.get(&(page, place)) else {
             return Vec::new();
         };
+        // IWN-063A: in sell mode a shop item is not taken; with no free cell (nor its stack's cell) nothing happens.
+        if let Some(basket) = &self.basket {
+            let joins = moves::stack_max(data, &hand.item) > 1 && basket.entry_cell(page, place).is_some();
+            if basket.mode != Mode::Buy || (basket.free().is_none() && !joins) {
+                return Vec::new();
+            }
+        }
         if !controls::ready(core, data) {
             return Vec::new();
         }
@@ -459,7 +918,7 @@ impl Shop {
             self.count(core, ui, windows, data, stage, hand);
             Vec::new()
         } else {
-            self.submit(core, ui, windows, data, stage, 1)
+            self.finish(core, ui, windows, data, stage, 1).unwrap_or_default()
         }
     }
 
@@ -475,6 +934,13 @@ impl Shop {
         let Source::Place(at) = hand.cell.source else {
             return Vec::new();
         };
+        // IWN-063A: in buy mode a bag item is not taken; one already in the basket is not put in twice; with no free
+        // cell nothing happens.
+        if let Some(basket) = &self.basket
+            && (basket.mode != Mode::Sell || basket.holds(hand.item.serial) || basket.free().is_none())
+        {
+            return Vec::new();
+        }
         let context = data.context(&hand.item, "shop_sell");
         let areas = core.copy.areas(data);
         let Some(area) = areas
@@ -570,7 +1036,8 @@ impl Shop {
             self.count(core, ui, windows, data, stage, hand);
             Vec::new()
         } else {
-            self.submit(core, ui, windows, data, stage, count)
+            self.finish(core, ui, windows, data, stage, count)
+                .unwrap_or_default()
         }
     }
 
@@ -638,13 +1105,158 @@ impl Shop {
         let Ok(count) = u32::try_from(value) else {
             return Vec::new();
         };
-        let effects = self.submit(core, ui, windows, data, stage, count);
-        if !effects.is_empty() {
-            self.staged = None;
-            core.return_hand();
-            core.close_count(ui, false);
-        }
+        let Some(effects) = self.finish(core, ui, windows, data, stage, count) else {
+            return Vec::new();
+        };
+        self.staged = None;
+        core.return_hand();
+        core.close_count(ui, false);
         effects
+    }
+
+    /// IWN-063, IWN-063A: a counted and confirmed purchase or sale goes into the basket when there is one, else out
+    /// as `ShopBuy` or `ShopSell`. None when it was refused, so the count dialog stays open.
+    fn finish(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        stage: Stage,
+        count: u32,
+    ) -> Option<Vec<Effect>> {
+        if self.basket.is_some() {
+            let accepted = self.put(core, data, stage, count);
+            self.sync_basket(core);
+            return accepted.then(Vec::new);
+        }
+        let effects = self.submit(core, ui, windows, data, stage, count);
+        (!effects.is_empty()).then_some(effects)
+    }
+
+    /// IWN-063A (Q-2413): puts the good into the first free basket cell, a stackable shop good into its own cell up to
+    /// `stack_max`. The money and weight checks of IWN-011 count the whole basket. False when refused.
+    fn put(&mut self, core: &mut Core, data: &Data<'_>, stage: Stage, count: u32) -> bool {
+        let (Some(session), Some(basket)) = (&self.session, &mut self.basket) else {
+            return false;
+        };
+        if count == 0 {
+            core.fail(data, ItemCode::NotAllowed);
+            return false;
+        }
+        match stage {
+            Stage::Buy { quote, to, .. } => {
+                let mut item = session.instance(data, &quote);
+                let max = moves::stack_max(data, &item);
+                let joined = (max > 1)
+                    .then(|| basket.entry_cell(quote.page, quote.place))
+                    .flatten();
+                let before = joined
+                    .and_then(|index| basket.cells.get(index)?.as_ref())
+                    .map_or(0, |line| line.count);
+                let total = before.saturating_add(count);
+                if total > max {
+                    core.line(data, "items.shop.too_many", data.fail_colour());
+                    return false;
+                }
+                let Some(index) = joined.or_else(|| basket.free()) else {
+                    return true;
+                };
+                let listed: u32 = basket
+                    .lines()
+                    .filter(|line| {
+                        matches!(line.good, Good::Buy(other) if other.page == quote.page && other.place == quote.place)
+                    })
+                    .fold(0, |sum, line| sum.saturating_add(line.count));
+                if quote
+                    .stock
+                    .is_some_and(|stock| listed.saturating_add(count) > stock)
+                {
+                    core.fail(data, ItemCode::Unavailable);
+                    return false;
+                }
+                let unit_weight = data
+                    .item(item.item)
+                    .and_then(|view| view.get("weight"))
+                    .and_then(|weight| weight.as_u32())
+                    .map_or(0, u64::from);
+                let weighed = core
+                    .copy
+                    .areas(data)
+                    .iter()
+                    .find(|area| area.id == to.0)
+                    .is_none_or(|area| area.weight);
+                if weighed
+                    && u64::from(core.copy.weight)
+                        .saturating_add(basket.weight())
+                        .saturating_add(unit_weight.saturating_mul(count.into()))
+                        > u64::from(core.copy.capacity)
+                {
+                    core.fail(data, ItemCode::TooHeavy);
+                    return false;
+                }
+                if quote
+                    .price
+                    .checked_mul(count.into())
+                    .and_then(|cost| cost.checked_add(basket.total()))
+                    .is_none_or(|cost| cost > session.balance(core, data))
+                {
+                    core.fail(data, ItemCode::NotEnoughMoney);
+                    return false;
+                }
+                item.count = total;
+                if let Some(cell) = basket.cells.get_mut(index) {
+                    *cell = Some(Line {
+                        good: Good::Buy(quote),
+                        item,
+                        count: total,
+                        price: quote.price,
+                        weight: if weighed { unit_weight } else { 0 },
+                    });
+                }
+                true
+            }
+            Stage::Sell { at, serial, .. } => {
+                let Some(mut item) = core
+                    .copy
+                    .slots
+                    .get(&at)
+                    .filter(|item| item.serial == serial && count <= item.count)
+                    .cloned()
+                else {
+                    core.fail(data, ItemCode::Stale);
+                    return false;
+                };
+                let Some(index) = basket.free().filter(|_| !basket.holds(serial)) else {
+                    return true;
+                };
+                // ISV-140's shared `sell_price`, as `ShopSell` sends it.
+                let price = Prices {
+                    data,
+                    copy: &core.copy,
+                }
+                .sell(&item);
+                if price
+                    .checked_mul(count.into())
+                    .and_then(|gain| gain.checked_add(basket.total()))
+                    .is_none_or(|gain| gain > controls::money_max(data).saturating_sub(core.copy.money))
+                {
+                    core.fail(data, ItemCode::MoneyLimit);
+                    return false;
+                }
+                item.count = count;
+                if let Some(cell) = basket.cells.get_mut(index) {
+                    *cell = Some(Line {
+                        good: Good::Sell { at, serial },
+                        item,
+                        count,
+                        price,
+                        weight: 0,
+                    });
+                }
+                true
+            }
+        }
     }
 
     fn submit(
@@ -729,6 +1341,22 @@ fn free_buy_place(core: &Core, data: &Data<'_>, item: &ItemInst, allow_merge: bo
         }
     }
     moves::first_free(data, &areas, &core.copy.slots, item)
+}
+
+/// IWN-063A (Q-2413): a basket purchase goes to the free-place rule's place found when it is sent. Its entry is the
+/// one the last refresh left it (Q-2418).
+fn basket_buy_message(
+    session: &Session,
+    core: &Core,
+    data: &Data<'_>,
+    seq: u16,
+    quote: ShopEntry,
+    count: u32,
+) -> Result<(ClientMessage, Order), ItemCode> {
+    let item = session.instance(data, &quote);
+    let to =
+        free_buy_place(core, data, &item, session.allows_merge(data, item.item)).ok_or(ItemCode::NoSpace)?;
+    buy_message(session, core, data, seq, quote, to, count)
 }
 
 fn buy_message(
@@ -844,6 +1472,24 @@ fn sell_message(
             total,
         },
     ))
+}
+
+/// IWN-063A (Q-2413): the nodes below `root`, at any depth, whose control ID is `id`.
+fn named_below(tree: &cs_ui::tree::UiTree, root: cs_ui::NodeId, id: &str) -> Vec<cs_ui::NodeId> {
+    let mut found = Vec::new();
+    let mut open = vec![root];
+    while let Some(parent) = open.pop() {
+        for &child in tree.node(parent).map(|node| node.children()).unwrap_or_default() {
+            if tree
+                .node(child)
+                .is_some_and(|node| node.control_id.eq_ignore_ascii_case(id))
+            {
+                found.push(child);
+            }
+            open.push(child);
+        }
+    }
+    found
 }
 
 /// IWN-062 (Q-2284): `iwn.shop.titles` shows one title picture: the control of the first row whose `shops` holds

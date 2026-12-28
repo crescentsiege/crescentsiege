@@ -1389,6 +1389,40 @@ mod tests {
         );
     }
 
+    /// TST-051 (SKC-054, SKS-054): a cast's landing and each of its over-time ticks, about 2 s apart, print a damage
+    /// line; each line is one `damage` event at the frame its tick arrives on, also when ticks of one amount print
+    /// the same text again. Each entry printed its line, so none is also a `miss`.
+    #[test]
+    fn tst_051_each_over_time_tick_s_damage_line_is_one_damage_event() {
+        let mut recorder = bare_recorder(vec![Template {
+            kind: "damage",
+            row: 0,
+            pieces: texts(&["", " takes ", " damage"]),
+            literal: " takes  damage".len(),
+        }]);
+        let own = Some(OWN);
+        let mut shown = Vec::new();
+        for (t, hp) in [(1.0, -20i32), (3.0, -6), (5.0, -6), (7.0, -6)] {
+            // The frame before the tick adds no line.
+            recorder.read_lines(t - FRAME, shown.clone());
+            shown.push(format!("Wolf takes {} damage", hp.unsigned_abs()));
+            recorder.read_lines(t, shown.clone());
+            recorder.own_blows(
+                t,
+                &[OwnBlow::entry(
+                    &entry(WOLF, SkillHitResult::Hit, hp),
+                    own,
+                    true,
+                    true,
+                )],
+            );
+        }
+        assert_eq!(
+            kinds(&recorder.events()),
+            [(1.0, "damage"), (3.0, "damage"), (5.0, "damage"), (7.0, "damage")]
+        );
+    }
+
     #[test]
     fn tst_050_a_line_takes_the_kind_of_its_most_specific_string() {
         let template = |kind, pieces: &[&str]| Template {
