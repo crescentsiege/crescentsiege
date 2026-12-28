@@ -296,13 +296,9 @@ impl TaskBar {
                         .states
                         .get(self.state)
                         .is_some_and(|state| state.name == *arg);
-                    if let Some(node) = lookup.find(tree, &row.control).and_then(|id| tree.node_mut(id))
-                        && let ControlState::Button(button) = &mut node.control
-                    {
-                        button.set_checked(holds);
-                        if !holds && node.button_visual == ButtonVisual::Pressed {
-                            node.button_visual = ButtonVisual::Normal;
-                        }
+                    // #219: the look follows the state, so a state left draws no pressed look.
+                    if let Some(node) = lookup.find(tree, &row.control).and_then(|id| tree.node_mut(id)) {
+                        node.set_checked(holds);
                     }
                 }
                 _ => {}

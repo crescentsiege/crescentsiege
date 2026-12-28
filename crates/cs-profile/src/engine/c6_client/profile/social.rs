@@ -841,6 +841,12 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         "Fixed.",
     ))?;
     schema.register(binding(
+        "menu.close_gaps",
+        ValueType::Bool,
+        false.into(),
+        "Hidden fixed entries leave no gap (CSC-102, Q-2500).",
+    ))?;
+    schema.register(binding(
         "friends.colours",
         record(
             &[],
@@ -1181,6 +1187,36 @@ whisper.flash_period=60
             .collect::<Vec<_>>()
             .join(",");
         assert!(load(&format!("social.results=[{extra}]")).is_err());
+    }
+
+    // CSC-102 (Q-2500): `menu.close_gaps` is off by default, read from the social file, and takes only a bool.
+    #[test]
+    fn t_csc_102_q2500_close_gaps_is_an_optional_bool() {
+        let schema = engine::profile_schema().unwrap();
+        let tables = engine::engine_tables().unwrap();
+        let load = |social: &str| {
+            let source = MemorySource::new()
+                .with(
+                    MANIFEST_ID,
+                    "name='menu-gaps'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['social']",
+                )
+                .with("profile/social.toml", social);
+            Profile::load(&source, &schema, &tables)
+        };
+        assert_eq!(load("").unwrap().bool("menu.close_gaps"), Some(false));
+        assert_eq!(
+            load("[menu]\nclose_gaps=true").unwrap().bool("menu.close_gaps"),
+            Some(true)
+        );
+        let error = load("menu.close_gaps=1").unwrap_err();
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|problem| problem.file == "profile/social.toml"
+                    && problem.key.as_deref() == Some("menu.close_gaps")),
+            "{error:?}"
+        );
     }
 
     // CSC-012 (Q-1667): a `clans.title_symbols` row names `title` or `state_bit` (an MSG-010 bit), not both or

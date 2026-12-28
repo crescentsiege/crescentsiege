@@ -364,6 +364,15 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ProfileValue::Unset,
         ),
         ("iwn.trade.money_above", optional(I32), ProfileValue::Unset),
+        // IWN-070A (Q-2499): the picture over a storage search's marked icons.
+        ("iwn.found.frames", array(V::asset_id(), 32), EMPTY),
+        ("iwn.found.frame_time", seconds(), 0.1.into()),
+        (
+            "iwn.found.uv",
+            V::list(FRACTION, 4, 4),
+            vec![0.0, 0.0, 1.0, 1.0].into(),
+        ),
+        ("iwn.found.tint", U32, 0x46FF_FF80_i64.into()),
         ("iwn.page_keys.prev", array(V::string(32), 4), EMPTY),
         ("iwn.page_keys.next", array(V::string(32), 4), EMPTY),
         ("iwn.loot.offset", V::list(I32, 2, 2), vec![0_i64, 0].into()),

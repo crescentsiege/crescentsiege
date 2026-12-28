@@ -113,7 +113,12 @@ impl Wars {
                     .filter(|&money| money <= simulation.inventory.money_max)
                     .ok_or(WkcCode::MoneyLimit)?;
                 if amount != 0 {
-                    payment = Some(payout(character, money, None));
+                    payment = Some(payout(
+                        character,
+                        money,
+                        None,
+                        simulation.inventory.companion_area(),
+                    ));
                 }
                 nation.fund = 0;
                 reply.amount = Some(amount);

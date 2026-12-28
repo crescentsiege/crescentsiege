@@ -1337,6 +1337,7 @@ async fn t_war_08_restart_uses_the_original_reward_snapshot_and_cursor() {
     standing.points_month += 1;
     commit.instance.progress.reward_cursor = 1;
     commit.payout = Some(cs_storage::WarPayout {
+        pending: None,
         character: first,
         previous_points,
         clan_change: None,

@@ -184,6 +184,8 @@ pub(crate) struct Clerk<'a> {
     pub clans: Option<&'a ClanService>,
     pub character: &'a Character,
     pub money_max: u64,
+    /// The inventory profile's companion area, left out of the pending state (engine#216).
+    pub familiar_area: Option<u8>,
 }
 
 impl Wars {
@@ -361,6 +363,7 @@ impl Wars {
                     revision: clerk.character.state.item_revision,
                     money,
                     arrival: None,
+                    pending: crate::zone::pending_state(clerk.character, clerk.familiar_area),
                 });
             Self::write_castle(
                 clerk.storage,

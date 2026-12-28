@@ -408,6 +408,29 @@ pub(super) fn set_text(tree: &mut UiTree, id: Option<NodeId>, text: String) {
     }
 }
 
+/// Writes `label` into every text below the button `id`, those under its state pictures too, and none below a
+/// nested button. The one caption writer of the journal, dialogue, player menu (CSC-101, Q-2500) and item windows
+/// (IXC-044, IXC-021). Anything but a button is left alone.
+pub(crate) fn set_button_labels(tree: &mut UiTree, id: NodeId, label: &str) {
+    let Some(node) = tree.node(id) else { return };
+    if !matches!(node.kind, NodeKind::Button { .. }) {
+        return;
+    }
+    // A label may sit under the button's state images (one text and its shadow per state), so caption every text
+    // node below the button, stopping at nested buttons.
+    let mut pending = node.children().to_vec();
+    while let Some(child) = pending.pop() {
+        let Some(node) = tree.node_mut(child) else {
+            continue;
+        };
+        match node.kind {
+            NodeKind::Text(_) => node.text = Some(label.to_owned()),
+            NodeKind::Button { .. } => {}
+            _ => pending.extend(node.children().iter().copied()),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -822,5 +845,71 @@ pub(crate) mod tests {
                 .is_some()
         );
         assert!(!windows.missing().any(|(asset, _)| asset == "ui/fixture.cslayout"));
+    }
+
+    /// A button whose state images each hold a caption and its shadow, as converted pop-up buttons do, and a nested
+    /// button whose own label must stay.
+    const LAYOUT: &str = r#"format = 1
+design_size = [100, 40]
+
+[root]
+kind = "window"
+id = ""
+rect = [0, 0, 100, 40]
+
+[[root.children]]
+kind = "button"
+mode = "push"
+id = "btn_1"
+rect = [0, 0, 100, 20]
+
+[[root.children.children]]
+kind = "image"
+texture = "ui/state.ktx2"
+uv = [0.0, 0.0, 100.0, 20.0]
+id = ""
+rect = [0, 0, 100, 20]
+
+[[root.children.children.children]]
+kind = "text"
+id = ""
+rect = [2, 2, 98, 18]
+font = { role = "ui", size = 10.0 }
+text = { literal = "placeholder" }
+
+[[root.children.children.children]]
+kind = "text"
+id = ""
+rect = [1, 1, 97, 17]
+font = { role = "ui", size = 10.0 }
+text = { literal = "placeholder" }
+
+[[root.children.children]]
+kind = "button"
+mode = "push"
+id = "inner"
+rect = [0, 0, 10, 10]
+
+[[root.children.children.children]]
+kind = "text"
+id = ""
+rect = [0, 0, 10, 10]
+font = { role = "ui", size = 10.0 }
+text = { literal = "inner" }
+"#;
+
+    #[test]
+    fn button_labels_reach_texts_under_state_images_but_not_nested_buttons() {
+        let layout = cs_formats::layout::read(LAYOUT.as_bytes()).unwrap();
+        let mut tree = UiTree::new(&layout.root, cs_ui::placement::UiScale::default());
+        let button = tree.find(["btn_1"]).unwrap();
+        set_button_labels(&mut tree, button, "Yes");
+        let image = tree.node(button).unwrap().children()[0];
+        for text in tree.node(image).unwrap().children().to_vec() {
+            assert_eq!(tree.node(text).unwrap().text.as_deref(), Some("Yes"));
+        }
+        let inner = tree.find(["btn_1", "inner"]).unwrap();
+        let label = tree.node(inner).unwrap().children()[0];
+        assert_ne!(tree.node(label).unwrap().text.as_deref(), Some("Yes"));
     }
 }

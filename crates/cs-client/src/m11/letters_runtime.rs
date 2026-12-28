@@ -37,6 +37,17 @@ const ITEM: &str = "group_mailsend/area_item";
 const TO: &str = "group_mailsend/edit_receivername";
 const SUBJECT: &str = "group_mailsend/edit_subject";
 const BODY: &str = "group_mailsend/edit_text";
+/// CSC-135 (Q-2486): the send group's optional hint in the letter's field.
+const WARNING: &str = "group_mailsend/str_warning";
+/// CSC-131 (Q-2486): the alarm's optional group for a new letter.
+const ARRIVED: &str = "group_arrived";
+/// CSC-132 (Q-2495): the received tab's optional search entry and its button.
+const SEARCH: &str = "group_receive_item/edit_search";
+const SEARCH_BUTTON: &str = "group_receive_item/btn_search";
+/// CSC-132, CSC-133, CSC-135 (Q-2487): the item counts, each drawn again over its icon (a UIS-065 overlay).
+const LINE_COUNT: &str = "str_count";
+const READER_COUNT: &str = "str_itemcount";
+const SEND_COUNT: &str = "group_mailsend/str_count";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
@@ -63,6 +74,9 @@ pub(super) struct Letters {
     tab: Tab,
     page: usize,
     checks: BTreeSet<u64>,
+    /// CSC-132 (Q-2495): the received tab's search, case-folded, while one is on: the tab lists only the letters
+    /// whose sender's name or subject contains it.
+    search: Option<String>,
     rows: Vec<u64>,
     clan_members: Vec<String>,
     reader: Option<Reader>,
@@ -80,6 +94,9 @@ pub(super) struct Letters {
 struct Alarm {
     text: String,
     name: String,
+    /// A new letter, not a send result: a layout with `group_arrived` shows that group in place of `str_text`
+    /// (CSC-131, Q-2486).
+    arrived: bool,
 }
 
 impl Letters {
@@ -151,7 +168,7 @@ impl FrontRuntime {
                     mail.alarm_shown = true;
                     let name =
                         self.social_format("mail.alarm_name", &[("name", Value::Text(self.social_name()))]);
-                    self.mail_alarm("mail.alarm_text", name);
+                    self.mail_alarm("mail.alarm_text", name, true);
                     self.social_sound("mail.alarm_sound", false);
                     self.enqueue_helper_event("mail", None);
                 }
@@ -221,14 +238,14 @@ impl FrontRuntime {
                 action: SocialAction::MailSend,
                 code,
                 ..
-            } => match code {
-                SocialCode::Ok => {
+            } => {
+                if *code == SocialCode::Ok {
                     self.clear_mail_draft();
-                    self.mail_alarm("mail.sent_text", String::new());
                 }
-                SocialCode::MailboxFull => self.mail_alarm("mail.full_text", String::new()),
-                _ => {}
-            },
+                if let Some(id) = mail_send_alarm(*code) {
+                    self.mail_alarm(id, String::new(), false);
+                }
+            }
             ServerMessage::SocialResult {
                 action: SocialAction::MailRead,
                 ..
@@ -329,7 +346,16 @@ impl FrontRuntime {
         self.social_hide(ADDRESS);
         self.social.letters.attachment = None;
         self.social.letters.checks.clear();
+        self.end_mail_search();
         self.social.letters.was_open = false;
+    }
+
+    /// CSC-132 (Q-2495): changing the tab or closing the window empties the search entry and ends the search.
+    fn end_mail_search(&mut self) {
+        self.social.letters.search = None;
+        if self.social_control(MAIL, SEARCH).is_some() {
+            self.social_set(MAIL, SEARCH, String::new());
+        }
     }
 
     fn close_mail_reader(&mut self) {
@@ -356,6 +382,7 @@ impl FrontRuntime {
     fn mail_tab(&mut self, tab: Tab) {
         self.social.letters.tab = tab;
         self.close_mail_reader();
+        self.end_mail_search();
         self.social_hide(ADDRESS);
         for (group, kind) in [(RECEIVE, Tab::Received), (DELETE, Tab::Delete), (SEND, Tab::Send)] {
             self.social_hidden(MAIL, group, tab != kind);
@@ -382,25 +409,35 @@ impl FrontRuntime {
 
     /// CSC-131: raises the alarm with `id`'s text and `name`. An alarm with nothing to show is not raised, and one
     /// whose window or text controls are not ready yet opens once they are (Q-1818: the box is never empty).
-    fn mail_alarm(&mut self, id: &str, name: String) {
+    fn mail_alarm(&mut self, id: &str, name: String, arrived: bool) {
         let text = self.social_format(id, &[]);
         if text.is_empty() && name.is_empty() {
             tracing::debug!(id, "mail alarm has no text; not shown");
             return;
         }
-        self.social.letters.alarm = Some(Alarm { text, name });
+        self.social.letters.alarm = Some(Alarm { text, name, arrived });
         self.social.letters.alarm_window = None;
         self.open_mail_alarm();
+    }
+
+    /// CSC-136 (Q-2515): whether a `mail_send` answer shows `mail_alarm` in place of CSC-002, which then prints
+    /// nothing whatever rows match: for `ok` and `mailbox_full`, when the window exists and its text is not "".
+    pub(super) fn mail_alarm_answers(&self, code: SocialCode) -> bool {
+        mail_send_alarm(code)
+            .is_some_and(|id| self.social_window(ALARM).is_some() && !self.social_format(id, &[]).is_empty())
     }
 
     fn open_mail_alarm(&mut self) {
         let Some(alarm) = self.social.letters.alarm.clone() else {
             return;
         };
+        // CSC-131 (Q-2486): a new letter in a layout with `group_arrived` shows that group, so the box has something
+        // to show even with `str_text` left empty.
+        let shows_group = alarm.arrived && self.social_control(ALARM, ARRIVED).is_some();
         let shows_text = [("str_text", &alarm.text), ("str_username", &alarm.name)]
             .into_iter()
             .any(|(path, value)| !value.is_empty() && self.social_control(ALARM, path).is_some());
-        if !shows_text {
+        if !shows_text && !shows_group {
             return;
         }
         let above = self
@@ -417,7 +454,19 @@ impl FrontRuntime {
     /// Puts the alarm's text in its controls when they do not hold it: a rebuilt layout (a width or nation variant)
     /// or rebound controls start empty. `str_text` keeps the string's line feeds.
     fn fill_mail_alarm(&mut self, alarm: &Alarm) {
-        for (path, value) in [("str_text", &alarm.text), ("str_username", &alarm.name)] {
+        // CSC-131 (Q-2486): with `group_arrived`, a new letter shows the group and leaves `str_text` empty; a send
+        // result hides it and has its string alone in `str_text`. Without the group nothing changes.
+        let group = self.social_control(ALARM, ARRIVED).is_some();
+        if group {
+            self.social_hidden(ALARM, ARRIVED, !alarm.arrived);
+        }
+        let empty = String::new();
+        let text = if group && alarm.arrived {
+            &empty
+        } else {
+            &alarm.text
+        };
+        for (path, value) in [("str_text", text), ("str_username", &alarm.name)] {
             let multi_line = path == "str_text" && value.contains('\n');
             if let Some(node) = self.social_node_mut(ALARM, path) {
                 if node.text.as_deref() != Some(value.as_str()) {
@@ -443,6 +492,15 @@ impl FrontRuntime {
             (None, _) if showing => self.social_hide(ALARM),
             _ => {}
         }
+    }
+
+    /// CSC-135 (Q-2486): the send group's `str_warning` shows only while the letter's text is empty, focused or not.
+    fn sync_mail_warning(&mut self) {
+        if self.social_control(MAIL, WARNING).is_none() || !self.social_showing(MAIL) {
+            return;
+        }
+        let empty = self.social_entry(MAIL, BODY).is_empty();
+        self.social_hidden(MAIL, WARNING, !empty);
     }
 
     fn close_mail_alarm(&mut self) {
@@ -495,6 +553,7 @@ impl FrontRuntime {
 
     pub(super) fn letters_input(&mut self, frame: &UiFrame) {
         self.sync_mail_alarm();
+        self.sync_mail_warning();
         // CSC-131 (Q-1818): `btn_ok`, and Enter while the alarm has the focus, close it.
         if self.social_clicked(frame, ALARM, "btn_ok") || self.mail_alarm_takes_enter(frame) {
             self.close_mail_alarm();
@@ -574,21 +633,40 @@ impl FrontRuntime {
             (RECEIVE, "btn_")
         };
         let clicked = |this: &Self, key| this.social_clicked(frame, MAIL, &format!("{group}/{prefix}{key}"));
+        // CSC-132 (Q-2495): `btn_search` lists the letters matching the entry's text from page 1, or all of them again
+        // with an empty entry; nothing is sent. Enter in the entry does nothing. Every press, with a text or without,
+        // also hides the reader and empties the entry, as a tab change does; the list stays as the press made it
+        // (Q-2513).
+        if !history
+            && self.social_control(MAIL, SEARCH).is_some()
+            && self.social_clicked(frame, MAIL, SEARCH_BUTTON)
+        {
+            let text = self.social_entry(MAIL, SEARCH);
+            self.social.letters.search = (!text.is_empty()).then(|| fold_case(&text).into_owned());
+            self.social.letters.page = 0;
+            self.close_mail_reader();
+            self.social_set(MAIL, SEARCH, String::new());
+        }
         if !self.social.letters.rows.is_empty() {
             let pages = self.mail_page_groups(history).len();
             let max = if pages == 0 {
                 0
             } else {
-                self.mail_tab_letters(history)
+                self.mail_listed_letters(history)
                     .count()
                     .div_ceil(pages)
                     .saturating_sub(1)
             };
+            let page = self.social.letters.page;
             if clicked(self, "pre") {
                 self.social.letters.page = self.social.letters.page.saturating_sub(1);
             }
             if clicked(self, "next") {
                 self.social.letters.page = (self.social.letters.page + 1).min(max);
+            }
+            // CSC-134 (Q-2493): a page change hides the reader; a page button that changes nothing leaves it.
+            if self.social.letters.page != page {
+                self.close_mail_reader();
             }
         }
         if history && clicked(self, "check_all") {
@@ -622,17 +700,25 @@ impl FrontRuntime {
         }
         let rows = self.social.letters.rows.clone();
         for (path, &id) in self.mail_page_groups(history).iter().zip(&rows) {
-            if history
-                && self.social_clicked(frame, MAIL, &format!("{path}/btn_check"))
-                && !self.social.letters.checks.remove(&id)
+            let check = format!("{path}/btn_check");
+            if history && self.social_clicked(frame, MAIL, &check) && !self.social.letters.checks.remove(&id)
             {
                 self.social.letters.checks.insert(id);
             }
+            // CSC-134 (Q-2493): a click on the box only ticks or unticks it: it opens nothing, although it lies on the
+            // line.
+            if history && self.mail_area(frame, MAIL, &check, false) {
+                continue;
+            }
             let area = if history { "area_remove_mail" } else { "area_mail" };
-            if self.mail_area(frame, MAIL, &format!("{path}/{area}"), false)
-                && self.social_send(ClientMessage::MailRead { id })
-            {
-                self.social.letters.reading = Some((id, history));
+            if self.mail_area(frame, MAIL, &format!("{path}/{area}"), false) {
+                // CSC-134 (Q-2493): opening a line unticks its box.
+                if history {
+                    self.social.letters.checks.remove(&id);
+                }
+                if self.social_send(ClientMessage::MailRead { id }) {
+                    self.social.letters.reading = Some((id, history));
+                }
             }
         }
     }
@@ -904,13 +990,33 @@ impl FrontRuntime {
             .filter(move |letter| history || on_received_tab(letter))
     }
 
+    /// The letters a list tab lists, in order: [`Self::mail_tab_letters`], on the received tab only those the search
+    /// keeps (CSC-132, Q-2495). A letter that arrives, leaves or is read meanwhile goes through the same test.
+    fn mail_listed_letters(&self, history: bool) -> impl Iterator<Item = &LetterHead> {
+        let search = if history {
+            None
+        } else {
+            self.social.letters.search.as_deref()
+        };
+        self.mail_tab_letters(history)
+            .filter(move |letter| search.is_none_or(|search| self.mail_search_matches(letter, search)))
+    }
+
+    /// CSC-132 (Q-2495): whether the sender's name or the subject, as the line shows it, contains `search` (already
+    /// case-folded), letters compared without regard to case.
+    fn mail_search_matches(&self, letter: &LetterHead, search: &str) -> bool {
+        [mail_reader_sender(letter), self.mail_subject(letter)]
+            .iter()
+            .any(|text| fold_case(text).contains(search))
+    }
+
     fn render_mail_page(&mut self, history: bool) {
         let paths = self.mail_page_groups(history);
         // CSC-132 (Q-1837): a tab listing no letters is page 1 of 1, on either tab.
         let pages = if paths.is_empty() {
             1
         } else {
-            self.mail_tab_letters(history)
+            self.mail_listed_letters(history)
                 .count()
                 .div_ceil(paths.len())
                 .max(1)
@@ -931,7 +1037,7 @@ impl FrontRuntime {
         };
         self.social_set(MAIL, &format!("{group}/{page_control}"), text);
         let letters = self
-            .mail_tab_letters(history)
+            .mail_listed_letters(history)
             .skip(page * paths.len())
             .take(paths.len())
             .cloned()
@@ -962,10 +1068,8 @@ impl FrontRuntime {
             for role in roles {
                 self.social_set(MAIL, &format!("{path}/{role}"), String::new());
             }
-            if let Some(node) = self.social_node_mut(MAIL, &format!("{path}/btn_check"))
-                && let ControlState::Button(button) = &mut node.control
-            {
-                button.set_checked(false);
+            if let Some(node) = self.social_node_mut(MAIL, &format!("{path}/btn_check")) {
+                node.set_checked(false);
             }
         }
         for (path, letter) in paths.iter().zip(&letters) {
@@ -986,11 +1090,10 @@ impl FrontRuntime {
             }
             self.social_hidden(MAIL, &format!("{path}/str_eliminateday"), days.is_empty());
             if history {
+                // CSC-134 (#219): a box the code unticks, by "select all" or by opening its line, looks unticked.
                 let checked = self.social.letters.checks.contains(&letter.id);
-                if let Some(node) = self.social_node_mut(MAIL, &format!("{path}/btn_check"))
-                    && let ControlState::Button(button) = &mut node.control
-                {
-                    button.set_checked(checked);
+                if let Some(node) = self.social_node_mut(MAIL, &format!("{path}/btn_check")) {
+                    node.set_checked(checked);
                 }
             } else {
                 let count = letter
@@ -998,8 +1101,26 @@ impl FrontRuntime {
                     .as_ref()
                     .filter(|item| item.count > 1)
                     .map_or_else(String::new, |item| item.count.to_string());
-                self.social_set(MAIL, &format!("{path}/str_count"), count);
+                let control = format!("{path}/{LINE_COUNT}");
+                self.social_set(MAIL, &control, count);
+                self.mail_count_shadow(MAIL, &control);
             }
+        }
+        // CSC-134 (Q-2493): `btn_remove_check_all` shows unticked while any line of the page is unticked.
+        if history {
+            let mail = &self.social.letters;
+            let all = !mail.rows.is_empty() && mail.rows.iter().all(|id| mail.checks.contains(id));
+            if let Some(node) = self.social_node_mut(MAIL, "group_remove_item/btn_remove_check_all") {
+                node.set_checked(all);
+            }
+        }
+    }
+
+    /// CSC-132, CSC-133, CSC-135 (Q-2487): an item count draws with a text shadow, the `drop` effect the item windows'
+    /// counts use (IWN-006), so it reads over its icon.
+    fn mail_count_shadow(&mut self, name: &str, path: &str) {
+        if let Some(node) = self.social_node_mut(name, path) {
+            crate::hud::set_text_effect(node, cs_profile::engine::hud::TextEffect::Drop);
         }
     }
 
@@ -1023,15 +1144,18 @@ impl FrontRuntime {
             ("str_sendername", mail_reader_sender(letter)),
             ("str_mailtext", read.text.replace('|', "\n")),
             ("str_mailmoney", self.mail_money(letter.money)),
+            // CSC-133 (Q-2487): the count only above 1, as on the list's lines.
             (
-                "str_itemcount",
+                READER_COUNT,
                 item.as_ref()
+                    .filter(|item| item.count > 1)
                     .map_or_else(String::new, |item| item.count.to_string()),
             ),
         ];
         for (path, text) in fields {
             self.social_set(READ, path, text);
         }
+        self.mail_count_shadow(READ, READER_COUNT);
         // CSC-133, CSC-134 (Q-1825): the received tab's reader shows `btn_receive_item` whatever the letter holds, the
         // delete tab's shows `btn_remove`; each hides the other.
         self.social_hidden(READ, "btn_receive_item", history);
@@ -1062,7 +1186,7 @@ impl FrontRuntime {
                 self.social_format("mail.postage_text", &[("amount", amount)])
             }),
             (
-                "group_mailsend/str_count",
+                SEND_COUNT,
                 item.as_ref()
                     .filter(|item| item.count > 1)
                     .map_or_else(String::new, |item| item.count.to_string()),
@@ -1071,6 +1195,7 @@ impl FrontRuntime {
         for (path, text) in fields {
             self.social_set(MAIL, path, text);
         }
+        self.mail_count_shadow(MAIL, SEND_COUNT);
     }
 
     fn mail_subject(&self, letter: &LetterHead) -> String {
@@ -1291,6 +1416,39 @@ impl FrontRuntime {
         }
     }
 
+    /// UIS-065 (Q-2487): the overlays drawn again after the icons [`Self::mail_icon_overlay`] gives: the item counts
+    /// of the received tab's lines, the send tab and the reader (CSC-132, CSC-133, CSC-135), each keyed by its
+    /// window's root as the icons are. A hidden count shows none.
+    pub(in crate::front) fn mail_count_overlays(&self, overlays: &mut Vec<(cs_ui::NodeId, cs_ui::NodeId)>) {
+        if !self.social_showing(MAIL) {
+            return;
+        }
+        let mut add = |window: &str, path: &str| {
+            if let Some(tree) = self
+                .social_window(window)
+                .and_then(|id| self.ui.windows.window(id))
+                .map(|window| &window.tree)
+                && let (Some(root), Some(control)) = (tree.root(), self.social_control(window, path))
+                && tree.is_visible(control)
+            {
+                overlays.push((root, control));
+            }
+        };
+        let mail = &self.social.letters;
+        match mail.tab {
+            Tab::Send => add(MAIL, SEND_COUNT),
+            Tab::Received => {
+                for path in self.mail_page_groups(false).iter().take(mail.rows.len()) {
+                    add(MAIL, &format!("{path}/{LINE_COUNT}"));
+                }
+            }
+            Tab::Delete => {}
+        }
+        if self.social_showing(READ) && mail.reader.is_some() {
+            add(READ, READER_COUNT);
+        }
+    }
+
     fn mail_item_name(&self, item: u32) -> String {
         let Some(hud) = &self.hud else {
             return String::new();
@@ -1485,6 +1643,15 @@ impl FrontRuntime {
             return false;
         }
         true
+    }
+}
+
+/// CSC-136: the `mail_alarm` text of a `mail_send` answer, for `ok` and `mailbox_full`.
+fn mail_send_alarm(code: SocialCode) -> Option<&'static str> {
+    match code {
+        SocialCode::Ok => Some("mail.sent_text"),
+        SocialCode::MailboxFull => Some("mail.full_text"),
+        _ => None,
     }
 }
 

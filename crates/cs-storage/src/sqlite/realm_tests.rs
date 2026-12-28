@@ -243,6 +243,7 @@ fn castle(id: u8, owner: Option<u32>, applicants: Vec<SiegeApplicant>) -> Castle
 
 fn payout(character: CharId, money: u64) -> WarPayout {
     WarPayout {
+        pending: None,
         character,
         previous_revision: 0,
         previous_points: 0,
@@ -327,6 +328,7 @@ fn war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_
         revision,
         money: 1_120,
         arrival: Some((5, [1.0, 2.0, 3.0], 0.5)),
+        pending: None,
     };
     assert!(
         db.commit_castle(&CastleCommit {
@@ -571,4 +573,79 @@ fn war_090_095_ruler_state_elections_impeachments_and_map_votes_round_trip() {
         }
     );
     assert_eq!(snapshot.maps[&3], vote);
+}
+
+/// engine#216 (WAR-094, WAR-101, WAR-103, WAR-106): a castle payment (`MoneyChange`) and a ruler
+/// payout (`WarPayout`) write the absolute money of the character's state in memory; with an
+/// unsaved NPC sale (the item gone and the money up in memory only) they carry that state, so the
+/// row is left with the item gone and the money written, not the sale's money with the sold item
+/// back. A pending state at a revision another write has since advanced is refused with all of
+/// its write.
+#[test]
+fn war_094_101_103_106_money_writes_keep_the_pending_state_they_carry() {
+    let (db, _) = store();
+    let accounts = account(&db, "Sellers");
+    let seller = character(&db, accounts, WORLD, 0, "Seller", 1, 100);
+    let mut saved = db.load_character(seller).unwrap().unwrap().state;
+    saved.inventory = vec![InventorySlot {
+        place: crate::ItemPlace { area: 1, index: 3 },
+        item: item(77, 2_001),
+    }]
+    .into();
+    db.save_character_state(seller, &saved).unwrap();
+    let state = |db: &SqliteStorage| db.load_character(seller).unwrap().unwrap().state;
+    // The sale, in memory: the item gone, 300 more.
+    let sold = |revision| {
+        let mut live = state(&db);
+        live.inventory = Vec::new().into();
+        live.money += 300;
+        live.item_revision = revision;
+        Some(Box::new(live))
+    };
+    let castle_money = |revision, money, pending| CastleCommit {
+        world: WORLD,
+        money: Some(MoneyChange {
+            character: seller,
+            revision,
+            money,
+            arrival: None,
+            pending,
+        }),
+        ..CastleCommit::default()
+    };
+
+    db.commit_castle(&castle_money(0, 375, sold(0))).unwrap();
+    let after = state(&db);
+    assert!(after.inventory.is_empty());
+    assert_eq!((after.money, after.item_revision), (375, 1));
+    // Behind the row (revision 0, the row at 1): nothing of it is written.
+    let mut behind = sold(0).unwrap();
+    behind.inventory = saved.inventory.clone();
+    assert!(db.commit_castle(&castle_money(0, 5, Some(behind))).is_err());
+    assert_eq!(state(&db).money, 375);
+
+    let commit = |db: &SqliteStorage, change: Change| {
+        db.world_request(&WorldRequest::Rulers(crate::rulers::Request::Commit(
+            WORLD,
+            Box::new(change),
+        )))
+    };
+    // A ruler payout at revision 1, with the item back on the row as a later save would leave it.
+    let mut restocked = state(&db);
+    restocked.inventory = saved.inventory.clone();
+    db.save_character_state(seller, &restocked).unwrap();
+    let ruler_payout = |revision, money, pending| Change {
+        payout: Some(WarPayout {
+            previous_revision: revision,
+            pending,
+            ..payout(seller, money)
+        }),
+        ..Change::default()
+    };
+    commit(&db, ruler_payout(1, 685, sold(1))).unwrap();
+    let after = state(&db);
+    assert!(after.inventory.is_empty());
+    assert_eq!((after.money, after.item_revision), (685, 2));
+    assert!(commit(&db, ruler_payout(1, 5, sold(1))).is_err());
+    assert_eq!(state(&db).money, 685);
 }

@@ -800,11 +800,12 @@ impl FrontRuntime {
 
     /// IWN-001, IWN-050 (Q-1909): the item window under `point` and the units each of its bag, storage and copy
     /// cells draws, none where it shows no item, read every frame so a cell emptied under a still cursor loses its
-    /// tooltip at once and a tooltip's `{count}` is the cell's.
+    /// tooltip at once and a tooltip's `{count}` is the cell's; for a service window also the items its staged and
+    /// result cells show (IWN-050A).
     pub(crate) fn drawn_item_cells(
         &self,
         point: cs_ui::input::CursorPosition,
-    ) -> Option<(cs_ui::windows::WindowId, Vec<crate::items::tooltip::DrawnCell>)> {
+    ) -> Option<crate::items::tooltip::DrawnWindow> {
         let ui = &self.ui.windows;
         let window = crate::items::core::window_at(ui, point, |_| true)?;
         let hud = self.hud.as_ref()?;
@@ -819,7 +820,8 @@ impl FrontRuntime {
             &options,
         );
         let name = ui.window(window)?.name();
-        let drawn = match name {
+        let mut service = Vec::new();
+        let cells = match name {
             inventory::NAME => {
                 let inventory = &hud.items.inventory;
                 inventory.drawn_counts(core, &inventory.cells(ui, windows, &data, core))
@@ -829,11 +831,16 @@ impl FrontRuntime {
                 core.drawn_counts(&hud.items.npc_windows.npc_cells(core, ui, windows, &data, name))
             }
             _ if hud.items.service.window() == Some(window) => {
+                service = hud.items.service.hover_cells(core, ui, windows);
                 hud.items.service.drawn_cells(core, ui, windows, &data)
             }
             _ => return None,
         };
-        Some((window, drawn))
+        Some(crate::items::tooltip::DrawnWindow {
+            window,
+            cells,
+            service,
+        })
     }
 
     pub(crate) fn inventory_toggle(&mut self, toggle: bool) {

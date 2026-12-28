@@ -70,15 +70,17 @@ impl Wait {
     }
 }
 
-/// UIS-023 (Q-2473): the window each of this spec's child dialogs (WKC-002) asks for, and the introduction, which
-/// asks the treasury for a text. `castle_rate` replaces `castle_rate_message` and asks for the tariff.
+/// UIS-023 (Q-2473, Q-2484): the window each of this spec's child dialogs (WKC-002) asks for, and the introduction,
+/// which asks the treasury for a text. `castle_rate` replaces `castle_rate_message` and asks for the tariff.
+/// `arena_create` is the list's; `arena_message` belongs to the arena window that opened it, which only the arena
+/// knows (`arena_message_owner`).
 pub(super) fn war_dialog_owner(name: &str) -> Option<&'static str> {
     Some(match name {
         "tax_rate" | "introduction" => "treasury",
         "confirm_box" => "siege_applicants",
         "castle_collect" => "castle_admin",
         "castle_rate_message" | "castle_rate" => "castle_tariff",
-        "arena_password" => "arena_list",
+        "arena_password" | "arena_create" => "arena_list",
         "arena_count" => "arena_lobby",
         _ => return None,
     })

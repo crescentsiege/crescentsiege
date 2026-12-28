@@ -327,6 +327,64 @@ fn hud_052a_q2433_target_frame_defaults_reads_and_validates() {
     }
 }
 
+/// HUD-052A (Q-2518): `hud.target.frame.nation_marks` is empty by default and reads `{ nation, texture }` rows, the
+/// first row naming a nation giving its texture; more than 8 rows, a nation past u8, a bad asset ID, a missing field
+/// or an unknown one are refused.
+#[test]
+fn hud_052a_q2518_nation_marks_default_reads_and_refusals() {
+    let base = "frames = ['a', 'b'], object = 1, npc = 1, monster = 0, unranked = 1, mark = 'mark_pos'";
+    let bare = load(&source("hud", &format!("target.frame = {{ {base} }}"))).unwrap();
+    let frame = hud::target_frame(&bare).unwrap();
+    assert!(frame.nation_marks.is_empty());
+    assert_eq!(frame.nation_mark(1), None);
+
+    let rows = "[{ nation = 1, texture = 'ui/marks/one.ktx2' }, { nation = 2, texture = 'ui/marks/two.ktx2' }, \
+        { nation = 1, texture = 'ui/marks/later.ktx2' }]";
+    let profile = load(&source(
+        "hud",
+        &format!("target.frame = {{ {base}, nation_marks = {rows} }}"),
+    ))
+    .unwrap();
+    let frame = hud::target_frame(&profile).unwrap();
+    assert_eq!(frame.nation_marks.len(), 3);
+    assert_eq!(frame.nation_mark(1), Some("ui/marks/one.ktx2"));
+    assert_eq!(frame.nation_mark(2), Some("ui/marks/two.ktx2"));
+    assert_eq!(frame.nation_mark(3), None);
+    let eight = (0..8)
+        .map(|nation| format!("{{ nation = {nation}, texture = 'ui/marks/n{nation}.ktx2' }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let profile = load(&source(
+        "hud",
+        &format!("target.frame = {{ {base}, nation_marks = [{eight}] }}"),
+    ))
+    .unwrap();
+    assert_eq!(hud::target_frame(&profile).unwrap().nation_marks.len(), 8);
+
+    let nine = (0..9)
+        .map(|nation| format!("{{ nation = {nation}, texture = 'ui/marks/n{nation}.ktx2' }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let file = cs_profile::value_file("hud");
+    for marks in [
+        format!("[{nine}]"),
+        "[{ nation = 256, texture = 'ui/marks/one.ktx2' }]".to_owned(),
+        "[{ nation = -1, texture = 'ui/marks/one.ktx2' }]".to_owned(),
+        "[{ nation = 1, texture = '../outside.ktx2' }]".to_owned(),
+        "[{ nation = 1 }]".to_owned(),
+        "[{ texture = 'ui/marks/one.ktx2' }]".to_owned(),
+        "[{ nation = 1, texture = 'ui/marks/one.ktx2', size = 16 }]".to_owned(),
+        "{ nation = 1, texture = 'ui/marks/one.ktx2' }".to_owned(),
+    ] {
+        let error = load(&source(
+            "hud",
+            &format!("target.frame = {{ {base}, nation_marks = {marks} }}"),
+        ))
+        .unwrap_err();
+        assert_problem(error, &file, "target.frame");
+    }
+}
+
 fn check_bounds(ty: &ValueType, key: &str) {
     let accepted = |value: ProfileValue| assert!(ty.accept(value.clone()).is_ok(), "{key}: {value}");
     let rejected = |value: ProfileValue| assert!(ty.accept(value.clone()).is_err(), "{key}: {value}");
@@ -558,6 +616,24 @@ fn t_hud_01_structured_keys_validate_rows_ranges_and_references() {
         Some(hud::ActionArgument::ConfirmWindow(_))
     ));
     assert_eq!(hud::ColourRuleUse::Minimap.colours(&profile).default, 0xff002244);
+}
+
+// HUD-056 (Q-2514): `hud.target.trail_rate` is 40 per second by default and takes values above 0 up to 10,000.
+#[test]
+fn hud_056_q2514_trail_rate_defaults_bounds_and_refusals() {
+    let profile = load(&source("hud", "")).unwrap();
+    assert_eq!(hud::HudSettings::from_profile(&profile).target_trail_rate, 40.0);
+    for valid in [0.001, 40.0, 10_000.0] {
+        let profile = load(&source("hud", &format!("target.trail_rate = {valid}"))).unwrap();
+        assert_eq!(hud::HudSettings::from_profile(&profile).target_trail_rate, valid);
+    }
+    for invalid in ["0", "0.0", "-1.0", "10000.01", "'fast'"] {
+        assert_problem(
+            load(&source("hud", &format!("target.trail_rate = {invalid}"))).unwrap_err(),
+            hud::FILE,
+            "target.trail_rate",
+        );
+    }
 }
 
 #[test]

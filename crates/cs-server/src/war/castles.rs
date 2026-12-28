@@ -541,6 +541,7 @@ impl Wars {
         character: &cs_storage::Character,
         destination: crate::zone::Placement,
         warp_charge: Option<u64>,
+        familiar_area: Option<u8>,
     ) -> Result<Option<u64>, WkcCode> {
         if !self.castle_fee_zone(destination.zone) {
             return Ok(None);
@@ -573,6 +574,7 @@ impl Wars {
                 revision: character.state.item_revision,
                 money: balance,
                 arrival: Some((destination.zone, destination.position, destination.heading)),
+                pending: crate::zone::pending_state(character, familiar_area),
             }),
             ..CastleCommit::default()
         };

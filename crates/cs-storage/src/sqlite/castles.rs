@@ -83,7 +83,17 @@ impl SqliteStorage {
                 ).map_err(map_sqlite_err)?;
             }
         }
-        if let Some(change) = commit.money {
+        if let Some(change) = &commit.money {
+            if let Some(state) = &change.pending {
+                super::write_pending_state(
+                    &tx,
+                    change.character,
+                    change.revision,
+                    state,
+                    self.clock.now_unix_secs(),
+                    "castle payer or inventory revision changed",
+                )?;
+            }
             let (zone, [x, y, z], heading) = change
                 .arrival
                 .map_or((None, [0.0; 3], 0.0), |(zone, pos, heading)| {
@@ -145,7 +155,7 @@ impl SqliteStorage {
             ).map_err(map_sqlite_err)?;
         }
         if let Some(purchase) = &commit.purchase {
-            super::war::apply_payout(&tx, commit.world, purchase)?;
+            super::war::apply_payout(&tx, commit.world, purchase, self.clock.now_unix_secs())?;
         }
         super::inventory::insert_log(&tx, &commit.item_log)?;
         tx.commit().map_err(map_sqlite_err)

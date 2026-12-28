@@ -147,13 +147,13 @@ impl FrontRuntime {
                     ..
                 } = message
                 {
-                    let action = crate::m11::action_key(*action);
-                    if matches!(
-                        action.split('_').next(),
-                        Some("friend" | "block" | "mail" | "room")
-                    ) {
+                    let key = crate::m11::action_key(*action);
+                    // CSC-136 (Q-2515): a letter sent or a full mailbox shows `mail_alarm` alone.
+                    let alarm = *action == crate::session::social::SocialAction::MailSend
+                        && self.mail_alarm_answers(*code);
+                    if !alarm && matches!(key.split('_').next(), Some("friend" | "block" | "mail" | "room")) {
                         self.show_social_result(
-                            action,
+                            key,
                             crate::m11::code_key(*code),
                             name.as_deref(),
                             *amount,
@@ -301,7 +301,8 @@ impl FrontRuntime {
                 };
                 matches("action", action) && matches("code", code)
             });
-        if row.is_none() && detail.is_none() && code == "ok" {
+        // CSC-002 (Q-2515): `ok` with no row prints nothing, a `detail` included.
+        if row.is_none() && code == "ok" {
             return None;
         }
         let clan = self

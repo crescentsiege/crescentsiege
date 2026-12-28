@@ -28,6 +28,7 @@ const TABLES: &[(&str, Role, u16)] = &[
     ("quest_locations", Role::Client, 2),
     ("quest_maps", Role::Client, 1),
     ("target_frames", Role::Client, 1),
+    ("warp_looks", Role::Client, 1),
 ];
 
 fn fixture() -> &'static Path {
@@ -403,6 +404,107 @@ fn nqp_020a_q2420_npc_names_default_and_validate() {
     }
 }
 
+/// NQP-032A (Q-2488): `warp_looks` is a client table keyed by the string ID of a warp's name, with a nullable
+/// texture `picture` and nullable `levels` `[low, high]`, at most 1,024 rows; a key that is no string ID is refused.
+#[test]
+fn nqp_032a_q2488_warp_looks_declare_the_spec_columns() {
+    use std::fmt::Write as _;
+    let tables = engine_tables().unwrap();
+    let profile = Profile::defaults(&profile_schema().unwrap(), &tables);
+    assert_eq!(npcs::table_role("warp_looks"), Some(Role::Client));
+    let bytes = compile(
+        "warp_looks",
+        "[[row]]\nname = 'warp.field'\npicture = 'textures/field.ktx2'\nlevels = [10, 20]\n\
+         [[row]]\nname = 'warp.bare'",
+    );
+    let looks = profile.tables().open("warp_looks", &bytes).unwrap();
+    let field = looks.get("warp.field").unwrap();
+    assert_eq!(field.get("picture"), Some(Value::Asset("textures/field.ktx2")));
+    assert_eq!(
+        field.get("levels"),
+        Some(Value::List(vec![Value::UInt(10), Value::UInt(20)]))
+    );
+    let bare = looks.get("warp.bare").unwrap();
+    assert_eq!(bare.get("picture"), Some(Value::Null));
+    assert_eq!(bare.get("levels"), Some(Value::Null));
+    assert!(looks.get("warp.other").is_none());
+    let rows = |count: usize| {
+        let mut source = String::new();
+        for index in 0..count {
+            writeln!(source, "[[row]]\nname = 'warp.place_{index}'").unwrap();
+        }
+        source
+    };
+    let open = |source: &str| {
+        profile
+            .tables()
+            .open("warp_looks", &compile("warp_looks", source))
+            .err()
+    };
+    assert!(open(&rows(1024)).is_none());
+    let error = open(&rows(1025)).unwrap();
+    assert!(error.to_string().contains("at most 1024 rows"), "{error}");
+    let error = open("[[row]]\nname = 'Field Camp'").unwrap();
+    assert!(error.to_string().contains("invalid string ID"), "{error}");
+    for invalid in [
+        "[[row]]\nname = 'warp.field'\nlevels = [10]",
+        "[[row]]\nname = 'warp.field'\nlevels = [10, 70000]",
+        "[[row]]\nname = 'warp.field'\npicture = 3",
+        "[[row]]\npicture = 'textures/field.ktx2'",
+        "[[row]]\nname = 'warp.field'\n[[row]]\nname = 'warp.field'",
+    ] {
+        let result = compile_with_schema(
+            tables.get("warp_looks").unwrap(),
+            "tables/warp_looks.toml",
+            invalid.as_bytes(),
+            &NoResolver,
+            &SourceOptions::default(),
+        );
+        assert!(result.is_err(), "{invalid}");
+    }
+}
+
+/// NQP-032A (Q-2488): `nqp.warp.row_colours` is unset by default and takes the three ARGB colours `chosen`, `open`
+/// and `too_low`, all of them, and nothing else.
+#[test]
+fn nqp_032a_q2488_warp_row_colours_default_and_validate() {
+    let schema = profile_schema().unwrap();
+    let tables = engine_tables().unwrap();
+    let load = |body: &str| {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['quests_party_ui']",
+            )
+            .with("profile/ui/quests_party.toml", body.to_owned());
+        Profile::load(&source, &schema, &tables)
+    };
+    use cs_profile::ProfileValue as V;
+    const KEY: &str = "nqp.warp.row_colours";
+    assert_eq!(load("").unwrap().get(KEY), Some(&V::Unset));
+    let set =
+        load("[nqp.warp]\nrow_colours = { chosen = 0xffedbf72, open = 0xff53cc7e, too_low = 0xffb50008 }");
+    let Some(V::Record(colours)) = set.as_ref().unwrap().get(KEY) else {
+        panic!("expected a record");
+    };
+    for (name, colour) in [
+        ("chosen", 0xffed_bf72),
+        ("open", 0xff53_cc7e),
+        ("too_low", 0xffb5_0008),
+    ] {
+        assert_eq!(colours.get(name), Some(&V::Int(colour)), "{name}");
+    }
+    for invalid in [
+        "[nqp.warp]\nrow_colours = { chosen = 1, open = 2 }",
+        "[nqp.warp]\nrow_colours = { chosen = 1, open = 2, too_low = 0x1ffffffff }",
+        "[nqp.warp]\nrow_colours = { chosen = 1, open = 2, too_low = -1 }",
+        "[nqp.warp]\nrow_colours = { chosen = 1, open = 2, too_low = 3, closed = 4 }",
+        "[nqp.warp]\nrow_colours = 3",
+    ] {
+        assert!(load(invalid).is_err(), "{invalid}");
+    }
+}
+
 // WKC-003: the client reads the `timer_kinds` (client) and `board_sections` (both roles, at most 8 rows) tables with
 // the columns, defaults and bounds the spec defines.
 /// HUD-052A (Q-2433): `target_frames` is a client table keyed by `template` with a `frame` u8.
@@ -549,6 +651,11 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
     ] {
         assert_eq!(defaults.str(key), Some(value), "{key}");
     }
+    // WKC-081A (Q-2519): no votes text unless the profile names one.
+    assert_eq!(
+        defaults.get("wkc.report.votes_text"),
+        Some(&cs_profile::ProfileValue::Unset)
+    );
     assert_eq!(defaults.bool("wkc.strip.clock_12h"), Some(true));
     assert_eq!(defaults.bool("wkc.duel.no_party"), Some(true));
     let ints = |key: &str| -> Vec<i64> {
@@ -589,6 +696,10 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
     .unwrap();
     assert_eq!(loaded.int("wkc.timer.slots"), Some(8));
     assert_eq!(loaded.float("wkc.wait_timeout"), Some(3600.0));
+    // WKC-081A (Q-2519): `text` and its string ID.
+    let loaded_votes = load("[wkc.report]\nvotes = 'text'\nvotes_text = 'fixture.votes'".into()).unwrap();
+    assert_eq!(loaded_votes.str("wkc.report.votes"), Some("text"));
+    assert_eq!(loaded_votes.str("wkc.report.votes_text"), Some("fixture.votes"));
     // WKC-021 (Q-1918): `default_owner` is an optional owner (u8) on a war map row.
     let war_map = |extra: &str| format!("[[wkc.war_map]]\nwindow = 'minimap'\nzones = [14]\n{extra}");
     let loaded = load(war_map("default_owner = 255")).unwrap();
@@ -614,6 +725,7 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
     for invalid in [
         "[wkc.timer]\nslots = 0".to_owned(),
         "[wkc.report]\nvotes = 'all'".into(),
+        "[wkc.report]\nvotes_text = 5".into(),
         "[wkc.timer]\nslots = 9".into(),
         "[wkc.timer]\nrise = [128]".into(),
         "[wkc.timer]\nrise = [0, 0, 0, 0, 0, 0, 0, 0, 0]".into(),
@@ -633,4 +745,30 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
         assert!(load(invalid.clone()).is_err(), "{invalid}");
     }
     assert!(load(format!("[wkc]\ntitles = [{}]", title(64))).is_ok());
+}
+
+// WKC-108A (Q-2497): `wkc.cloak.black_refused` in `profile/wkc.toml` is an optional string ID, unset (no box) by default.
+#[test]
+fn wkc_108a_q2497_black_refused_is_an_optional_string_id() {
+    let schema = profile_schema().unwrap();
+    let tables = engine_tables().unwrap();
+    let key = "wkc.cloak.black_refused";
+    assert_eq!(
+        Profile::defaults(&schema, &tables).get(key),
+        Some(&cs_profile::ProfileValue::Unset)
+    );
+    let load = |contents: &str| {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name = 'test'\nversion = '1.0.0'\nprofile_api = '3.0'\n[parts]\nvalues = ['wkc']",
+            )
+            .with("profile/wkc.toml", contents.to_owned());
+        Profile::load(&source, &schema, &tables)
+    };
+    let loaded = load("[wkc.cloak]\nblack_refused = 'fixture.black'").unwrap();
+    assert_eq!(loaded.str(key), Some("fixture.black"));
+    for invalid in ["black_refused = 7", "black_refused = ['fixture.black']"] {
+        assert!(load(&format!("[wkc.cloak]\n{invalid}")).is_err(), "{invalid}");
+    }
 }

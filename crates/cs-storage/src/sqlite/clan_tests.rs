@@ -11,7 +11,10 @@ use crate::clans::{
     Pending, PendingKind, Request, Response,
 };
 use crate::world::{WorldRequest, WorldResponse};
-use crate::{CharId, ItemLogEntry, ItemLogKind, ItemParty, Storage, StorageError};
+use crate::{
+    CharId, CharacterState, InventorySlot, ItemLogEntry, ItemLogKind, ItemParty, ItemPlace, Storage,
+    StorageError,
+};
 
 fn clan(db: &SqliteStorage, request: Request) -> Response {
     match world(db, WorldRequest::Clan(Box::new(request))) {
@@ -128,12 +131,14 @@ fn css_023_041_160_creation_disband_hold_restore_and_purge() {
     let stale = Payment {
         revision: 9,
         log: fee(chief, 1_000),
+        pending: None,
     };
     assert!(try_clan(&db, create_request("Wardens", chief, Some(stale))).is_err());
     assert!(load(&db).clans.is_empty());
     let paid = Payment {
         revision: 0,
         log: fee(chief, 1_000),
+        pending: None,
     };
     let id = created(create(&db, "Wardens", chief, Some(paid)));
     assert_eq!(db.load_character(chief).unwrap().unwrap().state.money, 4_000);
@@ -522,6 +527,7 @@ fn css_045_060_086_counters_symbols_alliances_and_pending_entries() {
                 character: member_id,
                 revision,
                 change: counter,
+                pending: None,
             },
             change: update,
         }
@@ -585,11 +591,13 @@ fn css_045_060_086_counters_symbols_alliances_and_pending_entries() {
                     character: member_id,
                     revision: 2,
                     change: stat(4, 0),
+                    pending: None,
                 },
                 CounterWrite {
                     character: member_id,
                     revision: 3,
                     change: CounterChange::NationalPoints { before: 0, after: 12 },
+                    pending: None,
                 },
             ],
             change: leaving,
@@ -620,6 +628,7 @@ fn css_045_060_086_counters_symbols_alliances_and_pending_entries() {
             payment: Payment {
                 revision: 0,
                 log: fee(chief, 400),
+                pending: None,
             },
         },
     );
@@ -859,4 +868,161 @@ fn css_072a_the_alliance_notice_is_stored_on_the_leaders_row_and_ends_with_the_a
     assert_eq!(notices(&db), [(lead, String::new()), (ally, String::new())]);
     write(&db, lead, "", vec![(lead, lead), (ally, lead)]);
     assert_eq!(notices(&db), [(lead, String::new()), (ally, String::new())]);
+}
+
+fn pending(state: &CharacterState) -> Option<Box<CharacterState>> {
+    Some(Box::new(state.clone()))
+}
+
+/// engine#216 (CSS-023, CSS-086): a clan cost that the character's money in memory covers is taken
+/// although the saved row is below it, because the payment carries the pending state and writes it
+/// in its transaction (with the items edited in memory); without it the short row refuses the cost.
+/// A pending state at a revision another write has since advanced is a real concurrent change: it
+/// is refused and nothing of it is kept.
+#[test]
+fn css_023_086_a_cost_covered_by_unsaved_money_is_taken_with_the_pending_state() {
+    let (db, _) = store();
+    let accounts = account(&db, "Founders");
+    let chief = character(&db, accounts, WORLD, 0, "Founder", 1, 489);
+    let saved = db.load_character(chief).unwrap().unwrap().state;
+    let pay = |revision, money, pending| Payment {
+        revision,
+        log: fee(chief, money),
+        pending,
+    };
+    // In memory: money raised past the cost and an item picked up, neither saved yet.
+    let mut live = saved.clone();
+    live.money = 90_000;
+    live.inventory = vec![InventorySlot {
+        place: ItemPlace { area: 0, index: 3 },
+        item: super::fixture_tests::item(77, 1_001),
+    }]
+    .into();
+
+    // The saved row alone is short: nothing is created (the refusal of engine#216).
+    assert!(try_clan(&db, create_request("Wardens", chief, Some(pay(0, 500, None)))).is_err());
+    assert!(load(&db).clans.is_empty());
+    let id = created(create(&db, "Wardens", chief, Some(pay(0, 500, pending(&live)))));
+    let after = db.load_character(chief).unwrap().unwrap().state;
+    assert_eq!((after.money, after.item_revision), (89_500, 1));
+    assert_eq!(after.inventory.as_ref(), live.inventory.as_ref());
+    assert_eq!(item_log(&db), [("clan".to_owned(), None, None, None, 500)]);
+
+    // A symbol: more money in memory again, past the next cost.
+    let mut live = after;
+    live.money = 100_000;
+    let mut symbol = record(&db, id);
+    symbol.symbol.version = 1;
+    symbol.symbol.width = 8;
+    symbol.symbol.height = 8;
+    symbol.symbol.pixels = vec![3; 64];
+    let paid_symbol = |payment| Request::Symbol {
+        actor: chief,
+        change: change(symbol.clone()),
+        payment,
+    };
+    assert!(try_clan(&db, paid_symbol(pay(1, 99_000, None))).is_err());
+    clan(&db, paid_symbol(pay(1, 99_000, pending(&live))));
+    let after = db.load_character(chief).unwrap().unwrap().state;
+    assert_eq!((after.money, after.item_revision), (1_000, 2));
+    assert_eq!(record(&db, id).symbol, symbol.symbol);
+
+    // Another write moves the row on (revision 3); a pending state still at revision 2 is stale
+    // and nothing of it, its charge or its clan change is kept.
+    clan(&db, paid_symbol(pay(2, 100, None)));
+    let mut late = after.clone();
+    late.money = 5_000;
+    let mut other = record(&db, id);
+    other.symbol.version = 2;
+    let stale = Request::Symbol {
+        actor: chief,
+        change: change(other),
+        payment: pay(2, 100, pending(&late)),
+    };
+    assert!(try_clan(&db, stale).is_err());
+    let kept = db.load_character(chief).unwrap().unwrap().state;
+    assert_eq!((kept.money, kept.item_revision), (900, 3));
+    assert_eq!(record(&db, id).symbol.version, 1);
+    // A pending state that is not at the payment's own revision is refused as well.
+    assert!(try_clan(&db, paid_symbol(pay(3, 100, pending(&late)))).is_err());
+    assert_eq!(db.load_character(chief).unwrap().unwrap().state.money, 900);
+}
+
+/// engine#216 (CSS-060, CSS-061): a donation or a refund of a stat counter changed in memory since
+/// the last save (a GM `skillpoints`, level rewards) is written with the pending state the counter
+/// was read from; without it the row's old value refuses it, and a pending state behind the row's
+/// revision is refused.
+#[test]
+fn css_060_061_a_counter_changed_in_memory_is_written_with_the_pending_state() {
+    let (db, _) = store();
+    let accounts = account(&db, "Donors");
+    let chief = character(&db, accounts, WORLD, 0, "Donor", 1, 0);
+    let member_id = character(&db, accounts, WORLD, 1, "Giver", 1, 0);
+    let id = created(create(&db, "Patrons", chief, None));
+    let mut join = change(record(&db, id));
+    join.upsert = vec![member(member_id, 4)];
+    clan(
+        &db,
+        Request::Change {
+            actor: None,
+            change: join,
+        },
+    );
+    let write = |revision, change, state: &CharacterState, with: bool| CounterWrite {
+        character: member_id,
+        revision,
+        change,
+        pending: with.then(|| Box::new(state.clone())),
+    };
+    let donate = |counter, points| {
+        let mut patrons = record(&db, id);
+        patrons.points = points;
+        Request::Donate {
+            counter,
+            change: change(patrons),
+        }
+    };
+    let stat = |before, after| CounterChange::Stat {
+        id: 40,
+        before,
+        after,
+    };
+    let saved = |db: &SqliteStorage| db.load_character(member_id).unwrap().unwrap().state;
+    let credit = |state: &CharacterState| {
+        state
+            .stats
+            .iter()
+            .find(|stat| stat.id == 40)
+            .map(|stat| stat.value)
+    };
+
+    // In memory the stat is 10; the row has none.
+    let mut live = saved(&db);
+    live.stats = vec![crate::StatValue { id: 40, value: 10 }];
+    assert!(try_clan(&db, donate(write(0, stat(10, 4), &live, false), 6)).is_err());
+    clan(&db, donate(write(0, stat(10, 4), &live, true), 6));
+    let after = saved(&db);
+    assert_eq!((credit(&after), after.item_revision), (Some(4), 1));
+    assert_eq!(record(&db, id).points, 6);
+
+    // A refund to the member, whose stat was spent in memory to 1 since.
+    let mut live = after;
+    live.stats = vec![crate::StatValue { id: 40, value: 1 }];
+    let mut leaving = change(record(&db, id));
+    leaving.remove = vec![member_id];
+    let refund = |counter| Request::Refund {
+        actor: Some(chief),
+        counters: vec![counter],
+        change: leaving.clone(),
+    };
+    assert!(try_clan(&db, refund(write(1, stat(1, 6), &live, false))).is_err());
+    // A pending state at revision 0, behind the row (1): nothing is written.
+    let mut behind = live.clone();
+    behind.item_revision = 0;
+    assert!(try_clan(&db, refund(write(0, stat(1, 6), &behind, true))).is_err());
+    assert_eq!(load(&db).members.len(), 2);
+    clan(&db, refund(write(1, stat(1, 6), &live, true)));
+    let after = saved(&db);
+    assert_eq!((credit(&after), after.item_revision), (Some(6), 2));
+    assert_eq!(load(&db).members.len(), 1);
 }

@@ -11,11 +11,16 @@ use crate::{
 
 use super::{deserialize_json, map_sqlite_err, serialize_json};
 
-pub(super) fn operation(conn: &mut Connection, request: &Request) -> Result<WorldResponse, StorageError> {
+/// `now` (Unix seconds) is the save time of a pending character state a ruler payout carries.
+pub(super) fn operation(
+    conn: &mut Connection,
+    request: &Request,
+    now: i64,
+) -> Result<WorldResponse, StorageError> {
     match request {
         Request::Load(world) => load(conn, *world).map(WorldResponse::Rulers),
         Request::Commit(world, change) => {
-            commit(conn, *world, change)?;
+            commit(conn, *world, change, now)?;
             Ok(WorldResponse::Done)
         }
     }
@@ -62,7 +67,7 @@ fn load(conn: &mut Connection, world: WorldId) -> Result<Snapshot, StorageError>
     Ok(snapshot)
 }
 
-fn commit(conn: &mut Connection, world: WorldId, change: &Change) -> Result<(), StorageError> {
+fn commit(conn: &mut Connection, world: WorldId, change: &Change, now: i64) -> Result<(), StorageError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sqlite_err)?;
@@ -111,7 +116,7 @@ fn commit(conn: &mut Connection, world: WorldId, change: &Change) -> Result<(), 
         .map_err(map_sqlite_err)?;
     }
     if let Some(payout) = &change.payout {
-        super::war::apply_payout(&tx, world, payout)?;
+        super::war::apply_payout(&tx, world, payout, now)?;
     }
     super::inventory::insert_log(&tx, &change.audit)?;
     tx.commit().map_err(map_sqlite_err)

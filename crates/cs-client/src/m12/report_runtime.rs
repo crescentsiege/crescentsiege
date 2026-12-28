@@ -42,6 +42,14 @@ struct Check {
     colours: Vec<u32>,
 }
 
+/// WKC-081A (Q-2421, Q-2519): where the report window shows the votes (`wkc.report.votes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportVotes {
+    Rows,
+    Selected,
+    Text,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckRequest {
     Page(u16),
@@ -365,8 +373,8 @@ impl FrontRuntime {
             .left
             .release
             .then(|| {
-                // WKC-081A (Q-2421): with the selected report's votes, only the names select a row.
-                let patterns: &[&str] = if self.report_votes_selected() {
+                // WKC-081A (Q-2421, Q-2519): with the selected report's votes, only the names select a row.
+                let patterns: &[&str] = if self.report_votes() != ReportVotes::Rows {
                     &["text_user{n}"]
                 } else {
                     &["text_user{n}", "text_agree{n}", "text_opposite{n}"]
@@ -431,10 +439,14 @@ impl FrontRuntime {
         self.competition_hide(CHECK);
     }
 
-    /// WKC-081A (Q-2421): whether `text_agree0` and `text_opposite0` show the selected report's votes
-    /// (`wkc.report.votes = "selected"`) rather than each row's (WKC-081).
-    fn report_votes_selected(&self) -> bool {
-        self.content.profile.str("wkc.report.votes") == Some("selected")
+    /// WKC-081A (Q-2421, Q-2519): where the votes show (`wkc.report.votes`): each row's (WKC-081), the selected
+    /// report's in `text_agree0` and `text_opposite0`, or the selected report's in `text_yesno`.
+    fn report_votes(&self) -> ReportVotes {
+        match self.content.profile.str("wkc.report.votes") {
+            Some("selected") => ReportVotes::Selected,
+            Some("text") => ReportVotes::Text,
+            _ => ReportVotes::Rows,
+        }
     }
 
     fn render_report_check(&mut self) {
@@ -445,7 +457,7 @@ impl FrontRuntime {
         let page = check.page;
         let pages = check.pages;
         let selected_colour = self.competition_colour_value("wkc.report.selected_colour");
-        let votes_selected = self.report_votes_selected();
+        let votes = self.report_votes();
         for index in 0..8 {
             let row = rows.get(index);
             for (pattern, value) in [
@@ -453,8 +465,8 @@ impl FrontRuntime {
                 ("text_agree{n}", row.map(|row| row.consents.to_string())),
                 ("text_opposite{n}", row.map(|row| row.objections.to_string())),
             ] {
-                // WKC-081A (Q-2421): the rows' votes are neither needed nor written.
-                if votes_selected && pattern != "text_user{n}" {
+                // WKC-081A (Q-2421, Q-2519): the rows' votes are neither needed nor written.
+                if votes != ReportVotes::Rows && pattern != "text_user{n}" {
                     continue;
                 }
                 let path = self.competition_row(CHECK, pattern, index);
@@ -474,13 +486,25 @@ impl FrontRuntime {
         self.competition_set_text(CHECK, "text_total_page", pages.to_string());
         self.competition_hidden(CHECK, "text_waring", true);
         let row = selected.and_then(|index| rows.get(index));
-        if votes_selected {
-            // WKC-081A (Q-2421): `text_agree0` and `text_opposite0` show the selected report's votes.
-            for (control, value) in [
-                ("text_agree0", row.map(|row| row.consents.to_string())),
-                ("text_opposite0", row.map(|row| row.objections.to_string())),
-            ] {
-                self.competition_set_text(CHECK, control, value.unwrap_or_default());
+        match votes {
+            ReportVotes::Rows => {}
+            ReportVotes::Selected => {
+                // WKC-081A (Q-2421): `text_agree0` and `text_opposite0` show the selected report's votes.
+                for (control, value) in [
+                    ("text_agree0", row.map(|row| row.consents.to_string())),
+                    ("text_opposite0", row.map(|row| row.objections.to_string())),
+                ] {
+                    self.competition_set_text(CHECK, control, value.unwrap_or_default());
+                }
+            }
+            ReportVotes::Text => {
+                // WKC-081A (Q-2519): `text_yesno` shows both, 0 and 0 with no row selected.
+                let (yes, no) = row.map_or((0, 0), |row| (row.consents, row.objections));
+                let text = self.war_format(
+                    "wkc.report.votes_text",
+                    &[("yes", Value::UInt(yes.into())), ("no", Value::UInt(no.into()))],
+                );
+                self.competition_set_text(CHECK, "text_yesno", text);
             }
         }
         let date = row

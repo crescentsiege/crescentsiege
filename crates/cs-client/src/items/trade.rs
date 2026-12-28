@@ -10,7 +10,6 @@ use cs_profile::{
 };
 use cs_ui::{
     BoxAnswer, UiEvent, UiFrame,
-    controls::ControlState,
     input::{ButtonState, KeyboardEvent, LogicalKey, NamedKey},
     windows::{WindowId, WindowManager},
 };
@@ -754,8 +753,8 @@ fn reset_decisions(ui: &mut WindowManager, windows: &Windows) {
         if let Some(node) = windows.control(ui, NAME, control)
             && let Some(tree) = ui.window_mut(id).map(|window| &mut window.tree)
         {
-            if let Some(ControlState::Button(button)) = tree.node_mut(node).map(|node| &mut node.control) {
-                button.set_checked(false);
+            if let Some(node) = tree.node_mut(node) {
+                node.set_checked(false);
             }
             tree.reset_button(node);
         }

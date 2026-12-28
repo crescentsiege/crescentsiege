@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[path = "guide_search.rs"]
+mod guide_search;
+
+use guide_search::GuideMode;
+pub(super) use guide_search::GuideSearch;
+
 impl FrontRuntime {
     pub(super) fn nqp_journal_input(&mut self, frame: &UiFrame, escape: Option<WindowId>) {
         let tabs = &self.content.profile.front_data().helper.tabs;
@@ -95,14 +101,10 @@ impl FrontRuntime {
             {
                 self.nqp.quests.tab = tab;
             }
-            let level = self
-                .player
-                .as_ref()
-                .map_or(1, |player| player.character.summary.level);
-            self.nqp_set_text(JOURNAL, "edit_level", level.to_string());
-            self.search_nqp_guide(level);
+            self.reset_nqp_guide();
             let keep = std::mem::take(&mut self.nqp.quests.keep_journal_talk);
             self.draw_nqp_tabs(keep);
+            self.nqp_guide_tab_shown();
             self.draw_nqp_journal();
         }
         let tabs = &self.content.profile.front_data().helper.tabs;
@@ -116,6 +118,7 @@ impl FrontRuntime {
         if let Some(index) = selected {
             self.nqp.quests.tab = index;
             self.draw_nqp_tabs(false);
+            self.nqp_guide_tab_shown();
             self.draw_nqp_journal();
         }
         let tab = tabs_name(self);
@@ -159,9 +162,14 @@ impl FrontRuntime {
                 }
             }
             Some("guide") => {
+                self.nqp_guide_modes_input(frame);
                 let entry = self.nqp_control(JOURNAL, "edit_level");
                 let submitted = entry.is_some_and(|node| frame.events.contains(&UiEvent::Submit { node }));
-                if submitted || self.nqp_clicked(frame, JOURNAL, "btn_check") {
+                let search = submitted || self.nqp_clicked(frame, JOURNAL, "btn_check");
+                let mode = self.nqp.quests.search.mode;
+                if search && mode != GuideMode::Level {
+                    self.search_nqp_guide_text(mode);
+                } else if search {
                     let level = entry
                         .and_then(|id| {
                             self.ui
@@ -195,17 +203,29 @@ impl FrontRuntime {
                         self.search_nqp_guide(level.min(u32::from(max)) as u16);
                     }
                 }
+                self.refresh_nqp_guide_matches();
                 let size = self.nqp_guide_size();
                 let pages = self.nqp.quests.guide.len().div_ceil(size);
+                // Q-2501: while `edit_page` has the keyboard the turns and Enter count from the page entered in it.
+                let from = self
+                    .nqp_guide_page_entry(pages)
+                    .unwrap_or(self.nqp.quests.guide_page);
+                let entered = self
+                    .nqp_control(JOURNAL, "edit_page")
+                    .is_some_and(|node| frame.events.contains(&UiEvent::Submit { node }));
                 if pages > 0
                     && (self.nqp_clicked(frame, JOURNAL, "btn_down")
                         || self.nqp_clicked(frame, JOURNAL, "btn_up"))
                 {
                     self.nqp.quests.guide_page = if self.nqp_clicked(frame, JOURNAL, "btn_up") {
-                        (self.nqp.quests.guide_page + 1).min(pages - 1)
+                        (from + 1).min(pages - 1)
                     } else {
-                        self.nqp.quests.guide_page.saturating_sub(1)
+                        from.saturating_sub(1)
                     };
+                    self.draw_nqp_guide();
+                } else if entered {
+                    // Without results this puts the empty entry back.
+                    self.nqp.quests.guide_page = from;
                     self.draw_nqp_guide();
                 }
                 for slot in 0..size {
@@ -303,7 +323,11 @@ impl FrontRuntime {
                     .find(tab.button.split('/'))
                     .and_then(|node| tree.node_mut(node))
                 {
-                    node.button_visual = if active.is_some_and(|active| active.name == tab.name) {
+                    // HLP-012, NQP-048: the shown tab's button is checked, so it stays down whatever passes over it,
+                    // and every other one is released, a toggle the player pressed earlier included.
+                    let down = active.is_some_and(|active| active.name == tab.name);
+                    node.set_checked(down);
+                    node.button_visual = if down {
                         cs_ui::tree::ButtonVisual::Pressed
                     } else {
                         cs_ui::tree::ButtonVisual::Normal
@@ -363,19 +387,7 @@ impl FrontRuntime {
                 if !matches!(enumeration(quest.get("list")), Some("shown" | "no_guide")) {
                     return None;
                 }
-                let heading = number(quest.get("heading")).and_then(|id| {
-                    self.content
-                        .tables
-                        .get("quest_headings")?
-                        .get(id as u32)
-                        .map(|row| {
-                            (
-                                number(row.get("order")).unwrap_or_default(),
-                                id,
-                                self.nqp_row_text(row, "title"),
-                            )
-                        })
-                });
+                let heading = self.nqp_quest_heading(quest);
                 if heading.is_none() && !include_ungrouped {
                     return None;
                 }
@@ -475,10 +487,8 @@ impl FrontRuntime {
                 continue;
             };
             if let Some(button) = tree.append_layout(row, &check) {
-                if let Some(node) = tree.node_mut(button)
-                    && let ControlState::Button(state) = &mut node.control
-                {
-                    state.set_checked(self.nqp.quests.tracked.contains(&quest));
+                if let Some(node) = tree.node_mut(button) {
+                    node.set_checked(self.nqp.quests.tracked.contains(&quest));
                 }
                 if let Some(node) = tree.node_mut(row)
                     && let ControlState::TreeNode(state) = &mut node.control
@@ -540,9 +550,15 @@ impl FrontRuntime {
     }
 
     fn search_nqp_guide(&mut self, level: u16) {
+        self.nqp.quests.guide = self.nqp_guide_quests(level);
+        self.nqp.quests.guide_page = 0;
+        self.draw_nqp_guide();
+    }
+
+    /// The quests the guide lists for level `level` (NQP-048).
+    fn nqp_guide_quests(&self, level: u16) -> Vec<u32> {
         let level = u64::from(level);
-        self.nqp.quests.guide = self
-            .content
+        self.content
             .tables
             .get("quests")
             .into_iter()
@@ -563,20 +579,24 @@ impl FrontRuntime {
                 .then(|| number(row.get("id")).map(|id| id as u32))
                 .flatten()
             })
-            .collect();
-        self.nqp.quests.guide_page = 0;
-        self.draw_nqp_guide();
+            .collect()
     }
 
     fn draw_nqp_guide(&mut self) {
         let size = self.nqp_guide_size();
         let page = self.nqp.quests.guide_page;
         let pages = self.nqp.quests.guide.len().div_ceil(size);
+        // Q-2501: with `edit_page` the page shows in it, and `text_page` carries `quests.guide.pages`.
+        let page_entry = self.nqp_control(JOURNAL, "edit_page").is_some();
         let label = if pages == 0 {
             String::new()
         } else {
             self.nqp_text(
-                "quests.guide.page",
+                if page_entry {
+                    "quests.guide.pages"
+                } else {
+                    "quests.guide.page"
+                },
                 &[
                     // Numbers, for `{page:int}` slots (STR-010; Q-1565).
                     ("page", Arg::UInt(page as u64 + 1)),
@@ -585,6 +605,15 @@ impl FrontRuntime {
             )
         };
         self.nqp_set_text(JOURNAL, "text_page", label);
+        if page_entry {
+            let shown = if pages == 0 {
+                String::new()
+            } else {
+                (page + 1).to_string()
+            };
+            self.nqp_set_text(JOURNAL, "edit_page", shown);
+            self.set_nqp_entry_digits("edit_page", Some(true));
+        }
         for slot in 0..10 {
             let quest = (slot < size)
                 .then(|| self.nqp.quests.guide.get(page * size + slot))

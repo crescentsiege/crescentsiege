@@ -464,11 +464,10 @@ fn add_entry(
 
 fn check_button(tree: &mut UiTree, id: NodeId, checked: bool) {
     if let Some(node) = tree.node_mut(id)
-        && let (NodeKind::Button { mode, .. }, ControlState::Button(button)) =
-            (&mut node.kind, &mut node.control)
+        && let NodeKind::Button { mode, .. } = &mut node.kind
     {
         *mode = ButtonMode::Push;
-        button.set_checked(checked);
+        node.set_checked(checked);
         node.button_visual = if checked {
             cs_ui::tree::ButtonVisual::Pressed
         } else {
@@ -521,14 +520,8 @@ impl FrontRuntime {
             }
             return;
         }
-        let resolve = |id: &str| {
-            if self.content.strings.get(&self.options.language, id).is_none()
-                && let Some(text) = crate::front::nqp_runtime::strings::english(id)
-            {
-                return text.to_owned();
-            }
-            self.content.format(&self.options.language, id, &[])
-        };
+        let resolve =
+            |id: &str| crate::front::nqp_runtime::help_text(&self.content, &self.options.language, id);
         let topics = topics(self.content.tables.get(TOPICS));
         let selected_tab = active_help
             .and_then(|i| helper.tabs.get(i))

@@ -208,6 +208,7 @@ fn reward(character: CharId) -> WarReward {
 
 fn payout(character: CharId, previous_revision: u64, requires_absent: Vec<u32>) -> WarPayout {
     WarPayout {
+        pending: None,
         character,
         previous_revision,
         previous_points: 0,

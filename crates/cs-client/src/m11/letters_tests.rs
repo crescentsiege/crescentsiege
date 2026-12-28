@@ -134,6 +134,12 @@ fn click(f: &mut Fixture, window: &str, button: &str) {
 }
 
 fn read(f: &mut Fixture, history: bool, id: u64) {
+    read_body(f, history, id, None);
+}
+
+/// Opens the reader on `id` from the first line of the received tab (the delete tab with `history`), with a body that
+/// holds `item`.
+fn read_body(f: &mut Fixture, history: bool, id: u64, item: Option<p::ItemInst>) {
     let path = if history {
         "group_remove_item/group_remove_mail00/area_remove_mail"
     } else {
@@ -159,7 +165,7 @@ fn read(f: &mut Fixture, history: bool, id: u64) {
     f.reply(Reply::MailBody(p::MailBody {
         id,
         text: "One|Two\nThree".into(),
-        item: None,
+        item,
     }));
 }
 
@@ -503,6 +509,168 @@ fn t_csc_002_q2457_a_wildcard_code_row_prints_no_line_for_a_success() {
     );
     assert_eq!(f.front.hud().unwrap().lines().len(), before + 1);
     assert_eq!(f.front.hud().unwrap().lines().back().unwrap().colour, 0xff123456);
+}
+
+/// The information lines (text and colour) and the posted boxes' texts.
+type Shown = (Vec<(String, u32)>, Vec<String>);
+
+fn shown(f: &Fixture) -> Shown {
+    (
+        f.front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .map(|line| (line.text.clone(), line.colour))
+            .collect(),
+        f.front
+            .state()
+            .boxes
+            .iter()
+            .map(|posted| posted.text.clone())
+            .collect(),
+    )
+}
+
+/// One more line `text` in `colour` and no new box for `show = "line"`; a box `text` and no new line for `box`.
+fn printed(f: &Fixture, before: &Shown, show: &str, text: &str, colour: u32, context: &str) {
+    let (lines, boxes) = shown(f);
+    if show == "line" {
+        assert_eq!(lines.len(), before.0.len() + 1, "{context}");
+        assert_eq!(lines.last(), Some(&(text.to_owned(), colour)), "{context}");
+        assert_eq!(boxes, before.1, "{context}");
+    } else {
+        assert_eq!(lines, before.0, "{context}");
+        assert_eq!(boxes.last().map(String::as_str), Some(text), "{context}");
+    }
+}
+
+/// #178, Q-2515: the letters fixture with a `mail_send` `*` row ("Refused here") of `show`, then, with `ok_row`, an
+/// `ok` row ("Done here"); `edit` applies to the package last.
+fn results_fixture(show: &str, ok_row: bool, edit: impl FnOnce(&mut MemorySource)) -> Fixture {
+    let ok = if ok_row {
+        format!(r#"{{action="mail_send",code="ok",text="results.done",colour=0xff654321,show="{show}"}},"#)
+    } else {
+        String::new()
+    };
+    fixture_with(
+        &format!(
+            r#"social.results=[{{action="mail_send",code="*",text="results.refused",colour=0xff123456,show="{show}"}},{ok}]"#
+        ),
+        |source| {
+            source.insert(
+                "strings/en/results.toml",
+                "\"results.refused\"='Refused here'\n\"results.done\"='Done here'\n\"results.detail\"='Server note'\n",
+            );
+            edit(source);
+        },
+    )
+}
+
+/// #178 (CSC-002, Q-2457; CSC-136, Q-2515): a letter sent (`ok`) prints nothing from a `*` row, as a line or a box,
+/// nor from an `ok` row: it shows `mail_alarm` alone. A code with no row of its own prints the `*` row.
+#[test]
+fn t_csc_002_q2457_mail_send_ok_prints_no_row() {
+    for show in ["line", "box"] {
+        for ok_row in [false, true] {
+            let context = format!("show {show}, ok row {ok_row}");
+            let mut f = results_fixture(show, ok_row, |_| {});
+            open(&mut f);
+            f.requests();
+            let before = shown(&f);
+            result(&mut f, p::SocialAction::MailSend, p::SocialCode::Ok, vec![]);
+            assert_eq!(shown(&f), before, "{context}: ok");
+            assert_eq!(f.text(ALARM, "str_text"), "Posted", "{context}");
+            let before = shown(&f);
+            result(&mut f, p::SocialAction::MailSend, p::SocialCode::Offline, vec![]);
+            printed(&f, &before, show, "Refused here", 0xff123456, &context);
+        }
+    }
+}
+
+/// CSC-136 (Q-2515): a letter sent (`ok`) and a full mailbox show `mail_alarm` with their texts, and CSC-002 prints
+/// nothing for them whatever rows match (`ok` has its own row, `mailbox_full` the `*` row). Without a `mail_alarm`
+/// window, or with its text "", the matching row's line shows instead. Other codes stay CSC-002's.
+#[test]
+fn t_csc_136_q2515_sent_and_full_letters_show_only_the_alarm() {
+    let no_window = |source: &mut MemorySource| {
+        source.remove("ui/mail_alarm.cslayout").unwrap();
+        edit_asset(source, registry::ASSET_ID, |text| {
+            text.replace("[mail_alarm]\nlayout='ui/mail_alarm.cslayout'\n", "")
+        });
+    };
+    let empty_texts = |source: &mut MemorySource| {
+        edit_asset(source, "strings/en/mail.toml", |text| {
+            text.replace("\"mail.sent_text\" = \"Posted\"", "\"mail.sent_text\" = \"\"")
+                .replace(
+                    "\"mail.full_text\" = \"Mailbox full\"",
+                    "\"mail.full_text\" = \"\"",
+                )
+        });
+    };
+    for (case, edit) in [
+        ("alarm", None),
+        ("no window", Some(&no_window as &dyn Fn(&mut MemorySource))),
+        ("empty text", Some(&empty_texts as &dyn Fn(&mut MemorySource))),
+    ] {
+        let mut f = results_fixture("line", true, |source| {
+            if let Some(edit) = edit {
+                edit(source);
+            }
+        });
+        open(&mut f);
+        f.requests();
+        for (name, code, row, alarm) in [
+            ("ok", p::SocialCode::Ok, ("Done here", 0xff654321), "Posted"),
+            (
+                "mailbox_full",
+                p::SocialCode::MailboxFull,
+                ("Refused here", 0xff123456),
+                "Mailbox full",
+            ),
+        ] {
+            let context = format!("{case}: {name}");
+            let before = shown(&f);
+            result(&mut f, p::SocialAction::MailSend, code, vec![]);
+            if edit.is_none() {
+                assert_eq!(shown(&f), before, "{context}");
+                assert!(f.visible(ALARM), "{context}");
+                assert_eq!(f.text(ALARM, "str_text"), alarm, "{context}");
+            } else {
+                printed(&f, &before, "line", row.0, row.1, &context);
+            }
+        }
+        let before = shown(&f);
+        result(&mut f, p::SocialAction::MailSend, p::SocialCode::Offline, vec![]);
+        printed(&f, &before, "line", "Refused here", 0xff123456, case);
+    }
+}
+
+/// CSC-002 (Q-2515): on the social results' path, `ok` with a `detail` and no row prints nothing; a refusal with a
+/// `detail` and no row prints the detail as before.
+#[test]
+fn t_csc_002_q2515_ok_with_a_detail_and_no_row_prints_nothing() {
+    let mut f = results_fixture("line", false, |_| {});
+    open(&mut f);
+    f.requests();
+    let detailed = |f: &mut Fixture, code| {
+        f.reply(Reply::SocialResult(p::SocialResult {
+            action: p::SocialAction::MailDelete,
+            code,
+            name: None,
+            amount: None,
+            ids: vec![],
+            detail: Some(p::ItemDetail {
+                text: "results.detail".into(),
+                args: vec![],
+            }),
+        }));
+    };
+    let before = shown(&f);
+    detailed(&mut f, p::SocialCode::Ok);
+    assert_eq!(shown(&f), before);
+    detailed(&mut f, p::SocialCode::Offline);
+    printed(&f, &before, "line", "Server note", 0xffff3b3b, "refusal");
 }
 
 #[test]
@@ -1023,4 +1191,315 @@ fn t_csc_133_receive_takes_only_money_or_an_item() {
         f.requests(),
         [Request::MailDelete(p::MailDelete { ids: vec![2] })]
     );
+}
+
+/// The letters fixture with the optional controls of Q-2486: the alarm's `group_arrived` (with a text of its own)
+/// and the send group's `str_warning`.
+fn fixture_q2486() -> Fixture {
+    fixture_with("", |source| {
+        source.insert(
+            "ui/mail_alarm.cslayout",
+            cs_formats::layout::write(&crate::front::social_test::fixture_layout(&[
+                "str_username",
+                "str_text",
+                "btn_ok",
+                "group_arrived",
+                "group_arrived/str_arrived",
+            ]))
+            .unwrap(),
+        );
+        edit_asset(source, "ui/mail.cslayout", |text| {
+            let layout = cs_formats::layout::read(text.as_bytes()).unwrap();
+            let mut paths = layout_paths(&layout);
+            paths.push("group_mailsend/str_warning".into());
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            cs_formats::layout::write(&crate::front::social_test::fixture_layout(&paths)).unwrap()
+        });
+    })
+}
+
+/// Every control path of a fixture layout, parents before children.
+fn layout_paths(layout: &cs_formats::layout::Layout) -> Vec<String> {
+    fn walk(node: &cs_formats::layout::LayoutNode, prefix: &str, out: &mut Vec<String>) {
+        for child in &node.children {
+            let path = if prefix.is_empty() {
+                child.id.clone()
+            } else {
+                format!("{prefix}/{}", child.id)
+            };
+            out.push(path.clone());
+            walk(child, &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&layout.root, "", &mut out);
+    out
+}
+
+/// CSC-131 (Q-2486): with `group_arrived`, a new letter shows the group with `str_text` empty and `str_username`
+/// filled; a send result hides the group and has its string alone in `str_text`; a new letter again shows the group.
+#[test]
+fn csc_131_q2486_the_arrived_group_and_the_result_text_never_show_together() {
+    let mut f = fixture_q2486();
+    notify(&mut f, 1, true);
+    assert!(f.visible(ALARM));
+    assert!(
+        !f.node(ALARM, "group_arrived").hidden,
+        "a new letter shows the group"
+    );
+    assert_eq!(
+        f.text(ALARM, "str_text"),
+        "",
+        "the group takes the place of the text"
+    );
+    assert_eq!(f.text(ALARM, "str_username"), "For Aster");
+    click(&mut f, ALARM, "btn_ok");
+    assert!(!f.visible(ALARM));
+
+    result(&mut f, p::SocialAction::MailSend, p::SocialCode::Ok, vec![]);
+    assert!(f.visible(ALARM));
+    assert!(
+        f.node(ALARM, "group_arrived").hidden,
+        "a send result hides the group"
+    );
+    assert_eq!(f.text(ALARM, "str_text"), "Posted");
+    assert_eq!(f.text(ALARM, "str_username"), "");
+    click(&mut f, ALARM, "btn_ok");
+
+    // A new letter again, in the next session's first notice (the alarm shows once per session).
+    f.front.social.letters.alarm_shown = false;
+    notify(&mut f, 2, true);
+    assert!(f.visible(ALARM));
+    assert!(!f.node(ALARM, "group_arrived").hidden);
+    assert_eq!(f.text(ALARM, "str_text"), "");
+}
+
+/// CSC-131 (Q-2486): a layout without `group_arrived` stays as it was: the new letter's string is in `str_text`.
+#[test]
+fn csc_131_q2486_without_the_group_the_alarm_is_unchanged() {
+    let mut f = fixture("");
+    notify(&mut f, 1, true);
+    assert_eq!(f.text(ALARM, "str_text"), "New letter");
+    assert_eq!(f.text(ALARM, "str_username"), "For Aster");
+}
+
+/// CSC-135 (Q-2486): the send group's `str_warning` shows only while `edit_text` is empty, focused or not.
+#[test]
+fn csc_135_q2486_the_hint_shows_only_while_the_letter_is_empty() {
+    let mut f = fixture_q2486();
+    open(&mut f);
+    click(&mut f, MAIL, "group_receive_item/btn_mailsend");
+    f.front.letters_input(&UiFrame::default());
+    assert!(!f.node(MAIL, WARNING).hidden, "empty letter: the hint shows");
+    f.set_entry(MAIL, BODY, "Hello");
+    f.front.letters_input(&UiFrame::default());
+    assert!(f.node(MAIL, WARNING).hidden, "typed: the hint hides");
+    f.set_entry(MAIL, BODY, "");
+    f.front.letters_input(&UiFrame::default());
+    assert!(!f.node(MAIL, WARNING).hidden, "deleted again: the hint shows");
+}
+
+const ITEM_ICON: &str = "icons/fixture-letter-item.ktx2";
+const COUNT_COLOUR: u32 = 0xff13_579b;
+
+/// The node at `path` of a fixture layout.
+fn layout_node<'a>(
+    layout: &'a mut cs_formats::layout::Layout,
+    path: &str,
+) -> &'a mut cs_formats::layout::LayoutNode {
+    let mut node = &mut layout.root;
+    for id in path.split('/') {
+        node = node
+            .children
+            .iter_mut()
+            .find(|child| child.id == id)
+            .unwrap_or_else(|| panic!("no {path}"));
+    }
+    node
+}
+
+/// The letters fixture for the item counts (Q-2487). Each count lies on its icon, as in a converted layout: the
+/// received line's `str_count` on its `area_item`, the reader's `str_itemcount` on `area_mailitem` and the send tab's
+/// `str_count` on its `area_item`, each in a colour of its own. A font draws the counts' glyphs, and an item shows the
+/// missing-icon picture.
+fn fixture_counts() -> Fixture {
+    type Edit<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
+    let edits: [Edit<'_>; 2] = [
+        (
+            "ui/mail.cslayout",
+            &[
+                "group_receive_item/group_mail00/str_count",
+                "group_mailsend/area_item",
+                "group_mailsend/str_count",
+            ],
+            &[
+                (
+                    "group_receive_item/group_mail00/area_item",
+                    "group_receive_item/group_mail00/str_count",
+                ),
+                ("group_mailsend/area_item", "group_mailsend/str_count"),
+            ],
+        ),
+        (
+            "ui/mail_read.cslayout",
+            &[],
+            &[("area_mailitem", "str_itemcount")],
+        ),
+    ];
+    fixture_with("", |source| {
+        source.insert(
+            "fonts/fixture.ttf",
+            include_bytes!("../../../cs-testdata/fixtures/captures/regular.ttf").to_vec(),
+        );
+        source.insert(ITEM_ICON, Vec::new());
+        source.insert(
+            "profile/ui/items.toml",
+            format!("[iwn]\nicon_missing = '{ITEM_ICON}'\n"),
+        );
+        source.insert(
+            "strings/en/items.toml",
+            "items.cannot_equip = 'Cannot equip'\nitems.destroy_confirm = 'Destroy?'\n[items.count]\nquantity = 'Quantity'",
+        );
+        for (asset, extra, counts) in edits {
+            edit_asset(source, asset, |text| {
+                let layout = cs_formats::layout::read(text.as_bytes()).unwrap();
+                let mut paths = layout_paths(&layout);
+                paths.extend(extra.iter().map(|path| (*path).to_owned()));
+                let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                let mut layout = crate::front::social_test::fixture_layout(&paths);
+                for (icon, count) in counts {
+                    let rect = layout_node(&mut layout, icon).rect;
+                    let node = layout_node(&mut layout, count);
+                    node.rect = rect;
+                    if let cs_formats::layout::NodeKind::Text(text) = &mut node.kind {
+                        text.colour = COUNT_COLOUR;
+                    }
+                }
+                cs_formats::layout::write(&layout).unwrap()
+            });
+        }
+    })
+}
+
+/// In the whole UI's drawing order: whether `window`'s `icon` area shows the item's icon, and how many glyphs of the
+/// count `count` (in its own colour, inside its rectangle) are drawn after that icon.
+fn count_over_icon(f: &mut Fixture, window: &str, icon: &str, count: &str) -> (bool, usize) {
+    let area = f.node(window, icon).rect.map(|n| n as f32);
+    let [l, t, r, b] = f.node(window, count).rect.map(|n| n as f32);
+    let mut list = cs_ui::draw::UiDrawList::default();
+    f.front.draw_ui(&mut list);
+    let Some(at) = list
+        .quads
+        .iter()
+        .position(|quad| quad.rect == area && quad.texture.asset_id() == Some(ITEM_ICON))
+    else {
+        return (false, 0);
+    };
+    let glyphs = list.quads[at..]
+        .iter()
+        .filter(|quad| {
+            let [x0, y0, x1, y1] = quad.rect;
+            let [x, y] = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+            matches!(quad.texture, cs_ui::draw::UiTexture::GlyphAtlas(_))
+                && quad.colour == COUNT_COLOUR
+                && (l..=r).contains(&x)
+                && (t..=b).contains(&y)
+        })
+        .count();
+    (true, glyphs)
+}
+
+/// Whether the count at `path` of `window` draws with a text shadow.
+fn shadowed(f: &Fixture, window: &str, path: &str) -> bool {
+    matches!(&f.node(window, path).kind, cs_formats::layout::NodeKind::Text(text) if text.shadow)
+}
+
+/// CSC-132, UIS-065 (Q-2487): a received line's item count above 1 is an overlay, drawn again with a text shadow after
+/// the line's icon, so the number shows over the icon; a count of 1 shows none.
+#[test]
+fn csc_132_q2487_a_line_s_item_count_draws_over_its_icon() {
+    let mut f = fixture_counts();
+    open(&mut f);
+    f.requests();
+    let parcel = |count| {
+        let mut parcel = letter(1, p::LetterKind::Player, 1, 0);
+        parcel.item = Some(p::LetterItem { item: 7, count });
+        parcel
+    };
+    let icon = format!("{RECEIVE_LINE}/area_item");
+    let count = format!("{RECEIVE_LINE}/{LINE_COUNT}");
+    mail(&mut f, vec![parcel(15)]);
+    assert_eq!(f.text(MAIL, &count), "15");
+    assert!(shadowed(&f, MAIL, &count));
+    let (shown, glyphs) = count_over_icon(&mut f, MAIL, &icon, &count);
+    assert!(shown, "the line shows the item's icon");
+    assert!(glyphs > 0, "the count draws over the icon");
+    mail(&mut f, vec![parcel(1)]);
+    assert_eq!(f.text(MAIL, &count), "");
+    assert_eq!(count_over_icon(&mut f, MAIL, &icon, &count), (true, 0));
+}
+
+/// CSC-133, UIS-065 (Q-2487): the reader's item count shows only above 1, and as an overlay drawn again with a text
+/// shadow after the reader's icon.
+#[test]
+fn csc_133_q2487_the_reader_s_item_count_draws_over_its_icon_only_above_one() {
+    let mut f = fixture_counts();
+    open(&mut f);
+    f.requests();
+    // Money keeps the read letter on the received tab, so it can be opened again.
+    mail(&mut f, vec![letter(1, p::LetterKind::Player, 1, 5)]);
+    let item = |count| p::ItemInst {
+        serial: 9,
+        item: 7,
+        count,
+        durability: 0,
+        state: 0,
+        expires: None,
+        props: vec![],
+    };
+    read_body(&mut f, false, 1, Some(item(15)));
+    assert!(f.visible(READ));
+    assert_eq!(f.text(READ, READER_COUNT), "15");
+    assert!(shadowed(&f, READ, READER_COUNT));
+    let (shown, glyphs) = count_over_icon(&mut f, READ, "area_mailitem", READER_COUNT);
+    assert!(shown, "the reader shows the item's icon");
+    assert!(glyphs > 0, "the count draws over the icon");
+    read_body(&mut f, false, 1, Some(item(1)));
+    assert_eq!(f.text(READ, READER_COUNT), "", "a single item shows no count");
+    assert_eq!(
+        count_over_icon(&mut f, READ, "area_mailitem", READER_COUNT),
+        (true, 0)
+    );
+}
+
+/// CSC-135, UIS-065 (Q-2487): the send tab's attached count above 1 is an overlay, drawn again with a text shadow
+/// after the attached item's icon; a single item shows none.
+#[test]
+fn csc_135_q2487_the_attached_count_draws_over_its_icon() {
+    let mut f = fixture_counts();
+    open(&mut f);
+    click(&mut f, MAIL, "group_receive_item/btn_mailsend");
+    for (count, text) in [(15, "15"), (1, "")] {
+        f.front.social.letters.attachment = Some((
+            MailAttachment {
+                pos: crate::session::messages::Pos { area: 1, index: 0 },
+                count,
+            },
+            ItemInst {
+                serial: 9,
+                item: 7,
+                count,
+                durability: 0,
+                state: 0,
+                expires: None,
+                props: Vec::new(),
+            },
+        ));
+        f.front.letters_input(&UiFrame::default());
+        assert_eq!(f.text(MAIL, SEND_COUNT), text);
+        assert!(shadowed(&f, MAIL, SEND_COUNT));
+        let (shown, glyphs) = count_over_icon(&mut f, MAIL, ITEM, SEND_COUNT);
+        assert!(shown, "the send tab shows the item's icon");
+        assert_eq!(glyphs > 0, !text.is_empty(), "a count of {count}");
+    }
 }

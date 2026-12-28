@@ -276,6 +276,7 @@ fn create(
     clan: &Clan,
     chief: &Member,
     payment: Option<&Payment>,
+    now: i64,
 ) -> Result<Response, StorageError> {
     let name = fold_name(&clan.name);
     let taken: bool = tx
@@ -318,12 +319,16 @@ fn create(
         .map_err(map_sqlite_err)?;
     upsert(tx, id, chief)?;
     if let Some(payment) = payment {
-        charge(tx, chief.character, payment)?;
+        charge(tx, chief.character, payment, now)?;
     }
     Ok(Response::Created(id))
 }
 
-fn charge(tx: &Transaction<'_>, actor: CharId, payment: &Payment) -> Result<(), StorageError> {
+fn charge(tx: &Transaction<'_>, actor: CharId, payment: &Payment, now: i64) -> Result<(), StorageError> {
+    const STALE: &str = "stale clan payment";
+    if let Some(state) = &payment.pending {
+        super::write_pending_state(tx, actor, payment.revision, state, now, STALE)?;
+    }
     let rows = tx
         .execute(
             "UPDATE characters SET money = money - ?1, item_revision = item_revision + 1
@@ -336,13 +341,23 @@ fn charge(tx: &Transaction<'_>, actor: CharId, payment: &Payment) -> Result<(), 
         )
         .map_err(map_sqlite_err)?;
     if rows != 1 {
-        return Err(StorageError::non_retryable("stale clan payment"));
+        return Err(StorageError::non_retryable(STALE));
     }
     super::inventory::insert_log(tx, std::slice::from_ref(&payment.log))?;
     Ok(())
 }
 
-fn write_counter(tx: &Transaction<'_>, counter: &CounterWrite) -> Result<(), StorageError> {
+fn write_counter(tx: &Transaction<'_>, counter: &CounterWrite, now: i64) -> Result<(), StorageError> {
+    if let Some(state) = &counter.pending {
+        super::write_pending_state(
+            tx,
+            counter.character,
+            counter.revision,
+            state,
+            now,
+            "stale clan counter",
+        )?;
+    }
     let id = i64_from_u64(counter.character.0, "character id")?;
     let revision = i64_from_u64(counter.revision, "counter revision")?;
     let (stat_id, before, after) = match counter.change {
@@ -631,7 +646,12 @@ fn restore(tx: &Transaction<'_>, request: &Request) -> Result<Response, StorageE
     Ok(Response::Restored(Box::new(clan), member))
 }
 
-pub(super) fn operation(conn: &mut Connection, request: &Request) -> Result<Response, StorageError> {
+/// `now` (Unix seconds) is the save time of a pending character state a paid write carries.
+pub(super) fn operation(
+    conn: &mut Connection,
+    request: &Request,
+    now: i64,
+) -> Result<Response, StorageError> {
     match request {
         Request::Load(world) => return load(conn, *world),
         Request::Inactive(world, name) => return inactive(conn, *world, name),
@@ -650,21 +670,21 @@ pub(super) fn operation(conn: &mut Connection, request: &Request) -> Result<Resp
             clan,
             chief,
             payment,
-        } => create(&tx, *world, clan, chief, payment.as_ref())?,
+        } => create(&tx, *world, clan, chief, payment.as_ref(), now)?,
         Request::Restore { .. } => restore(&tx, request)?,
         Request::Change { change, .. } => Response::Changed(write_change(&tx, change)?),
         Request::Donate { counter, change } => {
-            write_counter(&tx, counter)?;
+            write_counter(&tx, counter, now)?;
             Response::Changed(write_change(&tx, change)?)
         }
         Request::Refund { counters, change, .. } => {
             for counter in counters {
-                write_counter(&tx, counter)?;
+                write_counter(&tx, counter, now)?;
             }
             Response::Changed(write_change(&tx, change)?)
         }
         Request::WarPoints(world, payout) => {
-            super::war::apply_payout(&tx, *world, payout)?;
+            super::war::apply_payout(&tx, *world, payout, now)?;
             Response::Changed(Vec::new())
         }
         Request::Symbol {
@@ -672,7 +692,7 @@ pub(super) fn operation(conn: &mut Connection, request: &Request) -> Result<Resp
             change,
             payment,
         } => {
-            charge(&tx, *actor, payment)?;
+            charge(&tx, *actor, payment, now)?;
             Response::Changed(write_change(&tx, change)?)
         }
         Request::StartConflict { world, conflict } => start_conflict(&tx, *world, conflict)?,

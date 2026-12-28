@@ -476,6 +476,25 @@ pub(super) struct Line {
 /// cell, all its units staged or offered, or its icon held).
 pub(crate) type DrawnCell = (NodeId, Option<u32>);
 
+/// IWN-050A (Q-2506): a service window's staged or result cell and the item its tooltip reads: a staged unit with its
+/// staged count and bag place, a result with the values of the reply's `result`.
+#[derive(Debug, Clone)]
+pub(crate) struct ServiceCell {
+    pub node: NodeId,
+    pub item: ItemInst,
+    pub pos: Option<Pos>,
+}
+
+/// The item window under the cursor and what its cells draw this frame.
+#[derive(Debug, Clone)]
+pub(crate) struct DrawnWindow {
+    pub window: WindowId,
+    /// The units its bag, storage and copy cells draw.
+    pub cells: Vec<DrawnCell>,
+    /// A service window's staged and result cells that show an item (IWN-050A).
+    pub service: Vec<ServiceCell>,
+}
+
 pub(crate) struct HoverFrame<'a> {
     pub data: source::Data<'a>,
     pub player: &'a PlayerValues<'a>,
@@ -494,8 +513,9 @@ pub(crate) struct HoverFrame<'a> {
     /// rules' defaults.
     pub prices: Option<Prices<'a>>,
     /// The item window under the cursor and the units its bag, storage and copy cells draw, when the item windows
-    /// know its cells (IWN-001: an empty cell has no tooltip; Q-1909: `{count}` is the cell's).
-    pub drawn_cells: Option<(WindowId, Vec<DrawnCell>)>,
+    /// know its cells (IWN-001: an empty cell has no tooltip; Q-1909: `{count}` is the cell's), and a service
+    /// window's staged and result items (IWN-050A).
+    pub drawn_cells: Option<DrawnWindow>,
 }
 
 #[derive(Debug)]
@@ -676,11 +696,20 @@ impl Tooltip {
                 hovered
             });
             let Some(mut hover) = merchant.or(view).or_else(|| {
-                let drawn = drawn_cells
+                let (drawn, service) = drawn_cells
                     .as_ref()
-                    .filter(|(window, _)| *window == owner)
-                    .map_or(&[][..], |(_, cells)| cells.as_slice());
-                source.hover_on_page(windows, ui, (owner, drawn), point, &self.money_items, pages)
+                    .filter(|drawn| drawn.window == owner)
+                    .map_or((&[][..], &[][..]), |drawn| {
+                        (drawn.cells.as_slice(), drawn.service.as_slice())
+                    });
+                source.hover_on_page(
+                    windows,
+                    ui,
+                    (owner, drawn, service),
+                    point,
+                    &self.money_items,
+                    pages,
+                )
             }) else {
                 return Self::hide(windows, ui);
             };

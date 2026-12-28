@@ -165,6 +165,9 @@ pub struct TargetFrame {
     #[serde(default)]
     pub plain_zones: Vec<u16>,
     pub mark: Option<String>,
+    /// HUD-052A (Q-2518): the nation textures drawn in the mark area for a player without a rank mark and for a king.
+    #[serde(default)]
+    pub nation_marks: Vec<TargetNationMark>,
     #[serde(default)]
     pub bars: Vec<TargetFrameBar>,
     pub cover: Option<String>,
@@ -177,6 +180,13 @@ pub struct TargetFrame {
 pub struct TargetPlayerFrame {
     pub marks: Vec<u16>,
     pub frame: u8,
+}
+
+/// HUD-052A (Q-2518): the texture of nation `nation` in the mark area.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TargetNationMark {
+    pub nation: u8,
+    pub texture: String,
 }
 
 /// HUD-052A (Q-2433): the progress control that takes the target's hp for the frames and kinds named (empty: all).
@@ -197,6 +207,15 @@ impl TargetFrame {
             (row.frames.is_empty() || row.frames.contains(&frame))
                 && (row.kinds.is_empty() || row.kinds.contains(&kind))
         })
+    }
+
+    /// HUD-052A (Q-2518): the texture `nation_marks` gives nation `nation`; the first row naming it.
+    #[must_use]
+    pub fn nation_mark(&self, nation: u8) -> Option<&str> {
+        self.nation_marks
+            .iter()
+            .find(|row| row.nation == nation)
+            .map(|row| row.texture.as_str())
     }
 
     /// The frame of a player: `object` in a plain zone, `king` for a king, else the first `players` row holding the
@@ -1068,6 +1087,7 @@ fields! {
         ("king", uint8()),
         ("players", array(record(&[("marks", V::list(uint16(), 1, MAX_LIST)), ("frame", uint8())], &[]), 16)),
         ("plain_zones", array(uint16(), 256)), ("mark", control()),
+        ("nation_marks", array(record(&[("nation", uint8()), ("texture", V::AssetId)], &[]), 8)),
         ("bars", array(record(&[("bar", control())], &[
             ("frames", array(uint8(), 32)), ("for", array(V::enumeration(TARGET_KINDS), 4)),
         ]), 16)),

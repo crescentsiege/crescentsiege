@@ -121,6 +121,7 @@ impl Zone {
             clans,
             character: &player.character,
             money_max: self.simulation.inventory.money_max,
+            familiar_area: self.simulation.inventory.companion_area(),
         };
         let (reply, balance) = self.simulation.wars.siege_request(&clerk, request).await?;
         if let Some(balance) = balance {
@@ -140,6 +141,7 @@ impl Zone {
                 self.simulation.clans(self.world),
                 &player.character,
                 request,
+                self.simulation.inventory.companion_area(),
             )
             .await?;
         if let Some(balance) = balance {

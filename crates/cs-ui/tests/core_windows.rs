@@ -972,6 +972,112 @@ fn t_uis_03_boxes_route_pointer_and_keys() {
     );
 }
 
+/// The centre of a box control, in screen pixels.
+fn box_centre(ui: &UiRuntime, name: &str) -> (i32, i32) {
+    let tree = &ui.messages.focused().unwrap().tree;
+    let [l, t, r, b] = tree.node(tree.find([name]).unwrap()).unwrap().rect;
+    ((l + r) / 2, (t + b) / 2)
+}
+
+/// The centre of a window control, in screen pixels.
+fn window_centre(ui: &UiRuntime, window: WindowId, name: &str) -> (i32, i32) {
+    let tree = &ui.windows.window(window).unwrap().tree;
+    let [l, t, r, b] = tree.node(tree.find([name]).unwrap()).unwrap().rect;
+    ((l + r) / 2, (t + b) / 2)
+}
+
+// UIS-050, UIS-050A (Q-2529): a box posted with its entry focused takes the text focus from every other focused
+// entry, a command entry and another window's entry alike, so what is typed goes into the box. A click on the
+// command entry gives that entry the keys again (UIS-050's exception); a click back on the box's entry takes them
+// back. Once the box is answered no entry has the focus until one is clicked. A box without an entry leaves a
+// focused command entry its keys, and while boxes take no keys a box's entry takes no focus.
+#[test]
+fn uis_050a_a_box_entry_takes_the_keys_from_a_command_entry_and_does_not_give_them_back() {
+    let mut ui = runtime(BOX_REGISTRY);
+    let mut controls = Controls::default();
+    let other = ui.windows.create("foreground", 0).unwrap();
+    ui.windows.show(other, true);
+    let prompt = ui.windows.create("background", 0).unwrap();
+    ui.windows.show(prompt, true);
+    ui.windows.focus(prompt);
+    ui.windows.prioritise_entry(prompt);
+    let edit = node(&ui, prompt, "edit");
+    let other_edit = node(&ui, other, "edit");
+    let focused = |ui: &UiRuntime| ui.windows.window(prompt).unwrap().tree.focused_entry();
+    let other_focused = |ui: &UiRuntime| ui.windows.window(other).unwrap().tree.focused_entry();
+    ui.windows
+        .window_mut(other)
+        .unwrap()
+        .tree
+        .focus_entry(Some(other_edit));
+    ui.windows
+        .window_mut(prompt)
+        .unwrap()
+        .tree
+        .focus_entry(Some(edit));
+    assert!(ui.typing_chat_or_command());
+
+    post(&mut ui, "charge", "Enter a charge", BoxStyle::Ok, true, false);
+    let frame = keys(&mut ui, &mut controls, vec![typed("abc")]);
+    assert_eq!(frame.key_routes, [KeyRoute::Ui]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("abc"));
+    assert_eq!(focused(&ui), None, "the command entry gave up the text focus");
+    assert_eq!(other_focused(&ui), None, "so did the other window's entry");
+    assert!(!ui.typing_chat_or_command());
+
+    // A click on the command entry: it has the keys while it is focused.
+    let (x, y) = window_centre(&ui, prompt, "edit");
+    run(&mut ui, &mut controls, pressed(x, y));
+    run(&mut ui, &mut controls, released(x, y));
+    assert_eq!(focused(&ui), Some(edit));
+    assert!(ui.typing_chat_or_command());
+    keys(&mut ui, &mut controls, vec![typed("x")]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("abc"));
+
+    // A click back on the box's entry: the box has them again.
+    let (x, y) = box_centre(&ui, "entry");
+    run(&mut ui, &mut controls, pressed(x, y));
+    run(&mut ui, &mut controls, released(x, y));
+    assert_eq!(focused(&ui), None);
+    keys(&mut ui, &mut controls, vec![typed("d")]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("abcd"));
+
+    // Answering the box gives the focus back to nobody, whatever is typed, until the entry is clicked.
+    assert_eq!(
+        keys(&mut ui, &mut controls, vec![key(NamedKey::Enter)]).events,
+        [answered("charge", BoxAnswer::Ok, Some("abcd"))]
+    );
+    assert_eq!(focused(&ui), None);
+    assert!(!ui.typing_chat_or_command());
+    keys(&mut ui, &mut controls, vec![typed("e")]);
+    assert_eq!((focused(&ui), other_focused(&ui)), (None, None));
+    assert!(!ui.typing_chat_or_command());
+    let (x, y) = window_centre(&ui, prompt, "edit");
+    run(&mut ui, &mut controls, pressed(x, y));
+    run(&mut ui, &mut controls, released(x, y));
+    assert_eq!(focused(&ui), Some(edit));
+    assert!(ui.typing_chat_or_command());
+
+    // A box without an entry takes nothing from it, before or after it is answered.
+    post(&mut ui, "plain", "Report filed", BoxStyle::Ok, false, false);
+    keys(&mut ui, &mut controls, vec![typed("y")]);
+    assert_eq!(focused(&ui), Some(edit));
+    assert!(ui.typing_chat_or_command(), "the command entry has the keys");
+    assert_eq!(
+        keys(&mut ui, &mut controls, vec![key(NamedKey::Escape)]).events,
+        [answered("plain", BoxAnswer::Ok, None)]
+    );
+    assert_eq!(focused(&ui), Some(edit));
+    assert!(ui.typing_chat_or_command());
+
+    // While boxes take no keys, a box's entry takes no focus.
+    ui.box_keys_enabled = false;
+    post(&mut ui, "muted", "Enter a name", BoxStyle::Ok, true, false);
+    keys(&mut ui, &mut controls, vec![typed("z")]);
+    assert_eq!(focused(&ui), Some(edit));
+    assert!(ui.typing_chat_or_command());
+}
+
 #[test] // UIS-010: three independent buttons, release distance per axis and wheel notches.
 fn mouse_sampling_tracks_releases_and_keeps_event_order() {
     let mut sampler = InputSampler::new(Duration::from_millis(250), 5);

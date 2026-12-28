@@ -1,10 +1,6 @@
 //! Clan point dialogs, donation confirmation and chief transfer.
 
-use cs_ui::{
-    UiEvent,
-    controls::{ControlState, list::Row},
-    tree::ButtonVisual,
-};
+use cs_ui::{UiEvent, controls::list::Row, tree::ButtonVisual};
 
 use super::*;
 use crate::session::social::ClanDonation;
@@ -74,9 +70,7 @@ impl FrontRuntime {
             && let Some(node) = self.clan_tree(window).and_then(|tree| tree.node_mut(id))
         {
             node.disabled = disabled;
-            if let ControlState::Button(button) = &mut node.control {
-                button.set_checked(selected);
-            }
+            node.set_checked(selected);
             node.button_visual = if selected {
                 ButtonVisual::Pressed
             } else {

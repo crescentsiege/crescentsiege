@@ -340,6 +340,8 @@ pub struct Service {
     /// IWN-089A (Q-2414): one run of frames for both outcomes in place of IWN-089's covers and frame rows; absent,
     /// IWN-089 unchanged.
     pub run: Option<ServiceRun>,
+    /// IWN-088 (Q-2506): the line an empty `required` or `secret` text prints; default `items.service.text_needed`.
+    pub text_needed: String,
 }
 
 impl Default for Service {
@@ -359,6 +361,7 @@ impl Default for Service {
             confirm_at: ConfirmAt::Screen,
             confirm_layout_nation: None,
             run: None,
+            text_needed: super::ItemString::ServiceTextNeeded.descriptor().id.into(),
         }
     }
 }
@@ -491,6 +494,8 @@ fn services() -> V {
                         &[("group", CONTROL), ("cover", CONTROL)],
                     ),
                 ),
+                // IWN-088 (Q-2506): the service's own line for an empty required or secret text.
+                ("text_needed", V::StringId),
             ],
         ),
         256,

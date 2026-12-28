@@ -927,6 +927,10 @@ impl FrontRuntime {
             matches_row(string_field(Some(row), "action"), action)
                 && matches_code(string_field(Some(row), "code"), code)
         });
+        // CSC-002 (Q-2515): `ok` with no row prints nothing, a `detail` included.
+        if matched.is_none() && code == "ok" {
+            return;
+        }
         let row_colour = if matched.is_some() {
             0xffffff00
         } else {

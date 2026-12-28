@@ -902,6 +902,61 @@ fn t_wkc_fixture_rejects_overflow_and_bad_payloads() {
     }
 }
 
+/// WAR-106, WKC-108 (Q-2524): a `CloakList` fixture carries up to 1,024 rows, the specs/32 bound, and every row
+/// reaches the session; 1,025 rows are refused.
+#[test]
+fn wkc_108_q2524_cloak_list_fixture_takes_1024_rows() {
+    let offers = |rows: u16| {
+        (1..=rows)
+            .map(|cloak| CloakOffer {
+                cloak,
+                price: u64::from(cloak),
+                clan_points: 0,
+            })
+            .collect::<Vec<_>>()
+    };
+    let fixture = |rows: u16| {
+        let mut cloaks = String::new();
+        for offer in offers(rows) {
+            write!(
+                &mut cloaks,
+                "{{cloak={},price={},clan_points=0}},",
+                offer.cloak, offer.price
+            )
+            .unwrap();
+        }
+        format!(
+            "entity = {OWN}\n[[timeline]]\ntick = 1\nmessage = {{type='cloak_list',npc=11,cloaks=[{cloaks}]}}"
+        )
+    };
+    for rows in [498, 1024] {
+        let script = WorldScript::parse(&fixture(rows)).unwrap();
+        let mut port = stub(script, "");
+        port.connect(WORLD, "fixture", 1).unwrap();
+        assert_eq!(port.poll(), Some(SessionEvent::Connected(WORLD)));
+        select(&mut port);
+        assert!(matches!(
+            port.poll(),
+            Some(SessionEvent::WorldMessage(S::EnterWorld { .. }))
+        ));
+        port.advance(1.0 / 30.0);
+        assert_eq!(
+            port.poll(),
+            world_event(S::CloakList {
+                npc: 11,
+                cloaks: offers(rows),
+                tint_points: None,
+            }),
+            "{rows} rows"
+        );
+    }
+    let refusal = WorldScript::parse(&fixture(1025)).unwrap_err().to_string();
+    assert!(
+        refusal.contains("CloakList.cloaks length 1025 exceeds 1024"),
+        "{refusal}"
+    );
+}
+
 #[test]
 fn t_wkc_01_m12_hud_registers_synthetic_windows_and_lists_missing_controls() {
     use cs_formats::{

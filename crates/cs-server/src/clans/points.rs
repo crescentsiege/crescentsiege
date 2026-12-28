@@ -106,7 +106,19 @@ impl Counter {
         }
     }
 
-    fn write(self, character: CharId, state: &CharacterState, after: i64) -> store::CounterWrite {
+    /// `pending` gives the state in memory `state` is (engine#216), `None` for a state read from
+    /// storage. Only a stat carries it: a stat can change in memory alone until the next save (a GM
+    /// `skillpoints`, level rewards), so the write takes the live value. National points never do
+    /// (WAR-042 awards, event runs and clan counters all write and advance `item_revision`), so the
+    /// saved row is the live value and its before-value guard keeps refusing a row changed beside
+    /// the revision (T-CSS-07).
+    fn write(
+        self,
+        character: CharId,
+        state: &CharacterState,
+        after: i64,
+        pending: impl FnOnce() -> Option<Box<CharacterState>>,
+    ) -> store::CounterWrite {
         let before = self.read(state);
         let change = match self {
             Self::Stat { id, .. } => store::CounterChange::Stat {
@@ -120,6 +132,7 @@ impl Counter {
             character,
             revision: state.item_revision,
             change,
+            pending: matches!(self, Self::Stat { .. }).then(pending).flatten(),
         }
     }
 }
@@ -281,7 +294,7 @@ impl ClanService {
             },
         );
         plan.request = store::Request::Donate {
-            counter: counter.write(id, actor.state, after),
+            counter: counter.write(id, actor.state, after, || actor.pending()),
             change,
         };
         Ok(plan)
@@ -380,7 +393,7 @@ impl ClanService {
                 offline_guards.push(entry.lock().await);
             }
             let mut counters = Vec::new();
-            let mut refund = |id, donated, state: &CharacterState, view: &ScriptValue| {
+            let mut refund = |id, donated, state: &CharacterState, view: &ScriptValue, live: bool| {
                 let before = counter.read(state);
                 let args = [
                     self.counter_view(view, before),
@@ -396,13 +409,15 @@ impl ClanService {
                 let amount = amount?;
                 let after = counter.credit(before, amount as u64);
                 change.clan.points = change.clan.points.saturating_sub(amount as u64);
-                let write = counter.write(id, state, after);
+                // An online member's state is its zone's, in memory (engine#216).
+                let write = counter.write(id, state, after, || live.then(|| Box::new(state.clone())));
+                let change = write.change;
                 counters.push(write);
-                Some(write.change)
+                Some(change)
             };
             for (id, donated, zone) in online {
                 let (state, view) = zone.reserve_counter(id).await?;
-                reserved.push((id, zone, refund(id, donated, &state, &view)));
+                reserved.push((id, zone, refund(id, donated, &state, &view, true)));
             }
             for (id, donated) in offline {
                 if simulation.selecting_or_present(world, id) {
@@ -424,7 +439,7 @@ impl ClanService {
                     .character_view(&simulation, &character, false)
                     .await
                     .map_err(|_| SocialCode::Other)?;
-                refund(id, donated, &character.state, &view);
+                refund(id, donated, &character.state, &view, false);
             }
             if change.disband.is_none() {
                 self.regrade(&mut change.clan, remaining, &self.0.rules, true);

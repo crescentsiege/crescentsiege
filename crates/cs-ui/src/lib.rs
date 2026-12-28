@@ -272,6 +272,18 @@ impl UiRuntime {
         }
     }
 
+    /// UIS-050, UIS-050A (Q-2529): a message box whose entry took the text focus (posted or given a prompt with it
+    /// focused, or clicked) takes it from every other focused entry, a chat or command entry included, so keys go to
+    /// the box. When the box closes no entry has the focus until one is clicked or opened. While boxes take no keys
+    /// ([Self::box_keys_enabled]) a box's entry takes nothing. The frame runs this at its start and end; a host that
+    /// reads [Self::typing_chat_or_command] before the frame calls it first.
+    pub fn settle_entry_focus(&mut self) {
+        if self.messages.take_entry_focus() && self.box_keys_enabled {
+            self.windows.yield_entries();
+            self.chat_entry_focused = false;
+        }
+    }
+
     pub fn resize(&mut self, viewport: [u32; 2], scale: UiScale) {
         self.windows.resize(viewport, scale);
         self.messages.reflow(&self.windows);
@@ -319,6 +331,7 @@ impl UiRuntime {
         let dt = elapsed.as_secs_f64();
         behaviour.begin_frame(&frame.input, dt);
         self.cursor.update(frame.input.cursor, platform);
+        self.settle_entry_focus();
         self.sync_platform(platform, behaviour);
         let box_only = !self.typing_chat_or_command() && self.messages.focused().is_some();
         for event in &frame.input.keyboard {
@@ -373,6 +386,7 @@ impl UiRuntime {
         self.windows.tick(dt, behaviour, &mut frame.events);
         self.messages.follow(&self.windows);
         self.messages.tick(dt, behaviour, &mut frame.events);
+        self.settle_entry_focus();
         self.sync_platform(platform, behaviour);
         behaviour.finish_frame(&self.windows, &self.messages, &mut frame.events);
         frame

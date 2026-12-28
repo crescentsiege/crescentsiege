@@ -16,7 +16,7 @@ pub(super) fn resolve_control(
 
 use std::collections::BTreeMap;
 
-use cs_formats::strings::format::Value;
+use cs_formats::strings::format::{Formatter, Value};
 use cs_profile::engine::{
     hud::{Action, ActionArgument},
     items_ui::CellRole,
@@ -71,6 +71,8 @@ pub(super) struct Stalls {
     pub(super) view_radius: f32,
     pub(super) view_margin: f32,
     pub(super) view_height: Option<f32>,
+    /// The total and money last written to the setup window's optional texts (MCH-001, Q-2472).
+    setup_texts: Option<(u64, Option<u64>)>,
 }
 
 #[derive(Debug)]
@@ -159,7 +161,18 @@ impl Stalls {
             view_radius: profile.float("mch.stall.view_radius").unwrap_or_default() as f32,
             view_margin: profile.float("mch.stall.view_margin").unwrap_or_default() as f32,
             view_height: profile.float("mch.stall.view_height").map(|height| height as f32),
+            setup_texts: None,
         }
+    }
+
+    /// MCH-001 (Q-2472): the sum of price × count over the filled stall places.
+    fn setup_total(&self, core: &Core) -> u64 {
+        self.places
+            .iter()
+            .filter(|place| self.own_item(core, place.place.into()).is_some())
+            .fold(0, |total: u64, place| {
+                total.saturating_add(place.price.saturating_mul(u64::from(place.count)))
+            })
     }
 
     pub fn setting_up(&self) -> bool {
@@ -257,6 +270,8 @@ impl Merchants {
             self.stalls.title.clear();
         }
         ui.windows.show(window, false);
+        self.stalls.setup_texts = None;
+        self.write_setup_texts(ui);
         if let Some(entry) = ui.control(SETUP, "edit_title") {
             ui.edit(
                 window,
@@ -285,6 +300,29 @@ impl Merchants {
         if self.stalls.browse_open {
             ui.set_text(BUY, "text_money", ui.data.carried_money(&ui.core.copy));
         }
+        if ui.visible(SETUP) {
+            self.write_setup_texts(ui);
+        }
+    }
+
+    /// MCH-001 (Q-2472): the setup window's optional `text_total` and `text_money`, both `int:grouped`, written on
+    /// opening and whenever a place or the money changes. A layout without them is left as it is.
+    fn write_setup_texts(&mut self, ui: &mut Ui<'_, '_>) {
+        let copy = &ui.core.copy;
+        let values = (
+            self.stalls.setup_total(ui.core),
+            copy.money_known.then_some(copy.money),
+        );
+        if self.stalls.setup_texts == Some(values) {
+            return;
+        }
+        self.stalls.setup_texts = Some(values);
+        let grouped = |value: u64| {
+            Formatter::new(ui.data.language).format("{value:int:grouped}", |_| Some(Value::UInt(value)))
+        };
+        let (total, money) = (grouped(values.0), values.1.map(grouped).unwrap_or_default());
+        ui.set_text(SETUP, "text_total", total);
+        ui.set_text(SETUP, "text_money", money);
     }
 
     pub(super) fn close_own_stall(&mut self, ui: &mut Ui<'_, '_>, send: bool) {

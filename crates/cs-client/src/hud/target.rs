@@ -42,20 +42,31 @@ pub(super) struct TargetBar {
     object: Option<u32>,
     /// HUD-052A (Q-2433): the progress control taking the hp while frames are set (`None`: `pro_target`).
     bar: Option<String>,
-    /// HUD-052A (Q-2433): the shown frame's mark area and the rank mark texture drawn at its top left.
+    /// HUD-052A (Q-2433, Q-2518): the shown frame's mark area and the rank mark or nation texture drawn at its top left.
     mark: Option<(NodeId, String)>,
 }
 
-/// HUD-052A (Q-2433): the frame for what the bar shows, its kind, and a player's rank mark (0: none).
+/// HUD-052A: what the frame's mark area shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Emblem {
+    /// Nothing: not a player.
+    None,
+    /// Q-2433: a ranked player's rank mark.
+    Rank(u16),
+    /// Q-2518: the nation of a player without a rank mark, or of a king whatever their mark.
+    Nation(u8),
+}
+
+/// HUD-052A (Q-2433): the frame for what the bar shows, its kind, and what its mark area shows.
 fn frame_choice(
     setting: &hud::TargetFrame,
     entity: Option<&cs_world::entities::Entity>,
     rules: &Rules<'_>,
     profile: &cs_profile::Profile,
-) -> (u8, hud::TargetKind, u16) {
+) -> (u8, hud::TargetKind, Emblem) {
     use cs_formats::table::Value as Column;
     let Some(entity) = entity else {
-        return (setting.object, hud::TargetKind::Object, 0);
+        return (setting.object, hud::TargetKind::Object, Emblem::None);
     };
     match Rules::kind(entity) {
         EntityKind::Player => {
@@ -65,10 +76,16 @@ fn frame_choice(
             let king = entity
                 .standing
                 .is_some_and(|standing| standing.title != 0 && i64::from(standing.title) == ruler);
+            // Q-2518: a king, whatever their mark, and a player without one show their nation.
+            let emblem = if king || mark == 0 {
+                Emblem::Nation(entity.nation)
+            } else {
+                Emblem::Rank(mark)
+            };
             (
                 setting.player(Some(rules.zone), king, mark),
                 hud::TargetKind::Player,
-                mark,
+                emblem,
             )
         }
         kind => {
@@ -92,7 +109,7 @@ fn frame_choice(
             } else {
                 setting.npc
             };
-            (row.unwrap_or(fallback), kind, 0)
+            (row.unwrap_or(fallback), kind, Emblem::None)
         }
     }
 }
@@ -240,8 +257,8 @@ impl Hud {
                     display.level.map_or_else(String::new, |level| level.to_string()),
                 );
                 let mut bar_changed = false;
-                if let (Some(setting), Some((frame, kind, mark))) = (&frames, choice) {
-                    let bar = apply_frame(tree, &lookup, text.profile, setting, frame, kind, mark);
+                if let (Some(setting), Some((frame, kind, emblem))) = (&frames, choice) {
+                    let bar = apply_frame(tree, &lookup, text.profile, setting, frame, kind, emblem);
                     bar_changed = self.target.bar.as_deref() != Some(bar.0.as_str());
                     self.target.bar = Some(bar.0);
                     self.target.mark = bar.1;
@@ -354,8 +371,16 @@ impl Hud {
         if let Some(tree) = self.windows.tree_mut(ui, WindowRole::TargetBar) {
             let lookup = Lookup::new(profile, WindowRole::TargetBar, tree, None);
             // HUD-052A (Q-2433): the shown frame's bar takes the value while frames are set.
-            let bar = self.target.bar.as_deref().unwrap_or("pro_target");
-            bars::update(tree, lookup.find(tree, bar), 100, value, update);
+            let bar = lookup.find(tree, self.target.bar.as_deref().unwrap_or("pro_target"));
+            // HUD-056 (Q-2514): on a bar with a trail a smooth value is set at once and the trail follows with no
+            // delay at `hud.target.trail_rate`; a bar without one keeps `hud.target.rate`.
+            let update = match update {
+                Update::Smooth { .. } if bars::has_trail(tree, bar) => Update::Trail {
+                    rate: self.settings.target_trail_rate,
+                },
+                update => update,
+            };
+            bars::update(tree, bar, 100, value, update);
         }
     }
 
@@ -374,7 +399,8 @@ impl Hud {
 }
 
 /// HUD-052A (Q-2433): shows exactly the chosen frame, the bar row's control for it (hiding the other rows' controls and
-/// `pro_target` unless named), and the cover for the kinds of `cover_for`; returns the bar's path and the mark to draw.
+/// `pro_target` unless named), and the cover for the kinds of `cover_for`; returns the bar's path and the mark to draw
+/// (Q-2518: a rank mark, or a nation's texture).
 fn apply_frame(
     tree: &mut cs_ui::tree::UiTree,
     lookup: &Lookup<'_>,
@@ -382,7 +408,7 @@ fn apply_frame(
     setting: &hud::TargetFrame,
     frame: u8,
     kind: hud::TargetKind,
-    mark: u16,
+    emblem: Emblem,
 ) -> (String, Option<(NodeId, String)>) {
     let mut shown = None;
     for (index, path) in setting.frames.iter().enumerate() {
@@ -420,17 +446,20 @@ fn apply_frame(
     {
         tree.set_hidden(cover, !setting.cover_for.contains(&kind));
     }
-    let texture = (mark != 0)
-        .then(|| {
+    let texture = match emblem {
+        Emblem::None => None,
+        Emblem::Rank(mark) => {
             cs_profile::engine::ui_bindings::social::records(profile, "rankings.mark_textures")
                 .find(|row| {
                     cs_profile::engine::ui_bindings::social::uint_field(Some(row), "mark")
                         == Some(u32::from(mark))
                 })
                 .and_then(|row| cs_profile::engine::ui_bindings::social::string_field(Some(row), "texture"))
-                .filter(|asset| !asset.is_empty())
-        })
-        .flatten();
+        }
+        // Q-2518: the nation's texture from `nation_marks`, nothing for a nation it does not name.
+        Emblem::Nation(nation) => setting.nation_mark(nation),
+    }
+    .filter(|asset| !asset.is_empty());
     let area = setting
         .mark
         .as_deref()

@@ -652,6 +652,9 @@ pub(crate) struct MapDraw<'a> {
     pub nqp: crate::m10::overlay::Overlay,
     pub symbol_preview: Option<&'a crate::front::clan_runtime::symbols::preview::PreviewOverlay>,
     pub party_overlay: &'a [(NodeId, cs_ui::draw::UiQuad)],
+    /// UIS-065 overlays: controls drawn again, in order, after their window's `party_overlay` quads (a count over its
+    /// icon), each keyed by the root of its window.
+    pub overlay_controls: &'a [(NodeId, NodeId)],
     /// Character models area controls show, each drawn at its area's place in its window (LAY-002, Q-1646).
     pub area_models: &'a [crate::items::preview::AreaModel],
     pub event_player: Option<u32>,

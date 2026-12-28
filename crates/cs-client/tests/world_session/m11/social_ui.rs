@@ -17,25 +17,25 @@ use super::{M11, OWN, Reply, WorldRequest, WorldScript, layout_node};
 use crate::{PickFixture, Recording, click_target, movement_session_from, run_until, target_spawn};
 
 const REMOTE: u32 = 11;
-const SENT: u64 = 1_709_164_800;
+pub(super) const SENT: u64 = 1_709_164_800;
 
 fn text_spec() -> Text {
     toml::from_str("font = { role = 'ui', size = 12 }").unwrap()
 }
 
-fn node(id: &str, rect: [i32; 4], kind: NodeKind) -> LayoutNode {
+pub(super) fn node(id: &str, rect: [i32; 4], kind: NodeKind) -> LayoutNode {
     let mut node = layout_node(id, kind, vec![]);
     node.rect = rect;
     node
 }
 
-fn pane(id: &str, rect: [i32; 4], children: Vec<LayoutNode>) -> LayoutNode {
+pub(super) fn pane(id: &str, rect: [i32; 4], children: Vec<LayoutNode>) -> LayoutNode {
     let mut root = node(id, rect, NodeKind::Window { styles: vec![] });
     root.children = children;
     root
 }
 
-fn button(id: &str, x: i32, y: i32) -> LayoutNode {
+pub(super) fn button(id: &str, x: i32, y: i32) -> LayoutNode {
     node(
         id,
         [x, y, x + 29, y + 19],
@@ -46,11 +46,11 @@ fn button(id: &str, x: i32, y: i32) -> LayoutNode {
     )
 }
 
-fn field(id: &str, x: i32, y: i32, width: i32) -> LayoutNode {
+pub(super) fn field(id: &str, x: i32, y: i32, width: i32) -> LayoutNode {
     node(id, [x, y, x + width, y + 19], NodeKind::Text(text_spec()))
 }
 
-fn entry(id: &str, y: i32) -> LayoutNode {
+pub(super) fn entry(id: &str, y: i32) -> LayoutNode {
     node(
         id,
         [5, y, 145, y + 19],
@@ -95,7 +95,7 @@ fn list(id: &str, rect: [i32; 4]) -> LayoutNode {
     )
 }
 
-fn area(id: &str, rect: [i32; 4]) -> LayoutNode {
+pub(super) fn area(id: &str, rect: [i32; 4]) -> LayoutNode {
     node(
         id,
         rect,
@@ -105,7 +105,7 @@ fn area(id: &str, rect: [i32; 4]) -> LayoutNode {
     )
 }
 
-fn source() -> MemorySource {
+pub(super) fn source() -> MemorySource {
     let hud = cs_testdata::hud::HUD
         .replace("arg = \"inventory\"", "arg = \"mail\"")
         .replace(
@@ -441,15 +441,15 @@ fn session(script: WorldScript) -> (FrontRuntime, FrameLoop, Recording) {
     (front, clock, log)
 }
 
-fn id(front: &FrontRuntime, name: &str) -> WindowId {
+pub(super) fn id(front: &FrontRuntime, name: &str) -> WindowId {
     front.ui.windows.named_window(name).unwrap()
 }
 
-fn shown(front: &FrontRuntime, name: &str) -> bool {
+pub(super) fn shown(front: &FrontRuntime, name: &str) -> bool {
     front.ui.windows.window(id(front, name)).unwrap().visible()
 }
 
-fn control<'a>(front: &'a FrontRuntime, name: &str, path: &str) -> &'a UiNode {
+pub(super) fn control<'a>(front: &'a FrontRuntime, name: &str, path: &str) -> &'a UiNode {
     let window = front.ui.windows.window(id(front, name)).unwrap();
     let node = front
         .hud()
@@ -467,7 +467,7 @@ fn control<'a>(front: &'a FrontRuntime, name: &str, path: &str) -> &'a UiNode {
     window.tree.node(node).unwrap()
 }
 
-fn point(node: &UiNode) -> CursorPosition {
+pub(super) fn point(node: &UiNode) -> CursorPosition {
     let [l, t, r, b] = node.rect;
     CursorPosition {
         x: f64::from(l + r) / 2.0,
@@ -475,7 +475,7 @@ fn point(node: &UiNode) -> CursorPosition {
     }
 }
 
-fn click_at(front: &mut FrontRuntime, clock: &mut FrameLoop, position: CursorPosition) {
+pub(super) fn click_at(front: &mut FrontRuntime, clock: &mut FrameLoop, position: CursorPosition) {
     front.queue_input(InputEvent::CursorMoved(position));
     clock.run(front);
     for state in [ButtonState::Pressed, ButtonState::Released] {
@@ -489,11 +489,11 @@ fn click_at(front: &mut FrontRuntime, clock: &mut FrameLoop, position: CursorPos
     }
 }
 
-fn click(front: &mut FrontRuntime, clock: &mut FrameLoop, name: &str, path: &str) {
+pub(super) fn click(front: &mut FrontRuntime, clock: &mut FrameLoop, name: &str, path: &str) {
     click_at(front, clock, point(control(front, name, path)));
 }
 
-fn write(front: &mut FrontRuntime, clock: &mut FrameLoop, name: &str, path: &str, text: &str) {
+pub(super) fn write(front: &mut FrontRuntime, clock: &mut FrameLoop, name: &str, path: &str, text: &str) {
     let id = id(front, name);
     let node = front.hud().unwrap().m11_control(name, path).unwrap();
     front.ui.windows.focus(id);
@@ -504,7 +504,7 @@ fn write(front: &mut FrontRuntime, clock: &mut FrameLoop, name: &str, path: &str
     clock.run(front);
 }
 
-fn key(front: &mut FrontRuntime, clock: &mut FrameLoop, code: KeyCode, key: NamedKey) {
+pub(super) fn key(front: &mut FrontRuntime, clock: &mut FrameLoop, code: KeyCode, key: NamedKey) {
     for state in [ButtonState::Pressed, ButtonState::Released] {
         front.queue_input(InputEvent::Key(KeyEvent {
             physical: PhysicalKey::Code(code),
@@ -518,7 +518,7 @@ fn key(front: &mut FrontRuntime, clock: &mut FrameLoop, code: KeyCode, key: Name
     }
 }
 
-fn requests(recording: &Recording) -> Vec<M11> {
+pub(super) fn requests(recording: &Recording) -> Vec<M11> {
     recording
         .requests()
         .iter()
@@ -593,6 +593,237 @@ fn t_csc_09_m11_player_menu_fills_slots_clamps_and_dispatches_to_selected_player
     assert!(requests(&log).contains(&M11::FriendAdd { name: target }));
     assert!(!shown(&front, "player_menu"));
     assert_eq!(front.ui.windows.window(id).unwrap().rect()[3] - t, 80);
+}
+
+/// The social fixture with `player_menu` laid out as `menu` in a root of `height`, its `[menu]` values edited by
+/// `edit`, and the menu opened on a selected player by a left and a right press on it.
+fn menu_session(
+    menu: Vec<LayoutNode>,
+    height: i32,
+    edit: impl FnOnce(String) -> String,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let mut source = source();
+    let path = "profile/social.toml";
+    let values = String::from_utf8(source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    source.insert(path, edit(values));
+    source.insert(
+        "ui/social-test/player_menu.cslayout",
+        layout::write(&layout::Layout {
+            format: layout::FORMAT_VERSION,
+            design_size: [800, 600],
+            root: pane("root", [0, 0, 110, height], menu),
+        })
+        .unwrap(),
+    );
+    let script = WorldScript::new(OWN).at(0, target_spawn(REMOTE, EntityKind::Player, 2.0, 3.0, 1, 0));
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |_| {});
+    front.resize_ui([800, 600], cs_ui::placement::UiScale::default());
+    clock.run(&mut front);
+    let mut picks = PickFixture::default();
+    picks.body(REMOTE, true, false);
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 790.0);
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Right, 790.0);
+    assert!(shown(&front, "player_menu"));
+    (front, clock, log)
+}
+
+/// The player menu window's rectangle.
+fn menu_rect(front: &FrontRuntime) -> [i32; 4] {
+    front.ui.windows.window(id(front, "player_menu")).unwrap().rect()
+}
+
+/// A text control holding `literal` before the menu writes it.
+fn caption(rect: [i32; 4], literal: &str) -> LayoutNode {
+    let spec: Text = toml::from_str(&format!(
+        "font = {{ role = 'ui', size = 12 }}\ntext = {{ literal = '{literal}' }}"
+    ))
+    .unwrap();
+    node("", rect, NodeKind::Text(spec))
+}
+
+/// CSC-101 (Q-2500): a dynamic entry's label goes into every text below its button, here a caption and its shadow
+/// under each of the button's four state pictures (normal, pressed, hover, disabled), so no state shows the layout's
+/// own text.
+#[test]
+fn t_csc_101_q2500_dynamic_label_reaches_the_texts_under_every_state_picture() {
+    let mut entry = button("btn_dynamic00", 0, 0);
+    entry.rect = [0, 0, 110, 20];
+    entry.children = (0..4)
+        .map(|state| {
+            let mut picture = image("", [0, 0, 110, 20]);
+            picture.role = state;
+            picture.children = vec![caption([2, 2, 108, 18], "111"), caption([3, 3, 109, 19], "111")];
+            picture
+        })
+        .collect();
+    let menu = vec![
+        image("img_head", [0, 0, 110, 20]),
+        pane(
+            "base_dynamic",
+            [0, 20, 110, 60],
+            vec![
+                image("img_dynamic00", [0, 0, 110, 20]),
+                image("img_dynamic01", [0, 20, 110, 40]),
+                entry,
+                button("btn_dynamic01", 0, 20),
+            ],
+        ),
+        pane("base_default", [0, 60, 110, 80], vec![button("btn_fixed", 0, 0)]),
+    ];
+    let (front, _clock, _) = menu_session(menu, 80, |values| values);
+    let window = front.ui.windows.window(id(&front, "player_menu")).unwrap();
+    let button = control(&front, "player_menu", "btn_dynamic00");
+    assert!(!button.hidden);
+    let pictures = button.children().to_vec();
+    assert_eq!(pictures.len(), 4);
+    for picture in pictures {
+        let picture = window.tree.node(picture).unwrap();
+        let texts = picture.children().to_vec();
+        assert_eq!(texts.len(), 2);
+        for text in texts {
+            assert_eq!(
+                window.tree.node(text).unwrap().text.as_deref(),
+                Some("Add contact"),
+                "the caption under state picture {}",
+                picture.role
+            );
+        }
+    }
+}
+
+/// Six 20 px fixed rows in `base_default` (at 60, below one shown and one unused dynamic slot), each over a row
+/// picture `img_rowN`, with a picture `img_bottom` below them; `btn_default02` (in the middle) and `btn_default05`
+/// (the last) hidden, `btn_default03` adding a friend.
+fn gap_menu(close_gaps: bool) -> (FrontRuntime, FrameLoop, Recording) {
+    let mut rows = Vec::new();
+    for row in 0..6 {
+        rows.push(image(&format!("img_row{row}"), [0, row * 20, 110, row * 20 + 20]));
+        let mut fixed = button(&format!("btn_default0{row}"), 0, row * 20);
+        fixed.rect[2] = 110;
+        rows.push(fixed);
+    }
+    rows.push(image("img_bottom", [0, 120, 110, 130]));
+    let menu = vec![
+        image("img_head", [0, 0, 110, 20]),
+        pane(
+            "base_dynamic",
+            [0, 20, 110, 60],
+            vec![
+                image("img_dynamic00", [0, 0, 110, 20]),
+                image("img_dynamic01", [0, 20, 110, 40]),
+                button("btn_dynamic00", 0, 0),
+                button("btn_dynamic01", 0, 20),
+            ],
+        ),
+        pane("base_default", [0, 60, 110, 190], rows),
+    ];
+    menu_session(menu, 190, |values| {
+        values.replace(
+            r#"fixed = [{ control = "btn_fixed", action = "none", shown = false }]"#,
+            &format!(
+                r#"close_gaps = {close_gaps}
+fixed = [
+    {{ control = "btn_default00", action = "none" }},
+    {{ control = "btn_default01", action = "none" }},
+    {{ control = "btn_default02", action = "none", shown = false }},
+    {{ control = "btn_default03", action = "friend_add" }},
+    {{ control = "btn_default04", action = "none" }},
+    {{ control = "btn_default05", action = "none", shown = false }},
+]"#
+            ),
+        )
+    })
+}
+
+/// The tops of `paths` in the player menu, from the window's top.
+fn menu_tops<const N: usize>(front: &FrontRuntime, paths: [&str; N]) -> [i32; N] {
+    let top = menu_rect(front)[1];
+    paths.map(|path| control(front, "player_menu", path).rect[1] - top)
+}
+
+/// CSC-102: without `menu.close_gaps` (the default) a hidden fixed row keeps its space: the other rows and pictures
+/// stay where the layout puts them (below the dynamic part's shrink) and the window loses only the unused dynamic slot.
+#[test]
+fn t_csc_102_q2500_without_close_gaps_hidden_rows_keep_their_space() {
+    let (mut front, mut clock, log) = gap_menu(false);
+    assert!(control(&front, "player_menu", "base_default/btn_default02").hidden);
+    assert!(control(&front, "player_menu", "base_default/btn_default05").hidden);
+    let [_, top, _, bottom] = menu_rect(&front);
+    assert_eq!(bottom - top, 170);
+    assert_eq!(
+        menu_tops(
+            &front,
+            [
+                "base_default/btn_default03",
+                "base_default/btn_default04",
+                "base_default/img_bottom"
+            ]
+        ),
+        [100, 120, 160]
+    );
+    for row in 0..6 {
+        assert!(!control(&front, "player_menu", &format!("base_default/img_row{row}")).hidden);
+    }
+    click(
+        &mut front,
+        &mut clock,
+        "player_menu",
+        "base_default/btn_default03",
+    );
+    assert!(
+        requests(&log)
+            .iter()
+            .any(|request| matches!(request, M11::FriendAdd { .. }))
+    );
+    assert!(!shown(&front, "player_menu"));
+}
+
+/// CSC-102 (Q-2500): with `menu.close_gaps` the shown rows take the tops of the rows from the first on, the
+/// pictures of the two freed rows at the end hide, the picture below them moves up and the window shrinks by those
+/// two rows; a click on the moved row reaches it, and closing restores the layout for the next opening.
+#[test]
+fn t_csc_102_q2500_close_gaps_moves_the_rows_up_and_shrinks_the_window() {
+    let (mut front, mut clock, log) = gap_menu(true);
+    let paths = [
+        "base_default/btn_default00",
+        "base_default/btn_default01",
+        "base_default/btn_default03",
+        "base_default/btn_default04",
+        "base_default/img_bottom",
+    ];
+    assert!(control(&front, "player_menu", "base_default/btn_default02").hidden);
+    assert!(control(&front, "player_menu", "base_default/btn_default05").hidden);
+    let [_, top, _, bottom] = menu_rect(&front);
+    assert_eq!(bottom - top, 130);
+    assert_eq!(menu_tops(&front, paths), [40, 60, 80, 100, 120]);
+    let hidden: Vec<bool> = (0..6)
+        .map(|row| control(&front, "player_menu", &format!("base_default/img_row{row}")).hidden)
+        .collect();
+    assert_eq!(hidden, [false, false, false, false, true, true]);
+    click(
+        &mut front,
+        &mut clock,
+        "player_menu",
+        "base_default/btn_default03",
+    );
+    assert!(
+        requests(&log)
+            .iter()
+            .any(|request| matches!(request, M11::FriendAdd { .. }))
+    );
+    assert!(!shown(&front, "player_menu"));
+    let [_, top, _, bottom] = menu_rect(&front);
+    assert_eq!(bottom - top, 190);
+    assert_eq!(menu_tops(&front, paths), [60, 80, 120, 140, 180]);
+    assert!(!control(&front, "player_menu", "base_default/img_row4").hidden);
+
+    let mut picks = PickFixture::default();
+    picks.body(REMOTE, true, false);
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Right, 790.0);
+    assert!(shown(&front, "player_menu"));
+    let [_, top, _, bottom] = menu_rect(&front);
+    assert_eq!(bottom - top, 130);
+    assert_eq!(menu_tops(&front, paths), [40, 60, 80, 100, 120]);
 }
 
 /// INP-052 (Q-2476): a right press on the selected player opens the player menu and a second one closes it, though

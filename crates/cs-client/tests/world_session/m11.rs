@@ -1184,5 +1184,7 @@ message={type='ranking_page',ranking=1,page=0,pages=0,computed=0,entries=[]}
     assert!(port.send_m11(M11::ClanLeave {}).is_err());
 }
 
+#[path = "m11/letters_ui.rs"]
+mod letters_ui;
 #[path = "m11/social_ui.rs"]
 mod social_ui;

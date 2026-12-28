@@ -159,8 +159,9 @@ target.marker = ""
 target.marker_classes = [{"height" = 1.3, "lift" = 0.1, "ring_ground" = "vertex", "width" = 2.0}]
 target.name_style = {"bold" = false, "colour" = 4294967295, "effect" = "drop", "role" = "name_plate", "size" = 0.0}
 target.objects = [{ kind = 5, name = "test.object" }]
-target.frame = { frames = ["frame_0", "frame_1"], object = 1, npc = 1, monster = 0, unranked = 1, king = 0, players = [{ marks = [9], frame = 0 }], plain_zones = [21], mark = "mark_pos", bars = [{ frames = [0], for = ["monster"], bar = "frame_0/bar" }, { bar = "frame_1/bar" }], cover = "base_cover", cover_for = ["npc", "player"] }
+target.frame = { frames = ["frame_0", "frame_1"], object = 1, npc = 1, monster = 0, unranked = 1, king = 0, players = [{ marks = [9], frame = 0 }], plain_zones = [21], mark = "mark_pos", nation_marks = [{ nation = 1, texture = "textures/fixture.png" }, { nation = 2, texture = "textures/familiar-lock.ktx2" }], bars = [{ frames = [0], for = ["monster"], bar = "frame_0/bar" }, { bar = "frame_1/bar" }], cover = "base_cover", cover_for = ["npc", "player"] }
 target.rate = 50.0
+target.trail_rate = 40.0
 target.ring_part = 1
 taskbar.buttons = [{ control = "stand", action = "posture", show_when = "sitting" }, { control = "open_status", action = "window", arg = "status", off_zones = [2] }]
 taskbar.exp_bars = ["progress_exp"]
@@ -242,6 +243,7 @@ windows.companion_commands.rows = {}
 windows.election_board.rows = {}
 windows.form_choice.rows = {}
 windows.friends.rows = {}
+windows.helper.rows = {}
 windows.mail_address.rows = {}
 windows.party_board.rows = {}
 windows.siege_applicants.rows = {}

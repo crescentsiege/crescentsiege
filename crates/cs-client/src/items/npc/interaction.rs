@@ -84,6 +84,12 @@ impl NpcWindows {
             _ => {}
         }
         effects.extend(self.npc.shop.observe(core, ui, windows, data, message));
+        if matches!(message, ServerMessage::StorageOpen { .. }) {
+            // IWN-070A (Q-2499): the search reads names as the tooltip shows them, `{selfname}` included.
+            own_name
+                .unwrap_or_default()
+                .clone_into(&mut self.storage.own_name);
+        }
         self.storage.observe(core, ui, windows, data, message);
         self.loot
             .observe(core, ui, windows, data, message, (own_name, loot_colour));
@@ -129,6 +135,7 @@ impl NpcWindows {
         now: f64,
     ) -> Vec<Effect> {
         let mut effects = self.close_hidden(core, ui, windows);
+        self.storage.tick(core, now);
         effects.extend(self.loot.reconcile(core, ui, windows, data, now));
         effects
     }

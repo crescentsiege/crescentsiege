@@ -4,6 +4,15 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Window registry entries take `close_button` (LAY-040, Q-2471), an optional control path on the new
+  `Window::close_button` (default none): a click on it does what Escape does with that window in front, also where
+  the window ignores Escape. `read` refuses a value that is not a string. Breaking: `Window` has the new field
+  `close_button`, so code that builds it with a struct literal must set it.
+
+- Layouts: a `progress` node's image of role 2 is its trail (LAY §2, UIS-036, Q-2514), drawn over the background
+  and under the fill. Roles were already free `u32` values, so `read`, `validate` and `write` accept the same bytes as
+  before and the layout format version stays 1; only the documented meaning of role 2 under `progress` is new.
+
 - A window registry `anchor` with `after` takes `to` (LAY-040, Q-2400), a control path in the other window, read
   into the new `Anchor::to` (default none): the window is then placed against that control's rectangle. `read` and
   `validate` refuse an invalid path and `to` without `after`. Breaking: `Anchor` has the new field `to`, so code

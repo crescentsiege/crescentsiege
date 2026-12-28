@@ -1,0 +1,4 @@
+[[row]]
+name = "fixture.warp"
+picture = "textures/fixture.ktx2"
+levels = [10, 20]

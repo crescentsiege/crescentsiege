@@ -388,16 +388,33 @@ impl<'a> View<'a> {
         equipment
     }
 
-    pub fn hover_on_page(
+    pub fn hover_on_page<'s>(
         &self,
         windows: &Windows,
         ui: &WindowManager,
-        (id, drawn): (WindowId, &[super::DrawnCell]),
+        (id, drawn, service): (WindowId, &[super::DrawnCell], &'s [super::ServiceCell]),
         point: CursorPosition,
         money_items: &[u32],
         pages: Pages,
-    ) -> Option<Hovered<'a>> {
+    ) -> Option<Hovered<'s>>
+    where
+        'a: 's,
+    {
         let window = ui.window(id)?;
+        // IWN-050A (Q-2506): a service window's staged and result cells are icons like any other, shown in the context
+        // `service`; the service window lists only those that show an item and may show a tooltip now.
+        if let Some(cell) = service.iter().rev().find(|cell| {
+            window.tree.is_visible(cell.node)
+                && window
+                    .tree
+                    .node(cell.node)
+                    .is_some_and(|node| node.icon_hit_test(point))
+        }) {
+            let data: Data<'s> = self.data;
+            let mut hovered = Hovered::new(Kind::Service, data.item(&cell.item));
+            hovered.pos = cell.pos;
+            return Some(hovered);
+        }
         let name = window.name();
         let bindings = windows.bindings(name)?;
         let hit = bindings.cells.iter().rev().find_map(|cell| {

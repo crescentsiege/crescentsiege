@@ -657,6 +657,39 @@ fn t_iwn_02_scripted_inventory_draw_lists() {
     assert_eq!(text(&front, "text_weight"), "0.0 / 0.1");
 }
 
+/// UIS-065 (Q-2487): no text of the inventory hides under an item icon: each cell's count draws again over its icon.
+#[test]
+fn uis_065_q2487_no_text_hides_under_an_inventory_icon() {
+    let script = WorldScript::new(OWN).at(
+        0,
+        snapshot(
+            0,
+            0,
+            10,
+            vec![(at(BAG, 0), stack(100, 50)), (at(BAG, 1), stack(400, 1))],
+        ),
+    );
+    // A font, so the texts draw glyphs.
+    let (mut front, mut clock, _) = start_shaped(script, false, "", "0.05", |content| {
+        let font = cs_profile::MemorySource::new().with(
+            "fonts/fixture.ttf",
+            include_bytes!("../../../cs-testdata/fixtures/captures/regular.ttf").as_slice(),
+        );
+        content.load_fonts(&font).unwrap();
+    });
+    open(&mut front, &mut clock);
+    assert_eq!(
+        window_tree(&front, "inventory")
+            .node(control(&front, "inventory", "count20"))
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("50")
+    );
+    let icon = |quad: &cs_ui::draw::UiQuad| matches!(quad.texture.asset_id(), Some(ICON | NO_ICON));
+    assert_eq!(crate::texts_under_icons(&mut front, icon), Vec::<String>::new());
+}
+
 #[test]
 fn t_iwn_023_inventory_model_keeps_its_area_and_place_in_the_drawing_order() {
     use cs_client::items::preview::TEXTURE;

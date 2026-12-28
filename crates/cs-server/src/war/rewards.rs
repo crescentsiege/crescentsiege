@@ -357,6 +357,7 @@ impl Wars {
             money: super::points::money_after(character.state.money, reward.money, profile.money_max),
             inventory: None,
             requires_absent: Vec::new(),
+            pending: crate::zone::pending_state(character, profile.companion_area()),
         };
         if reward.items.is_empty() {
             return Ok(payout);

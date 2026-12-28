@@ -1,6 +1,6 @@
 //! Durable castle state and payments (WAR-100 to WAR-105, WAR-130).
 
-use crate::{CharId, WorldId, clans::Change, social::Letter};
+use crate::{CharId, CharacterState, WorldId, clans::Change, social::Letter};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Castle {
@@ -24,12 +24,16 @@ pub struct SiegeApplicant {
     pub fee: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// A payer's money after a castle payment, at `revision`. `pending` is the payer's state in memory
+/// the payment was checked against (engine#216), written first in the same transaction, so items
+/// or stats edited since the last save are kept with the money written here.
+#[derive(Clone, Debug)]
 pub struct MoneyChange {
     pub character: CharId,
     pub revision: u64,
     pub money: u64,
     pub arrival: Option<(crate::ZoneId, [f32; 3], f32)>,
+    pub pending: Option<Box<CharacterState>>,
 }
 
 #[derive(Clone, Copy, Debug)]

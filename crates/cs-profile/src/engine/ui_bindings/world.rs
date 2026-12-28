@@ -42,7 +42,12 @@ const GRID_CLOAK_SHOP: WindowSpec = WindowSpec::new(
 .authored_rows(&[
     &["area_base{n}", "img_base{n}"],
     &["area_pattern{n}", "img_pattern{n}", "img_pattern_back{n}"],
-]);
+])
+// WKC-110 (Q-2499): the pattern pages, used when both buttons are bound.
+.optional(
+    "WKC-110",
+    &["btn_pattern_prev", "btn_pattern_next", "text_pattern_page"],
+);
 
 // War status, objective snapshots and timer presentation (WKC-020 to WKC-025).
 const WAR_STATUS: &[WindowSpec] = &[WindowSpec::new("war_timer", &["str_time", "str_note"])];
@@ -173,6 +178,33 @@ const SELECTED_REPORT_CHECK: WindowSpec = WindowSpec::new(
         "btn_close",
         "text_agree0",
         "text_opposite0",
+    ],
+)
+.runs(&[(0..=7, &["text_user{n}"])]);
+
+/// WKC-081A (Q-2519): with `wkc.report.votes = "text"`, `text_yesno` shows the selected report's votes, and the
+/// rows need only their names.
+const TEXT_REPORT_CHECK: WindowSpec = WindowSpec::new(
+    "report_check",
+    &[
+        "text_cur_page",
+        "text_total_page",
+        "btn_prev",
+        "btn_next",
+        "text_target",
+        "text_reporting",
+        "text_agreement",
+        "text_date",
+        "text_contents",
+        "text_waring",
+        "btn_doing0",
+        "btn_doing1",
+        "btn_doing0/text_forward",
+        "btn_doing0/text_back",
+        "btn_doing1/text_forward",
+        "btn_doing1/text_back",
+        "btn_close",
+        "text_yesno",
     ],
 )
 .runs(&[(0..=7, &["text_user{n}"])]);
@@ -632,8 +664,13 @@ pub fn expand<T: Tree>(
     if name == "cloak_shop" && profile.str("wkc.cloak.mode") == Some("grid") {
         spec = &GRID_CLOAK_SHOP;
     }
-    if name == "report_check" && profile.str("wkc.report.votes") == Some("selected") {
-        spec = &SELECTED_REPORT_CHECK;
+    if name == "report_check" {
+        match profile.str("wkc.report.votes") {
+            Some("selected") => spec = &SELECTED_REPORT_CHECK,
+            // Q-2519: one text shows both votes.
+            Some("text") => spec = &TEXT_REPORT_CHECK,
+            _ => {}
+        }
     }
     let mut controls = Controls::default();
     for control in spec.fixed {

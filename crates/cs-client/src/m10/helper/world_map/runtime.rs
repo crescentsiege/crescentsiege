@@ -319,6 +319,7 @@ mod tests {
             save_position: false,
             slide: None,
             template: false,
+            close_button: None,
             form: Default::default(),
         };
         // A base layout with variants from 1600 and 1280, listed in any order.

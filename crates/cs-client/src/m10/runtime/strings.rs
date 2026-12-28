@@ -13,6 +13,7 @@ pub(in crate::front) fn english(id: &str) -> Option<&'static str> {
         "quests.journal.count" => "{count}",
         "quests.guide.too_high" => "You can search up to {levels} levels above your level.",
         "quests.guide.page" => "{page} / {pages}",
+        "quests.guide.pages" => "/{pages}",
         "quests.guide.level" => "Level {level}, {percent}%",
         "quests.tracker.full" => "The quest tracker is full.",
         "quests.help.none" => "No matching topics.",
@@ -45,6 +46,8 @@ pub(in crate::front) fn english(id: &str) -> Option<&'static str> {
         "reset.result.too_far" => "Move closer to the NPC to reset your stat points.",
         "reset.result.other" => "The stat reset failed.",
         "warp.no_money" => "You need {price} to travel to {name}.",
+        // NQP-032A (Q-2488): a destination's level range in the warp list.
+        "warp.levels" => "Levels {low} to {high}",
         "warp.result.ok" => "Travelled to {name}.",
         "warp.result.level" => "You must reach level {level} to travel to {name}.",
         "warp.result.level_range" => "Travel to {name} requires level {low} through {high}.",

@@ -1194,6 +1194,29 @@ pub fn expand_for<T: Tree>(tree: &T, profile: &Profile, name: &str, nation: u32)
     if name == "friends" && profile.str("friends.count_text").is_some_and(|id| !id.is_empty()) {
         bind("str_num", Kind::Text, Optional { rule: "CSC-110A" });
     }
+    // CSC-131 (Q-2486): the alarm's optional `group_arrived`, shown for a new letter in place of `str_text`.
+    if name == "mail_alarm" {
+        bind("group_arrived", Kind::Window, Optional { rule: "CSC-131" });
+    }
+    // CSC-135 (Q-2486): the send group's optional hint, shown while the letter's text is empty.
+    if name == "mail" {
+        bind(
+            "group_mailsend/str_warning",
+            Kind::Text,
+            Optional { rule: "CSC-135" },
+        );
+        // CSC-132 (Q-2495): the received group's optional letter search, an entry and its button.
+        bind(
+            "group_receive_item/edit_search",
+            Kind::Entry,
+            Optional { rule: "CSC-132" },
+        );
+        bind(
+            "group_receive_item/btn_search",
+            Kind::Button,
+            Optional { rule: "CSC-132" },
+        );
+    }
     if name == "player_menu" {
         for row in records(profile, "menu.fixed") {
             if let Some(control) = string_field(Some(row), "control") {
@@ -1524,5 +1547,64 @@ mod tests {
                 .any(|problem| problem.key.as_deref() == Some("alliances.window")),
             "{problems:?}"
         );
+    }
+
+    /// Whether the binding of `path` found its control.
+    fn bound(result: &crate::engine::ui_bindings::Expanded<usize>, path: &str) -> bool {
+        result
+            .bindings
+            .iter()
+            .any(|entry| entry.path == path && entry.node.is_some())
+    }
+
+    /// CSC-132 (Q-2495), CSC-131 and CSC-135 (Q-2486): the letters' optional controls. The received group's search
+    /// entry and button, the send group's hint and the alarm's `group_arrived` are optional: a layout without them
+    /// leaves them unbound, never missing as required, and one with them binds them.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn csc_132_q2495_the_letter_search_and_the_q2486_controls_are_optional() {
+        let profile = load("").unwrap();
+        let read = |text: &str| cs_formats::layout::read(text.as_bytes()).unwrap().root;
+        let empty = read("format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n");
+        let tree = LayoutTree::new(&empty);
+        let mail = expand_for(&tree, &profile, "mail", 1);
+        let optional: Vec<_> = mail.missing_optional().collect();
+        for (path, rule) in [
+            ("group_receive_item/edit_search", "CSC-132"),
+            ("group_receive_item/btn_search", "CSC-132"),
+            ("group_mailsend/str_warning", "CSC-135"),
+        ] {
+            assert!(optional.contains(&(path, rule)), "{path}: {optional:?}");
+            assert!(!mail.missing_required().any(|missing| missing == path), "{path}");
+        }
+        let alarm = expand_for(&tree, &profile, "mail_alarm", 1);
+        assert!(
+            alarm
+                .missing_optional()
+                .any(|entry| entry == ("group_arrived", "CSC-131"))
+        );
+
+        let full = read(
+            "format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+             [[root.children]]\nid='group_receive_item'\nkind='window'\nrect=[0,0,100,100]\n\
+             [[root.children.children]]\nid='edit_search'\nkind='entry'\nfont={role='ui',size=12}\nrect=[0,0,60,20]\n\
+             [[root.children.children]]\nid='btn_search'\nkind='button'\nrect=[60,0,90,20]\n\
+             [[root.children]]\nid='group_mailsend'\nkind='window'\nrect=[0,0,100,100]\n\
+             [[root.children.children]]\nid='str_warning'\nkind='text'\nfont={role='ui',size=12}\nrect=[0,20,90,40]\n\
+             [[root.children]]\nid='group_arrived'\nkind='window'\nrect=[0,0,100,100]\n",
+        );
+        let tree = LayoutTree::new(&full);
+        let mail = expand_for(&tree, &profile, "mail", 1);
+        for path in [
+            "group_receive_item/edit_search",
+            "group_receive_item/btn_search",
+            "group_mailsend/str_warning",
+        ] {
+            assert!(bound(&mail, path), "{path}");
+        }
+        assert!(bound(
+            &expand_for(&tree, &profile, "mail_alarm", 1),
+            "group_arrived"
+        ));
     }
 }

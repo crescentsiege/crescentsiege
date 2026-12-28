@@ -167,6 +167,7 @@ mod tests {
                 save_position: false,
                 slide: None,
                 template: false,
+                close_button: None,
                 form: Default::default(),
             };
             let mut windows = WindowManager::new(

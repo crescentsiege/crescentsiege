@@ -77,6 +77,7 @@ pub fn run(
             save_position: false,
             slide: None,
             template: false,
+            close_button: None,
             form: Default::default(),
         },
     )]);

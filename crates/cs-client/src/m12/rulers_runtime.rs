@@ -453,10 +453,8 @@ impl FrontRuntime {
             self.war_text_set("election_list", &format!("strclan{n:02}"), clan);
             let path = format!("btn{n:02}");
             self.war_hidden("election_list", &path, empty);
-            if let Some(node) = self.war_node_mut("election_list", &path)
-                && let ControlState::Button(button) = &mut node.control
-            {
-                button.set_checked(checked);
+            if let Some(node) = self.war_node_mut("election_list", &path) {
+                node.set_checked(checked);
             }
         }
     }

@@ -296,7 +296,14 @@ rect=[50,0,90,40]
         ("fr-ca", CursorPosition { x: 70., y: 20. }, BAG, false, "Prime"),
     ] {
         let hovered = view
-            .hover_on_page(&windows, &ui, (id, &[]), point, &[], source::Pages::default())
+            .hover_on_page(
+                &windows,
+                &ui,
+                (id, &[], &[]),
+                point,
+                &[],
+                source::Pages::default(),
+            )
             .unwrap();
         let mut composer = Composer {
             strings: Strings {
@@ -776,7 +783,7 @@ fn t_iwn_12_loot_cell_tooltips_follow_the_money_cell_shift() {
                     view.hover_on_page(
                         &windows,
                         &ui,
-                        (id, &[]),
+                        (id, &[], &[]),
                         point,
                         &[MONEY_ICON],
                         source::Pages::default(),
@@ -803,7 +810,7 @@ fn t_iwn_12_loot_cell_tooltips_follow_the_money_cell_shift() {
                     .hover_on_page(
                         &windows,
                         &ui,
-                        (id, &[]),
+                        (id, &[], &[]),
                         CursorPosition { x: 10., y: 10. },
                         &[],
                         source::Pages::default(),
@@ -1700,7 +1707,11 @@ fn present_drawn(
             loot: &Loot::default(),
             rules,
             prices,
-            drawn_cells: cells,
+            drawn_cells: cells.map(|(window, cells)| DrawnWindow {
+                window,
+                cells,
+                service: Vec::new(),
+            }),
         },
     );
     let Some(window) = ui.window(info).filter(|window| window.visible()) else {

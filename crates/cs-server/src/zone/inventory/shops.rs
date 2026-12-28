@@ -542,7 +542,12 @@ impl Zone {
             }
         } else if let Some(tax) = tax {
             let inventory = stored();
-            let payout = crate::war::rulers::payout(&player.character, money, Some(inventory));
+            let payout = crate::war::rulers::payout(
+                &player.character,
+                money,
+                Some(inventory),
+                profile.companion_area(),
+            );
             simulation
                 .wars
                 .commit_taxed_purchase(&simulation, self.world, tax, payout, audit)

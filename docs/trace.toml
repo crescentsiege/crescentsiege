@@ -1080,6 +1080,13 @@ implemented = [
     "crates/cs-profile/src/engine/required_strings.rs::required_strings", # Q-2004: the IDs the build warning checks
     "crates/cs-pack/src/validate/required_strings.rs::warn_missing", # Q-2004: one warning per ID, never a refusal
     "crates/cs-pack/src/build.rs::compile_with", # Q-2004: not checked with dependencies or overlays
+    "crates/cs-client/src/hud/mod.rs::optional_string", # #196: the language, then the default language, without the bracketed ID
+    "crates/cs-client/src/m10/runtime.rs::package_has", # #196: an NPC service string the package defines in either wins over built-in English
+    "crates/cs-client/src/m10/runtime.rs::nqp_package_has", # #196
+    "crates/cs-client/src/m10/runtime.rs::nqp_text", # #196
+    "crates/cs-client/src/m10/runtime.rs::help_text", # #196: the help tab's text
+    "crates/cs-client/src/m10/runtime/services.rs::nqp_result", # #196: a result line the package defines only in its default language
+    "crates/cs-client/src/settings/window.rs::defined", # #196: SET-055 labels the package defines in its default language
 ]
 tested = [
     "cs-pack/tests/cli.rs::t_str_01_release_catalog_falls_back",
@@ -1090,6 +1097,13 @@ tested = [
     "cs-pack/tests/cli.rs::str_004_build_warns_once_for_each_shown_string_the_default_language_lacks", # Q-2004
     "cs-pack/tests/cli.rs::str_004_build_is_quiet_when_every_shown_string_is_defined", # Q-2004
     "cs-pack::build::sink_tests::eng_164_build_package_with_no_sink_prints_warnings_to_stderr", # Q-2004: printed as a warning
+    "cs-client::front::nqp_runtime::helper_tests::str_004_an_empty_language_shows_the_package_string_not_built_in_english", # #196
+    "cs-client::front::nqp_runtime::helper_tests::str_004_a_language_the_package_lacks_shows_its_default_language_string", # #196
+    "cs-client::front::nqp_runtime::helper_tests::str_004_a_regional_language_the_package_lacks_shows_its_default_language_string", # #196
+    "cs-client::front::nqp_runtime::helper_tests::str_004_a_string_the_package_lacks_still_shows_built_in_english", # #196
+    "cs-client::front::nqp_runtime::helper_tests::str_004_the_help_tab_shows_the_package_string_in_any_language", # #196
+    "cs-client::front::nqp_runtime::helper_tests::str_004_a_result_the_package_defines_in_its_default_language_is_reported", # #196
+    "cs-client::settings::window::tests::str_004_value_labels_use_the_default_language_string_in_any_language", # #196
 ]
 
 [id."STR-005"]
@@ -2925,8 +2939,16 @@ tested = ["cs-ui/tests/controls.rs::t_uis_02_text_layout_and_events"]
 
 [id."LAY-020"]
 file = "1A-ui-layouts.md"
-implemented = ["crates/cs-formats/src/layout/mod.rs", "crates/cs-ui/src/controls/mod.rs"]
-tested = ["cs-ui/tests/controls.rs::lay_020_roles_matter_only_under_the_parents_that_define_them"]
+implemented = [
+    "crates/cs-formats/src/layout/mod.rs",
+    "crates/cs-ui/src/controls/mod.rs",
+    "crates/cs-ui/src/controls/paint.rs::node", # Q-2514: role 2 under progress is the trail; other roles there stay tags
+]
+tested = [
+    "cs-ui/tests/controls.rs::lay_020_roles_matter_only_under_the_parents_that_define_them",
+    "cs-formats/tests/layout_format.rs::uis_036_q2514_progress_takes_a_role_2_trail_image", # Q-2514: progress takes role 2
+    "cs-ui/tests/controls.rs::uis_036_q2514_a_progress_without_a_trail_draws_as_before", # Q-2514: role 3 under progress is a tag
+]
 
 [id."LAY-021"]
 file = "1A-ui-layouts.md"
@@ -2967,8 +2989,21 @@ tested = ["cs-formats/tests/layout_format.rs::t_lay_02_lookup_is_case_insensitiv
 
 [id."LAY-040"]
 file = "1A-ui-layouts.md"
-implemented = ["crates/cs-formats/src/layout/registry.rs", "crates/cs-ui/src/windows.rs", "crates/cs-ui/src/placement.rs::select_layout"]
+implemented = [
+    "crates/cs-formats/src/layout/registry.rs",
+    "crates/cs-ui/src/windows.rs",
+    "crates/cs-ui/src/placement.rs::select_layout",
+    "crates/cs-ui/src/windows.rs::close_button",  # Q-2471: the registry's close button path
+    "crates/cs-client/src/input/routing.rs::close_button_escape",  # Q-2471: its click replays the window's Escape
+    "crates/cs-client/src/input/routing.rs::close_button_clicked",  # Q-2471: a missing path is warned once
+]
 tested = [
+    "cs-formats/tests/layout_registry.rs::lay_040_q2471_close_button_is_an_optional_control_path",  # Q-2471: optional, none by default
+    "cs-ui::windows::tests::lay_040_q2471_close_button_reads_from_the_registry",  # Q-2471
+    "cs-client/tests/world_session/m10/close_button.rs::lay_040_q2471_warp_close_button_does_what_escape_does",  # Q-2471: what Escape and cancel send
+    "cs-client/tests/world_session/m10/close_button.rs::lay_040_q2471_warp_without_close_button_ignores_the_extra_button",  # Q-2471: no key, no change
+    "cs-client/tests/world_session/m10/close_button.rs::lay_040_q2471_warp_missing_close_button_warns_once",  # Q-2471: a missing path warns once
+    "cs-client/tests/world_session/m10/close_button.rs::lay_040_q2471_warp_ignoring_escape_closes_by_its_close_button",  # Q-2471: also where Escape is ignored
     "cs-formats/tests/layout_registry.rs::t_lay_03_pack_registry_resolves_centring_controls",
     "cs-formats/tests/layout_registry.rs::lay_040_q2196_form_defaults_to_current_and_takes_older",  # Q-2196
     "cs-ui::tree::tests::t_lay_040_nation_switch_replaces_the_tree_and_its_runtime_draws",
@@ -8504,7 +8539,16 @@ implemented = [
     "crates/cs-client/src/m13/merchant_ui.rs::show_child", # Q-2473: the stall dialogs are child dialogs
     "crates/cs-client/src/m13/merchant_ui.rs::show_over", # Q-2473: the board's post dialog is a child dialog
     "crates/cs-client/src/m10/runtime/services.rs::nqp_show_bill", # Q-2473: a reset bill over its menu is a child dialog
-    "crates/cs-client/src/m12/dialogs.rs::war_dialog_owner", # Q-2473: the owners of the specs/2G child dialogs
+    "crates/cs-client/src/m12/dialogs.rs::war_dialog_owner", # Q-2473: the owners of the specs/2G child dialogs; Q-2484: arena_create's
+    "crates/cs-ui/src/windows.rs::popup", # Q-2484: a shown child dialog is its owner's attached popup, for the mouse and keys
+    "crates/cs-ui/src/windows.rs::order_by_style", # Q-2484: a child dialog directly in front of its owner
+    "crates/cs-ui/src/windows.rs::click", # Q-2484: a click on either raises both, the dialog in front
+    "crates/cs-ui/src/windows.rs::set_focus", # Q-2484: focus given to the owner goes to its dialog
+    "crates/cs-ui/src/windows.rs::focus_child_entry", # Q-2484: a child dialog's entry takes the keyboard each time it shows
+    "crates/cs-ui/src/windows.rs::show_child_awaiting_owner", # Q-2484: attached as soon as a late owner shows
+    "crates/cs-client/src/hud/chat/command_list.rs::update", # Q-2484: command_prompt is the command list's child dialog
+    "crates/cs-client/src/m12/competition.rs::competition_show", # Q-2484: the arena's dialogs are child dialogs of a shown arena window
+    "crates/cs-client/src/m12/arena_runtime.rs::arena_message_owner", # Q-2484: arena_message belongs to the arena window that opened it
 ]
 tested = [
     "cs-ui/tests/core_windows.rs::t_uis_023_window_styles_apply_on_open_refocus_and_hide_all",
@@ -8532,6 +8576,20 @@ tested = [
     "cs-client/tests/world_session/skill_window.rs::uis_023_q2473_the_reset_bill_hides_with_its_hiding_menu_and_sends_nothing", # Q-2473: NQP-031's bill
     "cs-client/tests/world_session/m12_wave_c.rs::uis_023_q2473_the_tax_dialog_keeps_the_treasury_and_hides_with_it", # Q-2473: a specs/2G child dialog
     "cs-client/tests/world_session/item_windows/merchants.rs::t_mch_03_q2473_hiding_setup_window_stays_under_its_dialogs_and_the_stall_starts", # Q-2473: the stall's dialogs
+    "cs-ui::windows::tests::uis_023_q_2484_a_child_dialog_alone_gets_its_owners_mouse_and_keys", # Q-2484: mouse, keys, entry focus, raise
+    "cs-ui::windows::tests::uis_023_q_2484_nothing_raised_comes_between_a_dialog_and_its_owner", # Q-2484: order and raise
+    "cs-ui::windows::tests::uis_023_q_2484_a_dialog_opened_before_its_owner_is_attached_when_the_owner_shows", # Q-2484: a late owner
+    "cs-client/tests/world_session/item_windows/npc_windows.rs::t_uis_07_q2484_the_count_dialog_takes_the_shops_clicks_and_keys", # Q-2484: T-UIS-07, count_dialog
+    "cs-client/tests/world_session/item_windows/merchants.rs::t_uis_07_q2484_the_stall_dialogs_take_the_setup_windows_clicks_and_keys", # Q-2484: T-UIS-07, the setup window's dialogs
+    "cs-client/tests/world_session/item_windows/merchants.rs::t_uis_07_q2484_the_buying_dialogs_take_the_buying_windows_clicks_and_keys", # Q-2484: T-UIS-07, the buying window's dialogs
+    "cs-client/tests/world_session/item_windows/extras.rs::t_uis_07_q2484_the_post_dialog_takes_the_boards_clicks_and_keys", # Q-2484: T-UIS-07, sale_board_edit
+    "cs-client/tests/world_session/skill_window.rs::t_uis_07_q2484_the_reset_bill_takes_the_menus_clicks_and_keys", # Q-2484: T-UIS-07, NQP-031's bill
+    "cs-client/tests/world_session/m12_wave_c.rs::t_uis_07_q2484_the_treasury_dialogs_take_its_clicks_and_keys", # Q-2484: T-UIS-07, tax_rate and introduction
+    "cs-client/tests/world_session/m12_wave_b.rs::t_uis_07_q2484_the_arena_dialogs_take_the_lists_clicks_and_keys", # Q-2484: T-UIS-07, arena_create, arena_password, arena_message
+    "cs-client/tests/world_session/m10/helper.rs::t_uis_07_q2484_the_command_prompt_takes_the_lists_clicks_and_keys", # Q-2484: T-UIS-07, command_prompt
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_recruit_dialog_opened_before_the_board_is_its_attached_popup", # Q-2484: T-UIS-07, board_party_dialog
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_seeker_dialog_takes_the_boards_clicks_and_keys", # Q-2484: T-UIS-07, board_seeker_dialog
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_removal_question_takes_the_boards_clicks", # Q-2484: T-UIS-07, the removal question
 ]
 
 [id."UIS-024"]
@@ -8642,6 +8700,28 @@ tested = [
     "cs-client::front::nqp_runtime::world_map::tests::uis_030_q2088_the_note_tip_keeps_its_buttons_while_the_cursor_rests_on_a_note",
 ]
 
+[id."UIS-030A"]
+file = "26-ui-system.md"
+# Q-2528: a checked state the behaviour sets brings the picture with it at once, by the mouse pass's own rule: pressed
+# when held down or checked, else hover under the cursor, else normal; disabled and blinking pictures stay; a held
+# button stays held and its release flips from the state just set; push buttons that carry a checked state too.
+implemented = [
+    "crates/cs-ui/src/tree.rs::set_checked", # Q-2528
+    "crates/cs-ui/src/controls/mod.rs::set_button_checked", # Q-2528
+    "crates/cs-ui/src/controls/button.rs::look", # Q-2528
+    "crates/cs-ui/src/controls/mod.rs::push_button", # Q-2528: the same rule as the pass
+]
+tested = [
+    # Q-2528: cleared by code (normal, or hover under the cursor), checked by code (pressed), held (stays held, the
+    # release flips from the new state), disabled and blinking (kept).
+    "cs-ui::controls::tests::uis_030_219_a_toggle_cleared_by_code_draws_normal_and_one_checked_by_code_pressed", # Q-2528
+    "cs-ui::controls::tests::uis_030_219_a_hovered_toggle_cleared_by_code_draws_hover", # Q-2528
+    "cs-ui::controls::tests::uis_030_219_a_held_toggle_cleared_by_code_keeps_the_press_rules", # Q-2528
+    "cs-ui::controls::tests::uis_030_219_a_disabled_toggle_stays_disabled_when_its_state_is_set_by_code", # Q-2528
+    # Q-2528: the letters' boxes unticked by code look unticked.
+    "cs-client/tests/world_session/m11/letters_ui.rs::csc_134_219_a_box_the_code_unticks_looks_unticked", # Q-2528
+]
+
 [id."UIS-031"]
 file = "26-ui-system.md"
 implemented = ["crates/cs-ui/src/controls/static_area.rs"]
@@ -8717,8 +8797,24 @@ tested = [
 
 [id."UIS-036"]
 file = "26-ui-system.md"
-implemented = ["crates/cs-ui/src/controls/progress.rs"]
-tested = ["cs-ui/tests/controls.rs::t_uis_02_progress_and_sliders"]
+implemented = [
+    "crates/cs-ui/src/controls/progress.rs",
+    "crates/cs-ui/src/controls/progress.rs::trail_to", # Q-2514: the value at once, the trail following at the named rate
+    "crates/cs-ui/src/controls/progress.rs::tick", # Q-2514: the trail moves toward the value, up or down, and stops on it
+    "crates/cs-ui/src/controls/progress.rs::apply_trail", # Q-2514: shortened from the control's rectangle and its own UV
+    "crates/cs-ui/src/controls/paint.rs::node", # Q-2514: background, trail, fill
+    "crates/cs-formats/src/layout/mod.rs::NodeKind", # Q-2514: role 2 under progress is the trail
+]
+tested = [
+    "cs-ui/tests/controls.rs::t_uis_02_progress_and_sliders",
+    "cs-ui/tests/controls.rs::uis_036_q2514_the_trail_draws_between_background_and_fill_shortened_by_its_own_value", # Q-2514
+    "cs-ui/tests/controls.rs::uis_036_q2514_a_progress_without_a_trail_draws_as_before", # Q-2514
+    "cs-ui::controls::progress::tests::uis_036_q2514_a_trail_rate_sets_the_value_and_moves_the_trail_at_its_rate", # Q-2514
+    "cs-ui::controls::progress::tests::uis_036_q2514_a_new_value_moves_the_trail_s_target_not_its_speed", # Q-2514
+    "cs-ui::controls::progress::tests::uis_036_q2514_sets_and_smoothing_without_a_trail_rate_move_both_alike", # Q-2514
+    "cs-formats/tests/layout_format.rs::uis_036_q2514_progress_takes_a_role_2_trail_image", # Q-2514
+    "cs-pack::validate::layout::tests::uis_036_q2514_a_progress_trail_image_packs", # Q-2514
+]
 
 [id."UIS-037"]
 file = "26-ui-system.md"
@@ -8785,15 +8881,34 @@ implemented = [
     "crates/cs-ui/src/windows.rs::key",
     # Q-1842: a focused box keeps the binding actions and the wheel from the window input that follows the UI.
     "crates/cs-client/src/front/mod.rs::behind_boxes",
+    "crates/cs-ui/src/lib.rs::settle_entry_focus", # #220: a box whose entry took the text focus takes the keys from a focused chat or command entry
 ]
 tested = [
     "cs-ui/tests/core_windows.rs::t_uis_03_boxes_route_pointer_and_keys",
+    "cs-ui/tests/core_windows.rs::uis_050a_a_box_entry_takes_the_keys_from_a_command_entry_and_does_not_give_them_back", # #220: a click on a command entry while a box shows gives it the keys
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_080_uis_050a_hlp_043_a_report_run_from_the_command_prompt_types_into_its_charge_box", # #220: the charge box run from the command prompt has the keys
     "cs-client::input::routing::tests::t_inp_12_camera_wheel_keeps_only_axes_declined_by_ui",
     "cs-client/tests/input_routing.rs::t_uis_050_untaken_box_keys_reach_bindings_and_skip_the_window",
     # Q-1842: a hot-key number key goes to the box, not the bar.
     "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_052_focused_box_leaves_skill_and_hotkey_mouse_but_keeps_number_keys",
     # Q-1842: Escape goes to the box, not the war board.
     "cs-client/tests/world_session/m12_wave_a.rs::uis_052_focused_box_leaves_the_war_board_its_clicks_but_not_escape",
+]
+
+[id."UIS-050A"]
+file = "26-ui-system.md"
+implemented = [
+    "crates/cs-ui/src/lib.rs::settle_entry_focus", # Q-2529: a box entry that took the text focus takes it from every window's entry; nothing gives it back; not while boxes take no keys
+    "crates/cs-ui/src/message_box.rs::focus_own_entry", # Q-2529: posted, or given a prompt, with its entry newly focused
+    "crates/cs-ui/src/message_box.rs::mouse", # Q-2529: a click back on the box's entry
+    "crates/cs-ui/src/message_box.rs::take_entry_focus",
+    "crates/cs-ui/src/windows.rs::yield_entries", # Q-2529: every focused window entry, a chat or command entry included, gives it up
+    "crates/cs-client/src/front/mod.rs::run_ui_with_held_cursor_motion", # Q-2529: settled before the frame's gates read who is typing
+]
+tested = [
+    "cs-ui/tests/core_windows.rs::uis_050a_a_box_entry_takes_the_keys_from_a_command_entry_and_does_not_give_them_back", # Q-2529: post, clicks on either entry, no give-back, a box without an entry, boxes taking no keys
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_080_uis_050a_hlp_043_a_report_run_from_the_command_prompt_types_into_its_charge_box", # Q-2529: closed by OK, the movement key reaches the game and the prompt has no caret until clicked
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_080_uis_050a_a_click_on_the_question_box_entry_takes_the_keys_back_from_the_command_prompt", # Q-2529: a click back on the box's entry; closed by Escape, the same; a box without an entry takes nothing
 ]
 
 [id."UIS-051"]
@@ -8894,6 +9009,8 @@ tested = [
 
 [id."UIS-065"]
 file = "26-ui-system.md"
+# Q-2487: the letters' item counts are overlays drawn after their icons; every visible text on a run-time icon is
+# drawn again over it (the letter windows, the inventory and the quest viewer are checked).
 # Q-1646: a character model an area control shows (the inventory's, the cloak window's, the item preview's and the
 # crest confirmation's) is not a run-time icon: it draws at its area's place in the layout order, while the windows'
 # run-time draws (item icons, cloak pictures, the crest beside the name) still come after all of their layout
@@ -8903,6 +9020,8 @@ implemented = [
     "crates/cs-ui/src/tree.rs",
     "crates/cs-client/src/m10/runtime/quests.rs::nqp_icon",
     "crates/cs-client/src/items/preview.rs::draw_with_model",
+    "crates/cs-client/src/m11/letters_runtime.rs::mail_count_overlays",
+    "crates/cs-client/src/hud/notices.rs",
 ]
 tested = [
     "cs-client::front::nqp_runtime::quests::tests::quest_viewer_draws_group_overlays_above_reward_icons",
@@ -8915,6 +9034,11 @@ tested = [
     "cs-client/tests/world_session/item_windows.rs::t_iwn_023_inventory_model_keeps_its_area_and_place_in_the_drawing_order",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_model_keeps_its_area_and_place_in_the_drawing_order",
     "cs-client/tests/world_session/m11_symbols_rankings.rs::t_csc_084_character_model_keeps_its_area_and_place_in_the_drawing_order",
+    "cs-client::m11::letters_runtime::tests::csc_132_q2487_a_line_s_item_count_draws_over_its_icon", # Q-2487
+    "cs-client::m11::letters_runtime::tests::csc_133_q2487_the_reader_s_item_count_draws_over_its_icon_only_above_one", # Q-2487
+    "cs-client::m11::letters_runtime::tests::csc_135_q2487_the_attached_count_draws_over_its_icon", # Q-2487
+    "cs-client/tests/world_session/m11/letters_ui.rs::uis_065_q2487_no_text_hides_under_a_letter_icon", # Q-2487
+    "cs-client/tests/world_session/item_windows.rs::uis_065_q2487_no_text_hides_under_an_inventory_icon", # Q-2487
 ]
 
 [id."UIS-070"]
@@ -11614,6 +11738,9 @@ implemented = [
     "crates/cs-client/src/hud/target.rs::apply_frame", # Q-2433: one frame, one bar, the cover
     "crates/cs-client/src/hud/target.rs::target_frame", # Q-2433
     "crates/cs-client/src/hud/runtime.rs::target_mark_overlay", # Q-2433: the rank mark at its own size
+    "crates/cs-profile/src/engine/hud/rows.rs::TargetNationMark", # Q-2518: nation_marks, at most 8 { nation, texture }
+    "crates/cs-profile/src/engine/hud/rows.rs::nation_mark", # Q-2518: the first row naming the nation
+    "crates/cs-client/src/hud/target.rs::Emblem", # Q-2518: the nation for a player without a mark and for a king
 ]
 tested = [
     "cs-profile/tests/c6_client.rs::hud_052a_q2433_target_frames_declare_the_spec_columns", # Q-2433
@@ -11622,6 +11749,11 @@ tested = [
     "cs-client/tests/world_session/target_frames.rs::hud_052a_q2433_the_frame_bar_takes_the_value_and_speed_of_pro_target", # Q-2433
     "cs-client/tests/world_session/target_frames.rs::hud_052a_q2433_a_rank_mark_or_kingship_change_while_selected_changes_the_frame", # Q-2433
     "cs-client/tests/world_session/target_frames.rs::hud_052a_q2433_without_the_setting_nothing_changes", # Q-2433
+    "cs-profile/tests/m6_client_profile.rs::hud_052a_q2518_nation_marks_default_reads_and_refusals", # Q-2518
+    "cs-client/tests/world_session/target_frames.rs::hud_052a_q2518_unranked_players_and_kings_show_their_nation_texture", # Q-2518
+    "cs-client/tests/world_session/target_frames.rs::hud_052a_q2518_monsters_npcs_and_objects_show_no_nation_texture", # Q-2518
+    "cs-client/tests/world_session/target_frames.rs::hud_052a_q2518_a_mark_gained_or_lost_while_selected_swaps_the_textures", # Q-2518
+    "cs-client/tests/world_session/target_frames.rs::hud_052a_q2518_an_empty_nation_list_draws_nothing", # Q-2518
 ]
 
 [id."HUD-053"]
@@ -11650,8 +11782,22 @@ tested = [
 
 [id."HUD-056"]
 file = "29-hud.md"
-implemented = ["crates/cs-client/src/hud/target.rs::target_frame", "crates/cs-client/src/hud/target.rs::target_message"]
-tested = ["cs-client/tests/world_session.rs::t_hud_05_selection_requests_and_periodic_clock", "cs-client/tests/world_session.rs::t_hud_05_target_bar_requests_smoothing_and_lines"]
+implemented = [
+    "crates/cs-client/src/hud/target.rs::target_frame",
+    "crates/cs-client/src/hud/target.rs::target_message",
+    "crates/cs-client/src/hud/target.rs::set_target_hp", # Q-2514: a bar with a trail takes the value at once, the trail at trail_rate
+    "crates/cs-client/src/hud/bars.rs::has_trail", # Q-2514: a role-2 image under the bar
+    "crates/cs-profile/src/engine/hud.rs", # Q-2514: hud.target.trail_rate, 40, above 0 to 10,000
+]
+tested = [
+    "cs-client/tests/world_session.rs::t_hud_05_selection_requests_and_periodic_clock",
+    "cs-client/tests/world_session.rs::t_hud_05_target_bar_requests_smoothing_and_lines",
+    "cs-client/tests/world_session/target_trail.rs::hud_056_q2514_target_trail_follows_a_hit_at_the_trail_rate", # Q-2514
+    "cs-client/tests/world_session/target_trail.rs::hud_056_q2514_target_trail_takes_a_second_hit_and_healing_at_the_same_speed", # Q-2514
+    "cs-client/tests/world_session/target_trail.rs::hud_056_q2514_target_trail_a_new_selection_sets_both", # Q-2514
+    "cs-client/tests/world_session/target_trail.rs::hud_056_q2514_target_bar_without_a_trail_smooths_as_before", # Q-2514
+    "cs-profile/tests/m6_client_profile.rs::hud_056_q2514_trail_rate_defaults_bounds_and_refusals", # Q-2514
+]
 
 [id."HUD-057"]
 file = "29-hud.md"
@@ -13287,9 +13433,18 @@ tested = [
 
 [id."SET-027"]
 file = "2B-settings.md"
-implemented = ["crates/cs-client/src/settings/flags.rs", "crates/cs-client/src/settings/store.rs"]
-tested = ["cs-client/tests/settings_store.rs::set_027_language_follows_availability_launcher_os_and_restart"]
-source = "auto"
+implemented = [
+    "crates/cs-client/src/settings/flags.rs",
+    "crates/cs-client/src/settings/store.rs",
+    "crates/cs-client/src/settings/store.rs::choose_language", # Q-2517: the launcher's tag is matched as the OS's are, exact tag then primary subtag
+]
+tested = [
+    "cs-client/tests/settings_store.rs::set_027_language_follows_availability_launcher_os_and_restart",
+    "cs-client::settings::store::tests::set_027_q2517_a_regional_launcher_tag_gives_its_primary_subtag_the_release_has", # Q-2517
+    "cs-client::settings::store::tests::set_027_q2517_an_exact_launcher_tag_wins_over_its_primary_subtag", # Q-2517
+    "cs-client::settings::store::tests::set_027_q2517_an_unmatched_launcher_tag_falls_through_to_the_os_then_the_default", # Q-2517
+    "cs-client::settings::store::tests::set_027_q2517_the_os_languages_match_as_before", # Q-2517: unchanged
+]
 
 [id."SET-030"]
 file = "2B-settings.md"
@@ -13430,10 +13585,23 @@ source = "auto"
 
 [id."SET-053"]
 file = "2B-settings.md"
-implemented = ["crates/cs-client/src/settings/window.rs::Binding", "crates/cs-client/src/settings/window.rs::Kind", "crates/cs-profile/src/engine/settings.rs"]
+implemented = [
+    "crates/cs-client/src/settings/window.rs::Binding",
+    "crates/cs-client/src/settings/window.rs::Kind",
+    "crates/cs-client/src/settings/window.rs::SliderRange",
+    "crates/cs-profile/src/engine/settings.rs",
+]
 tested = [
     "cs-client::settings::window::tests::slider_binding_on_a_scroll_bar_drives_its_role_0_slider",
     "cs-client/tests/settings_window.rs::t_set_07_controls_draft_immediate_preview_and_apply",
+    # Q-2459: a slider's `max_none` (only for a setting whose 0 means none) makes its last position set 0 and shows 0
+    # there; a value that is no number (`auto`) shows at the first position until the control is moved.
+    "cs-client::settings::window::tests::set_053_slider_max_none_defaults_to_false",
+    "cs-client::settings::window::tests::set_053_slider_max_none_last_position_is_zero",
+    "cs-client::settings::window::tests::set_053_slider_without_max_none_last_position_is_its_value",
+    "cs-client::settings::window::tests::set_053_slider_shows_auto_at_the_first_position_until_moved",
+    "cs-profile::engine::settings::tests::set_053_slider_max_none_is_an_optional_bool",
+    "cs-profile::engine::settings::tests::t_set_05_refusals_name_file_and_key",
 ]
 
 [id."SET-054"]
@@ -14107,8 +14275,24 @@ tested = ["cs-client/tests/hud_core/items_acceptance.rs::t_iwn_06_live_item_quot
 
 [id."IWN-050A"]
 file = "2C-item-windows.md"
-# Added with the spec pin; written on its own branch.
-status = "todo"
+# Q-2506: a service window's staged cells (every role) and its result cell show their item's tooltip in the context
+# `service`: a staged unit with its staged count, a result with the values of the reply's `result`, after `perform` and
+# `preview` alike. None shows from the send until the covers or the run are done, nor while a roulette rolls.
+# Q-2506: the service window lists these cells each frame with the bag, storage and copy cells the tooltip reads.
+# Q-2511: the window waiting for its reply is locked, so it shows no tooltip at all, copy cells included, until the
+# reply; outside that lock copy cells keep theirs.
+# Q-2511: a result that isn't a success keeps its tooltip, also under `img_result`.
+implemented = [
+    "crates/cs-client/src/items/service.rs::hover_cells",
+    "crates/cs-client/src/items/tooltip/source.rs::hover_on_page",
+    "crates/cs-client/src/items/runtime.rs::drawn_item_cells",
+    "crates/cs-client/src/items/tooltip.rs::present",
+]
+tested = [
+    "cs-client/tests/world_session/item_windows/service_tips.rs::iwn_050a_q2506_a_staged_input_shows_its_tooltip_with_the_staged_count",
+    "cs-client/tests/world_session/item_windows/service_tips.rs::iwn_050a_q2506_a_preview_result_shows_the_values_of_the_reply",
+    "cs-client/tests/world_session/item_windows/service_tips.rs::iwn_050a_q2506_a_perform_result_shows_the_values_of_the_reply_once_the_animation_ends",
+]
 
 [id."IWN-051"]
 file = "2C-item-windows.md"
@@ -14304,8 +14488,23 @@ tested = [
 
 [id."IWN-070A"]
 file = "2C-item-windows.md"
-# Added with the spec pin; written on its own branch.
-status = "todo"
+implemented = [
+    "crates/cs-profile/src/engine/items_ui/layouts.rs::requirement", # Q-2499: `edit_search` and `btn_search`, optional
+    "crates/cs-profile/src/engine/items_ui/mod.rs::register_profile", # Q-2499: `iwn.found.frames`, `.frame_time`, `.uv`, `.tint`
+    "crates/cs-client/src/items/storage.rs::search", # Q-2499: marks on all pages, without regard to case; the first one's page
+    "crates/cs-client/src/items/storage.rs::tick", # Q-2499: a mark goes when its item leaves the storage area
+    "crates/cs-client/src/items/storage.rs::close", # Q-2499: closing takes all marks off
+    "crates/cs-client/src/items/storage.rs::observe", # Q-2499: the entry is empty when the window opens
+    "crates/cs-client/src/items/storage.rs::draw_marks", # Q-2499: the frames, or the tint, over a marked icon
+    "crates/cs-client/src/items/mod.rs::draw_window", # Q-2499: the marks after the icons and their tints
+]
+tested = [
+    "cs-client/tests/world_session/item_windows/storage_search.rs::iwn_070a_q2499_search_marks_matches_on_every_page_and_turns_to_the_first", # Q-2499
+    "cs-client/tests/world_session/item_windows/storage_search.rs::iwn_070a_q2499_a_mark_leaves_with_its_item_and_closing_takes_all_off", # Q-2499
+    "cs-client/tests/world_session/item_windows/storage_search.rs::iwn_070a_q2499_marks_play_the_found_frames_over_the_icon", # Q-2499
+    "cs-profile/tests/items_ui.rs::iwn_070a_q2499_found_keys_default_and_bound", # Q-2499
+    "cs-profile/tests/items_ui.rs::iwn_070a_q2499_storage_search_controls_are_optional", # Q-2499
+]
 
 [id."IWN-071"]
 file = "2C-item-windows.md"
@@ -14408,6 +14607,8 @@ implemented = [
     "crates/cs-ui/src/windows.rs::place_message", # Q-2021
     "crates/cs-client/src/items/service.rs::refresh", # Q-2167, Q-2173 (a rolling roulette counts as a preview)
     "crates/cs-client/src/items/service.rs::reconcile", # Q-2173, Q-2177: a roll that nothing will settle ends
+    "crates/cs-client/src/items/service.rs::request", # Q-2506: an empty required text prints `text_needed`
+    "crates/cs-profile/src/engine/items_ui/rows.rs::Service", # Q-2506: `iwn.services.<key>.text_needed`
 ]
 tested = [
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::t_iwn_10_service_at_sixty_frames",
@@ -14418,6 +14619,9 @@ tested = [
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_088_q2021_window_box_centres_on_the_service_window_and_moves_with_it", # Q-2021
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_088_q2021_layout_nation_picks_that_nations_box_with_its_entry_as_authored", # Q-2021
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::t_iwn_10_q2167_result_cover_shows_while_neither_a_success_nor_a_preview_shows", # Q-2167, Q-2173
+    "cs-profile/tests/items_ui.rs::iwn_088_q2506_text_needed_defaults_parses_and_validates", # Q-2506
+    "cs-client/tests/world_session/item_windows/service_tips.rs::iwn_088_q2506_an_empty_required_text_prints_the_services_own_line", # Q-2506
+    "cs-client/tests/world_session/item_windows/service_tips.rs::iwn_088_q2506_an_empty_required_text_prints_the_shared_line_by_default", # Q-2506
 ]
 
 [id."IWN-089"]
@@ -15467,9 +15671,21 @@ tested = [
 
 [id."NQP-025"]
 file = "2E-npc-quest-party.md"
-implemented = ["crates/cs-client/src/m10/runtime.rs::nqp_input"]
-tested = ["cs-client::front::audio_tests::t_aud_02_same_popup_sound_overlaps", "cs-client/tests/world_session/m10/audit.rs::t_nqp_025_each_shown_popup_plays_its_sound_once"]
-source = "auto"
+implemented = [
+    "crates/cs-client/src/m10/runtime.rs::nqp_input",
+    "crates/cs-client/src/m10/runtime/dialogue.rs::nqp_popup_pointer", # Q-2460: only the shown btn_0 and btn_1 take the pointer, then the drag area; other presses fall through
+    "crates/cs-ui/src/windows.rs::hit_window", # Q-2460: with hits and drag_area the drag rectangle is the window's too
+]
+tested = [
+    "cs-client::front::audio_tests::t_aud_02_same_popup_sound_overlaps",
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_025_each_shown_popup_plays_its_sound_once",
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_025_q2460_buttons_take_the_press_under_a_covering_area", # Q-2460: the buttons, not the area over them
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_025_q2460_a_press_beside_the_buttons_falls_through", # Q-2460: to the world
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_025_q2460_a_press_in_the_drag_area_moves_the_popup", # Q-2460: the drag area after the buttons
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_025_q2460_a_hidden_button_takes_no_press", # Q-2460: only the shown buttons
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_025_q2460_the_pointer_shows_over_the_buttons_only", # Q-2460: hover and mouse use
+    "cs-ui::windows::tests::nqp_025_q2460_hits_with_the_drag_area_take_the_drag_rectangle", # Q-2460: a drag beside the hits, nothing outside both
+]
 
 [id."NQP-026"]
 file = "2E-npc-quest-party.md"
@@ -15600,8 +15816,25 @@ source = "auto"
 
 [id."NQP-032A"]
 file = "2E-npc-quest-party.md"
-# Added with the spec pin; written on its own branch.
-status = "todo"
+implemented = [
+    "crates/cs-profile/src/engine/c6_client.rs", # Q-2488: the client table warp_looks, its key a string ID
+    "crates/cs-profile/src/engine/c6_client/warp_looks.toml", # Q-2488: name, picture, levels
+    "crates/cs-profile/src/engine/c6_client/profile/quests_party.rs", # Q-2488: nqp.warp.row_colours
+    "crates/cs-profile/src/engine/ui_bindings/foundation.rs::expand", # Q-2488: img_picture and txt_levels optional
+    "crates/cs-client/src/m10/runtime/services.rs::refresh_nqp_warp_look", # Q-2488: the picture and warp.levels
+    "crates/cs-client/src/m10/runtime/services.rs::nqp_warp_row_colours", # Q-2488: chosen, open, too_low
+    "crates/cs-client/src/m10/runtime/services.rs::choose_nqp_warp_row", # Q-2488: the first entry unchosen until pressed
+    "crates/cs-client/src/m10/runtime/strings.rs::english", # Q-2488: warp.levels
+]
+tested = [
+    "cs-profile/tests/c6_client.rs::nqp_032a_q2488_warp_looks_declare_the_spec_columns", # Q-2488
+    "cs-profile/tests/c6_client.rs::nqp_032a_q2488_warp_row_colours_default_and_validate", # Q-2488
+    "cs-profile::engine::ui_bindings::foundation::tests::nqp_032a_q2488_warp_picture_and_levels_are_optional_controls", # Q-2488
+    "cs-client/tests/world_session/m10/warp_looks.rs::nqp_032a_q2488_warp_picture_and_levels_follow_the_selection", # Q-2488
+    "cs-client/tests/world_session/m10/warp_looks.rs::nqp_032a_q2488_warp_without_a_row_clears_the_picture_and_levels", # Q-2488
+    "cs-client/tests/world_session/m10/warp_looks.rs::nqp_032a_q2488_warp_rows_are_coloured_by_level_and_choice", # Q-2488
+    "cs-client/tests/world_session/m10/warp_looks.rs::nqp_032a_q2488_warp_list_without_the_table_behaves_as_before", # Q-2488
+]
 
 [id."NQP-033"]
 file = "2E-npc-quest-party.md"
@@ -15720,7 +15953,13 @@ implemented = [
     "crates/cs-ui/src/controls/tree.rs::rows", # Q-1807
     "crates/cs-ui/src/controls/tree.rs::aligned_offset", # Q-2190
     "crates/cs-profile/src/engine/ui_bindings/foundation.rs",
+    "crates/cs-client/src/m10/runtime/guide_search.rs", # Q-2501
+    "crates/cs-client/src/m10/runtime/guide_search.rs::sync_nqp_guide_hint", # Q-2525: the entry's hint
 ]
+# Q-2501: the guide's optional search modes (`level`, `place`, `name`), the list of matches while typing and the
+# page entry `edit_page`; without those controls the guide searches by level as before.
+# Q-2525: the optional `text_hint` shows only while `edit_level` is empty, in `quests.guide.hint.<mode>` or else the
+# layout's text.
 tested = [
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_06_guide_pages_forward_and_can_disable_title_actions",
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_06_q2271_the_guide_arrows_named_by_path_turn_its_pages_beside_a_second_pair", # Q-2271
@@ -15736,6 +15975,17 @@ tested = [
     "cs-client::front::nqp_runtime::quests::journal::tests::q2190_quest_row_text_draws_by_the_templates_alignment", # Q-2190
     "cs-ui::controls::tree::tests::q2190_root_rows_start_the_item_gap_right_of_the_tree", # Q-2190
     "cs-ui::controls::tree::tests::q2190_row_text_draws_by_its_alignment_in_its_rectangle", # Q-2190
+    "cs-profile::engine::ui_bindings::tests::nqp_048_q2501_guide_search_controls_are_optional_and_bind_when_present", # Q-2501: optional bindings
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2501_level_mode_searches_the_level_and_choosing_it_puts_the_players_level_back", # Q-2501: level mode
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2501_place_lists_the_players_quests_under_the_entered_heading", # Q-2501: place mode
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2501_name_turns_to_the_page_of_the_entered_title", # Q-2501: name mode
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2501_matches_while_typing_ignore_case_and_a_pick_fills_the_entry", # Q-2501: list of matches
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2501_page_entry_counts_from_the_entered_page_up_to_the_last", # Q-2501: page entry
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2501_a_shown_tab_starts_closed_in_the_mode_last_used", # Q-2501: mode kept
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2501_a_layout_without_the_search_controls_searches_by_level", # Q-2501: without the controls; Q-2525: without `text_hint`
+    "cs-profile::engine::ui_bindings::tests::nqp_048_q2525_the_guide_hint_is_an_optional_text", # Q-2525: optional binding
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2525_the_hint_shows_while_the_entry_is_empty_in_its_mode_s_string", # Q-2525: shown while empty, the mode's string
+    "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2525_a_mode_without_its_string_keeps_the_layout_text", # Q-2525: the layout's text
 ]
 
 
@@ -15882,6 +16132,7 @@ tested = [
     "cs-client::front::nqp_runtime::party_board::tests::q1983_later_members_and_the_leaders_copy_keep_the_last_row_rule", # Q-1982, Q-1983
     "cs-client::front::nqp_runtime::party_board::tests::q1983_the_provisional_row_is_unchanged_by_join_self_first", # Q-1982, Q-1983
     "cs-client::front::nqp_runtime::party_board::tests::q1983_display_order_does_not_make_the_joiner_leader", # Q-1982, Q-1983
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_recruit_dialog_opened_before_the_board_is_its_attached_popup", # Q-2484: the dialog it opens is attached once the board shows
 ]
 
 [id."NQP-067"]
@@ -15938,10 +16189,13 @@ implemented = [
     "crates/cs-client/src/m10/npc/party_board/runtime.rs::render_board",
     "crates/cs-client/src/m10/npc/party_board/runtime.rs::board_cell",
     "crates/cs-client/src/m10/npc/party_board/runtime.rs::party_board_overlay",
+    "crates/cs-profile/src/engine/c6_client/profile/quests_party.rs", # Q-2496: nqp.board.class_icon_trim
 ]
 tested = [
     "cs-client/tests/world_session/m10/party.rs::t_nqp_08_board_pages_filters_named_invite_and_auto",
     "cs-client/tests/world_session/m10/party.rs::t_nqp_08_kind_and_zone_filters_columns_and_auto_entry_interval_and_stops",
+    "cs-client/tests/world_session/m10/party.rs::t_nqp_071_q2496_class_icon_size_is_the_row_height_less_the_trim", # Q-2496: the icon size is the row's height less the trim
+    "cs-profile::engine::c6_client::profile::quests_party::tests::nqp_071_q2496_class_icon_trim_loads_within_its_limits", # Q-2496: nqp.board.class_icon_trim
 ]
 
 [id."NQP-072"]
@@ -15969,6 +16223,7 @@ tested = [
     "cs-client/tests/world_session/m10/party.rs::t_nqp_08_board_pages_filters_named_invite_and_auto",
     "cs-client/tests/world_session/m10/party.rs::t_nqp_08_kind_and_zone_filters_columns_and_auto_entry_interval_and_stops",
     "cs-client/tests/world_session/m10/party.rs::t_nqp_08_registration_withdrawal_and_join_request_identity",
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_removal_question_takes_the_boards_clicks", # Q-2484: the board takes no click while its removal question is asked
 ]
 
 [id."NQP-074"]
@@ -15976,8 +16231,15 @@ file = "2E-npc-quest-party.md"
 implemented = [
     "crates/cs-client/src/m10/npc/party_board/runtime.rs::board_dialog_input",
     "crates/cs-client/src/m10/npc/party_board/runtime.rs::open_board_dialog",
+    "crates/cs-client/src/m10/npc/party_board/runtime.rs::show_board_dialog_window", # Q-2484: a child dialog of the board, attached as soon as the board shows
+    "crates/cs-client/src/m10/npc/party_board/runtime.rs::board_input", # Q-2484: the board waits only for the too-long box; a dialog hidden with it answers nothing
 ]
-tested = ["cs-client/tests/world_session/m10/party.rs::t_nqp_08_registration_withdrawal_and_join_request_identity"]
+tested = [
+    "cs-client/tests/world_session/m10/party.rs::t_nqp_08_registration_withdrawal_and_join_request_identity",
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_recruit_dialog_opened_before_the_board_is_its_attached_popup", # Q-2484
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_seeker_dialog_takes_the_boards_clicks_and_keys", # Q-2484
+    "cs-client/tests/world_session/m10/party.rs::t_uis_07_q2484_the_removal_question_takes_the_boards_clicks", # Q-2484
+]
 
 [id."NQP-075"]
 file = "2E-npc-quest-party.md"
@@ -16046,6 +16308,16 @@ tested = [
     # Q-2457: as a `code`, `*` stands for every failure and never answers `ok`.
     "cs-client::m11::clan_runtime::tests::t_csc_002_q2457_a_wildcard_code_row_never_answers_ok",
     "cs-client::m11::letters_runtime::tests::t_csc_002_q2457_a_wildcard_code_row_prints_no_line_for_a_success",
+    # #178: each of the six actions, as a line and as a box, with and without an `ok` row.
+    "cs-client::m11::clan_runtime::tests::t_csc_002_q2457_clan_notice_ok_takes_only_an_ok_row", # #178
+    "cs-client::m11::clan_runtime::tests::t_csc_002_q2457_clan_war_ok_takes_only_an_ok_row", # #178
+    "cs-client::m11::clan_runtime::tests::t_csc_002_q2457_clan_battle_ok_takes_only_an_ok_row", # #178
+    "cs-client::m11::clan_runtime::tests::t_csc_002_q2457_symbol_check_ok_takes_only_an_ok_row", # #178
+    "cs-client::m11::letters_runtime::tests::t_csc_002_q2457_mail_send_ok_prints_no_row", # #178
+    # Q-2515: `ok` with no row prints nothing, a `detail` included, on both paths.
+    "cs-client::m11::clan_runtime::tests::t_csc_002_q2515_ok_with_a_detail_and_no_row_prints_nothing", # Q-2515
+    "cs-client::m11::letters_runtime::tests::t_csc_002_q2515_ok_with_a_detail_and_no_row_prints_nothing", # Q-2515
+    "cs-client::m11::rename_runtime::tests::t_csc_002_q2457_name_change_ok_never_takes_the_wildcard_row", # #178
 ]
 
 [id."CSC-003"]
@@ -16292,8 +16564,11 @@ tested = [
 [id."CSC-052"]
 file = "2F-clans-social.md"
 # Q-2447: the alliance in a window of its own, with `alliances.window`.
+# Q-2512: while the window shows, `clan_tab` is drawn down (pressed, and checked so the hover pass keeps it so), as a
+# chosen tab is, from either way of opening it and through a new list; the `tabs` are not.
 implemented = [
     "crates/cs-client/src/m11/alliance_window.rs",
+    "crates/cs-client/src/m11/alliance_window.rs::alliance_window_render",
     "crates/cs-client/src/m11/clan_page.rs",
     "crates/cs-client/src/m11/clan_window.rs::clan_show_status_tab",
     "crates/cs-profile/src/engine/ui_bindings/social.rs::alliance_window",
@@ -16305,6 +16580,7 @@ tested = [
     "cs-client::m11::clan_runtime::tests::window::alliance::csc_052_q2447_a_removed_clan_leaves_the_list_and_the_selection",
     "cs-client::m11::clan_runtime::tests::window::alliance::csc_052_q2447_an_empty_notice_and_one_too_long",
     "cs-client::m11::clan_runtime::tests::window::alliance::csc_052_q2447_without_the_key_the_two_pages_open",
+    "cs-client::m11::clan_runtime::tests::window::alliance::csc_052_q2512_the_clan_tab_is_drawn_down_while_the_window_is_open",
     "cs-profile::engine::ui_bindings::social::tests::csc_052_q2447_the_alliance_window_binds_its_clans_and_officers",
 ]
 
@@ -16450,13 +16726,29 @@ tested = [
 
 [id."CSC-101"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/player_menu.rs"]
-tested = ["cs-client::m11::player_menu::tests::t_csc_101_dynamic_menu_filters_stops_and_restores_layout"]
+implemented = [
+    "crates/cs-client/src/m11/player_menu.rs",
+    "crates/cs-client/src/hud/windows.rs::set_button_labels", # Q-2500: the label in every text below the button
+]
+tested = [
+    "cs-client::m11::player_menu::tests::t_csc_101_dynamic_menu_filters_stops_and_restores_layout",
+    "cs-client/tests/world_session/m11/social_ui.rs::t_csc_101_q2500_dynamic_label_reaches_the_texts_under_every_state_picture", # Q-2500: labels under the state pictures
+    "cs-client::hud::windows::tests::button_labels_reach_texts_under_state_images_but_not_nested_buttons", # Q-2500: the shared caption writer
+]
 
 [id."CSC-102"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/player_menu.rs"]
-tested = ["cs-client::m11::player_menu::tests::t_csc_102_hidden_fixed_button_preserves_its_gap"]
+implemented = [
+    "crates/cs-client/src/m11/player_menu.rs",
+    "crates/cs-client/src/m11/player_menu.rs::close_menu_gaps", # Q-2500: menu.close_gaps
+    "crates/cs-profile/src/engine/c6_client/profile/social.rs", # Q-2500: menu.close_gaps
+]
+tested = [
+    "cs-client::m11::player_menu::tests::t_csc_102_hidden_fixed_button_preserves_its_gap",
+    "cs-client/tests/world_session/m11/social_ui.rs::t_csc_102_q2500_without_close_gaps_hidden_rows_keep_their_space", # Q-2500: the key off keeps the gaps
+    "cs-client/tests/world_session/m11/social_ui.rs::t_csc_102_q2500_close_gaps_moves_the_rows_up_and_shrinks_the_window", # Q-2500: the key on closes them
+    "cs-profile::engine::c6_client::profile::social::tests::t_csc_102_q2500_close_gaps_is_an_optional_bool", # Q-2500: menu.close_gaps
+]
 
 [id."CSC-103"]
 file = "2F-clans-social.md"
@@ -16589,11 +16881,21 @@ tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_131_alarm_keeps_its_text_when_its_layout_is_rebuilt", # Q-1818
     "cs-client::m11::letters_runtime::tests::t_csc_131_alarm_box_is_never_shown_empty", # Q-1818
     "cs-client::m11::letters_runtime::tests::t_csc_131_alarm_closes_on_ok_enter_and_escape_not_on_opening_mail", # Q-1818
+    "cs-client::m11::letters_runtime::tests::csc_131_q2486_the_arrived_group_and_the_result_text_never_show_together", # Q-2486
+    "cs-client::m11::letters_runtime::tests::csc_131_q2486_without_the_group_the_alarm_is_unchanged", # Q-2486
 ]
 
 [id."CSC-132"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/letters_runtime.rs"]
+# Q-2487: a line's item count above 1 is a UIS-065 overlay, drawn again with a text shadow over its icon.
+# Q-2495: the optional search lists the tab's letters whose sender's name or subject contains the entry's text,
+# without regard to case; `str_page` counts the listed letters, `str_mailcount` all of them.
+# Q-2513: every press on `btn_search`, with a text or without, hides the reader and empties the entry; the list stays
+# as the press made it.
+implemented = [
+    "crates/cs-client/src/m11/letters_runtime.rs",
+    "crates/cs-profile/src/engine/ui_bindings/social.rs",
+]
 tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_132_received_rows_sort_page_and_render_utc_date_and_days",
     "cs-client::m11::letters_runtime::tests::t_csc_132_page_and_count_lines_format_the_strings_the_profile_binds",
@@ -16601,39 +16903,71 @@ tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_132_system_first_orders_by_day_then_system_then_newest", # Q-1818
     "cs-client::m11::letters_runtime::tests::t_csc_132_read_letter_without_contents_leaves_the_received_tab_on_body", # Q-1818
     "cs-client::m11::letters_runtime::tests::t_csc_132_a_tab_listing_no_letters_is_page_one_of_one", # Q-1837
+    "cs-client::m11::letters_runtime::tests::csc_132_q2487_a_line_s_item_count_draws_over_its_icon", # Q-2487
+    "cs-client/tests/world_session/m11/letters_ui.rs::uis_065_q2487_no_text_hides_under_a_letter_icon", # Q-2487
+    "cs-client/tests/world_session/m11/letters_ui.rs::csc_132_q2495_the_search_lists_matching_letters_without_regard_to_case", # Q-2495
+    "cs-profile::engine::ui_bindings::social::tests::csc_132_q2495_the_letter_search_and_the_q2486_controls_are_optional", # Q-2495
 ]
 
 [id."CSC-133"]
 file = "2F-clans-social.md"
+# Q-2487: the reader's item count shows only above 1, drawn again with a text shadow over its icon.
 implemented = ["crates/cs-client/src/m11/letters_runtime.rs"]
 tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_133_reader_uses_letter_details_and_reply_prefill",
     "cs-client::m11::letters_runtime::tests::t_csc_133_reader_sender_is_the_name_alone_and_empty_for_system_letters", # Q-1825
     "cs-client::m11::letters_runtime::tests::t_csc_133_reader_buttons_follow_the_tab_the_letter_was_opened_from", # Q-1825
     "cs-client::m11::letters_runtime::tests::t_csc_133_receive_takes_only_money_or_an_item", # Q-1825
+    "cs-client::m11::letters_runtime::tests::csc_133_q2487_the_reader_s_item_count_draws_over_its_icon_only_above_one", # Q-2487
+    "cs-client/tests/world_session/m11/letters_ui.rs::uis_065_q2487_no_text_hides_under_a_letter_icon", # Q-2487
 ]
 
 [id."CSC-134"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/letters_runtime.rs"]
+# Q-2493: a click on a line's box only ticks it; a click elsewhere on the line opens the letter and unticks its box;
+# `btn_remove_check_all` shows unticked while any line of the page is; a page change hides the reader.
+implemented = [
+    "crates/cs-client/src/m11/letters_runtime.rs",
+    # Q-2528: the boxes' checked state is set with its picture, so a box the code unticks looks unticked.
+    "crates/cs-client/src/m11/letters_runtime.rs::render_mail_page", # Q-2528
+]
 tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_134_delete_checks_are_page_scoped_and_history_cannot_take",
     "cs-client::m11::letters_runtime::tests::t_csc_133_reader_buttons_follow_the_tab_the_letter_was_opened_from", # Q-1825
+    "cs-client/tests/world_session/m11/letters_ui.rs::csc_134_q2493_a_box_click_only_ticks_and_a_line_click_opens_and_unticks", # Q-2493
+    # Q-2528: a box unticked by "select all" or by opening its line looks unticked too, and "delete" then deletes
+    # nothing.
+    "cs-client/tests/world_session/m11/letters_ui.rs::csc_134_219_a_box_the_code_unticks_looks_unticked", # Q-2528
 ]
 
 [id."CSC-135"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/letters_runtime.rs"]
+# Q-2487: the attached count above 1 is drawn again with a text shadow over the attached item's icon.
+implemented = [
+    "crates/cs-client/src/m11/letters_runtime.rs",
+    "crates/cs-client/src/hud/runtime_text.rs", # #215: the hint is only shown and hidden, so it keeps its layout text (UIS-023)
+]
 tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_135_send_tab_sets_entry_limits_and_merges_addresses",
     "cs-client::m11::letters_runtime::tests::csc_135_postage_fills_untyped_and_typed_amounts",
+    "cs-client::m11::letters_runtime::tests::csc_135_q2486_the_hint_shows_only_while_the_letter_is_empty", # Q-2486
+    "cs-client::m11::letters_runtime::tests::csc_135_q2487_the_attached_count_draws_over_its_icon", # Q-2487
+    "cs-client/tests/world_session/m11/letters_ui.rs::csc_135_q2486_the_letter_hint_draws_while_the_letter_is_empty", # #215: the hint's glyphs draw while the letter is empty
 ]
 
 [id."CSC-136"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/letters_runtime.rs"]
+implemented = [
+    "crates/cs-client/src/m11/letters_runtime.rs",
+    # Q-2515: `ok` and `mailbox_full` show `mail_alarm` alone, unless it has no window or its text is "".
+    "crates/cs-client/src/m11/letters_runtime.rs::mail_alarm_answers", # Q-2515
+    "crates/cs-client/src/m11/runtime.rs::observe_social", # Q-2515
+]
 tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_136_send_trims_receiver_and_distinguishes_full_from_success",
+    # Q-2515: the alarm alone, and the row's line without its window or with its text "".
+    "cs-client::m11::letters_runtime::tests::t_csc_136_q2515_sent_and_full_letters_show_only_the_alarm", # Q-2515
+    "cs-client::m11::letters_runtime::tests::t_csc_002_q2457_mail_send_ok_prints_no_row", # Q-2515
 ]
 
 [id."CSC-137"]
@@ -17021,7 +17355,11 @@ tested = ["cs-client/tests/world_session/m12_wave_b.rs::t_wkc_08_arena_lobby_but
 [id."WKC-080"]
 file = "2G-war-king-siege.md"
 implemented = ["crates/cs-client/src/m12/report_runtime.rs"]
-tested = ["cs-client/tests/world_session/m12_wave_b.rs::t_wkc_08_report_entry_checks_pages_selection_and_all_votes"]
+tested = [
+    "cs-client/tests/world_session/m12_wave_b.rs::t_wkc_08_report_entry_checks_pages_selection_and_all_votes",
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_080_uis_050a_hlp_043_a_report_run_from_the_command_prompt_types_into_its_charge_box", # #220: the charge typed into the box run from the command prompt is sent
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_080_uis_050a_a_click_on_the_question_box_entry_takes_the_keys_back_from_the_command_prompt", # #220: the GM's question entry run from the command prompt
+]
 
 [id."WKC-081"]
 file = "2G-war-king-siege.md"
@@ -17039,14 +17377,16 @@ tested = [
 [id."WKC-081A"]
 file = "2G-war-king-siege.md"
 implemented = [
-    "crates/cs-profile/src/engine/c6_client/profile/war.rs", # Q-2421: wkc.report.votes
-    "crates/cs-profile/src/engine/ui_bindings/world.rs::expand", # Q-2421: the rows need only their names
-    "crates/cs-client/src/m12/report_runtime.rs::render_report_check", # Q-2421
-    "crates/cs-client/src/m12/report_runtime.rs::advance_reports", # Q-2421: only the names select a row
+    "crates/cs-profile/src/engine/c6_client/profile/war.rs", # Q-2421: wkc.report.votes; Q-2519: `text` and wkc.report.votes_text
+    "crates/cs-profile/src/engine/ui_bindings/world.rs::expand", # Q-2421: the rows need only their names; Q-2519: `text` needs text_yesno
+    "crates/cs-client/src/m12/report_runtime.rs::render_report_check", # Q-2421; Q-2519: text_yesno with {yes} and {no}, 0 and 0 unselected
+    "crates/cs-client/src/m12/report_runtime.rs::advance_reports", # Q-2421: only the names select a row; Q-2519: also under `text`
 ]
 tested = [
-    "cs-profile/tests/c6_client.rs::wkc_130_wkc_keys_default_and_bound_as_specified", # Q-2421: the default and a refused value
+    "cs-profile/tests/c6_client.rs::wkc_130_wkc_keys_default_and_bound_as_specified", # Q-2421: the default and a refused value; Q-2519: `text`, votes_text unset by default
     "cs-client/tests/world_session/m12_wave_b.rs::wkc_081a_q2421_selected_votes_follow_the_selection", # Q-2421
+    "cs-profile::engine::ui_bindings::tests::wkc_081a_q2519_text_votes_need_text_yesno", # Q-2519: a layout without text_yesno misses it
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_081a_q2519_text_votes_follow_the_selection_and_counted_votes", # Q-2519
 ]
 
 [id."WKC-082"]
@@ -17193,9 +17533,11 @@ file = "2G-war-king-siege.md"
 implemented = [
     "crates/cs-client/src/m12/cloaks_runtime.rs",
     "crates/cs-client/src/m12/cloak_palette.rs",
+    "crates/cs-client/src/session/war_fixture.rs::validate_message", # Q-2524: a fixture's `CloakList` holds 1,024 rows
 ]
 tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_cloak_row_swatches_toggle_and_absent_tint_sends_zero",
+    "cs-client/tests/world_session/m12.rs::wkc_108_q2524_cloak_list_fixture_takes_1024_rows", # Q-2524: 1,024 taken, 1,025 refused
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_cloak_grid_samples_the_picker_and_collapses_duplicate_designs",
     "cs-client/tests/world_session/m12_wave_c.rs::t_blc_07_cloak_confirmations_use_selection_colour_and_clan_authority",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_grid_palette_opens_without_tint_points_and_yes_refuses_the_colour",
@@ -17208,9 +17550,13 @@ implemented = [
     "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_colour_input", # Q-2422: apply, and the picked colour into the entries
     "crates/cs-client/src/m12/cloaks_runtime.rs::open_palette_entries", # Q-2422: digits only, at most three
     "crates/cs-client/src/m12/dialogs.rs::war_show", # Q-2422: with its entries the palette takes the keyboard
+    "crates/cs-client/src/m12/cloaks_runtime.rs::write_palette_entries", # Q-2497: after `apply` the entries show the numbers used
+    "crates/cs-profile/src/engine/c6_client/profile/war.rs", # Q-2497: `wkc.cloak.black_refused`
 ]
 tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::wkc_108a_q2422_palette_entries_take_a_colour_by_numbers", # Q-2422
+    "cs-client/tests/world_session/m12_wave_c.rs::wkc_108a_q2497_apply_refuses_black_and_shows_the_numbers_used", # Q-2497: 0, 0, 0 takes no colour
+    "cs-profile/tests/c6_client.rs::wkc_108a_q2497_black_refused_is_an_optional_string_id", # Q-2497
 ]
 
 [id."WKC-109"]
@@ -17239,6 +17585,10 @@ implemented = [
     "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_shop_overlay", # Q-2147, Q-2148: the outlines
     "crates/cs-client/src/m12/cloaks_runtime.rs::confirm_cloak", # Q-2148: the empty current cell's repaint box
     "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_box_answer", # Q-2148, Q-2149: Yes sends nothing
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_pattern_paged", # Q-2499: the pattern pages need both buttons
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_pattern_offset", # Q-2499: the cells show the pattern page
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_pattern_turn", # Q-2499: no wrapping, up to the base's last pattern
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_grid_input", # Q-2499: choosing a base shows the first page
 ]
 tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_turn_controls_wrap_and_leave_inventory_turn_alone",
@@ -17250,6 +17600,11 @@ tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_base_takes_the_selection_off_the_current_cloak_and_resets_the_colour",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_grid_palette_opens_without_tint_points_and_yes_refuses_the_colour",
     "cs-client/tests/world_session/m12_wave_c.rs::t_blc_07_cloak_confirmations_use_selection_colour_and_clan_authority",
+    "cs-client/tests/world_session/m12_wave_c.rs::wkc_110_q2499_pattern_pages_turn_by_the_cells_and_keep_the_selected_pattern", # Q-2499
+    "cs-client/tests/world_session/m12_wave_c.rs::wkc_110_q2499_without_the_page_buttons_the_patterns_use_one_page", # Q-2499
+    "cs-client/tests/world_session/m12_wave_c.rs::wkc_110_q2524_a_base_with_17_patterns_in_a_full_list_pages_and_buys_its_last", # Q-2524: 498 rows, three pattern pages
+    "cs-client/tests/world_session/m12_wave_c.rs::wkc_110_q2524_designs_past_row_256_can_be_reached_and_bought", # Q-2524: the last base and the last row
+    "cs-profile::engine::ui_bindings::tests::wkc_110_q2499_the_grid_cloak_shop_binds_its_pattern_pages_as_optional", # Q-2499
 ]
 
 [id."WKC-120"]
@@ -17318,12 +17673,13 @@ tested = ["cs-client::front::nqp_runtime::quests::tests::hlp_011_hiding_sets_the
 file = "2H-helper-guide.md"
 implemented = [
     "crates/cs-client/src/m10/runtime/journal.rs::nqp_journal_input",
-    "crates/cs-client/src/m10/runtime/journal.rs::draw_nqp_tabs",
+    "crates/cs-client/src/m10/runtime/journal.rs::draw_nqp_tabs", # #179: the shown tab's button is checked, the others released
     "crates/cs-client/src/m10/runtime/journal.rs::nqp_helper_allowed",
 ]
 tested = [
     "cs-client/tests/world_session/m10/helper.rs::t_hlp_02_journal_reopens_by_cause_and_builds_topic_templates",
     "cs-client/tests/world_session/m10/helper.rs::t_hlp_03_taskbar_readiness_collapse_off_zone_and_room_close",
+    "cs-client/tests/world_session/m10/helper.rs::t_hlp_02_179_exactly_the_shown_tabs_button_is_down", # #179
 ]
 
 [id."HLP-013"]
@@ -17492,7 +17848,10 @@ tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_12_command_categor
 [id."HLP-043"]
 file = "2H-helper-guide.md"
 implemented = ["crates/cs-client/src/hud/chat/command_list.rs", "crates/cs-profile/src/engine/ui_bindings/foundation.rs"]
-tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_12_command_categories_filter_rows_without_filtering_typed_commands"]
+tested = [
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_12_command_categories_filter_rows_without_filtering_typed_commands",
+    "cs-client/tests/world_session/m12_wave_b.rs::wkc_080_uis_050a_hlp_043_a_report_run_from_the_command_prompt_types_into_its_charge_box", # #220: the prompt stays open behind a box its line posts, and without the caret once the box closes
+]
 
 [id."HLP-050"]
 file = "2H-helper-guide.md"
@@ -18128,10 +18487,14 @@ implemented = ["crates/cs-profile/src/engine/ui_bindings/companion.rs",
     "crates/cs-client/src/m13/mall.rs",
     "crates/cs-client/src/m13/merchant_ui.rs",
     "crates/cs-client/src/m13/stalls.rs",
+    "crates/cs-client/src/m13/stalls.rs::write_setup_texts",  # Q-2472: the setup's total and money texts
 ]
 tested = [
     "cs-client::m13::stalls::tests::t_mch_09_local_time_arguments_are_unpadded",
     "cs-profile::engine::ui_bindings::companion::tests::q1662_mch_001_mall_money_button_and_weight_are_optional",
+    "cs-profile::engine::ui_bindings::companion::tests::q2472_mch_001_stall_setup_total_and_money_are_optional_texts",  # Q-2472: optional texts
+    "cs-client/tests/world_session/item_windows/merchants.rs::q2472_mch_001_stall_setup_total_and_money_follow_places_and_money",  # Q-2472: price × count and money
+    "cs-client/tests/world_session/item_windows/merchants.rs::q2472_mch_001_stall_setup_without_total_texts_is_unchanged",  # Q-2472: unbound, no change
 ]
 
 [id."MCH-002"]
@@ -18366,6 +18729,7 @@ implemented = [
 ]
 tested = [
     "cs-client/tests/world_session/item_windows/merchants.rs::t_mch_07_mall_entry_paths_balance_limit_and_server_close",
+    # Q-2462: `btn_page_up` is the page before and `btn_page_down` the page after, as in the shop.
     "cs-client/tests/world_session/item_windows/merchants.rs::t_mch_09_question_override_sparse_pages_and_truncated_location",
 ]
 
@@ -18553,6 +18917,7 @@ implemented = [
 tested = [
     "cs-client::m13::item_extras::tests::ixc_021_tab_strip_buttons_marker_subtab_labels_and_fallbacks",
     "cs-client::m13::tests::preview_builds_its_strip_and_writes_labels_through_a_button_and_image",
+    "cs-client::m13::item_extras::tests::ixc_021_tab_and_sub_tab_captions_reach_the_texts_under_every_state_picture", # #210: tab and sub-tab captions under every state picture
 ]
 
 [id."IXC-022"]
@@ -18675,8 +19040,13 @@ file = "2K-item-extras.md"
 implemented = [
     "crates/cs-client/src/m13/seal.rs",
     "crates/cs-profile/src/engine/ui_bindings/companion.rs",
+    "crates/cs-client/src/m13/merchant_ui.rs::set_caption", # #210: a slot's caption in every text below its button
+    "crates/cs-client/src/hud/windows.rs::set_button_labels", # #210: the shared caption writer
 ]
-tested = ["cs-client::m13::seal::tests::ixc_044_candidates_label_disable_select_and_hide_slots"]
+tested = [
+    "cs-client::m13::seal::tests::ixc_044_candidates_label_disable_select_and_hide_slots", # #210: the slot captions under every state picture
+    "cs-client::hud::windows::tests::button_labels_reach_texts_under_state_images_but_not_nested_buttons", # #210: no text below a nested button
+]
 
 [id."IXC-045"]
 file = "2K-item-extras.md"
@@ -22531,8 +22901,8 @@ tested = ["cs-server::t_css_02_creation_order_money_fold_and_hold", "cs-server::
 
 [id."CSS-023"]
 file = "49-clans-social-server.md"
-implemented = ["crates/cs-server/src/clans/requests.rs::create", "crates/cs-server/src/clans/requests.rs::notify", "crates/cs-server/src/zone/clans.rs::complete_clan_writes", "crates/cs-storage/src/sqlite/clans.rs"]
-tested = ["cs-server::t_css_02_creation_order_money_fold_and_hold", "cs-server::t_css_17_slow_and_failed_clan_writes_keep_the_zone_live", "cs-server::t_css_02_creation_checks_payment_fold_and_hold", "cs-server::msg_053_054_clan_creation_pays_then_informs_then_answers_once", "cs-storage::sqlite::clan_tests::css_023_041_160_creation_disband_hold_restore_and_purge", "cs-server::css_022_a_taken_or_held_name_is_refused_before_any_write"]
+implemented = ["crates/cs-server/src/clans/requests.rs::create", "crates/cs-server/src/clans/requests.rs::notify", "crates/cs-server/src/zone/clans.rs::complete_clan_writes", "crates/cs-storage/src/sqlite/clans.rs", "crates/cs-storage/src/sqlite.rs::write_pending_state", "crates/cs-server/src/clans/requests.rs::pending"]
+tested = ["cs-server::t_css_02_creation_order_money_fold_and_hold", "cs-server::t_css_17_slow_and_failed_clan_writes_keep_the_zone_live", "cs-server::t_css_02_creation_checks_payment_fold_and_hold", "cs-server::msg_053_054_clan_creation_pays_then_informs_then_answers_once", "cs-storage::sqlite::clan_tests::css_023_041_160_creation_disband_hold_restore_and_purge", "cs-server::css_022_a_taken_or_held_name_is_refused_before_any_write", "cs-server::css_023_a_founding_cost_covered_by_unsaved_money_is_taken", "cs-storage::sqlite::clan_tests::css_023_086_a_cost_covered_by_unsaved_money_is_taken_with_the_pending_state"]
 
 [id."CSS-030"]
 file = "49-clans-social-server.md"
@@ -22620,13 +22990,13 @@ tested = ["cs-server::t_css_06_notice_cleaning_and_clan_chat_audiences", "cs-ser
 
 [id."CSS-060"]
 file = "49-clans-social-server.md"
-implemented = ["crates/cs-server/src/clans/points.rs::player_donate", "crates/cs-server/src/clans/points.rs::points_permission", "crates/cs-storage/src/sqlite/clans.rs"]
-tested = ["cs-server::t_css_07_points_windows_donation_method_and_grade", "cs-storage/tests/storage_tests.rs::t_css_07_stale_national_points_donation_rolls_back", "cs-server::t_css_07_points_windows_donation_method_grade_and_spending", "cs-storage::sqlite::clan_tests::css_045_060_086_counters_symbols_alliances_and_pending_entries"]
+implemented = ["crates/cs-server/src/clans/points.rs::player_donate", "crates/cs-server/src/clans/points.rs::points_permission", "crates/cs-storage/src/sqlite/clans.rs", "crates/cs-storage/src/sqlite.rs::write_pending_state"]
+tested = ["cs-server::t_css_07_points_windows_donation_method_and_grade", "cs-storage/tests/storage_tests.rs::t_css_07_stale_national_points_donation_rolls_back", "cs-server::t_css_07_points_windows_donation_method_grade_and_spending", "cs-storage::sqlite::clan_tests::css_045_060_086_counters_symbols_alliances_and_pending_entries", "cs-server::css_060_a_donation_of_an_unsaved_counter_is_taken", "cs-storage::sqlite::clan_tests::css_060_061_a_counter_changed_in_memory_is_written_with_the_pending_state"]
 
 [id."CSS-061"]
 file = "49-clans-social-server.md"
-implemented = ["crates/cs-server/src/clans/points.rs::finish_refunds", "crates/cs-server/src/clans/requests.rs::allows_refund", "crates/cs-server/src/clans/points.rs::has_refunds"]
-tested = ["cs-server::t_css_07_national_points_donate_share_and_refund", "cs-server::t_css_07_refunds_on_leave_and_removal", "cs-server::css_061_stat_counter_refunds_on_leave", "cs-server::css_061_stat_counter_refunds_on_removal_online_and_offline", "cs-server::css_061_national_points_refund_on_leave", "cs-storage::sqlite::clan_tests::css_045_060_086_counters_symbols_alliances_and_pending_entries", "cs-server::css_065_071_a_refunded_leave_that_demotes_the_clan_dissolves_its_alliance", "cs-server::css_156_a_refunded_leave_holds_its_character_until_written"]
+implemented = ["crates/cs-server/src/clans/points.rs::finish_refunds", "crates/cs-server/src/clans/requests.rs::allows_refund", "crates/cs-server/src/clans/points.rs::has_refunds", "crates/cs-storage/src/sqlite.rs::write_pending_state", "crates/cs-server/src/zone/clans.rs::reserve_clan_counter"]
+tested = ["cs-server::t_css_07_national_points_donate_share_and_refund", "cs-server::t_css_07_refunds_on_leave_and_removal", "cs-server::css_061_stat_counter_refunds_on_leave", "cs-server::css_061_stat_counter_refunds_on_removal_online_and_offline", "cs-server::css_061_national_points_refund_on_leave", "cs-storage::sqlite::clan_tests::css_045_060_086_counters_symbols_alliances_and_pending_entries", "cs-server::css_065_071_a_refunded_leave_that_demotes_the_clan_dissolves_its_alliance", "cs-server::css_156_a_refunded_leave_holds_its_character_until_written", "cs-server::css_061_a_refund_onto_an_unsaved_counter_is_written", "cs-storage::sqlite::clan_tests::css_060_061_a_counter_changed_in_memory_is_written_with_the_pending_state"]
 
 [id."CSS-062"]
 file = "49-clans-social-server.md"
@@ -22716,8 +23086,8 @@ tested = ["cs-server::dimensions_and_rgba_lengths_are_bounded", "cs-server::quan
 
 [id."CSS-086"]
 file = "49-clans-social-server.md"
-implemented = ["crates/cs-server/src/clans/symbols.rs::symbol_check", "crates/cs-server/src/clans/symbols.rs::symbol_upload", "crates/cs-storage/src/sqlite/clans.rs"]
-tested = ["cs-server::t_css_11_symbol_normalization_payment_distribution_and_clear", "cs-server::t_css_11_symbol_upload_pixels_versions_payment_and_clear", "cs-storage::sqlite::clan_tests::css_045_060_086_counters_symbols_alliances_and_pending_entries", "cs-server::css_156_failed_alliance_symbol_and_war_writes_answer_other"]
+implemented = ["crates/cs-server/src/clans/symbols.rs::symbol_check", "crates/cs-server/src/clans/symbols.rs::symbol_upload", "crates/cs-storage/src/sqlite/clans.rs", "crates/cs-storage/src/sqlite.rs::write_pending_state"]
+tested = ["cs-server::t_css_11_symbol_normalization_payment_distribution_and_clear", "cs-server::t_css_11_symbol_upload_pixels_versions_payment_and_clear", "cs-storage::sqlite::clan_tests::css_045_060_086_counters_symbols_alliances_and_pending_entries", "cs-server::css_156_failed_alliance_symbol_and_war_writes_answer_other", "cs-server::css_086_a_symbol_cost_covered_by_unsaved_money_is_taken", "cs-storage::sqlite::clan_tests::css_023_086_a_cost_covered_by_unsaved_money_is_taken_with_the_pending_state"]
 
 [id."CSS-087"]
 file = "49-clans-social-server.md"
@@ -23054,7 +23424,7 @@ tested = ["cs-server::t_war_06_party_kill_standing_money_and_outside_kills", "cs
 [id."WAR-042"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/kills.rs::war_awards", "crates/cs-server/src/war/kills.rs::take_held_war_awards", "crates/cs-server/src/war/kills.rs::finish_war_awards", "crates/cs-server/src/war/kills.rs::hold_war_award", "crates/cs-server/src/war/kills.rs::award_offline", "crates/cs-server/src/war/kills.rs::apply_offline", "crates/cs-server/src/war/points.rs::adjust_absent", "crates/cs-server/src/zone/simulation.rs::hand_back_war_awards", "crates/cs-server/src/war/points.rs::adjust_character", "crates/cs-server/src/war/objectives.rs::tally_points"]
-tested = ["cs-server::t_war_06_party_kill_standing_money_and_outside_kills", "cs-server::t_war_08_gm_and_rewards_at_the_minimum_online_and_offline", "cs-server::t_css_07_national_points_donation_and_award_share_one_tick", "cs-server/tests/unit_server/war_fights.rs::war_040_042_043_kills_count_once_and_apply_clamped_points_and_money", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_for_a_character_changing_zone_applies_on_arrival_once", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_during_a_pending_event_write_applies_once_after_it", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_waiting_on_a_write_reaches_a_character_that_left_through_storage", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_for_a_character_offline_when_made_is_dropped", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_for_a_character_back_in_the_world_applies_once", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_for_a_character_selected_again_applies_once", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_handed_to_an_abandoned_selection_is_stored_once", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_dropped_after_the_offline_write_rounds_run_out", "cs-storage::sqlite::war_tests::war_062_payouts_follow_the_reward_snapshot_once_each_against_the_characters_revision", "cs-server/tests/unit_server/quest_runs.rs::nqs_047_a_national_points_reward_reaches_the_stored_standing"]
+tested = ["cs-server::t_war_06_party_kill_standing_money_and_outside_kills", "cs-server::t_war_08_gm_and_rewards_at_the_minimum_online_and_offline", "cs-server::t_css_07_national_points_donation_and_award_share_one_tick", "cs-server/tests/unit_server/war_fights.rs::war_040_042_043_kills_count_once_and_apply_clamped_points_and_money", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_for_a_character_changing_zone_applies_on_arrival_once", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_during_a_pending_event_write_applies_once_after_it", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_waiting_on_a_write_reaches_a_character_that_left_through_storage", "cs-server/tests/unit_server/war_fights.rs::war_042_kill_award_for_a_character_offline_when_made_is_dropped", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_for_a_character_back_in_the_world_applies_once", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_for_a_character_selected_again_applies_once", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_handed_to_an_abandoned_selection_is_stored_once", "cs-server/tests/unit_server/war_fights.rs::war_042_held_award_dropped_after_the_offline_write_rounds_run_out", "cs-storage::sqlite::war_tests::war_062_payouts_follow_the_reward_snapshot_once_each_against_the_characters_revision", "cs-server/tests/unit_server/quest_runs.rs::nqs_047_a_national_points_reward_reaches_the_stored_standing", "cs-server/tests/unit_server/war_rulers.rs::war_042_a_points_award_keeps_an_unsaved_sale"]
 
 [id."WAR-043"]
 file = "4A-war-server.md"
@@ -23233,7 +23603,7 @@ tested = ["cs-server/tests/unit_server/war_rulers.rs::war_093_ruler_commands_che
 [id."WAR-094"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/treasury.rs::tax", "crates/cs-server/src/war/treasury.rs::apply_treasury", "crates/cs-server/src/war/treasury.rs::commit_taxed_purchase"]
-tested = ["cs-server::t_war_11_rulers_election_impeachment_treasury_and_map_vote", "cs-server/tests/unit_server/war_rulers.rs::war_090_094_one_ruler_rate_tax_split_introduction_and_collect"]
+tested = ["cs-server::t_war_11_rulers_election_impeachment_treasury_and_map_vote", "cs-server/tests/unit_server/war_rulers.rs::war_090_094_one_ruler_rate_tax_split_introduction_and_collect", "cs-server/tests/unit_server/war_rulers.rs::war_094_a_collected_fund_keeps_an_unsaved_sale", "cs-storage::sqlite::realm_tests::war_094_101_103_106_money_writes_keep_the_pending_state_they_carry"]
 
 [id."WAR-095"]
 file = "4A-war-server.md"
@@ -23248,7 +23618,7 @@ tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-ser
 [id."WAR-101"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/siege.rs::siege_request", "crates/cs-server/src/war/siege.rs::select", "crates/cs-server/src/war/siege.rs::load_schedules"]
-tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_full_registration_gm_open_assault_and_owner_only_cloak", "cs-server::war_101_loads_nested_siege_schedule_and_rejects_bad_time", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically"]
+tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_full_registration_gm_open_assault_and_owner_only_cloak", "cs-server::war_101_loads_nested_siege_schedule_and_rejects_bad_time", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically", "cs-server/tests/unit_server/war_siege.rs::war_101_a_siege_fee_keeps_an_unsaved_sale", "cs-storage::sqlite::realm_tests::war_094_101_103_106_money_writes_keep_the_pending_state_they_carry"]
 
 [id."WAR-102"]
 file = "4A-war-server.md"
@@ -23278,7 +23648,7 @@ file = "4A-war-server.md"
 # write its place after the familiar's record, with the fee (pay_castle_entry), else with its price, else on its own
 # (pay_warp_price with price 0, no row); the in-memory place changes only then.
 implemented = ["crates/cs-server/src/war/siege.rs::siege_request", "crates/cs-server/src/war/castles.rs::pay_castle_entry", "crates/cs-server/src/zone/warp.rs::fire_warp", "crates/cs-server/src/zone/warp.rs::finish_queued_warps", "crates/cs-server/src/zone/inventory.rs::pay_warp_price", "crates/cs-server/src/war/castles.rs::check_castle_entry", "crates/cs-server/src/war/treasury.rs::commit_taxed_purchase", "crates/cs-server/src/zone/live.rs::transfer_admitted", "crates/cs-server/src/zone/live.rs::place_warp", "crates/cs-server/src/zone/live.rs::place_corrected", "crates/cs-server/src/zone/respawn.rs::respawn", "crates/cs-server/src/zone/familiars/mod.rs::record_owner_familiar_dismissal", "crates/cs-server/src/zone/familiars/mod.rs::finish_owner_companions", "crates/cs-server/src/zone/live.rs::place_arrival", "crates/cs-server/src/war/zone_hooks.rs::transfer_with_war_admission", "crates/cs-server/src/war/zone_hooks.rs::place_from_event", "crates/cs-server/src/zone/warp.rs::allowed"]
-tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_castle_shop_tax_settlement_and_rate_reset", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_102_103_castle_town_tax_up_to_its_maximum_and_rate_reset", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_q2394_a_refused_zone_change_keeps_the_familiar_statuses_trade_and_window", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_failed_familiar_record_or_payment_costs_nothing_and_keeps_the_familiar", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_war_send_home_and_a_gm_move_into_a_fee_zone_pay_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_respawn_into_a_fee_zone_pays_nothing_and_a_refused_one_changes_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2410_a_town_return_skill_landing_script_placement_and_replay_arrival_pay_no_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2410_a_charged_warp_keeps_its_price_until_its_last_check", "cs-server/tests/unit_server/war_duels.rs::war_081_q2410_a_refused_duel_return_keeps_hp_and_mp_and_a_return_refills", "cs-server/tests/unit_server/war_siege.rs::war_103_isv_110_q2417_a_paid_entry_fee_logs_a_war_row_to_the_castle", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2417_a_free_warp_refused_by_its_familiar_record_keeps_its_place"]
+tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_castle_shop_tax_settlement_and_rate_reset", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_102_103_castle_town_tax_up_to_its_maximum_and_rate_reset", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_q2394_a_refused_zone_change_keeps_the_familiar_statuses_trade_and_window", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_failed_familiar_record_or_payment_costs_nothing_and_keeps_the_familiar", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_war_send_home_and_a_gm_move_into_a_fee_zone_pay_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_respawn_into_a_fee_zone_pays_nothing_and_a_refused_one_changes_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2410_a_town_return_skill_landing_script_placement_and_replay_arrival_pay_no_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2410_a_charged_warp_keeps_its_price_until_its_last_check", "cs-server/tests/unit_server/war_duels.rs::war_081_q2410_a_refused_duel_return_keeps_hp_and_mp_and_a_return_refills", "cs-server/tests/unit_server/war_siege.rs::war_103_isv_110_q2417_a_paid_entry_fee_logs_a_war_row_to_the_castle", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2417_a_free_warp_refused_by_its_familiar_record_keeps_its_place", "cs-server/tests/unit_server/war_siege.rs::war_103_an_entry_fee_keeps_an_unsaved_sale", "cs-storage::sqlite::realm_tests::war_094_101_103_106_money_writes_keep_the_pending_state_they_carry"]
 
 [id."WAR-104"]
 file = "4A-war-server.md"
@@ -23292,8 +23662,8 @@ tested = ["cs-server::t_war_12_cloak_money_points_palette_repaint_and_free_colou
 
 [id."WAR-106"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/castles.rs::castle_at_npc", "crates/cs-server/src/war/castles.rs::monument_standing", "crates/cs-server/src/war/castles.rs::broadcast_siege_standings", "crates/cs-server/src/war/siege.rs::refund", "crates/cs-server/src/war/cloaks.rs::cloak_points"]
-tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_full_registration_gm_open_assault_and_owner_only_cloak", "cs-server::t_war_12_cloak_money_points_palette_repaint_and_free_colour", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_105_106_cloak_money_points_palette_repaint_and_free_colour", "cs-server/tests/unit_server/war_siege.rs::war_104_105_106_full_registration_assault_and_owner_only_cloak", "cs-server::css_063_cloak_points_spent_reach_the_members"]
+implemented = ["crates/cs-server/src/war/castles.rs::castle_at_npc", "crates/cs-server/src/war/castles.rs::monument_standing", "crates/cs-server/src/war/castles.rs::broadcast_siege_standings", "crates/cs-server/src/war/siege.rs::refund", "crates/cs-server/src/war/cloaks.rs::cloak_points", "crates/cs-server/src/war/cloaks.rs::cloak_list"]
+tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_full_registration_gm_open_assault_and_owner_only_cloak", "cs-server::t_war_12_cloak_money_points_palette_repaint_and_free_colour", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_105_106_cloak_money_points_palette_repaint_and_free_colour", "cs-server/tests/unit_server/war_siege.rs::war_104_105_106_full_registration_assault_and_owner_only_cloak", "cs-server::css_063_cloak_points_spent_reach_the_members", "cs-server/tests/unit_server/war_siege.rs::war_106_a_cloak_price_covered_by_unsaved_money_is_paid", "cs-server/tests/unit_server/war_siege.rs::war_106_q2524_the_cloak_list_carries_up_to_1024_designs", "cs-server/tests/unit_server/war_siege.rs::war_106_a_cloak_payment_keeps_an_unsaved_sale", "cs-storage::sqlite::realm_tests::war_094_101_103_106_money_writes_keep_the_pending_state_they_carry"]
 
 [id."WAR-110"]
 file = "4A-war-server.md"

@@ -11,6 +11,7 @@ use cs_storage::castles::{Castle, CastleCommit, SiegeApplicant};
 use cs_storage::{SqliteStorage, Storage};
 
 use super::clans::{Player, Social, seed_clan_with};
+use super::unsaved_sale::{fill_bag_saved, kept, sell, selling};
 use super::war_life::next;
 use super::*;
 
@@ -824,6 +825,142 @@ async fn css_063_cloak_points_spent_reach_the_members() {
     };
     assert_eq!(spent.value, Some(16));
     drop((chief, member));
+    social.world.end().await;
+}
+
+/// WAR-106 (Q-2524): a `CloakList` carries every listed design up to 1,024, by id: all 498 of a
+/// table with 498, the first 1,024 of one with 1,100.
+#[tokio::test]
+async fn war_106_q2524_the_cloak_list_carries_up_to_1024_designs() {
+    let _timed = Timed::start("war_106_q2524");
+    for (rows, listed) in [(498u16, 498u16), (1_100, 1_024)] {
+        let mut cloaks = String::new();
+        let mut prices = String::from("cloak,price,clan_points,min_tier,max_grade,owner_only,listed\n");
+        for id in 1..=rows {
+            cloaks.push_str(&format!("[[row]]\nid={id}\nplug_model={id}\n"));
+            prices.push_str(&format!("{id},1,0,1,0,false,true\n"));
+        }
+        let content = content("[]", SIEGE)
+            .file("tables/clan_cloaks.toml", &cloaks)
+            .file("tables/clan_cloak_prices.csv", &prices);
+        let players: [Player; 2] = [("Admin", 1, 1), ("Chief", 1, 1)];
+        let (social, _) = launch(content, &players, None, |db, ids| {
+            clan(db, &[ids[1]], "Falcons", 0, 2, 40);
+        })
+        .await;
+        let (mut chief, npcs) = join(&social, "Chief", 1).await;
+        chief.interact(npcs[&9]).unwrap();
+        let S::CloakList(list) = next(&mut chief, |m| matches!(m, S::CloakList(_))).await else {
+            unreachable!()
+        };
+        let ids: Vec<u16> = list.cloaks.iter().map(|row| row.cloak).collect();
+        assert_eq!(ids, (1..=listed).collect::<Vec<_>>(), "{rows} rows");
+        drop(chief);
+        social.world.end().await;
+    }
+}
+
+/// WAR-106 (engine#216): a cloak whose price (1,000) only money edited in memory covers (a GM
+/// `money` to 1,600, saved 100) is bought at once: the castle write takes the price from the live
+/// money and 600 is saved.
+#[tokio::test]
+async fn war_106_a_cloak_price_covered_by_unsaved_money_is_paid() {
+    let _timed = Timed::start("war_106_unsaved_money");
+    let players: [Player; 2] = [("Admin", 1, 1), ("Chief", 1, 1)];
+    let (social, _) = launch(content("[]", SIEGE), &players, None, |db, ids| {
+        clan(db, &[ids[1]], "Falcons", 0, 2, 40);
+    })
+    .await;
+    let (mut gm, _) = join(&social, "Admin", 0).await;
+    let (mut chief, npcs) = join(&social, "Chief", 1).await;
+    let npc = npcs[&9];
+    assert!(gm_reply(&mut gm, "money +1500 Chief").await.ok);
+    assert_eq!(money(&social, 1).await, 100, "the edit is not saved yet");
+    chief.interact(npc).unwrap();
+    next(&mut chief, |m| matches!(m, S::CloakList(_))).await;
+    buy(&mut chief, npc, 6, 0, Code::Ok).await;
+    assert_eq!(money(&social, 1).await, 600);
+    assert_eq!(social.stored_clan("Falcons").await.unwrap().cloak, 6);
+    drop((gm, chief));
+    social.world.end().await;
+}
+
+/// WAR-106 (engine#216): an unsaved NPC sale (the item gone and 300 more money in memory only),
+/// then a cloak bought at once for 25: storage as a stop would load it has the item gone and 375.
+#[tokio::test]
+async fn war_106_a_cloak_payment_keeps_an_unsaved_sale() {
+    let _timed = Timed::start("war_106_unsaved_sale");
+    let players: [Player; 2] = [("Admin", 1, 1), ("Chief", 1, 1)];
+    let (social, _) = launch(selling(content("[]", SIEGE)), &players, None, |db, ids| {
+        clan(db, &[ids[1]], "Falcons", 0, 2, 40);
+        fill_bag_saved(db, ids[1]);
+    })
+    .await;
+    let (mut chief, npcs) = join(&social, "Chief", 1).await;
+    let id = social.ids[1];
+    assert_eq!(sell(&social, &mut chief, npcs[&12], id).await, 100);
+    chief.interact(npcs[&9]).unwrap();
+    next(&mut chief, |m| matches!(m, S::CloakList(_))).await;
+    buy(&mut chief, npcs[&9], 1, 0, Code::Ok).await;
+    kept(&social, id, 375).await;
+    drop(chief);
+    social.world.end().await;
+}
+
+/// WAR-101 (engine#216): an unsaved NPC sale, then a siege application at once, paying the fee
+/// of 30: storage as a stop would load it has the item gone and 370.
+#[tokio::test]
+async fn war_101_a_siege_fee_keeps_an_unsaved_sale() {
+    let _timed = Timed::start("war_101_unsaved_sale");
+    let players: [Player; 3] = [("Admin", 1, 1), ("Owner", 1, 1), ("Chief", 1, 1)];
+    let (social, clock) = launch(selling(content("[]", SIEGE)), &players, Some(-1), |db, ids| {
+        clan(db, &[ids[1]], "Bastion", 0, 1, 0);
+        clan(db, &[ids[2]], "Falcons", 1, 1, 0);
+        fill_bag_saved(db, ids[2]);
+    })
+    .await;
+    let clock = clock.unwrap();
+    let (mut gm, _) = join(&social, "Admin", 0).await;
+    let (mut chief, npcs) = join(&social, "Chief", 2).await;
+    assert!(gm_reply(&mut gm, "castle owner 1 Bastion").await.ok);
+    clock.set(0);
+    social.war_tick().await.unwrap();
+    let id = social.ids[2];
+    assert_eq!(sell(&social, &mut chief, npcs[&12], id).await, 100);
+    open(&mut chief, npcs[&7], p::SiegeWindow::Guard).await;
+    let applied = ask(&mut chief, request(npcs[&7], Op::Apply), Code::Ok).await;
+    assert_eq!(applied.fee, Some(30));
+    kept(&social, id, 370).await;
+    drop((gm, chief));
+    social.world.end().await;
+}
+
+/// WAR-103 (engine#216): an unsaved NPC sale, then a walk into the keep paying the entry fee of
+/// 20: storage as a stop would load it has the item gone, 380, and the keep.
+#[tokio::test]
+async fn war_103_an_entry_fee_keeps_an_unsaved_sale() {
+    let _timed = Timed::start("war_103_unsaved_sale");
+    let players: [Player; 1] = [("Admin", 1, 1)];
+    let (social, _) = launch(selling(gated(content("[]", SIEGE))), &players, None, |db, ids| {
+        store_fee(db, 20);
+        fill_bag_saved(db, ids[0]);
+    })
+    .await;
+    let (mut gm, entity, zone) = join_entry(&social, "Admin", 0).await;
+    let shop = zone
+        .entities
+        .iter()
+        .find(|spawn| spawn.template == 12)
+        .map(|spawn| spawn.id)
+        .unwrap();
+    let id = social.ids[0];
+    assert_eq!(sell(&social, &mut gm, shop, id).await, 100);
+    step_to(&social, &mut gm, entity, 1, 4.4).await;
+    let arrived = arrival(&mut gm).await;
+    assert!(matches!(arrived, Ok(2)), "{arrived:?}");
+    kept(&social, id, 380).await;
+    assert_eq!(social.saved(id).await.zone, 2);
+    drop(gm);
     social.world.end().await;
 }
 

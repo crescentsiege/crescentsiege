@@ -133,7 +133,7 @@ pub struct WarRewardItem {
 }
 
 /// Prepared inventory and balances for the next durable reward cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WarPayout {
     pub character: CharId,
     pub previous_revision: u64,
@@ -145,10 +145,14 @@ pub struct WarPayout {
     pub money: u64,
     pub inventory: Option<Vec<crate::InventorySlot>>,
     pub requires_absent: Vec<u32>,
+    /// The character's state in memory the payout was planned from (engine#216), written first in
+    /// the payout's transaction at `previous_revision`, so items or stats edited since the last
+    /// save are kept with the money the payout writes. `None` for a state read from storage.
+    pub pending: Option<Box<crate::CharacterState>>,
 }
 
 /// Saves an instance, optionally recording and pruning its result in the same transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WarCommit {
     pub world: WorldId,
     pub instance: WarInstance,

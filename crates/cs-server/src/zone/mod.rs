@@ -591,12 +591,36 @@ impl Resident {
     }
 
     fn persistent_state(&self) -> CharacterState {
-        let mut state = self.character.state.clone();
-        // CHA-005: the class is saved with the level (a GM `class` or an NPC class change, engine #96).
-        state.class = Some(self.character.class);
-        strip_familiar_places(&mut state, self.familiar.area);
-        state
+        persistent_state(&self.character.state, self.character.class, self.familiar.area)
     }
+}
+
+/// engine#216: `character`'s state as a character save writes it (see [`persistent_state`]), for a
+/// paid write that stores its money to carry and write first, in the same transaction, so that
+/// items or stats edited in memory since the last save are kept with that money.
+pub(crate) fn pending_state(
+    character: &cs_storage::Character,
+    familiar_area: Option<u8>,
+) -> Option<Box<CharacterState>> {
+    Some(Box::new(persistent_state(
+        &character.state,
+        character.class,
+        familiar_area,
+    )))
+}
+
+/// The state a character save writes from a resident's `state` in memory: with its class, without
+/// the places of its familiar area (stored with the familiar).
+pub(crate) fn persistent_state(
+    state: &CharacterState,
+    class: u16,
+    familiar_area: Option<u8>,
+) -> CharacterState {
+    let mut state = state.clone();
+    // CHA-005: the class is saved with the level (a GM `class` or an NPC class change, engine #96).
+    state.class = Some(class);
+    strip_familiar_places(&mut state, familiar_area);
+    state
 }
 
 fn strip_familiar_places(state: &mut CharacterState, area: Option<u8>) {

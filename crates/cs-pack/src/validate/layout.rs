@@ -68,4 +68,42 @@ mod tests {
             fs::write(file, valid).unwrap();
         }
     }
+
+    #[test] // UIS-036 (Q-2514), PKG-091: a progress control's trail image (role 2) passes the build's layout check.
+    fn uis_036_q2514_a_progress_trail_image_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let out = temp.path().join("store");
+        fs::create_dir_all(input.join("ui")).unwrap();
+        fs::create_dir_all(input.join("profile")).unwrap();
+        fs::write(input.join("package.toml"), "name = 'test'\nversion = '1.0.0'").unwrap();
+        fs::write(
+            input.join("profile/profile.toml"),
+            "name = 'test'\nversion = '1.0.0'\nprofile_api = '3.0'",
+        )
+        .unwrap();
+        let layout_id = "ui/bar.cslayout";
+        let image = |role: u32| {
+            format!("[[root.children.children]]\nkind = 'image'\nrect = [0,0,30,4]\nrole = {role}\n")
+        };
+        let source = format!(
+            "format = 1\ndesign_size = [1024,768]\n[root]\nkind = 'window'\nrect = [0,0,30,20]\n\
+             [[root.children]]\nkind = 'progress'\nid = 'bar'\nrect = [0,0,30,4]\n{}{}{}",
+            image(0),
+            image(1),
+            image(2)
+        );
+        fs::write(input.join(layout_id), source).unwrap();
+
+        let store = BlobStore::new(&out, Limits::default());
+        let hash =
+            crate::build::package(&input, &out, None, &store, &crate::progress::Progress::default()).unwrap();
+        let manifest = PackageManifest::read(&store, hash).unwrap();
+        assert!(
+            manifest
+                .assets()
+                .iter()
+                .any(|asset| asset.id.as_str() == layout_id && asset.kind == AssetKind::Layout)
+        );
+    }
 }

@@ -313,8 +313,9 @@ impl FrontRuntime {
         }
     }
 
-    /// HUD-052A (Q-2433): a ranked player's mark texture at the top left of the shown frame's mark area, at the
-    /// texture's own size, drawn with the target bar.
+    /// HUD-052A (Q-2433, Q-2518): a ranked player's mark texture, or the nation texture of a player without a mark
+    /// or of a king, at the top left of the shown frame's mark area, at the texture's own size, drawn with the
+    /// target bar.
     pub(in crate::front) fn target_mark_overlay(&self) -> Option<(cs_ui::NodeId, cs_ui::draw::UiQuad)> {
         use cs_ui::draw::{UiQuad, UiTexture};
         let (window, area, asset) = self.hud.as_ref()?.target_mark()?;
@@ -347,6 +348,8 @@ impl FrontRuntime {
         let nqp = self.nqp_overlay();
         let mut party_overlay = self.party_overlay();
         self.mail_icon_overlay(&mut party_overlay);
+        let mut overlay_controls = Vec::new();
+        self.mail_count_overlays(&mut overlay_controls);
         self.cloak_shop_overlay(&mut party_overlay);
         party_overlay.extend(self.map_vote_overlay());
         party_overlay.extend(self.target_mark_overlay());
@@ -373,6 +376,7 @@ impl FrontRuntime {
             MapDraw {
                 nqp,
                 party_overlay: &party_overlay,
+                overlay_controls: &overlay_controls,
                 area_models: &area_models,
                 symbol_preview: symbol_preview.as_ref(),
                 world_map: world_map.as_ref(),

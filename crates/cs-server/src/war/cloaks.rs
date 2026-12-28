@@ -18,6 +18,9 @@ use crate::{clans::api::ClanService, content::ContentError};
 
 use super::{Wars, data};
 
+/// WAR-106 (Q-2524): the most rows a `CloakList` carries, the bound of its `cloaks` (specs/32).
+const CLOAK_LIST_MAX: usize = 1_024;
+
 #[derive(Default)]
 pub(super) struct Settings {
     rows: BTreeMap<u16, Price>,
@@ -123,12 +126,12 @@ impl Wars {
         };
         if let Some(clan) = clans.and_then(|clans| clans.clan_for(character.id)) {
             // WAR-105 (Q-2145): every listed row; tier, grade and `owner_only` are `CloakBuy`'s
-            // checks alone. WAR-106: the first 256 by id.
+            // checks alone. WAR-106 (Q-2524): the first 1,024 by id.
             list.cloaks = config
                 .rows
                 .iter()
                 .filter(|(_, row)| row.listed)
-                .take(256)
+                .take(CLOAK_LIST_MAX)
                 .map(|(&cloak, row)| CloakOffer {
                     cloak,
                     price: row.money,
@@ -146,6 +149,7 @@ impl Wars {
         clans: Option<&ClanService>,
         character: &Character,
         request: &CloakBuy,
+        familiar_area: Option<u8>,
     ) -> Result<Option<u64>, WkcCode> {
         let config = &self.data.cloaks;
         let clans = clans.ok_or(WkcCode::NotMember)?;
@@ -205,6 +209,7 @@ impl Wars {
                 revision: character.state.item_revision,
                 money,
                 arrival: None,
+                pending: crate::zone::pending_state(character, familiar_area),
             }),
             ..CastleCommit::default()
         };

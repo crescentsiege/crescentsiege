@@ -777,6 +777,34 @@ fn iwn_088_q2021_confirm_at_and_layout_nation_default_parse_and_validate() {
     }
 }
 
+// IWN-088 (Q-2506): `text_needed` names the line a service prints for an empty required or secret text; absent, the
+// shared `items.service.text_needed`.
+#[test]
+fn iwn_088_q2506_text_needed_defaults_parses_and_validates() {
+    let profile = load(&source(
+        "[iwn.services.plain]\nfinal_name = false\n\
+         [iwn.services.own]\ntext_needed = 'items.service.seal_text_needed'",
+    ))
+    .unwrap();
+    let rows = Rows::from_profile(&profile);
+    let default = ItemString::ServiceTextNeeded.descriptor().id;
+    assert_eq!(default, "items.service.text_needed");
+    assert_eq!(items_ui::Service::default().text_needed, default);
+    assert_eq!(rows.services["plain"].text_needed, default);
+    assert_eq!(rows.services["own"].text_needed, "items.service.seal_text_needed");
+    for value in [
+        "text_needed = 'Enter a word'",
+        "text_needed = ''",
+        "text_needed = 42",
+        "text_needed = ['items.service.text_needed']",
+    ] {
+        assert!(
+            load(&source(&format!("[iwn.services.sample]\n{value}"))).is_err(),
+            "{value} is refused"
+        );
+    }
+}
+
 // IWN-089A (Q-2414): `run` is absent by default; with it a service names 1 to 64 frames, and optionally the group that
 // holds them and a cover.
 #[test]
@@ -1192,5 +1220,107 @@ fn iwn_063a_q2413_shop_basket_loads_typed_controls_and_rejects_bad_paths() {
     ] {
         let error = load(&source(&basket(cells, tab))).unwrap_err().to_string();
         assert!(error.contains("iwn.shop.basket"), "{cells} {tab}: {error}");
+    }
+}
+
+// IWN-070A (Q-2499): `iwn.found.frames` (up to 32 images, default []), `.frame_time` (seconds above 0, default 0.1),
+// `.uv` (four fractions, default [0, 0, 1, 1]) and `.tint` (u32, default 0x46FFFF80) in `profile/ui/items.toml`.
+#[test]
+fn iwn_070a_q2499_found_keys_default_and_bound() {
+    let defaults = load(&source("")).unwrap();
+    assert_eq!(defaults.list("iwn.found.frames").map(<[_]>::len), Some(0));
+    assert_eq!(defaults.float("iwn.found.frame_time"), Some(0.1));
+    assert_eq!(
+        defaults.get("iwn.found.uv"),
+        Some(&vec![0.0, 0.0, 1.0, 1.0].into())
+    );
+    assert_eq!(defaults.int("iwn.found.tint"), Some(0x46FF_FF80));
+    let frames = |count: usize| {
+        (0..count)
+            .map(|frame| format!("'icons/found_{frame}.ktx2'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let loaded = load(&source(&format!(
+        "[iwn.found]\nframes = [{}]\nframe_time = 0.25\nuv = [0.140625, 0.140625, 0.84375, 0.84375]\ntint = 0x11223344",
+        frames(32)
+    )))
+    .unwrap();
+    assert_eq!(loaded.list("iwn.found.frames").map(<[_]>::len), Some(32));
+    assert_eq!(loaded.float("iwn.found.frame_time"), Some(0.25));
+    assert_eq!(
+        loaded.get("iwn.found.uv"),
+        Some(&vec![0.140625, 0.140625, 0.84375, 0.84375].into())
+    );
+    assert_eq!(loaded.int("iwn.found.tint"), Some(0x1122_3344));
+    for (key, value) in [
+        ("frames", format!("[{}]", frames(33))),
+        ("frames", "[7]".to_owned()),
+        ("frame_time", "0".into()),
+        ("uv", "[0, 0, 1]".into()),
+        ("uv", "[0, 0, 1, 1.5]".into()),
+        ("tint", "4294967296".into()),
+    ] {
+        let error = load(&source(&format!("[iwn.found]\n{key} = {value}"))).unwrap_err();
+        assert!(
+            error.problems.iter().any(|problem| problem.file == items_ui::FILE
+                && problem
+                    .key
+                    .as_deref()
+                    .is_some_and(|found| found.starts_with(&format!("iwn.found.{key}")))),
+            "{key} = {value}: {error}"
+        );
+    }
+}
+
+// IWN-070A (Q-2499): `storage` binds `edit_search` (an entry) and `btn_search` (a button) as optional controls.
+#[test]
+fn iwn_070a_q2499_storage_search_controls_are_optional() {
+    use cs_formats::layout;
+    use cs_profile::engine::items_ui::layouts::Layouts;
+
+    let layout = layout::read(
+        br#"
+        format = 1
+        design_size = [100, 100]
+        [root]
+        id = "root"
+        kind = "window"
+        rect = [0, 0, 100, 100]
+        [[root.children]]
+        id = "edit_search"
+        kind = "entry"
+        font = { role = "default", size = 12 }
+        rect = [0, 0, 50, 20]
+        [[root.children]]
+        id = "btn_search"
+        kind = "button"
+        rect = [50, 0, 70, 20]
+    "#,
+    )
+    .unwrap();
+    let profile = load(&source("")).unwrap();
+    let bindings = Layouts::new(&profile, |_| None).resolve("storage", &layout.root);
+    assert_eq!(bindings.controls["edit_search"], [vec![0]]);
+    assert_eq!(bindings.controls["btn_search"], [vec![1]]);
+    for search in ["edit_search", "btn_search"] {
+        assert!(!bindings.missing.contains(search), "{search}");
+    }
+    assert!(bindings.missing.contains("btn_close"), "{:?}", bindings.missing);
+    let bare = layout::read(
+        br#"
+        format = 1
+        design_size = [100, 100]
+        [root]
+        id = "root"
+        kind = "window"
+        rect = [0, 0, 100, 100]
+    "#,
+    )
+    .unwrap();
+    let bindings = Layouts::new(&profile, |_| None).resolve("storage", &bare.root);
+    for search in ["edit_search", "btn_search"] {
+        assert!(!bindings.controls.contains_key(search), "{search}");
+        assert!(!bindings.missing.contains(search), "{search} is optional");
     }
 }

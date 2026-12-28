@@ -66,6 +66,8 @@ mod clan_features;
 mod clan_holds;
 #[path = "unit_server/clan_last_online.rs"]
 mod clan_last_online;
+#[path = "unit_server/clan_live_payments.rs"]
+mod clan_live_payments;
 #[path = "unit_server/clan_notes.rs"]
 mod clan_notes;
 #[path = "unit_server/clan_refunds.rs"]
@@ -160,6 +162,8 @@ mod stalls;
 mod start_seeds;
 #[path = "unit_server/story.rs"]
 mod story;
+#[path = "unit_server/unsaved_sale.rs"]
+mod unsaved_sale;
 #[path = "unit_server/upgrade.rs"]
 mod upgrade;
 #[path = "unit_server/upgrade_content.rs"]

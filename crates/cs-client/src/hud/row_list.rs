@@ -248,9 +248,8 @@ impl RowList {
             }
             if let Some(button) = row.button
                 && let Some(node) = tree.node_mut(button)
-                && let ControlState::Button(state) = &mut node.control
             {
-                state.set_checked(shown.is_some() && self.selected == Some(entry));
+                node.set_checked(shown.is_some() && self.selected == Some(entry));
             }
         }
         let Some(select) = controls.select else { return };

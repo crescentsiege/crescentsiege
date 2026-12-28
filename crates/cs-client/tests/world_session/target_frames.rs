@@ -29,7 +29,14 @@ const NPC: u32 = 33;
 const PLAYER: u32 = 34;
 const RANKED: u32 = 35;
 const KING: u32 = 36;
+/// An unranked player of nation 1 (every other entity is of nation 2).
+const NATION_ONE: u32 = 37;
 const OBJECT: u32 = 51;
+/// HUD-052A (Q-2518): the nation textures, 5 × 3 and 4 × 4.
+const NATIONS: [(u8, &str, [u32; 2]); 2] = [
+    (1, "ui/marks/nation-1.ktx2", [5, 3]),
+    (2, "ui/marks/nation-2.ktx2", [4, 4]),
+];
 /// Monsters 0, NPCs 1, unranked players 2, kings 3, mark 9 4, objects 5, template 9 by the table 6.
 const SETTING: &str = "frame = { frames = ['frame_0', 'frame_1', 'frame_2', 'frame_3', 'frame_4', 'frame_5', \
     'frame_6'], object = 5, npc = 1, monster = 0, unranked = 2, king = 3, players = [{ marks = [9], frame = 4 }], \
@@ -39,10 +46,16 @@ const SETTING: &str = "frame = { frames = ['frame_0', 'frame_1', 'frame_2', 'fra
 
 /// A 6 × 4 mark texture.
 fn mark_texture() -> Vec<u8> {
+    texture_of([6, 4])
+}
+
+/// A white texture of `width` × `height`.
+fn texture_of([width, height]: [u32; 2]) -> Vec<u8> {
+    let pixels = vec![255; (width * height * 4) as usize];
     texture::write(&WriteTexture {
         info: TextureInfo {
-            width: 6,
-            height: 4,
+            width,
+            height,
             shape: TextureShape::D2,
             payload: Payload::Native(PixelFormat::Rgba8),
             color_space: ColorSpace::Srgb,
@@ -51,16 +64,16 @@ fn mark_texture() -> Vec<u8> {
             metadata: Default::default(),
         },
         supercompression: Supercompression::None,
-        levels: &[&[255; 6 * 4 * 4]],
+        levels: &[&pixels],
         global_data: &[],
     })
     .unwrap()
 }
 
 /// The fixture HUD with seven frames in `target_bar` (each holding a `bar`, the fifth a `mark_pos`), a shared
-/// `player_bar` and a `base_cover`; `frames` sets `hud.target.frame`, and `poll` is `hud.target.hp_poll`.
-fn source(frames: bool, poll: f32) -> MemorySource {
-    let setting = if frames { SETTING } else { "" };
+/// `player_bar` and a `base_cover`; `setting` is the `[target]` table's frame setting (a `frame = …` line or nothing),
+/// and `poll` is `hud.target.hp_poll`.
+fn source_with(setting: &str, poll: f32) -> MemorySource {
     let hud = format!(
         "[target]\nhp_poll = {poll:?}\nobjects = [{{ kind = 1, name = 'hud.fixture.gate' }}]\n{setting}"
     );
@@ -80,6 +93,9 @@ fn source(frames: bool, poll: f32) -> MemorySource {
         format!("[rankings]\nmark_textures = [{{ mark = 9, texture = '{MARK}' }}]\n"),
     )
     .with(MARK, mark_texture());
+    for (_, asset, size) in NATIONS {
+        source.insert(asset, texture_of(size));
+    }
     let path = "ui/hud/target_bar.cslayout";
     let mut layout =
         cs_formats::layout::read(&source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
@@ -154,8 +170,15 @@ fn script() -> WorldScript {
         .at(0, spawn(NPC, EntityKind::Npc, 7, None, None))
         .at(0, spawn(PLAYER, EntityKind::Player, 7, None, None))
         .at(0, spawn(RANKED, EntityKind::Player, 7, Some(9), None))
-        .at(0, spawn(KING, EntityKind::Player, 7, None, Some(1)));
-    for id in [MONSTER, LISTED, NPC, PLAYER, RANKED, KING] {
+        .at(0, spawn(KING, EntityKind::Player, 7, None, Some(1)))
+        .at(0, {
+            let mut spawn = spawn(NATION_ONE, EntityKind::Player, 7, None, None);
+            if let ServerMessage::EntitySpawn { nation, .. } = &mut spawn {
+                *nation = 1;
+            }
+            spawn
+        });
+    for id in [MONSTER, LISTED, NPC, PLAYER, RANKED, KING, NATION_ONE] {
         for hp in [40, 8] {
             script = script.on_send(
                 ClientMessage::TargetHpRequest { target: id },
@@ -196,12 +219,32 @@ fn script() -> WorldScript {
                 },
             )],
         )
+        // Q-2518: the ranked player loses the mark.
+        .on_send(
+            ClientMessage::Emote { action: 7 },
+            [(
+                0,
+                ServerMessage::EntitySocial {
+                    id: RANKED,
+                    social: SocialTag {
+                        clan: None,
+                        mark: 0,
+                        room: None,
+                    },
+                },
+            )],
+        )
 }
 
-/// The session over [`source`], its content loaded as the client loads it, reading each texture's size from the
+/// The session over [`source_with`], its content loaded as the client loads it, reading each texture's size from the
 /// source (LAY-022), so the rank mark is drawn at the texture's own size.
 fn start(frames: bool, poll: f32) -> (FrontRuntime, FrameLoop) {
-    let source = source(frames, poll);
+    start_with(if frames { SETTING } else { "" }, poll)
+}
+
+/// [`start`] with `setting` as the frame setting.
+fn start_with(setting: &str, poll: f32) -> (FrontRuntime, FrameLoop) {
+    let source = source_with(setting, poll);
     let shared = source.clone();
     let (mut front, clock, _) = movement_session_from(script(), &source, |content| {
         let mut loaded =
@@ -361,5 +404,153 @@ fn hud_052a_q2433_without_the_setting_nothing_changes() {
         let expected = if id == OBJECT { 100.0 } else { 50.0 };
         assert_eq!(value(&front, "pro_target"), expected, "{id}");
         assert!(marks(&mut front).is_empty(), "{id}");
+    }
+}
+
+/// HUD-052A (Q-2518): [`SETTING`] with every kind but template 9's in `frame_4`, the frame with `mark_pos`, and with
+/// `marks`, `nation_marks` naming [`NATIONS`].
+fn emblem_setting(marks: bool) -> String {
+    let nation_marks = NATIONS
+        .iter()
+        .map(|(nation, asset, _)| format!("{{ nation = {nation}, texture = '{asset}' }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let marks = if marks {
+        format!("nation_marks = [{nation_marks}], ")
+    } else {
+        String::new()
+    };
+    SETTING
+        .replace(
+            "object = 5, npc = 1, monster = 0, unranked = 2, king = 3",
+            "object = 4, npc = 4, monster = 4, unranked = 4, king = 4",
+        )
+        .replace("mark = 'mark_pos', ", &format!("mark = 'mark_pos', {marks}"))
+}
+
+/// The rank mark and nation textures drawn: their assets and rects.
+fn emblems(front: &mut FrontRuntime) -> Vec<(String, [f32; 4])> {
+    let mut list = UiDrawList::default();
+    front.draw_ui(&mut list);
+    list.quads
+        .iter()
+        .filter_map(|quad| {
+            let asset = quad.texture.asset_id()?;
+            (asset == MARK || NATIONS.iter().any(|(_, nation, _)| *nation == asset))
+                .then(|| (asset.to_owned(), quad.rect))
+        })
+        .collect()
+}
+
+/// `asset`, `size` texels, at the top left of `frame_4/mark_pos` at the UI scale.
+fn at_mark(front: &FrontRuntime, asset: &str, [width, height]: [u32; 2]) -> (String, [f32; 4]) {
+    let (tree, area) = node(front, "frame_4/mark_pos");
+    let [left, top, ..] = tree.node(area).unwrap().rect.map(|edge| edge as f32);
+    let scale = tree.scale().factor() as f32;
+    (
+        asset.to_owned(),
+        [
+            left,
+            top,
+            left + width as f32 * scale,
+            top + height as f32 * scale,
+        ],
+    )
+}
+
+fn nation_texture(front: &FrontRuntime, nation: u8) -> (String, [f32; 4]) {
+    let (_, asset, size) = NATIONS.into_iter().find(|row| row.0 == nation).unwrap();
+    at_mark(front, asset, size)
+}
+
+/// HUD-052A (Q-2518): a player without a rank mark shows their nation's texture in the mark area at its own size, for
+/// each nation; a king does too; a ranked player keeps the rank mark.
+#[test]
+fn hud_052a_q2518_unranked_players_and_kings_show_their_nation_texture() {
+    let (mut front, mut clock) = start_with(&emblem_setting(true), 60.0);
+    let mut picks = PickFixture::default();
+    for (id, nation) in [
+        (NATION_ONE, Some(1)),
+        (PLAYER, Some(2)),
+        (KING, Some(2)),
+        (RANKED, None),
+    ] {
+        select(&mut front, &mut clock, &mut picks, id);
+        target_step(&mut front, &mut clock, &mut picks);
+        assert_eq!(frames_shown(&front), ["frame_4"], "{id}");
+        let expected = match nation {
+            Some(nation) => nation_texture(&front, nation),
+            None => at_mark(&front, MARK, [6, 4]),
+        };
+        assert_eq!(emblems(&mut front), [expected], "{id}");
+    }
+}
+
+/// HUD-052A (Q-2518): monsters, NPCs and objects show no nation texture, though their frame has the mark area.
+#[test]
+fn hud_052a_q2518_monsters_npcs_and_objects_show_no_nation_texture() {
+    let (mut front, mut clock) = start_with(&emblem_setting(true), 60.0);
+    let mut picks = PickFixture::default();
+    for (id, frame) in [
+        (MONSTER, "frame_4"),
+        (NPC, "frame_4"),
+        (OBJECT, "frame_4"),
+        (LISTED, "frame_6"),
+    ] {
+        select(&mut front, &mut clock, &mut picks, id);
+        target_step(&mut front, &mut clock, &mut picks);
+        assert!(target_bar(&front).visible(), "{id}");
+        assert_eq!(frames_shown(&front), [frame], "{id}");
+        assert!(emblems(&mut front).is_empty(), "{id}");
+    }
+}
+
+/// HUD-052A (Q-2518): while a player stays selected, gaining a rank mark swaps the nation texture for the mark,
+/// becoming king swaps it back whatever the mark, and a ranked player losing the mark shows the nation texture.
+#[test]
+fn hud_052a_q2518_a_mark_gained_or_lost_while_selected_swaps_the_textures() {
+    let (mut front, mut clock) = start_with(&emblem_setting(true), 60.0);
+    let mut picks = PickFixture::default();
+    select(&mut front, &mut clock, &mut picks, PLAYER);
+    target_step(&mut front, &mut clock, &mut picks);
+    assert_eq!(emblems(&mut front), [nation_texture(&front, 2)]);
+    for (action, mark) in [(5, true), (6, false)] {
+        front.send_world(ClientMessage::Emote { action }).unwrap();
+        target_step(&mut front, &mut clock, &mut picks);
+        target_step(&mut front, &mut clock, &mut picks);
+        assert_eq!(front.world_target(), Some(Selection::Entity(PLAYER)));
+        let expected = if mark {
+            at_mark(&front, MARK, [6, 4])
+        } else {
+            nation_texture(&front, 2)
+        };
+        assert_eq!(emblems(&mut front), [expected], "{action}");
+    }
+    select(&mut front, &mut clock, &mut picks, RANKED);
+    target_step(&mut front, &mut clock, &mut picks);
+    assert_eq!(emblems(&mut front), [at_mark(&front, MARK, [6, 4])]);
+    front.send_world(ClientMessage::Emote { action: 7 }).unwrap();
+    target_step(&mut front, &mut clock, &mut picks);
+    target_step(&mut front, &mut clock, &mut picks);
+    assert_eq!(front.world_target(), Some(Selection::Entity(RANKED)));
+    assert_eq!(emblems(&mut front), [nation_texture(&front, 2)]);
+}
+
+/// HUD-052A (Q-2518): without `nation_marks` an unranked player and a king show nothing in the mark area; a ranked
+/// player keeps the rank mark.
+#[test]
+fn hud_052a_q2518_an_empty_nation_list_draws_nothing() {
+    let (mut front, mut clock) = start_with(&emblem_setting(false), 60.0);
+    let mut picks = PickFixture::default();
+    for id in [NATION_ONE, PLAYER, KING, RANKED] {
+        select(&mut front, &mut clock, &mut picks, id);
+        target_step(&mut front, &mut clock, &mut picks);
+        assert_eq!(frames_shown(&front), ["frame_4"], "{id}");
+        let drawn = emblems(&mut front);
+        if id == RANKED {
+            assert_eq!(drawn, [at_mark(&front, MARK, [6, 4])]);
+        } else {
+            assert!(drawn.is_empty(), "{id}: {drawn:?}");
+        }
     }
 }

@@ -547,7 +547,7 @@ fn t_msg_30_war_messages_round_trip_at_their_bounds() {
                             price: u64::MAX,
                             clan_points: u64::MAX
                         };
-                        256
+                        1024
                     ]
                 ),
                 tint_points: bound!(full, None, Some(u64::MAX)),

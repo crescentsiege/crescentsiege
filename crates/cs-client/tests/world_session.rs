@@ -4016,6 +4016,98 @@ fn srv_003_shutdown_countdown_notice_shows_seconds() {
     run_until(&mut front, &mut clock, shows("[server.shutdown_countdown]"));
 }
 
+#[path = "world_session/child_dialogs.rs"]
+mod child_dialogs;
+/// UIS-065 (Q-2487): text controls known to lie on a run-time icon without being drawn again over it, as
+/// `window/control`, each with its reason. [`texts_under_icons`] leaves them out.
+const UNDER_ICON_ALLOWED: &[(&str, &str)] = &[];
+
+/// UIS-065 (Q-2487): the shown text controls of every visible window that lie on a run-time icon (a quad `icon`
+/// picks) and are not drawn again after it, as `window/control`, sorted: such a text hides under the icon. A text
+/// counts as drawn again when a glyph inside its rectangle follows the last icon over it in the drawing order. An icon
+/// where a window in front of the text's window covers the text belongs to that window: it does not count.
+fn texts_under_icons(front: &mut FrontRuntime, icon: impl Fn(&cs_ui::draw::UiQuad) -> bool) -> Vec<String> {
+    use cs_formats::layout::NodeKind;
+    use cs_ui::draw::{UiDrawList, UiTexture};
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    let icons: Vec<_> = draw
+        .quads
+        .iter()
+        .enumerate()
+        .filter(|(_, quad)| icon(quad))
+        .map(|(index, quad)| (index, quad.rect))
+        .collect();
+    let glyphs: Vec<_> = draw
+        .quads
+        .iter()
+        .enumerate()
+        .filter(|(_, quad)| matches!(quad.texture, UiTexture::GlyphAtlas(_)))
+        .map(|(index, quad)| {
+            let [l, t, r, b] = quad.rect;
+            (index, [(l + r) / 2.0, (t + b) / 2.0])
+        })
+        .collect();
+    let overlaps = |[l, t, r, b]: [f32; 4], [x0, y0, x1, y1]: [f32; 4]| l < x1 && x0 < r && t < y1 && y0 < b;
+    let clip =
+        |[l, t, r, b]: [f32; 4], [x0, y0, x1, y1]: [f32; 4]| [l.max(x0), t.max(y0), r.min(x1), b.min(y1)];
+    let mut found = Vec::new();
+    let windows: Vec<_> = front.ui.windows.visible().map(|(_, window)| window).collect();
+    for (depth, window) in windows.iter().enumerate() {
+        let tree = &window.tree;
+        let in_front = |[l, t, r, b]: [f32; 4]| {
+            let [x, y] = [(l + r) / 2.0, (t + b) / 2.0];
+            windows.iter().take(depth).any(|front| {
+                let [fl, ft, fr, fb] = front.rect().map(|n| n as f32);
+                (fl..fr).contains(&x) && (ft..fb).contains(&y)
+            })
+        };
+        for (_, node) in tree.visible_nodes() {
+            let shown = match (&node.kind, node.text.as_deref()) {
+                (NodeKind::Text(_), Some(text)) => !text.is_empty(),
+                (NodeKind::Text(spec), None) => spec.text.is_some(),
+                _ => false,
+            };
+            if !shown {
+                continue;
+            }
+            let rect = node.rect.map(|n| n as f32);
+            let Some(last) = icons
+                .iter()
+                .filter(|(_, icon)| overlaps(*icon, rect) && !in_front(clip(*icon, rect)))
+                .map(|&(index, _)| index)
+                .max()
+            else {
+                continue;
+            };
+            let [l, t, r, b] = rect;
+            if glyphs
+                .iter()
+                .any(|&(index, [x, y])| index > last && (l..=r).contains(&x) && (t..=b).contains(&y))
+            {
+                continue;
+            }
+            let mut path = vec![node.control_id.clone()];
+            let mut parent = node.parent();
+            while let Some(up) = parent
+                .and_then(|up| tree.node(up))
+                .filter(|up| up.parent().is_some())
+            {
+                path.push(up.control_id.clone());
+                parent = up.parent();
+            }
+            path.reverse();
+            let name = format!("{}/{}", window.name(), path.join("/"));
+            if !UNDER_ICON_ALLOWED.iter().any(|(allowed, _)| *allowed == name) {
+                found.push(name);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 #[path = "world_session/item_windows.rs"]
 mod item_windows;
 
@@ -4068,6 +4160,8 @@ mod model_dimensions;
 mod linked_pick;
 #[path = "world_session/target_frames.rs"]
 mod target_frames;
+#[path = "world_session/target_trail.rs"]
+mod target_trail;
 
 #[path = "world_session/headless.rs"]
 mod headless;

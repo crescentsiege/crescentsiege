@@ -209,10 +209,18 @@ const PARTY_BOARD: &[WindowSpec] = &[
     WindowSpec::descendants("party_ask", &["text_msg", "btn_ok", "btn_cancel"], &[]),
 ];
 
-// Warp selection and zone object interactions (NQP-010 to NQP-013, NQP-032).
+// Warp selection and zone object interactions (NQP-010 to NQP-013, NQP-032); a destination's picture and levels
+// (NQP-032A, optional).
 const WARP_OBJECTS: &[WindowSpec] = &[WindowSpec::descendants(
     "warp_list",
-    &["list_warps", "txt_notice", "btn_ok", "btn_cancel"],
+    &[
+        "list_warps",
+        "txt_notice",
+        "btn_ok",
+        "btn_cancel",
+        "img_picture",
+        "txt_levels",
+    ],
     &[],
 )];
 
@@ -243,6 +251,16 @@ const JOURNAL: &[WindowSpec] = &[
             "txt_help",
             "edit_find",
             "txt_back",
+            "btn_modes_open",
+            "btn_modes_close",
+            "group_modes",
+            "btn_mode_level",
+            "btn_mode_place",
+            "btn_mode_name",
+            "group_matches",
+            "list_matches",
+            "edit_page",
+            "text_hint",
         ],
         &[(
             0,
@@ -253,6 +271,21 @@ const JOURNAL: &[WindowSpec] = &[
     WindowSpec::paths("task_bar", &["base_menu", "btn_menu"], &[])
         .with_search(WindowRole::TaskBar.default_search()),
     WindowSpec::paths("task_bar_sub", &["base_head", "img_head_strip"], &[]),
+];
+
+/// NQP-048 (Q-2501): the guide's search modes, its list of matches and its page entry, and the entry's hint
+/// (Q-2525), used only when bound.
+pub const GUIDE_SEARCH: &[&str] = &[
+    "btn_modes_open",
+    "btn_modes_close",
+    "group_modes",
+    "btn_mode_level",
+    "btn_mode_place",
+    "btn_mode_name",
+    "group_matches",
+    "list_matches",
+    "edit_page",
+    "text_hint",
 ];
 
 // Service help list and page (HLP-030 to HLP-036).
@@ -881,6 +914,11 @@ pub fn expand<T: Tree>(
         // HLP-001 and HLP-020: the helper menu is used when the subbar is configured.
         let requirement = if name == "story_bottom" && path == "txt_skip" {
             Optional { rule: "BLC-042" }
+        } else if name == "warp_list" && matches!(path, "img_picture" | "txt_levels") {
+            // NQP-032A (Q-2488): a destination's picture and levels show where the layout has them.
+            Optional { rule: "NQP-032A" }
+        } else if name == "helper" && GUIDE_SEARCH.contains(&path) {
+            Optional { rule: "NQP-048" }
         } else if name == "task_bar" && !profile.front_data().windows.contains_key("task_bar_sub") {
             Optional { rule: "HLP-020" }
         } else if kinds_in_editor && matches!(path, "grp_note_edit/btn_kind" | "grp_kind") {
@@ -1605,5 +1643,32 @@ rect=[0,0,40,20]
         for path in ["group_0/text_msg", "group_0/btn", "group_0", "btn_ok"] {
             assert!(rows.contains(&path.to_owned()), "{path}: {rows:?}");
         }
+    }
+
+    /// NQP-032A (Q-2488): `warp_list`'s `img_picture` and `txt_levels` are optional: missing, they are reported under
+    /// the rule and nothing else is required; present, they bind.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn nqp_032a_q2488_warp_picture_and_levels_are_optional_controls() {
+        let profile = bound_profile("", "");
+        let empty = layout("");
+        let tree = LayoutTree::new(&empty);
+        let missing = expand(&tree, &profile, "warp_list", 1, None);
+        let optional: Vec<_> = missing.missing_optional().collect();
+        for path in ["img_picture", "txt_levels"] {
+            assert!(optional.contains(&(path, "NQP-032A")), "{path}: {optional:?}");
+            assert!(!missing.missing_required().any(|found| found == path), "{path}");
+        }
+        assert!(missing.missing_required().any(|found| found == "list_warps"));
+        let full = layout(
+            "[[root.children]]\nid='img_picture'\nkind='image'\nrect=[0,0,10,10]\n\
+             [[root.children]]\nid='txt_levels'\nkind='text'\nrect=[0,10,10,20]\nfont={role='ui',size=12}\n",
+        );
+        let tree = LayoutTree::new(&full);
+        let bound = expand(&tree, &profile, "warp_list", 1, None).controls();
+        assert!(
+            bound.contains_key("img_picture") && bound.contains_key("txt_levels"),
+            "{bound:?}"
+        );
     }
 }

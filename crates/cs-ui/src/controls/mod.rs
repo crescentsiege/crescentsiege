@@ -1133,16 +1133,26 @@ pub(crate) fn push_button(
     let used = state.mouse(mouse, events);
     if node.button_visual != ButtonVisual::Blinking {
         // UIS-030 (Q-2502): a hold whose cursor left, or came back before the repeat delay, shows normal.
-        node.button_visual = match (
-            state.pressed() || state.checked(),
-            state.hovered && state.held.is_none(),
-        ) {
-            (true, _) => ButtonVisual::Pressed,
-            (false, true) => ButtonVisual::Hover,
-            _ => ButtonVisual::Normal,
-        };
+        node.button_visual = state.look();
     }
     used
+}
+
+/// UIS-030A (Q-2528): a behaviour sets a button's checked state, and its look follows at once, by the pass's rule
+/// (#219): checked, it draws pressed; cleared, it draws hover with the cursor on it and normal otherwise, so no pressed
+/// look a pass gave it while it was checked stays. A press in progress keeps its own rules (Q-2502): held down it stays
+/// pressed. Disabled and blinking looks are the behaviour's and stay (Q-2474). Other nodes are left as they are.
+pub(crate) fn set_button_checked(node: &mut UiNode, checked: bool) {
+    let ControlState::Button(button) = &mut node.control else {
+        return;
+    };
+    button.set_checked(checked);
+    if !matches!(
+        node.button_visual,
+        ButtonVisual::Disabled | ButtonVisual::Blinking
+    ) {
+        node.button_visual = button.look();
+    }
 }
 
 pub(crate) fn cancel_capture(tree: &mut UiTree, id: NodeId) {
@@ -1367,18 +1377,26 @@ mod tests {
     /// A push button, a toggle and a repeating push button side by side, each with its normal, pressed and hover
     /// images `ui/<id>_<role>.png`.
     fn press_fixture() -> (UiTree, Controls) {
+        button_fixture(
+            &[
+                ("push", 0, "push"),
+                ("toggle", 40, "toggle"),
+                ("repeat", 80, "push"),
+            ],
+            3,
+        )
+    }
+
+    /// Buttons `(id, left, mode)`, 30 × 20, each with images `ui/<id>_<role>.png` for roles below `roles`.
+    fn button_fixture(buttons: &[(&str, i32, &str)], roles: u32) -> (UiTree, Controls) {
         let mut source =
             String::from("format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,200,200]\n");
-        for (id, x, mode) in [
-            ("push", 0, "push"),
-            ("toggle", 40, "toggle"),
-            ("repeat", 80, "push"),
-        ] {
+        for &(id, x, mode) in buttons {
             source += &format!(
                 "[[root.children]]\nkind='button'\nid='{id}'\nmode='{mode}'\nrect=[{x},0,{},20]\n",
                 x + 30
             );
-            for role in 0..3 {
+            for role in 0..roles {
                 source += &format!(
                     "[[root.children.children]]\nkind='image'\nid=''\nrect=[0,0,30,20]\nrole={role}\n\
                      texture='ui/{id}_{role}.png'\n"
@@ -1399,6 +1417,8 @@ mod tests {
         Press,
         Hold,
         Release,
+        /// Not held, nothing pressed or released.
+        Up,
     }
 
     /// One frame of 0.2 s with the cursor at `x` and the left button as `left`; the pass reaches `button` unless
@@ -1414,7 +1434,7 @@ mod tests {
             cursor: Some(crate::input::CursorPosition { x, y: 10.0 }),
             left: crate::input::MouseButtonState {
                 press: left == Left::Press,
-                held: left != Left::Release,
+                held: matches!(left, Left::Press | Left::Hold),
                 release: left == Left::Release,
                 ..Default::default()
             },
@@ -1555,5 +1575,190 @@ mod tests {
                 "{id}: clicked"
             );
         }
+    }
+
+    /// A toggle `toggle` at [0, 0, 30, 20] with its normal, pressed, hover and disabled images.
+    fn checked_fixture() -> ((UiTree, Controls), NodeId) {
+        let ui = button_fixture(&[("toggle", 0, "toggle")], 4);
+        let toggle = ui.0.find(["toggle"]).unwrap();
+        (ui, toggle)
+    }
+
+    /// The role `toggle` of [`checked_fixture`] draws, its visual and whether it is checked.
+    fn checked_look((tree, controls): &mut (UiTree, Controls)) -> (u32, ButtonVisual, bool) {
+        let assets = drawn_assets(controls, tree);
+        let role = (0..4)
+            .find(|role| assets.contains(&format!("ui/toggle_{role}.png")))
+            .unwrap();
+        let node = tree.node(tree.find(["toggle"]).unwrap()).unwrap();
+        let checked = matches!(&node.control, ControlState::Button(button) if button.checked());
+        (role, node.button_visual, checked)
+    }
+
+    fn set_checked((tree, _): &mut (UiTree, Controls), id: NodeId, checked: bool) {
+        tree.node_mut(id).unwrap().set_checked(checked);
+    }
+
+    /// Ticks the toggle with a click at `x` = 15 and leaves the cursor on it.
+    fn tick_by_click(ui: &mut (UiTree, Controls), toggle: NodeId) {
+        assert!(press_frame(ui, toggle, ON, Left::Press, false).is_empty());
+        assert_eq!(
+            press_frame(ui, toggle, ON, Left::Release, false),
+            [
+                UiEvent::Toggled {
+                    node: toggle,
+                    checked: true
+                },
+                UiEvent::Click { node: toggle },
+            ]
+        );
+        assert_eq!(checked_look(ui), (1, ButtonVisual::Pressed, true));
+    }
+
+    const ON: f64 = 15.0;
+    const OFF: f64 = 150.0;
+
+    // UIS-030 (#219): a toggle the behaviour clears draws its normal image at once, not the pressed look a pass gave it
+    // while it was checked; one the behaviour checks draws pressed at once.
+    #[test]
+    fn uis_030_219_a_toggle_cleared_by_code_draws_normal_and_one_checked_by_code_pressed() {
+        let (mut ui, toggle) = checked_fixture();
+        assert_eq!(checked_look(&mut ui), (0, ButtonVisual::Normal, false));
+        set_checked(&mut ui, toggle, true);
+        assert_eq!(
+            checked_look(&mut ui),
+            (1, ButtonVisual::Pressed, true),
+            "checked by code"
+        );
+        set_checked(&mut ui, toggle, false);
+        assert_eq!(
+            checked_look(&mut ui),
+            (0, ButtonVisual::Normal, false),
+            "cleared by code"
+        );
+
+        // Ticked by a click, then the cursor leaves: the pass draws it pressed, as checked.
+        tick_by_click(&mut ui, toggle);
+        assert!(press_frame(&mut ui, toggle, OFF, Left::Up, false).is_empty());
+        assert_eq!(checked_look(&mut ui), (1, ButtonVisual::Pressed, true));
+        set_checked(&mut ui, toggle, false);
+        assert_eq!(
+            checked_look(&mut ui),
+            (0, ButtonVisual::Normal, false),
+            "cleared by code"
+        );
+        press_frame(&mut ui, toggle, OFF, Left::Up, false);
+        assert_eq!(
+            checked_look(&mut ui),
+            (0, ButtonVisual::Normal, false),
+            "and it stays so"
+        );
+        set_checked(&mut ui, toggle, true);
+        assert_eq!(
+            checked_look(&mut ui),
+            (1, ButtonVisual::Pressed, true),
+            "checked by code"
+        );
+        // Setting the same state again changes nothing.
+        set_checked(&mut ui, toggle, true);
+        assert_eq!(checked_look(&mut ui), (1, ButtonVisual::Pressed, true));
+    }
+
+    // UIS-030 (#219): cleared by code with the cursor on it, the toggle draws its hover image.
+    #[test]
+    fn uis_030_219_a_hovered_toggle_cleared_by_code_draws_hover() {
+        let (mut ui, toggle) = checked_fixture();
+        tick_by_click(&mut ui, toggle);
+        assert!(press_frame(&mut ui, toggle, ON, Left::Up, false).is_empty());
+        assert_eq!(checked_look(&mut ui), (1, ButtonVisual::Pressed, true));
+        set_checked(&mut ui, toggle, false);
+        assert_eq!(checked_look(&mut ui), (2, ButtonVisual::Hover, false));
+        press_frame(&mut ui, toggle, ON, Left::Up, false);
+        assert_eq!(
+            checked_look(&mut ui),
+            (2, ButtonVisual::Hover, false),
+            "the next pass agrees"
+        );
+        // Checked by code with the cursor on it: pressed.
+        set_checked(&mut ui, toggle, true);
+        assert_eq!(checked_look(&mut ui), (1, ButtonVisual::Pressed, true));
+    }
+
+    // UIS-030 (#219, Q-2502): a press in progress keeps its rules: held down inside, the toggle cleared by code stays
+    // pressed and a release inside flips it from the state the code set; held with the cursor away it shows normal.
+    #[test]
+    fn uis_030_219_a_held_toggle_cleared_by_code_keeps_the_press_rules() {
+        let (mut ui, toggle) = checked_fixture();
+        tick_by_click(&mut ui, toggle);
+        assert!(press_frame(&mut ui, toggle, ON, Left::Press, false).is_empty());
+        set_checked(&mut ui, toggle, false);
+        assert_eq!(
+            checked_look(&mut ui),
+            (1, ButtonVisual::Pressed, false),
+            "held down"
+        );
+        assert!(press_frame(&mut ui, toggle, ON, Left::Hold, false).is_empty());
+        assert_eq!(checked_look(&mut ui), (1, ButtonVisual::Pressed, false));
+        assert_eq!(
+            press_frame(&mut ui, toggle, ON, Left::Release, false),
+            [
+                UiEvent::Toggled {
+                    node: toggle,
+                    checked: true
+                },
+                UiEvent::Click { node: toggle },
+            ],
+            "the release flips the state the code set"
+        );
+        assert_eq!(checked_look(&mut ui), (1, ButtonVisual::Pressed, true));
+
+        // Held with the cursor away: not pressed, so cleared it draws its normal image; a release outside changes
+        // nothing.
+        assert!(press_frame(&mut ui, toggle, ON, Left::Press, false).is_empty());
+        assert!(press_frame(&mut ui, toggle, OFF, Left::Hold, false).is_empty());
+        assert_eq!(checked_look(&mut ui), (1, ButtonVisual::Pressed, true), "checked");
+        set_checked(&mut ui, toggle, false);
+        assert_eq!(
+            checked_look(&mut ui),
+            (0, ButtonVisual::Normal, false),
+            "held away"
+        );
+        assert!(press_frame(&mut ui, toggle, OFF, Left::Release, false).is_empty());
+        assert_eq!(checked_look(&mut ui), (0, ButtonVisual::Normal, false));
+    }
+
+    // UIS-030 (#219, Q-2474): a disabled look stays whatever the code sets; disabled by the flag, the toggle draws its
+    // disabled image, and enabled again it draws its state's image, normal once cleared. A blinking look stays too.
+    #[test]
+    fn uis_030_219_a_disabled_toggle_stays_disabled_when_its_state_is_set_by_code() {
+        let (mut ui, toggle) = checked_fixture();
+        tick_by_click(&mut ui, toggle);
+        press_frame(&mut ui, toggle, OFF, Left::Up, false);
+        ui.0.node_mut(toggle).unwrap().button_visual = ButtonVisual::Disabled;
+        for checked in [false, true, false] {
+            set_checked(&mut ui, toggle, checked);
+            assert_eq!(
+                checked_look(&mut ui),
+                (3, ButtonVisual::Disabled, checked),
+                "{checked}"
+            );
+        }
+
+        let (mut ui, toggle) = checked_fixture();
+        tick_by_click(&mut ui, toggle);
+        press_frame(&mut ui, toggle, OFF, Left::Up, false);
+        ui.0.node_mut(toggle).unwrap().disabled = true;
+        set_checked(&mut ui, toggle, false);
+        assert_eq!(checked_look(&mut ui).0, 3, "disabled by the flag");
+        ui.0.node_mut(toggle).unwrap().disabled = false;
+        assert_eq!(
+            checked_look(&mut ui),
+            (0, ButtonVisual::Normal, false),
+            "enabled again"
+        );
+
+        ui.0.node_mut(toggle).unwrap().button_visual = ButtonVisual::Blinking;
+        set_checked(&mut ui, toggle, true);
+        assert_eq!(checked_look(&mut ui).1, ButtonVisual::Blinking);
     }
 }

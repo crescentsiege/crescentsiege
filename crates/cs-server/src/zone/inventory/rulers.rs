@@ -175,7 +175,8 @@ impl Zone {
                         allowed,
                     )
                     .await;
-                let money = charged.then(|| payout(row, wars.impeachment_money(row.state.money), None));
+                let area = simulation.inventory.companion_area();
+                let money = charged.then(|| payout(row, wars.impeachment_money(row.state.money), None, area));
                 (ServerMessage::ImpeachReply(reply), money)
             }
             Request::Treasury(request) => {
@@ -294,6 +295,7 @@ impl Zone {
             &player.character,
             player.character.state.money,
             Some(slots),
+            profile.companion_area(),
         ))
     }
 }

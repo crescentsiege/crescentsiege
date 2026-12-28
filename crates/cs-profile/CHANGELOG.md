@@ -4,6 +4,57 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `stall_setup` binds the optional texts `text_total` and `text_money` (MCH-001, Q-2472): the sum of price ×
+  count over the filled stall places and the player's money. A layout without them still binds.
+- A `slider` control binding in `profile/ui/settings.toml` takes `max_none` (optional bool, default false): its last
+  position sets 0 and 0 shows there (SET-053, Q-2459). It is refused unless the setting is an integer range that also
+  takes 0, and on any other kind.
+- `helper` binds the guide's `text_hint` (a text) as an optional control when the layout has it (NQP-048, Q-2525);
+  a missing one is reported as optional under NQP-048. It is in `ui_bindings::foundation::GUIDE_SEARCH`.
+- `hud.target.frame` in `profile/hud.toml` takes `nation_marks` (optional, default empty, at most 8 rows
+  `{ nation = u8, texture = asset ID }`): the texture drawn in the frame's `mark` area for a player without a rank
+  mark and for a king (HUD-052A, Q-2518). New `hud::TargetNationMark`, the field `TargetFrame::nation_marks` and
+  `TargetFrame::nation_mark`. Breaking: code that builds `TargetFrame` with a struct literal must set the new field.
+- `hud.target.trail_rate` in `profile/hud.toml` (f32, default 40, above 0 up to 10,000): the rate per second, in
+  the bar's percentage units, at which a target bar's trail (UIS-036) follows its value (HUD-056, Q-2514). New field
+  `hud::HudSettings::target_trail_rate`.
+- Profile API 3.0: `wkc.report.votes` takes `"text"`, and `wkc.report.votes_text` (a string ID with `{yes}` and
+  `{no}`, unset by default) in `profile/wkc.toml`: with `"text"`, `text_yesno` shows the selected report's consents
+  and objections (0 and 0 with no row selected), and `report_check` binds `text_yesno` and only `text_user{n}` for
+  its rows (WKC-081A, Q-2519).
+- The `mail` window binds the received group's optional letter search, `group_receive_item/edit_search` (an entry)
+  and `group_receive_item/btn_search` (a button) (CSC-132, Q-2495), and the send group's optional hint
+  `group_mailsend/str_warning` (CSC-135); `mail_alarm` binds the optional group `group_arrived` (CSC-131, Q-2486).
+  A layout without them still binds.
+- `profile/social.toml`: `menu.close_gaps` (bool, default false): the fixed player menu entries with `shown = false`
+  leave no gap; the rows below move up and the window shrinks (CSC-102, Q-2500).
+- `profile/ui/quests_party.toml`: `nqp.board.class_icon_trim` (0 to 32 px, default 6) is taken from the row's height
+  for the party board's class icons, at least 1 px (NQP-071, Q-2496).
+- In `wkc.cloak.mode` `"grid"`, `cloak_shop` binds `btn_pattern_prev`, `btn_pattern_next` (buttons) and
+  `text_pattern_page` (a text) as optional controls, their IDs mapped by `wkc.windows.cloak_shop.ids` in
+  `profile/wkc.toml`: the pattern pages (WKC-110, Q-2499).
+- `wkc.cloak.black_refused` (optional string ID, unset by default: no box) in `profile/wkc.toml`: the `ok` box that
+  `cloak_palette`'s `apply` shows for the colour 0, 0, 0 (WKC-108A, Q-2497).
+- `storage` binds `edit_search` (an entry) and `btn_search` (a button) as optional controls, their IDs mapped by
+  `iwn.windows.storage.ids` in `profile/ui/items.toml`: the storage search (IWN-070A, Q-2499).
+- In `profile/ui/items.toml`, `iwn.found.frames` (at most 32 asset IDs, default `[]`), `iwn.found.frame_time` (seconds
+  above 0, default 0.1), `iwn.found.uv` (four fractions, default `[0, 0, 1, 1]`) and `iwn.found.tint` (u32, default
+  0x46FFFF80): the picture over the icons a storage search marks (IWN-070A, Q-2499).
+- Declare the client table `warp_looks` (`name` string key, the string ID of a warp's name; `picture` texture asset,
+  nullable; `levels` `[low, high]` u16, nullable; at most 1,024 rows): a warp destination's picture and level range
+  (NQP-032A, Q-2488). A key that is not a string ID is refused.
+- Profile API 3.0: `nqp.warp.row_colours` (`{ chosen, open, too_low }`, each an ARGB colour, all three required;
+  unset by default) in `profile/ui/quests_party.toml`: the warp list's row colours by the player's level (NQP-032A,
+  Q-2488). Unset, the rows keep the list's own colours.
+- `warp_list` binds `img_picture` (an image) and `txt_levels` (a text) as optional controls (NQP-032A, Q-2488).
+- `helper` binds the guide's search controls when the layout has them, all optional (NQP-048, Q-2501):
+  `btn_modes_open`, `btn_modes_close`, `group_modes`, `btn_mode_level`, `btn_mode_place`, `btn_mode_name`,
+  `group_matches`, `list_matches` and `edit_page`; a missing one is reported as optional under NQP-048. As a list
+  binding of `helper`, `list_matches` adds `hud.windows.helper.rows` (UIS-035A), whose rows are refused for now. New
+  `ui_bindings::foundation::GUIDE_SEARCH`.
+- `profile/ui/items.toml`: `iwn.services.<key>.text_needed` (a string ID, default `items.service.text_needed`) is the
+  line the service prints when its `required` or `secret` text is empty, so each service can have its own (IWN-088,
+  Q-2506). New field `items_ui::Service::text_needed`.
 - `wkc.duel.own_answer_text` in `profile/wkc.toml` and `clans.war.own_answer_text` in `profile/social.toml` (bool,
   default true): false keeps the player's own refusal or withdrawal of a challenge silent; one that comes without an
   own answer still shows (WKC-071, CSC-056, Q-2505).

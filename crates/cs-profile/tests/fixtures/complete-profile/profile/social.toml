@@ -304,3 +304,4 @@ offset_x = 45
 print_colour = 4294967040
 dynamic = [{label = "menu.fixture", action = "none", stop_when = "player_enemy"}]
 fixed = []
+close_gaps = false

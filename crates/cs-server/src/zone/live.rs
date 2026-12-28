@@ -727,6 +727,7 @@ impl Zone {
                     &player.character,
                     destination,
                     warp_charge,
+                    self.simulation.inventory.companion_area(),
                 )
                 .await
                 .map_err(|code| self.castle_fee_refused(entity, code, placement_reply.as_ref()))?;

@@ -326,7 +326,7 @@ impl Fixture {
     }
 }
 
-fn fixture_layout(paths: &[&str]) -> Layout {
+pub(crate) fn fixture_layout(paths: &[&str]) -> Layout {
     let height = ((paths.len() as i32 + 2) / 3 * 20).max(120);
     let mut root = fixture_node("root", [0, 0, 160, height]);
     for (index, path) in paths.iter().enumerate() {

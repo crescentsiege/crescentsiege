@@ -172,7 +172,27 @@ impl Painter<'_> {
             }
             (NodeKind::Progress { direction }, ControlState::Progress(state)) => {
                 let fill = image_role(tree, id, 1);
+                // UIS-036 (Q-2514): the trail (role 2) is drawn just under the fill, over the background, by its own
+                // value from the control's whole rectangle; without a fill it keeps its authored place.
+                let trail = image_role(tree, id, 2);
                 for &child in children {
+                    if Some(child) == trail && fill.is_some() {
+                        continue;
+                    }
+                    if let Some(trail) = trail
+                        && (Some(child) == fill || child == trail)
+                    {
+                        let before = frame.draw_list().quads.len();
+                        self.node(frame, trail)?;
+                        edit_tail(frame, before, |quad| {
+                            state.apply_trail(*direction, node.rect, quad);
+                            let [l, t, r, b] = quad.rect;
+                            l < r && t < b
+                        });
+                        if child == trail {
+                            continue;
+                        }
+                    }
                     let before = frame.draw_list().quads.len();
                     self.node(frame, child)?;
                     if Some(child) == fill {

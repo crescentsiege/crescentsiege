@@ -89,6 +89,13 @@ pub struct UiNode {
 }
 
 impl UiNode {
+    /// UIS-030A (Q-2528): sets a button's checked state with its look: checked draws pressed and cleared draws hover
+    /// or normal at once, a held press, a disabled look and a blinking one kept (#219). Other nodes are left as they
+    /// are.
+    pub fn set_checked(&mut self, checked: bool) {
+        controls::set_button_checked(self, checked);
+    }
+
     /// The image's authored texture and texel `uv` (LAY-022); `None` for a node that is not an image.
     fn authored_picture(&self) -> Option<(Option<&str>, [f32; 4])> {
         match (&self.authored_image, &self.kind) {

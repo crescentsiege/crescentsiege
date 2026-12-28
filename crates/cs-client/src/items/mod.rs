@@ -274,6 +274,12 @@ impl ItemUi {
             for cell in &cells {
                 self.core.draw_cell(ui, data, cell, list);
             }
+            if name == storage::NAME {
+                // IWN-070A (Q-2499): the search's marks over their cells, after the icons and their tints.
+                self.npc_windows
+                    .storage
+                    .draw_marks(&self.core, ui, data, &cells, list);
+            }
             for count in counts.into_iter().filter(|count| tree.is_visible(*count)) {
                 controls.draw_control_tree(tree, count, &[], list)?;
             }

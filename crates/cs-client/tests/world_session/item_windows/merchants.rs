@@ -183,6 +183,11 @@ fn register(
 }
 
 fn source(fallbacks: bool) -> MemorySource {
+    source_with(fallbacks, false)
+}
+
+/// The fixture source; `totals` gives the setup window the optional `text_total` and `text_money` (MCH-001, Q-2472).
+fn source_with(fallbacks: bool, totals: bool) -> MemorySource {
     let (item_lines, other_lines): (Vec<_>, Vec<_>) =
         STRINGS.lines().partition(|line| line.starts_with("\"items."));
     let mut source = cs_testdata::hud::source(HUD, false).unwrap();
@@ -220,6 +225,12 @@ fn source(fallbacks: bool) -> MemorySource {
         ("stall2", "[65,36,85,56]", stall),
         ("sc0", "[5,36,25,56]", text),
     ];
+    if totals {
+        setup.extend([
+            ("text_total", "[5,100,85,118]", text),
+            ("text_money", "[90,100,175,118]", text),
+        ]);
+    }
     let mut buy = vec![
         ("text_money", "[5,4,105,22]", text),
         ("btn_ok", "[108,4,134,22]", button),
@@ -1206,7 +1217,7 @@ fn t_mch_07_mall_entry_paths_balance_limit_and_server_close() {
     assert!(!shown(&front, "npc_menu"));
     assert!(front.ui.messages.focused().is_none());
     assert_eq!(value(&front, MALL, "string_page"), "Page 1 of 2");
-    ui_click(&mut front, &mut clock, MALL, "btn_page_up");
+    ui_click(&mut front, &mut clock, MALL, "btn_page_down");
     let cell = point(&front, MALL, "mall0");
     click_at(&mut front, &mut clock, cell, MouseButton::Right);
     assert_eq!(box_text(&front), "Buy 2 Fixture wares for 50 of 100?");
@@ -1394,12 +1405,21 @@ fn t_mch_09_question_override_sparse_pages_and_truncated_location() {
     answer(&mut front, &mut clock, BoxAnswer::No);
     assert_eq!(requests(&recording), 1);
     send_signal(&mut front, &mut clock, 20);
+    // MCH-051 (Q-2462): `btn_page_up` on the first page stays there; `btn_page_down` is the page after.
     ui_click(&mut front, &mut clock, MALL, "btn_page_up");
+    assert_eq!(value(&front, MALL, "string_page"), "Page 1 of 3");
+    ui_click(&mut front, &mut clock, MALL, "btn_page_down");
     assert_eq!(value(&front, MALL, "string_page"), "Page 2 of 3");
     assert_eq!(asset_count(&mut front), 0);
-    ui_click(&mut front, &mut clock, MALL, "btn_page_up");
+    ui_click(&mut front, &mut clock, MALL, "btn_page_down");
     assert_eq!(value(&front, MALL, "string_page"), "Page 3 of 3");
     assert_eq!(asset_count(&mut front), 1);
+    ui_click(&mut front, &mut clock, MALL, "btn_page_down");
+    assert_eq!(value(&front, MALL, "string_page"), "Page 3 of 3");
+    ui_click(&mut front, &mut clock, MALL, "btn_page_up");
+    assert_eq!(value(&front, MALL, "string_page"), "Page 2 of 3");
+    ui_click(&mut front, &mut clock, MALL, "btn_page_down");
+    assert_eq!(value(&front, MALL, "string_page"), "Page 3 of 3");
     hover(&mut front, &mut clock, MALL, "mall0");
     assert_eq!(
         value(&front, "item_info", "string_1"),
@@ -2236,6 +2256,98 @@ fn t_mch_06_q2473_hiding_buy_window_stays_under_its_dialogs_for_part_of_a_stack(
     assert_eq!(sent(&recording), [first, second, buy, M::StallLeave]);
 }
 
+// T-UIS-07 (UIS-023, Q-2484), MCH-022, MCH-043: each of the stall's dialogs over the `hides_others` setup window
+// is its attached popup: clicks on the setup window leave the dialog in front with focus, typed text goes into its
+// entry and no key binding runs, its Cancel closes it and puts nothing up, and the setup window's own close works
+// afterwards.
+#[test]
+fn t_uis_07_q2484_the_stall_dialogs_take_the_setup_windows_clicks_and_keys() {
+    for stage in ["stall_count", "stall_price", "stall_confirm"] {
+        let mut script =
+            WorldScript::new(OWN).at(1, snapshot(100, 0, 100, vec![(at(BAG, 0), stack(100, 2))]));
+        script = on(script, M::StallOpen { seq: 0 }, stall_opened(0));
+        let (mut front, mut clock, recording) = start_with_source(script, &hiding_stalls_source());
+        command(&mut front, &mut clock, "stall");
+        drag(&mut front, &mut clock, SETUP, "bag0", "stall0");
+        if stage != "stall_count" {
+            enter(&mut front, &mut clock, "stall_count", "edit_count", "2");
+        }
+        if stage == "stall_confirm" {
+            enter(&mut front, &mut clock, "stall_price", "edit_price", "99");
+        }
+        assert!(shown(&front, stage), "{stage}");
+        let entry = match stage {
+            "stall_count" => Some((control(&front, stage, "edit_count"), "7")),
+            "stall_price" => Some((control(&front, stage, "edit_price"), "3")),
+            _ => None,
+        };
+        let child = crate::child_dialogs::ChildDialog {
+            dialog: stage,
+            owner: SETUP,
+            entry,
+            cancel: control(&front, stage, "btn_cancel"),
+            close: Some(control(&front, SETUP, "btn_cancel")),
+        };
+        crate::child_dialogs::check(&mut front, &mut clock, &child);
+        frames(&mut front, &mut clock, 4);
+        assert_eq!(
+            sent(&recording),
+            [M::StallOpen { seq: 0 }, M::StallClose],
+            "{stage}"
+        );
+    }
+}
+
+// T-UIS-07 (UIS-023, Q-2484), MCH-041, MCH-042: the count and the confirmation over the `hides_others` buying
+// window are its attached popups, as over the setup window; Cancel buys nothing and the buying window's close works
+// afterwards.
+#[test]
+fn t_uis_07_q2484_the_buying_dialogs_take_the_buying_windows_clicks_and_keys() {
+    for stage in ["stall_count", "stall_confirm"] {
+        let mut script = WorldScript::new(OWN)
+            .at(1, target_spawn(OTHER, EntityKind::Player, 0.0, 1.0, 1, 0))
+            .at(1, sign(OTHER, true, 0))
+            .at(1, snapshot(55, 0, 100, vec![(at(BAG, 2), stack(100, 3))]));
+        script = on(
+            script,
+            M::StallBrowse { seq: 0, owner: OTHER },
+            vec![ack(0, ItemCode::TooFar)],
+        );
+        script = on(
+            script,
+            M::StallBrowse { seq: 1, owner: OTHER },
+            vec![contents(20), ack(1, ItemCode::Ok)],
+        );
+        let (mut front, mut clock, recording) = start_with_source(script, &hiding_stalls_source());
+        browse(&mut front, &mut clock);
+        answer(&mut front, &mut clock, BoxAnswer::Ok);
+        browse(&mut front, &mut clock);
+        assert!(shown(&front, BUY));
+        drag(&mut front, &mut clock, BUY, "stall0", "bag0");
+        if stage == "stall_confirm" {
+            enter(&mut front, &mut clock, "stall_count", "edit_count", "2");
+        }
+        assert!(shown(&front, stage), "{stage}");
+        let entry = (stage == "stall_count").then(|| (control(&front, stage, "edit_count"), "7"));
+        let child = crate::child_dialogs::ChildDialog {
+            dialog: stage,
+            owner: BUY,
+            entry,
+            cancel: control(&front, stage, "btn_cancel"),
+            close: Some(control(&front, BUY, "btn_close")),
+        };
+        crate::child_dialogs::check(&mut front, &mut clock, &child);
+        frames(&mut front, &mut clock, 4);
+        assert!(
+            !sent(&recording)
+                .iter()
+                .any(|message| matches!(message, M::StallBuy { .. })),
+            "{stage}: {:?}",
+            sent(&recording)
+        );
+    }
+}
+
 /// Ground 1.5 m above the height `EnterWorld` sends, so the placement grounds the player there (INP-097).
 #[derive(Debug)]
 struct RaisedWorld;
@@ -2418,4 +2530,113 @@ fn uis_030_q2502_a_price_check_confirm_released_elsewhere_lists_nothing() {
     frames(&mut front, &mut clock, 3);
     assert_eq!(added(&recording), 1, "held back inside past the delay");
     assert!(!shown(&front, "stall_confirm"));
+}
+
+/// A stall setup script with two priced stacks, then one of them taken off (signal 8) and a money change (signal 9).
+fn setup_totals_script() -> WorldScript {
+    let first = StallOwnPlace {
+        place: 0,
+        at: at(BAG, 0),
+        serial: 100,
+        count: 2,
+        price: 50,
+    };
+    let second = StallOwnPlace {
+        place: 1,
+        at: at(BAG, 1),
+        serial: 200,
+        count: 3,
+        price: 1_000,
+    };
+    let mut script = WorldScript::new(OWN).at(
+        1,
+        snapshot(
+            1_234_567,
+            0,
+            100,
+            vec![(first.at, stack(100, 2)), (second.at, stack(200, 3))],
+        ),
+    );
+    script = on(script, M::StallOpen { seq: 0 }, stall_opened(0));
+    script = on(
+        script,
+        ClientMessage::Emote { action: 7 },
+        vec![own_places(StallState::SettingUp, vec![first, second.clone()])],
+    );
+    script = on(
+        script,
+        ClientMessage::Emote { action: 8 },
+        vec![own_places(StallState::SettingUp, vec![second])],
+    );
+    on(
+        script,
+        ClientMessage::Emote { action: 9 },
+        vec![ServerMessage::InventoryUpdate {
+            reason: InventoryReason::Script,
+            changes: vec![],
+            money: Some(2_000_000),
+            weight: None,
+            areas: None,
+            notice: None,
+        }],
+    )
+}
+
+// MCH-001 (Q-2472): the setup window's optional `text_total` is the sum of price × count over the filled places and
+// `text_money` the player's money, both grouped, written on opening and after each change of a place or the money.
+#[test]
+fn q2472_mch_001_stall_setup_total_and_money_follow_places_and_money() {
+    let (mut front, mut clock, _) = start_with_source(setup_totals_script(), &source_with(false, true));
+    task(&mut front, &mut clock, "btn_00");
+    assert!(shown(&front, SETUP));
+    assert_eq!(value(&front, SETUP, "text_total"), "0");
+    assert_eq!(value(&front, SETUP, "text_money"), "1,234,567");
+    send_signal(&mut front, &mut clock, 7);
+    // 2 × 50 + 3 × 1,000.
+    assert_eq!(value(&front, SETUP, "text_total"), "3,100");
+    send_signal(&mut front, &mut clock, 8);
+    assert_eq!(value(&front, SETUP, "text_total"), "3,000");
+    assert_eq!(value(&front, SETUP, "text_money"), "1,234,567");
+    send_signal(&mut front, &mut clock, 9);
+    assert_eq!(value(&front, SETUP, "text_money"), "2,000,000");
+    assert_eq!(value(&front, SETUP, "text_total"), "3,000");
+}
+
+// MCH-001 (Q-2472): a setup layout without the two texts sets up as before, and nothing shows the total or money.
+#[test]
+fn q2472_mch_001_stall_setup_without_total_texts_is_unchanged() {
+    let (mut front, mut clock, recording) = start_with_source(setup_totals_script(), &source(false));
+    let reported: Vec<_> = front
+        .hud()
+        .unwrap()
+        .missing_bindings()
+        .filter(|&(layout, _)| layout == "ui/merchant/stall_setup.cslayout")
+        .map(|(_, control)| control.to_owned())
+        .collect();
+    for id in ["text_total", "text_money"] {
+        assert!(
+            !reported.iter().any(|control| control == id),
+            "{id} reported: {reported:?}"
+        );
+    }
+    task(&mut front, &mut clock, "btn_00");
+    assert!(shown(&front, SETUP));
+    send_signal(&mut front, &mut clock, 7);
+    send_signal(&mut front, &mut clock, 9);
+    assert!(shown(&front, SETUP));
+    let tree = window_tree(&front, SETUP);
+    for id in ["text_total", "text_money"] {
+        assert!(tree.find([id]).is_none(), "the fixture has {id}");
+    }
+    let texts: Vec<_> = tree
+        .visible_nodes()
+        .filter_map(|(_, node)| node.text.clone())
+        .collect();
+    for written in ["3,100", "2,000,000", "1,234,567"] {
+        assert!(
+            !texts.iter().any(|text| text == written),
+            "{written} in {texts:?}"
+        );
+    }
+    assert_eq!(sent(&recording), vec![M::StallOpen { seq: 0 }]);
 }

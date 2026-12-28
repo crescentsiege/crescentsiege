@@ -141,6 +141,8 @@ pub(super) struct State {
     keep_journal_talk: bool,
     guide: Vec<u32>,
     guide_page: usize,
+    /// The guide's search mode and list of matches (NQP-048, Q-2501).
+    search: journal::GuideSearch,
     progress: BTreeMap<u32, Vec<Requirement>>,
     markers: BTreeMap<u32, (u64, &'static str)>,
     tracked: Vec<u32>,
@@ -960,15 +962,14 @@ impl FrontRuntime {
                     .windows
                     .window_mut(window)
                     .and_then(|window| window.tree.node_mut(id))
-                && let (NodeKind::Button { mode, .. }, ControlState::Button(state)) =
-                    (&mut node.kind, &mut node.control)
+                && let NodeKind::Button { mode, .. } = &mut node.kind
             {
                 *mode = if viewer.picks.contains(&(index as u8)) {
                     ButtonMode::Toggle
                 } else {
                     ButtonMode::Push
                 };
-                state.set_checked(false);
+                node.set_checked(false);
             }
             for (kind, shown) in [
                 ("tag", reward.is_some_and(|reward| reward.tag)),
@@ -1539,9 +1540,8 @@ impl FrontRuntime {
                     let button = self.nqp_control(VIEWER, &button);
                     if let Some(node) =
                         button.and_then(|button| self.ui.windows.window_mut(window)?.tree.node_mut(button))
-                        && let ControlState::Button(button) = &mut node.control
                     {
-                        button.set_checked(selected == Some(index));
+                        node.set_checked(selected == Some(index));
                     }
                 }
             }

@@ -1082,6 +1082,37 @@ fn uis_023_q2473_the_post_dialog_keeps_its_hiding_board_and_hides_with_it() {
     );
 }
 
+// T-UIS-07 (UIS-023, Q-2484), BLC-002: the post dialog is the board's attached popup: clicks on the board leave it
+// in front with focus, typed text goes into its title and no key binding runs, its Cancel closes it and posts
+// nothing, and the board's exit button works afterwards.
+#[test]
+fn t_uis_07_q2484_the_post_dialog_takes_the_boards_clicks_and_keys() {
+    let script = on(
+        WorldScript::new(OWN),
+        ClientMessage::Emote { action: 42 },
+        vec![board_list(&[(8, 43, "Other seller")])],
+    );
+    let (mut front, mut clock, recording) = movement_session_from(script, &extras_source(), fixture_tables);
+    send_signal(&mut front, &mut clock, 42);
+    ui_click(&mut front, &mut clock, BOARD, "btn_register");
+    answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert!(shown(&front, EDIT));
+    let child = crate::child_dialogs::ChildDialog {
+        dialog: EDIT,
+        owner: BOARD,
+        entry: Some((control(&front, EDIT, "edit_title"), "hi")),
+        cancel: control(&front, EDIT, "btn_cancel"),
+        close: Some(control(&front, BOARD, "btn_exit")),
+    };
+    crate::child_dialogs::check(&mut front, &mut clock, &child);
+    frames(&mut front, &mut clock, 3);
+    assert!(
+        !sent(&recording)
+            .iter()
+            .any(|message| matches!(message, M::SaleBoardRegister { .. }))
+    );
+}
+
 #[test]
 fn t_blc_02_register_limits_focus_and_refusal_messages() {
     use std::fmt::Write;
@@ -3103,3 +3134,6 @@ fn t_ixc_03_yes_prints_each_refusal_and_aims_every_skill_at_the_player() {
     assert_eq!(form_chosen(&recording), [ground, status]);
     assert!(shown(&front, FORM));
 }
+
+#[path = "service_tips.rs"]
+mod service_tips;

@@ -513,6 +513,18 @@ impl Hud {
                             .filter(|(owner, _)| *owner == root)
                             .map(|(_, quad)| quad.clone()),
                     );
+                    // UIS-065: then the window's overlays, drawn again over those icons (a count over its icon).
+                    if let Some(tree) = tree {
+                        for &(_, control) in scene
+                            .overlay_controls
+                            .iter()
+                            .filter(|&&(owner, control)| owner == root && tree.is_visible(control))
+                        {
+                            if let Err(error) = controls.draw_control_tree(tree, control, &[], list) {
+                                tracing::warn!(%error, "overlay drawing failed");
+                            }
+                        }
+                    }
                 }
                 if let Err(error) = result {
                     tracing::warn!(%error, "HUD drawing failed");

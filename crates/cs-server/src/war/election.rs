@@ -733,7 +733,12 @@ impl Wars {
                     senate_votes: Default::default(),
                     public_votes: Default::default(),
                 });
-                payment = Some(payout(character, money, None));
+                payment = Some(payout(
+                    character,
+                    money,
+                    None,
+                    simulation.inventory.companion_area(),
+                ));
             }
             Op::SenateVote | Op::PublicVote => {
                 let Some(row) = rows

@@ -221,16 +221,8 @@ impl Ui<'_, '_> {
         let Some(window) = self.id(name).and_then(|id| self.windows.window_mut(id)) else {
             return;
         };
-        let tree = &mut window.tree;
-        let caption = tree.node(node).and_then(|node| {
-            node.children().iter().copied().find(|&id| {
-                tree.node(id)
-                    .is_some_and(|child| matches!(child.kind, NodeKind::Text(_)))
-            })
-        });
-        if let Some(caption) = caption.and_then(|id| tree.node_mut(id)) {
-            caption.text = Some(value);
-        }
+        // Every text below the button, those under its state pictures too.
+        crate::hud::windows::set_button_labels(&mut window.tree, node, &value);
     }
 
     pub fn layout_rect(&self, name: &str, path: &str) -> Option<cs_formats::layout::Rect> {

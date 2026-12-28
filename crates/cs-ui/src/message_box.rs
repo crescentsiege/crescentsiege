@@ -113,6 +113,10 @@ pub struct MessageBox {
     answers: Vec<(BoxAnswer, NodeId)>,
     held_cursor: bool,
     placement: BoxPlacement,
+    /// UIS-050A (Q-2529): the box's entry took the text focus since the runtime last asked, by a post, a
+    /// prompt or a click on it, so any other focused entry, a chat or command entry included, gives it up
+    /// ([`MessageBoxes::take_entry_focus`]).
+    took_entry: bool,
 }
 
 impl MessageBox {
@@ -173,7 +177,7 @@ impl MessageBox {
             node.control = crate::controls::initial_state(&node.kind);
             node.text = Some(String::new());
         }
-        self.tree.focus_entry(self.entry.filter(|_| self.request.prompt));
+        self.focus_own_entry(self.entry.filter(|_| self.request.prompt));
         self.answers.clear();
         for (answer, id) in answers {
             if let Some(id) = id.filter(|&id| {
@@ -223,8 +227,16 @@ impl MessageBox {
         self.prompt_limit = max_bytes as usize;
         entry.max_bytes = max_bytes;
         node.hidden = false;
-        self.tree.focus_entry(self.entry);
+        self.focus_own_entry(self.entry);
         true
+    }
+
+    /// Focuses `entry` in the box's tree. An entry that newly has the focus takes the keyboard (UIS-051, UIS-050A).
+    fn focus_own_entry(&mut self, entry: Option<NodeId>) {
+        let before = self.tree.focused_entry();
+        self.tree.focus_entry(entry);
+        let after = self.tree.focused_entry();
+        self.took_entry |= after.is_some() && after != before;
     }
 
     /// Updates the committed value of a single-line prompt (UIS-051).
@@ -351,6 +363,30 @@ impl MessageBox {
         behaviour: &mut impl UiBehaviour,
         events: &mut Vec<UiEvent>,
     ) -> (bool, Option<BoxAnswer>) {
+        let entry_press = input.left.press
+            && self.entry.is_some_and(|id| {
+                self.tree.is_visible(id)
+                    && self
+                        .tree
+                        .node(id)
+                        .is_some_and(|node| input.cursor.is_some_and(|point| node.hit_test(point)))
+            });
+        let result = self.mouse_pass(input, previous_cursor, behaviour, events);
+        // UIS-050A (Q-2529): a click back on the box's entry gives it the keys again from an entry focused since
+        // the box was posted.
+        if entry_press && self.entry.is_some() && self.tree.focused_entry() == self.entry {
+            self.took_entry = true;
+        }
+        result
+    }
+
+    fn mouse_pass(
+        &mut self,
+        input: &UiInput,
+        previous_cursor: Option<CursorPosition>,
+        behaviour: &mut impl UiBehaviour,
+        events: &mut Vec<UiEvent>,
+    ) -> (bool, Option<BoxAnswer>) {
         let hit = |tree: &UiTree, node| {
             tree.is_visible(node)
                 && tree
@@ -463,6 +499,7 @@ impl MessageBoxes {
                 answers: Vec::new(),
                 held_cursor: false,
                 placement,
+                took_entry: false,
             },
         };
         windows.place_message(&mut message.tree, message.placement);
@@ -480,6 +517,16 @@ impl MessageBoxes {
 
     pub fn clear(&mut self) {
         self.boxes.clear();
+    }
+
+    /// UIS-050A (Q-2529): whether a visible box's entry took the text focus since the last call (posted with
+    /// its entry focused, given a prompt, or clicked); the call clears that mark on every box.
+    pub(crate) fn take_entry_focus(&mut self) -> bool {
+        let mut took = false;
+        for message in &mut self.boxes {
+            took |= std::mem::take(&mut message.took_entry);
+        }
+        took
     }
 
     pub(crate) fn reflow(&mut self, windows: &WindowManager) {

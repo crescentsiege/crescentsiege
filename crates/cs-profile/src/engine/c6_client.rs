@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use cs_formats::table::{RowRef, Schema, Table, Value};
+use cs_formats::table::{RowRef, Schema, Table, Value, ids};
 use cs_pack_core::Role;
 
 use crate::{DeclareError, EngineTables, ProfileSchema, RegisterError};
@@ -43,6 +43,8 @@ const TABLES: &[(&str, &str, Role, usize)] = &[
     table!("quest_maps", Client, 65_536),
     // HUD-052A (Q-2433)
     table!("target_frames", Client, 65_536),
+    // NQP-032A (Q-2488)
+    table!("warp_looks", Client, 1024),
 ];
 
 pub fn register_tables(tables: &mut EngineTables) -> Result<(), DeclareError> {
@@ -128,6 +130,11 @@ pub(crate) fn validate(file: &str, name: &str, table: &Table) -> Checked {
                 }
             }
             "timer_kinds" => check_range(&at, &row, "range", true)?,
+            // NQP-032A (Q-2488): the key is the string ID of a warp's name.
+            "warp_looks" => at.at("name").require(
+                matches!(row.get("name"), Some(Value::Str(name)) if ids::is_valid_string_id(name)),
+                "invalid string ID",
+            )?,
             _ => {}
         }
     }

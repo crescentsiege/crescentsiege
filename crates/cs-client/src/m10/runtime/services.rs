@@ -18,6 +18,8 @@ use crate::{
 
 const WARP: &str = "warp_list";
 const WARP_LIST: &str = "list_warps";
+/// NQP-032A (Q-2488): a destination's picture and levels, by the warp's name.
+const WARP_LOOKS: &str = "warp_looks";
 const BILL: &str = "reset_bill";
 const OBJECT_CONFIRM: &str = "nqp.object.confirm";
 /// NQP-031 (Q-2199): the default of `nqp.reset.money_text`.
@@ -30,6 +32,9 @@ struct Warp {
     source: WarpSource,
     source_id: u32,
     entries: Vec<WarpEntry>,
+    /// NQP-032A (Q-2488): the entry the player has chosen in the list; none for the first entry selected when the
+    /// window opens.
+    chosen: Option<usize>,
 }
 
 /// A shown stat reset bill (NQP-031); `menu` when it opened over the NPC's open menu (Q-2199).
@@ -262,9 +267,17 @@ impl FrontRuntime {
                 let Some(list) = self.nqp_warp_list() else {
                     return;
                 };
+                let colours = self.nqp_warp_row_colours(entries, None);
                 let rows = entries
                     .iter()
-                    .map(|entry| Row::new(self.nqp_text(entry.name.as_str(), &[])))
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let mut row = Row::new(self.nqp_text(entry.name.as_str(), &[]));
+                        if let Some(colour) = colours.as_ref().and_then(|colours| colours.get(index)) {
+                            row.colour = *colour;
+                        }
+                        row
+                    })
                     .collect();
                 let selected = (!entries.is_empty()).then_some(0);
                 match list {
@@ -298,8 +311,10 @@ impl FrontRuntime {
                     source: *source,
                     source_id: *source_id,
                     entries: entries.clone(),
+                    chosen: None,
                 });
                 self.refresh_nqp_warp_notice();
+                self.refresh_nqp_warp_look();
                 self.ui.windows.show(window, false);
                 self.ui.windows.focus(window);
             }
@@ -420,9 +435,7 @@ impl FrontRuntime {
                 boxed,
                 colour,
             );
-        } else if self.content.strings.get(&self.options.language, &id).is_some()
-            || super::strings::english(&id).is_some()
-        {
+        } else if self.nqp_package_has(&id) || super::strings::english(&id).is_some() {
             self.nqp_report(self.nqp_text(&id, args), boxed, colour);
         }
     }
@@ -463,8 +476,14 @@ impl FrontRuntime {
     }
 
     fn selected_nqp_warp(&self) -> Option<&WarpEntry> {
+        let selected = self.selected_nqp_warp_index()?;
+        self.nqp.services.warp.as_ref()?.entries.get(selected)
+    }
+
+    /// The warp list's selected entry, from its list node or its rows.
+    fn selected_nqp_warp_index(&self) -> Option<usize> {
         let warp = self.nqp.services.warp.as_ref()?;
-        let selected = match self.nqp_warp_list()? {
+        match self.nqp_warp_list()? {
             WarpList::Node(id) => {
                 let node = self.ui.windows.window(warp.window)?.tree.node(id)?;
                 let ControlState::List(list) = &node.control else {
@@ -473,8 +492,7 @@ impl FrontRuntime {
                 list.selected()
             }
             WarpList::Rows(_) => self.nqp.services.warp_rows.selected(),
-        };
-        warp.entries.get(selected?)
+        }
     }
 
     /// The warp list's node, or its rows when `hud.windows.warp_list.rows.list_warps` binds it to row controls
@@ -489,11 +507,11 @@ impl FrontRuntime {
         }
     }
 
-    /// UIS-035A (Q-2408): the warp rows' presses, double-clicks and wheel, then the rows shown again. Nothing for a
-    /// list node.
-    fn nqp_warp_rows_input(&mut self, frame: &UiFrame, window: WindowId) -> RowEvents {
+    /// UIS-035A (Q-2408): the warp rows' presses, double-clicks and wheel, then the rows shown again, and whether a
+    /// shown entry's row was pressed (NQP-032A: that chooses it, the selected one too). Nothing for a list node.
+    fn nqp_warp_rows_input(&mut self, frame: &UiFrame, window: WindowId) -> (RowEvents, bool) {
         let Some(WarpList::Rows(controls)) = self.nqp_warp_list() else {
-            return RowEvents::default();
+            return (RowEvents::default(), false);
         };
         let wheel = frame
             .input
@@ -501,12 +519,17 @@ impl FrontRuntime {
             .filter(|&point| crate::items::core::window_at(&self.ui.windows, point, |_| true) == Some(window))
             .map_or(0.0, |_| frame.camera_wheel[1]);
         let Some(view) = self.ui.windows.window_mut(window) else {
-            return RowEvents::default();
+            return (RowEvents::default(), false);
         };
         let list = &mut self.nqp.services.warp_rows;
+        let shown = list.entries().len().saturating_sub(list.first());
+        let pressed = controls.rows.iter().take(shown).any(|row| match row.button {
+            Some(button) => frame.events.contains(&UiEvent::Down { node: button }),
+            None => frame.events.contains(&UiEvent::Click { node: row.label }),
+        });
         let events = list.input(&view.tree, &controls, frame, wheel);
         list.sync(&mut view.tree, &controls);
-        events
+        (events, pressed)
     }
 
     fn refresh_nqp_warp_notice(&mut self) {
@@ -516,6 +539,119 @@ impl FrontRuntime {
             .map(|notice| self.nqp_personal(notice.as_str(), &[]))
             .unwrap_or_default();
         self.nqp_set_text(WARP, "txt_notice", text);
+    }
+
+    /// NQP-032A (Q-2488): the selected entry's `warp_looks` picture in `img_picture` (swapped as LAY-022 says) and its
+    /// levels as `warp.levels` (`{low}`, `{high}`) in `txt_levels`; without a row, a picture or levels, that control
+    /// shows nothing.
+    fn refresh_nqp_warp_look(&mut self) {
+        let look = self
+            .selected_nqp_warp()
+            .and_then(|entry| self.content.tables.get(WARP_LOOKS)?.get(entry.name.as_str()));
+        let picture = look.and_then(|row| match row.get("picture") {
+            Some(cs_formats::table::Value::Asset(picture)) => Some(picture.to_owned()),
+            _ => None,
+        });
+        let levels = look.and_then(|row| warp_levels(&row));
+        let text = levels
+            .map(|(low, high)| {
+                self.nqp_text(
+                    "warp.levels",
+                    &[("low", Value::UInt(low)), ("high", Value::UInt(high))],
+                )
+            })
+            .unwrap_or_default();
+        self.nqp_texture(WARP, "img_picture", picture);
+        self.nqp_set_text(WARP, "txt_levels", text);
+    }
+
+    /// NQP-032A (Q-2488): with `nqp.warp.row_colours`, each entry's colour: `chosen` for the entry the player has
+    /// chosen, else `too_low` while the player's level is below the `low` of its `warp_looks` levels, else `open`.
+    /// `None` without the setting: the rows keep the list's own colours.
+    fn nqp_warp_row_colours(&self, entries: &[WarpEntry], chosen: Option<usize>) -> Option<Vec<u32>> {
+        let ProfileValue::Record(colours) = self.content.profile.get("nqp.warp.row_colours")? else {
+            return None;
+        };
+        let colour = |name: &str| match colours.get(name) {
+            Some(ProfileValue::Int(argb)) => u32::try_from(*argb).ok(),
+            _ => None,
+        };
+        let [picked, open, too_low] = [colour("chosen")?, colour("open")?, colour("too_low")?];
+        let level = self
+            .player
+            .as_ref()
+            .map_or(0, |player| u64::from(player.character.summary.level));
+        let looks = self.content.tables.get(WARP_LOOKS);
+        let low = |entry: &WarpEntry| {
+            let row = looks?.get(entry.name.as_str())?;
+            warp_levels(&row).map(|(low, _)| low)
+        };
+        Some(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    if chosen == Some(index) {
+                        picked
+                    } else if low(entry).is_some_and(|low| level < low) {
+                        too_low
+                    } else {
+                        open
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// NQP-032A (Q-2488): the player chose the selected entry: the rows take their colours again.
+    fn choose_nqp_warp_row(&mut self) {
+        let selected = self.selected_nqp_warp_index();
+        let Some(warp) = &mut self.nqp.services.warp else {
+            return;
+        };
+        warp.chosen = selected;
+        let window = warp.window;
+        let Some(colours) = self
+            .nqp
+            .services
+            .warp
+            .as_ref()
+            .and_then(|warp| self.nqp_warp_row_colours(&warp.entries, warp.chosen))
+        else {
+            return;
+        };
+        let recolour = |rows: &[Row]| -> Vec<Row> {
+            rows.iter()
+                .zip(&colours)
+                .map(|(row, colour)| Row {
+                    colour: *colour,
+                    ..row.clone()
+                })
+                .collect()
+        };
+        match self.nqp_warp_list() {
+            Some(WarpList::Node(list)) => {
+                if let Some(node) = self
+                    .ui
+                    .windows
+                    .window_mut(window)
+                    .and_then(|window| window.tree.node_mut(list))
+                    && let ControlState::List(list) = &mut node.control
+                {
+                    let rows = recolour(list.rows());
+                    list.set_rows(rows);
+                }
+            }
+            Some(WarpList::Rows(controls)) => {
+                let list = &mut self.nqp.services.warp_rows;
+                let rows = recolour(list.entries());
+                list.set_entries(rows);
+                if let Some(window) = self.ui.windows.window_mut(window) {
+                    list.sync(&mut window.tree, &controls);
+                }
+            }
+            None => {}
+        }
     }
 
     fn close_nqp_warp(&mut self, send: bool) {
@@ -578,7 +714,7 @@ impl FrontRuntime {
         }
         let token = warp.token;
         let window = warp.window;
-        let rows = self.nqp_warp_rows_input(frame, window);
+        let (rows, pressed) = self.nqp_warp_rows_input(frame, window);
         let choose = self.nqp_clicked(frame, WARP, "btn_ok")
             || focused == Some(window) && super::enter(frame)
             || rows.double.is_some()
@@ -586,13 +722,17 @@ impl FrontRuntime {
                 .events
                 .iter()
                 .any(|event| matches!(event, UiEvent::RowDoubleClick { node, .. } if Some(*node) == list));
-        if rows.changed
+        let changed = rows.changed
             || frame
                 .events
                 .iter()
-                .any(|event| matches!(event, UiEvent::SelectionChanged { node, .. } if Some(*node) == list))
-        {
+                .any(|event| matches!(event, UiEvent::SelectionChanged { node, .. } if Some(*node) == list));
+        if changed {
             self.refresh_nqp_warp_notice();
+            self.refresh_nqp_warp_look();
+        }
+        if changed || pressed {
+            self.choose_nqp_warp_row();
         }
         if choose && self.selected_nqp_warp().is_some() && self.social_room_warp() {
             return;
@@ -760,5 +900,17 @@ fn warp_code(code: WarpCode) -> &'static str {
         WarpCode::TooFar => "too_far",
         WarpCode::Full => "full",
         WarpCode::Other => "other",
+    }
+}
+
+/// NQP-032A (Q-2488): a `warp_looks` row's `levels`, `[low, high]`; `None` when null.
+fn warp_levels(row: &cs_formats::table::RowRef<'_>) -> Option<(u64, u64)> {
+    use cs_formats::table::Value;
+    let Some(Value::List(levels)) = row.get("levels") else {
+        return None;
+    };
+    match levels.as_slice() {
+        [Value::UInt(low), Value::UInt(high)] => Some((*low, *high)),
+        _ => None,
     }
 }

@@ -166,6 +166,7 @@ impl ClanService {
                 change,
                 payment: store::Payment {
                     revision: actor.revision,
+                    pending: actor.pending(),
                     log: ItemLogEntry {
                         time: utc,
                         kind: ItemLogKind::Clan,

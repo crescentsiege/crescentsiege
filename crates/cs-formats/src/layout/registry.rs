@@ -33,6 +33,10 @@ pub struct Window {
     pub slide: Option<Slide>,
     #[serde(default)]
     pub template: bool,
+    /// A control path (GST-012 syntax) of a push button that does what Escape does with this window in front
+    /// (LAY-040, INP-025, Q-2471), also where the window ignores Escape. Optional; none by default.
+    #[serde(default)]
+    pub close_button: Option<String>,
     /// Which way-in route `check-content` checks the window by (LAY-040, TST-041, Q-2196): an
     /// older client's own front-end window registered by MAP-198A says [`WindowForm::Older`].
     /// No effect on drawing or behaviour.

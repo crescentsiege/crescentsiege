@@ -1589,6 +1589,31 @@ fn map_210_q2281_walking_closes_each_npc_menu_and_auto_run_does_not() {
     }
 }
 
+// T-UIS-07 (UIS-023, Q-2484), NQP-031: the reset bill is the change menu's attached popup: clicks on the menu leave
+// it in front with focus and choose nothing, a typed key moves nothing, and its Cancel closes it and leaves the menu,
+// with no perform sent. The fixture's menu has no close button.
+#[test]
+fn t_uis_07_q2484_the_reset_bill_takes_the_menus_clicks_and_keys() {
+    let action = "skill_reset";
+    let (mut front, mut clock, recording) = walking_menus_session(action);
+    deliver(&mut front, &mut clock, 113);
+    clock.run(&mut front);
+    click(&mut front, &mut clock, "npc_menu_change", "choice");
+    for _ in 0..3 {
+        clock.run(&mut front);
+    }
+    assert!(shown(&front, "reset_bill"));
+    let child = crate::child_dialogs::ChildDialog {
+        dialog: "reset_bill",
+        owner: "npc_menu_change",
+        entry: None,
+        cancel: node(&front, "reset_bill", "btn_cancel"),
+        close: None,
+    };
+    crate::child_dialogs::check(&mut front, &mut clock, &child);
+    assert!(!reset_requests(&recording).contains(&reset_perform(action, 1234)));
+}
+
 // UIS-023 (Q-2473), NQP-031 (Q-2199), SKC-018: the reset bill is a child dialog of the `hides_others` change menu
 // it opens over: in front of it with focus while the menu stays open; walking hides the menu (`hide_on_move`) and
 // the bill with it, and the bill answers nothing (no perform), while the menu's session ends once.

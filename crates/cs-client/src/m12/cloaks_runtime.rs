@@ -51,6 +51,8 @@ pub(super) struct Cloaks {
     colour: u32,
     swatch: Option<usize>,
     page: usize,
+    /// WKC-110 (Q-2499): the page of the pattern cells, while `btn_pattern_prev` and `btn_pattern_next` are bound.
+    pattern_page: usize,
     current: Option<Design>,
     current_colour: u32,
     selection: Selection,
@@ -309,6 +311,8 @@ impl FrontRuntime {
         self.war.cloaks.colour = 0;
         self.war.cloaks.swatch = None;
         self.war.cloaks.page = 0;
+        // WKC-110 (Q-2499): opening the shop shows the first page of patterns.
+        self.war.cloaks.pattern_page = 0;
         let swatches = self.cloak_swatches();
         if self.cloak_tintable() && swatches.is_empty() && self.war_show(PALETTE, Some(npc)) {
             if let Some(node) = self.war_node_mut(PALETTE, "img_palette") {
@@ -395,10 +399,8 @@ impl FrontRuntime {
         for (index, (path, _)) in self.cloak_swatches().iter().enumerate() {
             self.war_hidden(SHOP, path, !show_tint);
             let set = self.war.cloaks.swatch == Some(index);
-            if let Some(node) = self.war_node_mut(SHOP, path)
-                && let ControlState::Button(button) = &mut node.control
-            {
-                button.set_checked(set);
+            if let Some(node) = self.war_node_mut(SHOP, path) {
+                node.set_checked(set);
             }
         }
         if self.cloak_grid() {
@@ -431,13 +433,18 @@ impl FrontRuntime {
                     .is_none();
                 self.cloak_cell(paths, empty);
             }
-            for (pattern, paths) in self
-                .cloak_rows(&["area_pattern{n}", "img_pattern{n}", "img_pattern_back{n}"])
-                .iter()
-                .enumerate()
-            {
-                let (base, _) = self.cloak_pattern_at(pattern);
-                let empty = self.war.cloaks.grid.offer(base, pattern).is_none();
+            let patterns = self.cloak_rows(&["area_pattern{n}", "img_pattern{n}", "img_pattern_back{n}"]);
+            let first = self.cloak_pattern_offset(patterns.len());
+            if self.cloak_pattern_paged() {
+                self.war_text_set(
+                    SHOP,
+                    "text_pattern_page",
+                    (self.war.cloaks.pattern_page + 1).to_string(),
+                );
+            }
+            for (slot, paths) in patterns.iter().enumerate() {
+                let (base, _) = self.cloak_pattern_at(slot);
+                let empty = self.war.cloaks.grid.offer(base, first + slot).is_none();
                 self.cloak_cell(paths, empty);
             }
             self.cloak_picture("img_current");
@@ -464,10 +471,8 @@ impl FrontRuntime {
                 self.war_text_set(SHOP, price, cost);
                 self.cloak_cell(paths, empty);
                 self.cloak_picture(image);
-                if let Some(node) = self.war_node_mut(SHOP, button)
-                    && let ControlState::Button(button) = &mut node.control
-                {
-                    button.set_checked(checked);
+                if let Some(node) = self.war_node_mut(SHOP, button) {
+                    node.set_checked(checked);
                 }
             }
         }
@@ -590,7 +595,16 @@ impl FrontRuntime {
                         .unwrap_or_default(),
                 )
             });
-            self.war.cloaks.colour = u32::from_be_bytes([0, red, green, blue]);
+            let colour = u32::from_be_bytes([0, red, green, blue]);
+            // Q-2497: the entries then show the numbers used (more than 255 as 255, empty as 0).
+            self.write_palette_entries(colour);
+            if colour == 0 {
+                // Q-2497: 0 means "no colour", so all three 0 take none: `wkc.cloak.black_refused` shows in an `ok`
+                // box (none when unset) and the colour chosen before stays.
+                self.war_box(self.war_format("wkc.cloak.black_refused", &[]));
+            } else {
+                self.war.cloaks.colour = colour;
+            }
         }
     }
 
@@ -645,6 +659,51 @@ impl FrontRuntime {
         };
         self.war.cloaks.page = new_page;
         new_page != page
+    }
+
+    /// WKC-110 (Q-2499): whether `cloak_shop` binds both pattern page buttons; without them the patterns use one page.
+    fn cloak_pattern_paged(&self) -> bool {
+        ["btn_pattern_prev", "btn_pattern_next"]
+            .iter()
+            .all(|path| self.war_control(SHOP, path).is_some())
+    }
+
+    /// WKC-110 (Q-2499): the pattern shown in the first pattern cell: the page times the number of cells.
+    fn cloak_pattern_offset(&self, cells: usize) -> usize {
+        if self.cloak_pattern_paged() {
+            self.war.cloaks.pattern_page * cells
+        } else {
+            0
+        }
+    }
+
+    /// WKC-110 (Q-2499): the pattern page a press on `btn_pattern_prev` or `btn_pattern_next` turns to, without
+    /// wrapping, up to the page of the last pattern that has a listed row for the selected base; none when the page
+    /// stays.
+    fn cloak_pattern_turn(&self, frame: &UiFrame, cells: usize) -> Option<usize> {
+        if cells == 0 || !self.cloak_pattern_paged() {
+            return None;
+        }
+        let grid = &self.war.cloaks.grid;
+        let last = grid
+            .base
+            .and_then(|base| {
+                grid.pairs
+                    .keys()
+                    .filter(|(row_base, _)| *row_base == base)
+                    .map(|(_, pattern)| *pattern)
+                    .max()
+            })
+            .map_or(0, |pattern| pattern / cells);
+        let page = self.war.cloaks.pattern_page;
+        let turned = if self.war_pressed(frame, SHOP, "btn_pattern_prev") {
+            page.saturating_sub(1)
+        } else if self.war_pressed(frame, SHOP, "btn_pattern_next") {
+            (page + 1).min(last)
+        } else {
+            page
+        };
+        (turned != page).then_some(turned)
     }
 
     fn cloak_row_input(&mut self, frame: &UiFrame) {
@@ -710,6 +769,10 @@ impl FrontRuntime {
             self.war.cloaks.grid.bases.len(),
         ) {
             self.render_cloak_shop();
+        } else if let Some(page) = self.cloak_pattern_turn(frame, patterns.len()) {
+            // Q-2499: the selected pattern stays selected on another page.
+            self.war.cloaks.pattern_page = page;
+            self.render_cloak_shop();
         } else if self.war_pressed(frame, SHOP, "area_current") && self.war.cloaks.current.is_some() {
             // Q-2147: the selected base and pattern stay; the model wears the current cloak again.
             self.war.cloaks.selection = Selection::Current;
@@ -739,6 +802,8 @@ impl FrontRuntime {
                 self.war.cloaks.preview = None;
                 self.war.cloaks.colour = 0;
                 self.war.cloaks.swatch = None;
+                // Q-2499: choosing a base shows the first page of patterns.
+                self.war.cloaks.pattern_page = 0;
                 if self.cloak_flip_rate() > 0.0 {
                     self.war.cloaks.grid.flip = Some(Flip {
                         previous: prior,
@@ -747,11 +812,15 @@ impl FrontRuntime {
                 }
                 self.render_cloak_shop();
             }
-        } else if let Some(pattern) = patterns.iter().position(|paths| {
-            paths
-                .first()
-                .is_some_and(|path| self.war_pressed(frame, SHOP, path))
-        }) && let Some(index) = self.war.cloaks.grid.offer(self.war.cloaks.grid.base, pattern)
+        } else if let Some(pattern) = patterns
+            .iter()
+            .position(|paths| {
+                paths
+                    .first()
+                    .is_some_and(|path| self.war_pressed(frame, SHOP, path))
+            })
+            .map(|slot| self.cloak_pattern_offset(patterns.len()) + slot)
+            && let Some(index) = self.war.cloaks.grid.offer(self.war.cloaks.grid.base, pattern)
         {
             self.war.cloaks.grid.pattern = Some(pattern);
             if self.war.cloaks.selection == Selection::Current {
@@ -957,12 +1026,12 @@ impl FrontRuntime {
                     outline(rect, colour, &mut emit);
                 }
             }
-            for (index, paths) in self
-                .cloak_rows(&["area_pattern{n}", "img_pattern{n}", "img_pattern_back{n}"])
-                .iter()
-                .enumerate()
-            {
-                let (base, width) = self.cloak_pattern_at(index);
+            let patterns = self.cloak_rows(&["area_pattern{n}", "img_pattern{n}", "img_pattern_back{n}"]);
+            // WKC-110 (Q-2499): the cells show the pattern page; the selected pattern is outlined only on its page.
+            let first = self.cloak_pattern_offset(patterns.len());
+            for (slot, paths) in patterns.iter().enumerate() {
+                let (base, width) = self.cloak_pattern_at(slot);
+                let index = first + slot;
                 let Some(design) = state
                     .grid
                     .offer(base, index)

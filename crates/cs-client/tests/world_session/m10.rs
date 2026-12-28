@@ -2886,3 +2886,12 @@ mod scenes;
 
 #[path = "m10/audit.rs"]
 mod audit;
+
+#[path = "m10/quest_search.rs"]
+mod quest_search;
+// NQP-032A (Q-2488)
+#[path = "m10/warp_looks.rs"]
+mod warp_looks;
+
+#[path = "m10/close_button.rs"]
+mod close_button;

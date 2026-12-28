@@ -806,7 +806,10 @@ impl SettingsStore {
         match &self.limits.languages {
             Some(languages) => choose_language(stored, launcher, os, languages, release_default),
             None if !stored.is_empty() => stored.to_owned(),
-            None => choose_language(stored, launcher, os, &[], release_default),
+            // The release's languages are not known, so there is nothing to match the launcher's tag against.
+            None => launcher
+                .and_then(|tag| language_key(tag).ok())
+                .unwrap_or_else(|| choose_language(stored, None, os, &[], release_default)),
         }
     }
 
@@ -1119,10 +1122,9 @@ pub fn choose_language(
     {
         return tag;
     }
-    if let Some(tag) = launcher.and_then(|tag| language_key(tag).ok()) {
-        return tag;
-    }
-    for tag in os.iter().filter_map(|tag| language_key(tag).ok()) {
+    // Q-2517: the launcher's tag is matched as each of the OS's languages is, the exact tag, then the primary subtag.
+    let candidates = launcher.into_iter().chain(os.iter().map(String::as_str));
+    for tag in candidates.filter_map(|tag| language_key(tag).ok()) {
         if supported(&tag) {
             return tag;
         }
@@ -1492,5 +1494,83 @@ mod tests {
             files::read(&path).0.get("video.vsync"),
             Some(&Value::Boolean(false))
         );
+    }
+
+    fn release(languages: &[&str]) -> Vec<String> {
+        languages.iter().map(|&language| language.to_owned()).collect()
+    }
+
+    #[test]
+    fn set_027_q2517_a_regional_launcher_tag_gives_its_primary_subtag_the_release_has() {
+        let os = release(&["fr"]);
+        for tag in ["en-GB", "EN-gb", "en-gb"] {
+            assert_eq!(
+                choose_language("", Some(tag), &[], &release(&["en", "fr"]), "fr"),
+                "en",
+                "{tag}"
+            );
+            // The launcher's match comes before an exact match in the OS's languages.
+            assert_eq!(
+                choose_language("", Some(tag), &os, &release(&["en", "fr"]), "fr"),
+                "en",
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_027_q2517_an_exact_launcher_tag_wins_over_its_primary_subtag() {
+        assert_eq!(
+            choose_language("", Some("en-GB"), &[], &release(&["en", "en-gb"]), "en"),
+            "en-gb"
+        );
+        assert_eq!(
+            choose_language("", Some("pt-BR"), &[], &release(&["pt", "pt-br", "en"]), "en"),
+            "pt-br"
+        );
+    }
+
+    #[test]
+    fn set_027_q2517_an_unmatched_launcher_tag_falls_through_to_the_os_then_the_default() {
+        let languages = release(&["en", "fr"]);
+        for tag in ["de-AT", "xx", "not a tag"] {
+            assert_eq!(
+                choose_language("", Some(tag), &release(&["de", "fr-CA"]), &languages, "en"),
+                "fr",
+                "{tag}"
+            );
+            assert_eq!(
+                choose_language("", Some(tag), &release(&["de"]), &languages, "en"),
+                "en",
+                "{tag}"
+            );
+            assert_eq!(
+                choose_language("", Some(tag), &[], &languages, "en"),
+                "en",
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_027_q2517_the_os_languages_match_as_before() {
+        let languages = release(&["en", "pt-br", "fr"]);
+        let os = release(&["xx", "FR-ca", "pt-BR"]);
+        assert_eq!(choose_language("", None, &os, &languages, "en"), "fr");
+        assert_eq!(
+            choose_language("", None, &release(&["PT-br"]), &languages, "en"),
+            "pt-br"
+        );
+        assert_eq!(
+            choose_language("", None, &release(&["pt-PT"]), &languages, "en"),
+            "en"
+        );
+        assert_eq!(choose_language("", None, &[], &languages, "en"), "en");
+        // A stored tag the release has comes first; one it lacks reads as `""`.
+        assert_eq!(
+            choose_language("PT-br", Some("fr"), &os, &languages, "en"),
+            "pt-br"
+        );
+        assert_eq!(choose_language("zz", None, &os, &languages, "en"), "fr");
     }
 }

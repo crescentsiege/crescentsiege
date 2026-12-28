@@ -101,7 +101,9 @@ impl SqliteStorage {
     pub(super) fn world_operation(&self, request: &WorldRequest) -> Result<WorldResponse, StorageError> {
         let mut conn = self.lock_conn()?;
         match request {
-            WorldRequest::Rulers(request) => super::rulers::operation(&mut conn, request),
+            WorldRequest::Rulers(request) => {
+                super::rulers::operation(&mut conn, request, self.clock.now_unix_secs())
+            }
             WorldRequest::Arena(request) => {
                 super::arena::operation(&mut conn, request).map(|()| WorldResponse::Done)
             }
@@ -121,7 +123,8 @@ impl SqliteStorage {
                     .map(WorldResponse::Moderation)
             }
             WorldRequest::Clan(request) => {
-                super::clans::operation(&mut conn, request).map(WorldResponse::Clan)
+                super::clans::operation(&mut conn, request, self.clock.now_unix_secs())
+                    .map(WorldResponse::Clan)
             }
             WorldRequest::ReadState(key) => conn
                 .query_row("SELECT value FROM world_state WHERE key = ?1", [key], |row| {

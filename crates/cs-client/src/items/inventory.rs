@@ -9,9 +9,7 @@ use cs_formats::{
 use cs_profile::engine::items_ui::{CellRole, ClickAction, layouts::Cell as BoundCell};
 use cs_ui::{
     BoxAnswer, NodeId, UiEvent, UiFrame,
-    controls::ControlState,
     input::{ButtonState, CursorPosition, KeyboardEvent, LogicalKey, NamedKey},
-    tree::ButtonVisual,
     windows::{WindowId, WindowManager, WindowPointer},
 };
 
@@ -1577,17 +1575,13 @@ fn set_hidden(ui: &mut WindowManager, windows: &Windows, role: &str, hidden: boo
 
 /// Sets one button of a radio group: the program owns its state even when the layout authors a toggle. A
 /// button let go keeps no pressed look from a mouse pass made while it was still selected; a held press
-/// still draws it down.
+/// still draws it down (UIS-030, #219: the look follows the state).
 fn radio(tree: &mut cs_ui::tree::UiTree, node: NodeId, selected: bool) {
     if let Some(node) = tree.node_mut(node)
-        && let (NodeKind::Button { mode, .. }, ControlState::Button(button)) =
-            (&mut node.kind, &mut node.control)
+        && let NodeKind::Button { mode, .. } = &mut node.kind
     {
         *mode = ButtonMode::Push;
-        button.set_checked(selected);
-        if !selected && node.button_visual == ButtonVisual::Pressed {
-            node.button_visual = ButtonVisual::Normal;
-        }
+        node.set_checked(selected);
     }
 }
 

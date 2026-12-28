@@ -3105,6 +3105,7 @@ fn t_css_07_stale_national_points_donation_rolls_back() {
             character: id,
             revision: 0,
             change: CounterChange::NationalPoints { before, after },
+            pending: None,
         },
         change: change.clone(),
     };

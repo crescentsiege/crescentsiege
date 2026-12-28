@@ -282,7 +282,17 @@ impl CommandList {
             text.format(&row.word, &[])
         );
         if row.prompt == Prompt::Always || (row.prompt == Prompt::UnlessPlayerTarget && !player_target) {
-            windows.show(ui, Argument, true);
+            // UIS-023 (Q-2484): the prompt is a child dialog of the command list: in front of it, with its mouse and
+            // keys, and hidden with it.
+            let child = match (windows.id(Argument), windows.id(List)) {
+                (Some(prompt), Some(list)) if windows.has_layout(ui, Argument) => {
+                    ui.show_child(prompt, list, true)
+                }
+                _ => false,
+            };
+            if !child {
+                windows.show(ui, Argument, true);
+            }
             let tree = windows.tree_mut(ui, Argument)?;
             let lookup = Lookup::new(text.profile, Argument, tree, None);
             let label = lookup.find(tree, "txt_command");
@@ -336,6 +346,8 @@ impl CommandList {
         }
         let line = format!("{} {arg}", self.pending.as_ref()?);
         node.text = Some(String::new());
+        // The prompt stays ready for the next argument; a box with an entry that the line posts takes the keyboard
+        // from it and does not give it back when it closes (UIS-050A, Q-2529).
         tree.focus_entry(entry);
         Some(line)
     }

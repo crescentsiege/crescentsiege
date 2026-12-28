@@ -949,6 +949,90 @@ fn t_nqp_08_board_pages_filters_named_invite_and_auto() {
     assert!(requests.contains(&any) && requests.contains(&next));
 }
 
+/// The fixture with four class groups, each with an icon `tex/fixture-icon-<group>.ktx2`, the `classes` cell of
+/// the first row (`text_08`) `height` px high and `nqp.board.class_icon_trim` set to `trim` (unset: the default).
+fn class_icon_source(trim: Option<u8>, height: i32) -> cs_profile::MemorySource {
+    use cs_profile::ProfileSource;
+    let mut source = fixture_profile();
+    let mut edit = |path: &str, from: &str, to: &str| {
+        let values = String::from_utf8(source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+        assert!(values.contains(from), "{path}: {from}");
+        source.insert(path, values.replace(from, to));
+    };
+    edit(
+        "ui/m10/party_board.cslayout",
+        "rect=[192, 35, 239, 63]",
+        &format!("rect=[192, 35, 239, {}]", 35 + height),
+    );
+    edit(
+        "profile/quests_party.toml",
+        "class_lines=[[1,9],[77]]",
+        "class_lines=[[1,9],[77],[78],[79]]",
+    );
+    let icons = (0..4)
+        .map(|group| format!("{{group={group},nations=[1],image='tex/fixture-icon-{group}.ktx2'}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let trim = trim.map_or_else(String::new, |trim| format!("class_icon_trim={trim}\n"));
+    edit(
+        "profile/ui/quests_party.toml",
+        "class_icons=[{group=0,nations=[1],image='tex/fixture-board-class.ktx2'},{group=1,nations=[1],image='tex/fixture-board-class-b.ktx2'}]",
+        &format!("{trim}class_icons=[{icons}]"),
+    );
+    source
+}
+
+/// NQP-071 (Q-2496): a class icon is a square of the row's height less `nqp.board.class_icon_trim` (default 6, the
+/// size before the key), the first 2 px right and 1 px down from the cell's corner and group i at i icon widths: 22 px
+/// icons in a 28 px row by default, and with 10 in a 26 px row 16 px icons at x offsets 0, 16, 32 and 48.
+#[test]
+fn t_nqp_071_q2496_class_icon_size_is_the_row_height_less_the_trim() {
+    for (trim, height, size, offsets) in [
+        (None, 28, 22.0, [0.0, 22.0, 44.0, 66.0]),
+        (Some(10), 26, 16.0, [0.0, 16.0, 32.0, 48.0]),
+    ] {
+        let party = BoardEntry {
+            wanted: 0b1111,
+            ..entry(72, "Ready Party", BoardKind::Party)
+        };
+        let script = WorldScript::new(OWN).on_send(
+            list_query(0, BoardQueryKind::All, None, 0),
+            [(0, listing(0, 1, vec![party]))],
+        );
+        let source = class_icon_source(trim, height);
+        let (mut front, mut clock, _) = crate::movement_session_from(script, &source, fixture_tables);
+        chat(&mut front, &mut clock, "/recruit");
+        crate::run_until(&mut front, &mut clock, |front| visible(front, BOARD));
+        let [left, top, _, bottom] = node(&front, BOARD, "text_08").rect.map(|edge| edge as f32);
+        assert_eq!(bottom - top, height as f32);
+        let mut draw = cs_ui::draw::UiDrawList::default();
+        front.draw_ui(&mut draw);
+        let mut icons: Vec<(String, [f32; 4])> = draw
+            .quads
+            .iter()
+            .filter_map(|quad| {
+                let asset = quad.texture.asset_id()?;
+                asset
+                    .starts_with("tex/fixture-icon-")
+                    .then(|| (asset.to_owned(), quad.rect))
+            })
+            .collect();
+        icons.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let expected: Vec<_> = offsets
+            .iter()
+            .enumerate()
+            .map(|(group, offset)| {
+                let x = left + 2.0 + offset;
+                (
+                    format!("tex/fixture-icon-{group}.ktx2"),
+                    [x, top + 1.0, x + size, top + 1.0 + size],
+                )
+            })
+            .collect();
+        assert_eq!(icons, expected, "trim {trim:?}, row {height} px");
+    }
+}
+
 // NQP-072: the list that shows the board centres it in the viewport at the UI scale; a board already shown and
 // moved keeps its place on a page turn; closing and reopening centres it again.
 #[test]
@@ -1756,6 +1840,173 @@ fn t_nqp_064_repeat_and_non_leader_invites_print_failure() {
             .count(),
         1
     );
+}
+
+/// The fixture with `nqp.party.recruit_at` = 2: a leader's party of two opens the board's party dialog (NQP-066).
+fn recruit_profile() -> cs_profile::MemorySource {
+    fixture_profile().with(
+        "profile/ui/quests_party.toml",
+        "[nqp.party]\nrecruit_at=2\n[nqp.board]\noff_zones=[]",
+    )
+}
+
+fn board_control(front: &FrontRuntime, window: &str, role: &str) -> cs_ui::NodeId {
+    front.hud().unwrap().m10_control(window, role).unwrap()
+}
+
+// T-UIS-07 (UIS-023, Q-2484), NQP-066, NQP-074: the case found by hand with two players. A party forms and the
+// party dialog opens by itself, before the list has shown the board; once the list shows the board, the dialog is
+// its attached popup, directly in front with focus. Clicks on the board, its close button included, leave both
+// open and the dialog in front; typed text goes into `edit_message` and no key binding runs; Cancel closes the
+// dialog and the board's close button works afterwards. With Escape instead, the first Escape closes the dialog
+// and the second the board. Nothing is registered.
+#[test]
+fn t_uis_07_q2484_the_recruit_dialog_opened_before_the_board_is_its_attached_popup() {
+    let dialog = "board_party_dialog";
+    for escape in [false, true] {
+        let script = push(
+            WorldScript::new(OWN),
+            105,
+            vec![
+                party_info(OWN_ID, 3),
+                member(OWN_ID, Some(OWN), "Local", true),
+                member(SCOUT, None, "Scout", false),
+            ],
+        );
+        let script = push(script, 106, vec![listing(0, 1, vec![])]);
+        let (mut front, mut clock, recording) =
+            crate::movement_session_from(script, &recruit_profile(), fixture_tables);
+        trigger(&mut front, &mut clock, 105);
+        assert!(visible(&front, dialog));
+        assert!(
+            !visible(&front, BOARD),
+            "the dialog opens before the list shows the board"
+        );
+        let edit = board_control(&front, dialog, "edit_message");
+        let tree = |front: &FrontRuntime| {
+            let id = front.ui.windows.named_window(dialog).unwrap();
+            front.ui.windows.window(id).unwrap().tree.focused_entry()
+        };
+        assert_eq!(
+            tree(&front),
+            Some(edit),
+            "the entry has the keyboard as the dialog shows"
+        );
+        assert!(m10_requests(&recording).contains(&list_query(0, BoardQueryKind::All, None, 0)));
+        trigger(&mut front, &mut clock, 106);
+        assert!(visible(&front, BOARD));
+        crate::child_dialogs::assert_in_front(&front, dialog, BOARD, "the list shows the board");
+        assert_eq!(tree(&front), Some(edit));
+        if escape {
+            tap(&mut front, &mut clock, KeyCode::Escape, NamedKey::Escape);
+            assert!(!visible(&front, dialog));
+            assert!(visible(&front, BOARD));
+            tap(&mut front, &mut clock, KeyCode::Escape, NamedKey::Escape);
+            assert!(!visible(&front, BOARD));
+        } else {
+            let child = crate::child_dialogs::ChildDialog {
+                dialog,
+                owner: BOARD,
+                entry: Some((edit, "hi")),
+                cancel: board_control(&front, dialog, "btn_cancel"),
+                close: Some(board_control(&front, BOARD, "btn_close")),
+            };
+            crate::child_dialogs::check(&mut front, &mut clock, &child);
+        }
+        assert!(
+            !m10_requests(&recording)
+                .iter()
+                .any(|request| matches!(request, M10::BoardRegister { .. })),
+            "escape = {escape}"
+        );
+    }
+}
+
+// T-UIS-07 (UIS-023, Q-2484), NQP-073, NQP-074: the seeker dialog that Register opens is the board's attached popup,
+// as the party dialog is.
+#[test]
+fn t_uis_07_q2484_the_seeker_dialog_takes_the_boards_clicks_and_keys() {
+    let query = list_query(0, BoardQueryKind::All, None, 0);
+    let script = WorldScript::new(OWN).on_send(query, [(0, listing(0, 1, vec![]))]);
+    let (mut front, mut clock, recording) = launch(script);
+    chat(&mut front, &mut clock, "/recruit");
+    crate::run_until(&mut front, &mut clock, |front| visible(front, BOARD));
+    ui_click(&mut front, &mut clock, BOARD, "btn_register");
+    let dialog = "board_seeker_dialog";
+    assert!(visible(&front, dialog));
+    let child = crate::child_dialogs::ChildDialog {
+        dialog,
+        owner: BOARD,
+        entry: Some((board_control(&front, dialog, "edit_message"), "hi")),
+        cancel: board_control(&front, dialog, "btn_cancel"),
+        close: Some(board_control(&front, BOARD, "btn_close")),
+    };
+    crate::child_dialogs::check(&mut front, &mut clock, &child);
+    assert!(
+        !m10_requests(&recording)
+            .iter()
+            .any(|request| matches!(request, M10::BoardRegister { .. }))
+    );
+}
+
+// T-UIS-07 (UIS-023, Q-2484), NQP-073, NQP-074: the removal question, asked in a box with this layout, belongs to
+// the board: clicks on the board's Register, Refresh and close leave the question asked and do nothing, a typed key
+// leaves it asked, its No at its place on the screen closes it without a removal, and the board's close button
+// works afterwards.
+#[test]
+fn t_uis_07_q2484_the_removal_question_takes_the_boards_clicks() {
+    let query = list_query(0, BoardQueryKind::All, None, 0);
+    let script = WorldScript::new(OWN).on_send(query, [(0, listing(0, 1, vec![]))]);
+    let (mut front, mut clock, recording) = launch(script);
+    chat(&mut front, &mut clock, "/recruit");
+    crate::run_until(&mut front, &mut clock, |front| visible(front, BOARD));
+    ui_click(&mut front, &mut clock, BOARD, "btn_cancel");
+    let asked = |front: &FrontRuntime| {
+        front
+            .ui
+            .messages
+            .focused()
+            .filter(|question| question.request().role == "party.board.confirm_remove")
+            .map(|question| question.tree.node(question.tree.root().unwrap()).unwrap().rect)
+    };
+    let [l, t, r, b] = asked(&front).expect("the removal is asked");
+    let sent = m10_requests(&recording).len();
+    for role in ["btn_register", "btn_refresh", "btn_close"] {
+        let place = crate::child_dialogs::centre(&front, BOARD, board_control(&front, BOARD, role));
+        let covered = place.x >= f64::from(l)
+            && place.x < f64::from(r)
+            && place.y >= f64::from(t)
+            && place.y < f64::from(b);
+        if covered {
+            continue;
+        }
+        crate::child_dialogs::click_at(&mut front, &mut clock, place);
+        assert!(asked(&front).is_some(), "{role}: the question is still asked");
+        assert!(visible(&front, BOARD), "{role}");
+        assert!(!visible(&front, "board_seeker_dialog"), "{role}");
+    }
+    assert_eq!(m10_requests(&recording).len(), sent, "the board sent nothing");
+    crate::child_dialogs::type_keys(&mut front, &mut clock, "j");
+    assert!(asked(&front).is_some());
+    let no = {
+        let question = front.ui.messages.focused().unwrap();
+        let [l, t, r, b] = question
+            .tree
+            .node(question.tree.find(["no"]).unwrap())
+            .unwrap()
+            .rect;
+        CursorPosition {
+            x: f64::from(l + r) / 2.0,
+            y: f64::from(t + b) / 2.0,
+        }
+    };
+    crate::child_dialogs::click_at(&mut front, &mut clock, no);
+    assert!(asked(&front).is_none());
+    assert!(visible(&front, BOARD));
+    let close = crate::child_dialogs::centre(&front, BOARD, board_control(&front, BOARD, "btn_close"));
+    crate::child_dialogs::click_at(&mut front, &mut clock, close);
+    assert!(!visible(&front, BOARD));
+    assert!(!m10_requests(&recording).contains(&M10::BoardRemove {}));
 }
 
 #[test]

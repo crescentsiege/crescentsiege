@@ -80,6 +80,7 @@ max_bytes = 30
 authority = "gm_level >= 2 | title:1"
 selected_colour = 4294901760
 votes = "rows"
+votes_text = "fixture.help_body"
 fields = {}
 labels = {}
 
@@ -164,6 +165,7 @@ none = ""
 confirm_repaint = ""
 confirm_tinted = ""
 tint_refused = ""
+black_refused = ""
 grade = ""
 price = {}
 

@@ -186,6 +186,36 @@ fn uis_023_q2473_the_count_dialog_keeps_its_hiding_shop_and_hides_with_it() {
     assert_eq!(purchases, 1);
 }
 
+// T-UIS-07 (UIS-023, Q-2484), IWN-015: the count dialog over a `hides_others` shop is the shop's attached popup:
+// three clicks on the shop leave it in front with focus and buy nothing, typed digits go into its entry and no key
+// binding runs, its Cancel closes it, and the shop's close button works afterwards.
+#[test]
+fn t_uis_07_q2484_the_count_dialog_takes_the_shops_clicks_and_keys() {
+    let script = WorldScript::new(OWN)
+        .at(0, snapshot(200, 0, 100, vec![]))
+        .on_send(ClientMessage::Emote { action: 0 }, [(0, shop(13))]);
+    let (mut front, mut clock, log) = start(script, false);
+    fired(&mut front, &mut clock, 0);
+    style_window(&mut front, "shop", &[layout::WindowStyle::HidesOthers]);
+    ui_click(&mut front, &mut clock, "shop", "btn_page_down", MouseButton::Left);
+    ui_click(&mut front, &mut clock, "shop", "shop0", MouseButton::Right);
+    assert!(shown(&front, "count_dialog"));
+    let child = crate::child_dialogs::ChildDialog {
+        dialog: "count_dialog",
+        owner: "shop",
+        entry: Some((control(&front, "count_dialog", "edit_trade"), "7")),
+        cancel: control(&front, "count_dialog", "btn_cancel"),
+        close: Some(control(&front, "shop", "btn_close")),
+    };
+    crate::child_dialogs::check(&mut front, &mut clock, &child);
+    assert!(
+        !log.messages()
+            .iter()
+            .any(|entry| matches!(entry.message, ClientMessage::ShopBuy { .. }))
+    );
+    assert_eq!(logged(&log, &close(NpcWindow::Shop)), 1);
+}
+
 // MAP-210 (Q-2281), INP-078, IWN-095: walking closes a `hide_on_move` loot window and leaves nothing behind: no
 // loot state, and the bundle's loot opens again.
 #[test]
@@ -2155,3 +2185,5 @@ fn t_iwn_12_loot_from_corpse_and_bundle() {
 
 #[path = "shop_basket.rs"]
 mod shop_basket;
+#[path = "storage_search.rs"]
+mod storage_search;

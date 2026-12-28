@@ -564,6 +564,18 @@ needs=[{kind='item',item=6001,count=2}]",
             .iter()
             .any(|quad| matches!(quad.texture, UiTexture::GlyphAtlas(_)) && quad.colour == 0xff345678)
     );
+    // UIS-065 (Q-2487): no text of the quest windows hides under an icon; each count draws again over its icon.
+    let icon = |quad: &cs_ui::draw::UiQuad| {
+        quad.texture.asset_id().is_some_and(|id| {
+            [
+                "tex/fixture-kill.ktx2",
+                "tex/fixture-item.ktx2",
+                "tex/fixture-reward.ktx2",
+            ]
+            .contains(&id)
+        })
+    };
+    assert_eq!(crate::texts_under_icons(&mut front, icon), Vec::<String>::new());
 
     assert_eq!(
         text_control(&front, "quest_viewer", "group_0/txt_return_second_0"),
@@ -1249,6 +1261,284 @@ priority=1
             .into()
     }));
     crate::run_until(&mut front, &mut clock, |front| !visible(front, "quest_popup"));
+}
+
+/// NQP-025 (Q-2460): a popup whose `area_cover` lies over both buttons and the space beside them, later in the
+/// layout order, so UIS-021's walk would ask it before them; with `drag`, a drag strip along the window's bottom,
+/// beside the buttons and the area.
+fn covered_popup_layout(drag: bool) -> String {
+    let drag = if drag { "drag=[0,255,400,290]\n" } else { "" };
+    format!(
+        "{drag}
+[[root.children]]
+kind='text'
+id='txt_talk'
+rect=[10,5,390,55]
+font={{role='ui',size=12}}
+[[root.children]]
+kind='text'
+id='txt_talk_ext'
+rect=[10,5,390,55]
+font={{role='ui',size=12}}
+[[root.children]]
+kind='button'
+id='btn_0'
+rect=[20,200,100,230]
+[[root.children]]
+kind='button'
+id='btn_1'
+rect=[120,200,200,230]
+[[root.children]]
+kind='area'
+id='area_cover'
+area_kind='fixture'
+rect=[0,180,400,250]
+"
+    )
+}
+
+/// A popup dialogue with `choices` labelled from the fixture strings.
+fn popup_with_choices(token: u32, choices: usize) -> ServerMessage {
+    let mut popup = quest_popup("fixture.title", token);
+    if let ServerMessage::NpcDialog { choices: list, .. } = &mut popup {
+        *list = ["fixture.goal", "fixture.item"]
+            .into_iter()
+            .take(choices)
+            .map(|label| DialogChoice {
+                label: id(label),
+                args: vec![],
+            })
+            .collect();
+    }
+    popup
+}
+
+/// The quest popup's tree.
+fn popup_tree(front: &crate::FrontRuntime) -> &cs_ui::tree::UiTree {
+    let id = front.ui.windows.named_window("quest_popup").unwrap();
+    &front.ui.windows.window(id).unwrap().tree
+}
+
+/// The centre of the popup's control `role`.
+fn popup_point(front: &crate::FrontRuntime, role: &str) -> [f64; 2] {
+    let tree = popup_tree(front);
+    let node = front
+        .hud()
+        .unwrap()
+        .m10_control("quest_popup", role)
+        .or_else(|| tree.find([role]))
+        .unwrap();
+    let [l, t, r, b] = tree.node(node).unwrap().rect;
+    [f64::from(l + r) / 2.0, f64::from(t + b) / 2.0]
+}
+
+/// A point over `area_cover` beside both buttons.
+fn beside_buttons(front: &crate::FrontRuntime) -> [f64; 2] {
+    let tree = popup_tree(front);
+    let [_, top, right, bottom] = tree.node(tree.find(["area_cover"]).unwrap()).unwrap().rect;
+    [f64::from(right) - 20.0, f64::from(top + bottom) / 2.0]
+}
+
+/// Moves the cursor to `point` for a frame, then presses the left button there; returns whether the press reached
+/// the world. The release follows in a frame of its own.
+fn popup_press(front: &mut crate::FrontRuntime, clock: &mut crate::FrameLoop, [x, y]: [f64; 2]) -> bool {
+    use cs_platform::input::{ButtonState, CursorPosition, InputEvent, MouseButton};
+    let position = CursorPosition { x, y };
+    front.queue_input(InputEvent::CursorMoved(position));
+    clock.run(front);
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Pressed,
+        position,
+        synthetic: false,
+    });
+    clock.run(front);
+    let world = front.input.frame.mouse.left.press;
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Released,
+        position,
+        synthetic: false,
+    });
+    clock.run(front);
+    world
+}
+
+fn answers(recording: &crate::Recording) -> Vec<(u32, u8)> {
+    recording
+        .requests()
+        .iter()
+        .filter_map(|entry| match &entry.request {
+            WorldRequest::M10(M10::NpcAnswer { token, choice, .. }) => Some((*token, *choice)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// NQP-025 (Q-2460): a session showing `popups` one after another in the covered layout, fading at once.
+fn covered_popup_session(
+    drag: bool,
+    popups: Vec<ServerMessage>,
+) -> (crate::FrontRuntime, crate::FrameLoop, crate::Recording) {
+    let layout = covered_popup_layout(drag);
+    let source = audit_source(&[("quest_popup", layout.as_str())], "[nqp.popup]\nfade=0.0");
+    let script = incoming(WorldScript::new(OWN), 140, [snapshot()]);
+    let script = incoming(script, 141, popups);
+    let (mut front, mut clock, recording) = crate::movement_session_from(script, &source, |_| {});
+    deliver(&mut front, &mut clock, 140);
+    deliver(&mut front, &mut clock, 141);
+    assert!(front.quest_popup_open());
+    (front, clock, recording)
+}
+
+#[test]
+fn t_nqp_025_q2460_buttons_take_the_press_under_a_covering_area() {
+    let (mut front, mut clock, recording) = covered_popup_session(
+        false,
+        vec![popup_with_choices(150, 2), popup_with_choices(151, 2)],
+    );
+    let point = popup_point(&front, "btn_0");
+    assert!(
+        !popup_press(&mut front, &mut clock, point),
+        "btn_0 takes its press"
+    );
+    assert_eq!(
+        answers(&recording),
+        [(150, 0)],
+        "the area over btn_0 takes nothing"
+    );
+    crate::run_until(&mut front, &mut clock, |front| front.quest_popup_open());
+    let point = popup_point(&front, "btn_1");
+    assert!(
+        !popup_press(&mut front, &mut clock, point),
+        "btn_1 takes its press"
+    );
+    assert_eq!(answers(&recording), [(150, 0), (151, 1)]);
+}
+
+#[test]
+fn t_nqp_025_q2460_a_press_beside_the_buttons_falls_through() {
+    let (mut front, mut clock, recording) = covered_popup_session(false, vec![popup_with_choices(152, 2)]);
+    let point = beside_buttons(&front);
+    assert!(
+        popup_press(&mut front, &mut clock, point),
+        "a press on the covering area beside the buttons reaches the world"
+    );
+    let point = popup_point(&front, "txt_talk");
+    assert!(
+        popup_press(&mut front, &mut clock, point),
+        "a press on the popup's text reaches the world"
+    );
+    assert!(answers(&recording).is_empty());
+    assert!(front.quest_popup_open());
+}
+
+#[test]
+fn t_nqp_025_q2460_a_press_in_the_drag_area_moves_the_popup() {
+    use cs_platform::input::{ButtonState, CursorPosition, InputEvent, MouseButton};
+    let (mut front, mut clock, recording) = covered_popup_session(true, vec![popup_with_choices(153, 2)]);
+    let window = front.ui.windows.named_window("quest_popup").unwrap();
+    let tree = popup_tree(&front);
+    let [l, t, r, b] = tree.node(tree.root().unwrap()).unwrap().drag.unwrap();
+    let [x, y] = [f64::from(l + r) / 2.0, f64::from(t + b) / 2.0];
+    let before = front.ui.windows.window(window).unwrap().rect();
+    let position = CursorPosition { x, y };
+    front.queue_input(InputEvent::CursorMoved(position));
+    clock.run(&mut front);
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Pressed,
+        position,
+        synthetic: false,
+    });
+    clock.run(&mut front);
+    assert!(
+        !front.input.frame.mouse.left.press,
+        "the drag area takes its press"
+    );
+    let moved = CursorPosition {
+        x: x - 30.0,
+        y: y - 20.0,
+    };
+    front.queue_input(InputEvent::CursorMoved(moved));
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.dragged_window(), Some(window));
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Released,
+        position: moved,
+        synthetic: false,
+    });
+    clock.run(&mut front);
+    let after = front.ui.windows.window(window).unwrap().rect();
+    assert_eq!([after[0] - before[0], after[1] - before[1]], [-30, -20]);
+    assert!(answers(&recording).is_empty());
+}
+
+#[test]
+fn t_nqp_025_q2460_a_hidden_button_takes_no_press() {
+    let (mut front, mut clock, recording) = covered_popup_session(
+        false,
+        vec![popup_with_choices(154, 1), popup_with_choices(155, 0)],
+    );
+    // One choice shows `btn_1` alone: `btn_0`'s place falls through.
+    let point = popup_point(&front, "btn_0");
+    assert!(
+        popup_press(&mut front, &mut clock, point),
+        "hidden btn_0 takes nothing"
+    );
+    assert!(answers(&recording).is_empty());
+    let point = popup_point(&front, "btn_1");
+    assert!(!popup_press(&mut front, &mut clock, point));
+    assert_eq!(answers(&recording), [(154, 0)]);
+    // Without choices both buttons are hidden and every press falls through.
+    crate::run_until(&mut front, &mut clock, |front| front.quest_popup_open());
+    for role in ["btn_0", "btn_1"] {
+        let point = popup_point(&front, role);
+        assert!(
+            popup_press(&mut front, &mut clock, point),
+            "hidden {role} takes nothing"
+        );
+    }
+    assert_eq!(answers(&recording), [(154, 0)]);
+}
+
+#[test]
+fn t_nqp_025_q2460_the_pointer_shows_over_the_buttons_only() {
+    use cs_platform::input::{CursorPosition, InputEvent};
+    use cs_ui::tree::ButtonVisual;
+    let (mut front, mut clock, _) = covered_popup_session(false, vec![popup_with_choices(156, 2)]);
+    let visuals = |front: &crate::FrontRuntime| {
+        let hud = front.hud().unwrap();
+        ["btn_0", "btn_1"].map(|role| {
+            let node = hud.m10_control("quest_popup", role).unwrap();
+            popup_tree(front).node(node).unwrap().button_visual
+        })
+    };
+    // Two frames at each place: UIS-020 lets a window keep the mouse for a frame after the cursor leaves it.
+    let mut hover = |front: &mut crate::FrontRuntime, [x, y]: [f64; 2]| {
+        for _ in 0..2 {
+            front.queue_input(InputEvent::CursorMoved(CursorPosition { x, y }));
+            clock.run(front);
+        }
+        (visuals(front), front.input.frame.mouse.pause_half_turn)
+    };
+    let point = popup_point(&front, "btn_0");
+    assert_eq!(
+        hover(&mut front, point),
+        ([ButtonVisual::Hover, ButtonVisual::Normal], true)
+    );
+    let point = popup_point(&front, "btn_1");
+    assert_eq!(
+        hover(&mut front, point),
+        ([ButtonVisual::Normal, ButtonVisual::Hover], true)
+    );
+    let point = beside_buttons(&front);
+    assert_eq!(
+        hover(&mut front, point),
+        ([ButtonVisual::Normal; 2], false),
+        "beside the buttons the popup does not use the mouse"
+    );
 }
 
 #[test]

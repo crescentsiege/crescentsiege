@@ -112,6 +112,8 @@ const WINDOWS: &[(&str, &[&str])] = &[
             "text_weight",
             "btn_gold_warehouse",
             "btn_gold",
+            "edit_search",
+            "btn_search",
         ],
     ),
     (
@@ -515,6 +517,8 @@ impl Layouts {
             ("loot", "text_money") => return Requirement::Optional { rule: "IWN-095" },
             // Q-2495: a second coin button beside the offered money, where a layout has one.
             ("trade", "btn_gold2") => return Requirement::Optional { rule: "IWN-083" },
+            // IWN-070A (Q-2499): the search entry and its button.
+            ("storage", "edit_search" | "btn_search") => return Requirement::Optional { rule: "IWN-070A" },
             // A layout can put the count controls directly under the root.
             ("count_dialog", "base_tradeedit") => return Requirement::Optional { rule: "IWN-001" },
             _ => {}

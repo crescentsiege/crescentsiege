@@ -1,15 +1,18 @@
 //! UI-first input routing and the front runtime's window requests (INP-021 to INP-027).
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use cs_formats::layout::WindowStyle;
 use cs_platform::{
-    input::{ButtonState, CursorPosition, InputEvent, KeyCode, MouseButton, PhysicalKey},
+    input::{
+        ButtonState, CursorPosition, InputEvent, KeyCode, KeyEvent, KeyLocation, LogicalKey, MouseButton,
+        NamedKey, PhysicalKey,
+    },
     window::{CursorGrab, WindowEvent, raw_drag_motion},
 };
 use cs_profile::{Profile, ProfileValue};
 use cs_ui::{
-    KeyRoute, KeyStage, UiBehaviour, UiFrame, UiPlatform, UiRuntime,
+    KeyRoute, KeyStage, UiBehaviour, UiEvent, UiFrame, UiPlatform, UiRuntime,
     input::{KeyboardEvent, MouseButtonState, UiInput},
     windows::{WindowId, WindowManager},
 };
@@ -209,6 +212,8 @@ pub struct ClientInput {
     hotkey_misses: Option<Vec<String>>,
     /// Actions pressed without a key (HUD-118's `input`, Q-2057), routed with the next frame's key presses.
     presses: Vec<String>,
+    /// The windows whose missing `close_button` was warned (LAY-040, Q-2471).
+    close_buttons_warned: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -290,6 +295,7 @@ impl ClientInput {
             #[cfg(feature = "dev")]
             hotkey_misses: None,
             presses: Vec::new(),
+            close_buttons_warned: BTreeSet::new(),
         }
     }
 
@@ -458,7 +464,7 @@ impl ClientInput {
         (scope, trade_active, mut settings_escape, mut item_key): (
             UiScope,
             bool,
-            impl FnMut(&mut WindowManager) -> bool,
+            impl FnMut(&mut WindowManager, EscapeFront) -> bool,
             impl FnMut(&KeyboardEvent, &mut WindowManager) -> bool,
         ),
     ) -> UiFrame {
@@ -499,14 +505,10 @@ impl ClientInput {
             ui.frame_sampled_with_key_hook(input, elapsed, platform, behaviour, |key, windows, stage| {
                 match stage {
                     KeyStage::BeforeWindow => in_world && escape_press(key) && self.world_escape(windows),
-                    KeyStage::FocusedWindow => match scope {
-                        UiScope::World => item_key(key, windows),
-                        UiScope::Login(Some(tab)) => tab.key(key, windows),
-                        _ => false,
-                    },
+                    KeyStage::FocusedWindow => focused_window_key(scope, key, windows, &mut item_key),
                     KeyStage::AfterWindow => {
                         escape_press(key)
-                            && (settings_escape(windows)
+                            && (settings_escape(windows, EscapeFront::of(windows))
                                 || (in_world
                                     && windows.keyboard_target().is_some_and(|id| {
                                         // INP-025 also closes a focused window with a priority entry.
@@ -666,6 +668,71 @@ impl ClientInput {
             })
     }
 
+    /// LAY-040 (Q-2471): a click on a shown window's `close_button` does what Escape does with that window in front
+    /// (INP-025): the window is put in front and gets one Escape through the focused-window keys and the after-window
+    /// chain, then the default close. The message boxes, the world rules and the window's `ignores_escape` or
+    /// `passes_escape` are left out, so a window that ignores Escape still closes. The key joins the frame's keys,
+    /// so the window's own handlers see it as they see an Escape. A `close_button` its layout lacks is ignored,
+    /// warned once per window.
+    pub(crate) fn close_button_escape(
+        &mut self,
+        ui: &mut UiRuntime,
+        frame: &mut UiFrame,
+        scope: UiScope,
+        mut settings_escape: impl FnMut(&mut WindowManager, EscapeFront) -> bool,
+        mut item_key: impl FnMut(&KeyboardEvent, &mut WindowManager) -> bool,
+    ) {
+        if scope == UiScope::Disabled {
+            return;
+        }
+        let Some(window) = self.close_button_clicked(&ui.windows, frame) else {
+            return;
+        };
+        let windows = &mut ui.windows;
+        windows.focus(window);
+        let event = escape_key();
+        let route = if focused_window_key(scope, &event, windows, &mut item_key) {
+            KeyRoute::Host
+        } else if settings_escape(windows, EscapeFront::only(window))
+            || (scope == UiScope::World && windows.hide(window))
+        {
+            KeyRoute::Ui
+        } else {
+            frame.unhandled_keyboard.push(event.clone());
+            KeyRoute::Unhandled
+        };
+        frame.input.keyboard.push(event);
+        frame.key_routes.push(route);
+    }
+
+    /// The shown window whose `close_button` the frame clicked. Each shown window's path is resolved every frame, so
+    /// one its layout lacks is warned as the window shows, once per window (LAY-040, Q-2471).
+    fn close_button_clicked(&mut self, windows: &WindowManager, frame: &UiFrame) -> Option<WindowId> {
+        let mut clicked = None;
+        for (id, window) in windows.visible() {
+            let Some(path) = windows.close_button(window.name()) else {
+                continue;
+            };
+            match window.tree.find(path.split('/')) {
+                Some(node) => {
+                    if clicked.is_none() && frame.events.contains(&UiEvent::Click { node }) {
+                        clicked = Some(id);
+                    }
+                }
+                None => {
+                    if self.close_buttons_warned.insert(window.name().to_owned()) {
+                        tracing::warn!(
+                            window = window.name(),
+                            path,
+                            "close_button names no control of the window's layout; it is ignored (LAY-040)"
+                        );
+                    }
+                }
+            }
+        }
+        clicked
+    }
+
     fn world_escape(&mut self, windows: &mut WindowManager) -> bool {
         if self.world.skill_targeting || self.world.ground_aiming {
             self.world.skill_targeting = false;
@@ -770,6 +837,57 @@ impl WorldMouse {
             pause_half_turn: frame.mouse_used,
         }
     }
+}
+
+/// The window an Escape is for (INP-025): the focused window and the focused target, which differ while the focused
+/// window's popup or priority entry is shown.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EscapeFront {
+    pub window: Option<WindowId>,
+    pub target: Option<WindowId>,
+}
+
+impl EscapeFront {
+    fn of(windows: &WindowManager) -> Self {
+        Self {
+            window: windows.focused(),
+            target: windows.focused_target(),
+        }
+    }
+
+    /// `window` alone in front, as a close button's Escape has it (LAY-040, Q-2471).
+    fn only(window: WindowId) -> Self {
+        Self {
+            window: Some(window),
+            target: Some(window),
+        }
+    }
+}
+
+/// INP-025: the focused window's own key handling, before its controls.
+fn focused_window_key(
+    scope: UiScope,
+    key: &KeyboardEvent,
+    windows: &mut WindowManager,
+    item_key: &mut impl FnMut(&KeyboardEvent, &mut WindowManager) -> bool,
+) -> bool {
+    match scope {
+        UiScope::World => item_key(key, windows),
+        UiScope::Login(Some(tab)) => tab.key(key, windows),
+        _ => false,
+    }
+}
+
+/// One Escape press, as the keyboard reports it.
+fn escape_key() -> KeyboardEvent {
+    KeyboardEvent::Key(KeyEvent {
+        physical: PhysicalKey::Code(KeyCode::Escape),
+        logical: LogicalKey::Named(NamedKey::Escape),
+        location: KeyLocation::Standard,
+        state: ButtonState::Pressed,
+        repeat: false,
+        synthetic: false,
+    })
 }
 
 pub(crate) fn escape_press(event: &KeyboardEvent) -> bool {

@@ -512,10 +512,13 @@ impl Wars {
     }
 }
 
+/// A payout of `money` (and `inventory`) to `character`, carrying its state as the pending state
+/// (engine#216); `familiar_area` is the inventory profile's companion area.
 pub(crate) fn payout(
     character: &Character,
     money: u64,
     inventory: Option<Vec<cs_storage::InventorySlot>>,
+    familiar_area: Option<u8>,
 ) -> WarPayout {
     WarPayout {
         character: character.id,
@@ -527,6 +530,7 @@ pub(crate) fn payout(
         money,
         inventory,
         requires_absent: Vec::new(),
+        pending: crate::zone::pending_state(character, familiar_area),
     }
 }
 

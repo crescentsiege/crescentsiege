@@ -50,6 +50,7 @@ check_money = true
 hold_movement = true
 hold_max = 10.0
 box_codes = []
+row_colours = { chosen = 4293771122, open = 4283686014, too_low = 4290052104 }
 
 [nqp.complete]
 progress = true
@@ -107,6 +108,7 @@ locked_zones = []
 [nqp.board]
 seek_message = "party.board.seek_message"
 rows = 12
+class_icon_trim = 6
 row_colour = 4286643968
 page_resets = false
 auto_interval = 5.0

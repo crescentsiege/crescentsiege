@@ -180,6 +180,31 @@ form = "current"
     }
 }
 
+#[test] // LAY-040 (Q-2471): `close_button` is an optional control path, none by default.
+fn lay_040_q2471_close_button_is_an_optional_control_path() {
+    let windows = registry::read(
+        br#"
+[warps]
+layout = "ui/warps.cslayout"
+close_button = "base/btn_x"
+
+[plain]
+layout = "ui/plain.cslayout"
+"#,
+    )
+    .unwrap();
+    assert_eq!(windows["warps"].close_button.as_deref(), Some("base/btn_x"));
+    assert_eq!(windows["plain"].close_button, None);
+    for bad in [
+        "close_button = true",
+        "close_button = 1",
+        "close_button = ['btn_x']",
+    ] {
+        let text = format!("[warps]\n{bad}\n");
+        assert!(registry::read(text.as_bytes()).is_err(), "{bad}");
+    }
+}
+
 #[test] // LAY-041 (Q-2205): `centre_halves` defaults to false and needs centre or centre_on_show placement.
 fn lay_041_q2205_centre_halves_needs_centring_and_defaults_to_false() {
     let windows = registry::read(

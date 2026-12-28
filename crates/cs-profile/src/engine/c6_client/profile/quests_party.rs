@@ -225,6 +225,17 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         10.0.into(),
         "Warp hold max.",
     ))?;
+    // NQP-032A (Q-2488): the warp list's row colours by the player's level; unset, the list's own colours.
+    let argb = || uint(i64::from(u32::MAX));
+    schema.register(binding(
+        "nqp.warp.row_colours",
+        optional(record(
+            &[("chosen", argb()), ("open", argb()), ("too_low", argb())],
+            &[],
+        )),
+        ProfileValue::Unset,
+        "Warp list row colours: the chosen entry, an open one, one above the player's level.",
+    ))?;
     schema.register(binding(
         "nqp.complete.progress",
         ValueType::Bool,
@@ -416,6 +427,12 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         ValueType::int(1, 32),
         12_i64.into(),
         "Board rows.",
+    ))?;
+    schema.register(binding(
+        "nqp.board.class_icon_trim",
+        uint(32),
+        6_i64.into(),
+        "Board class icons: pixels taken from the row's height (NQP-071, Q-2496).",
     ))?;
     schema.register(binding(
         "nqp.board.row_colour",
@@ -1089,6 +1106,22 @@ mod tests {
             "[nqp.viewer]\nsections={needs={heading='h',groups=['a'],per_group=1}}".to_owned(),
         ] {
             assert!(load(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// NQP-071 (Q-2496): `nqp.board.class_icon_trim` is 6 by default and takes 0 to 32 px.
+    #[test]
+    fn nqp_071_q2496_class_icon_trim_loads_within_its_limits() {
+        assert_eq!(load("").unwrap().int("nqp.board.class_icon_trim"), Some(6));
+        for value in [0, 10, 32] {
+            let profile = load(&format!("[nqp.board]\nclass_icon_trim={value}")).unwrap();
+            assert_eq!(profile.int("nqp.board.class_icon_trim"), Some(value));
+        }
+        for value in ["-1", "33", "6.5", "'6'"] {
+            assert!(
+                load(&format!("[nqp.board]\nclass_icon_trim={value}")).is_err(),
+                "{value}"
+            );
         }
     }
 }

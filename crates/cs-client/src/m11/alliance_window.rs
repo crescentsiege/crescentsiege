@@ -342,6 +342,11 @@ impl FrontRuntime {
         for (path, pressed) in selects {
             self.alliance_pressed(path, pressed);
         }
+        // CSC-052 (Q-2512): `clan_tab` is drawn down while the window shows, as a chosen tab is; the `tabs` are not.
+        // Checked as well, so a hover pass keeps it pressed.
+        if let Some(path) = &config.clan_tab {
+            self.alliance_pressed(path, true);
+        }
         if let Some(path) = &config.count {
             self.clan_set_text(ALLIANCE_WINDOW, path, count_text);
         }
@@ -361,13 +366,13 @@ impl FrontRuntime {
         }
     }
 
+    /// A button's checked state and its look together: the hover pass (UIS-030) and a hide draw a checked button
+    /// pressed.
     fn alliance_pressed(&mut self, path: &str, pressed: bool) {
         if let Some(id) = self.clan_node(ALLIANCE_WINDOW, path)
             && let Some(node) = self.clan_tree(ALLIANCE_WINDOW).and_then(|tree| tree.node_mut(id))
         {
-            if let ControlState::Button(button) = &mut node.control {
-                button.set_checked(pressed);
-            }
+            node.set_checked(pressed);
             node.button_visual = if pressed {
                 ButtonVisual::Pressed
             } else {

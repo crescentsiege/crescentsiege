@@ -398,11 +398,19 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         "Report authority.",
     ))?;
     // WKC-081A (Q-2421): `selected` shows the selected report's votes in `text_agree0` and `text_opposite0`.
+    // Q-2519: `text` shows them in one text, `text_yesno`, with `wkc.report.votes_text`.
     schema.register(binding(
         "wkc.report.votes",
-        names(&["rows", "selected"]),
+        names(&["rows", "selected", "text"]),
         "rows".into(),
         "Report votes.",
+    ))?;
+    // WKC-081A (Q-2519): the selected report's votes in `text_yesno`, with `{yes}` and `{no}`.
+    schema.register(binding(
+        "wkc.report.votes_text",
+        optional(ValueType::StringId),
+        ProfileValue::Unset,
+        "Report votes text.",
     ))?;
     schema.register(binding(
         "wkc.report.selected_colour",
@@ -864,6 +872,12 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         optional(ValueType::StringId),
         ProfileValue::Unset,
         "Cloak tint refused.",
+    ))?;
+    schema.register(binding(
+        "wkc.cloak.black_refused",
+        optional(ValueType::StringId),
+        ProfileValue::Unset,
+        "Cloak colour 0, 0, 0 refused by `apply`; unset shows no box (WKC-108A, Q-2497).",
     ))?;
     schema.register(binding(
         "wkc.cloak.price",

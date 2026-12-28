@@ -212,6 +212,7 @@ const WORDS: &str = r#"
 "wave_b.close"="Close"
 "wave_b.consent"="Consent"
 "wave_b.object"="Object"
+"wave_b.votes"="Yes {yes} No {no}"
 "wave_b.ask"="Enter a question"
 "wave_b.asked"="Question: {question}"
 "wave_b.answered"="Answer: {answer}"
@@ -413,6 +414,8 @@ fn fixture(missing_count_ok: bool) -> MemorySource {
         }
     }
     reports.text("root", "str_npcname");
+    // WKC-081A (Q-2519): the one text of the selected report's votes.
+    reports.text("root", "text_yesno");
 
     let mut map = Controls::default();
     for index in 0..3 {
@@ -644,6 +647,21 @@ environment="environment/fixture.csenv"
 
     fn click(&mut self, window: &str, path: &str) {
         let point = self.point(window, path);
+        self.click_at(point);
+    }
+
+    /// A click on a layout control by its path, bound or not.
+    fn click_layout(&mut self, window: &str, path: &str) {
+        let window = self.front.ui.windows.named_window(window).unwrap();
+        let tree = &self.front.ui.windows.window(window).unwrap().tree;
+        let [l, t, r, b] = tree.node(tree.find([path]).unwrap()).unwrap().rect;
+        self.click_at(CursorPosition {
+            x: f64::from(l + r) / 2.0,
+            y: f64::from(t + b) / 2.0,
+        });
+    }
+
+    fn click_at(&mut self, point: CursorPosition) {
         self.front.queue_input(InputEvent::CursorMoved(point));
         self.step();
         self.pointer(point, ButtonState::Pressed);
@@ -1149,6 +1167,285 @@ fn wkc_002_q_2510_report_vote_ok_without_a_row_prints_nothing_and_an_ok_row_stil
     assert!(walk.visible("report_check"));
 }
 
+/// WKC-080, HLP-043: the wave's fixture with the command list (F10), its argument prompt and `move_forward` (W).
+/// `report` and `question` are the first category's two rows and ask for their argument unless a player is
+/// targeted; an `ok` `ReportResult` shows "Report filed".
+fn command_prompt_fixture() -> MemorySource {
+    let read = |source: &MemorySource, path: &str| {
+        String::from_utf8(source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap()
+    };
+    let mut source = fixture(false);
+    let mut hud = read(&source, "profile/hud.toml");
+    for word in ["report", "question"] {
+        let row = format!(r#"{{word="wave_b.{word}_word", action="wkc.{word}"}}"#);
+        assert!(hud.contains(&row), "{row}");
+        let listed = row.replace(
+            '}',
+            r#", listed=true, category=0, prompt="unless_player_target"}"#,
+        );
+        hud = hud.replace(&row, &listed);
+    }
+    let hud = format!("cmd.categories = [{{ text=\"wave_b.report_word\" }}]\n{hud}");
+    let bindings_path = cs_profile::engine::controls::BINDINGS_FILE;
+    let bindings = format!(
+        "{}\n[[bind]]\naction='window:command_list'\nkeys=['F10']\n[[bind]]\naction='move_forward'\nkeys=['KeyW']\n",
+        read(&source, bindings_path)
+    );
+    let registry_path = cs_formats::layout::registry::ASSET_ID;
+    let mut registry: toml::Table = read(&source, registry_path).parse().unwrap();
+    let mut list = Controls::default();
+    list.add("root", "list_categories", "list", "font={role='ui',size=12}");
+    list.add("root", "list_commands", "list", "font={role='ui',size=12}");
+    list.btn("root", "btn_close");
+    let mut prompt = Controls::default();
+    prompt.text("root", "txt_command");
+    prompt.entry("root", "edit_arg");
+    prompt.btn("root", "btn_ok");
+    prompt.btn("root", "btn_cancel");
+    for (name, nodes) in [("command_list", list.toml), ("command_prompt", prompt.toml)] {
+        let asset = format!("ui/war_test/{name}.cslayout");
+        registry.insert(
+            name.into(),
+            toml::Value::Table(toml::Table::from_iter([("layout".into(), asset.clone().into())])),
+        );
+        source.insert(
+            asset,
+            format!("format=1\ndesign_size=[800,600]\n[root]\nid='root'\nkind='window'\nrect=[0,0,615,92]\n{nodes}"),
+        );
+    }
+    source
+        .with(registry_path, toml::to_string(&registry).unwrap())
+        .with(bindings_path, bindings)
+        .with("profile/hud.toml", hud)
+        .with(
+            "profile/wkc.toml",
+            format!("{PROFILE}\n[wkc.codes.ReportResult]\nok = {{ text=\"war_test.reported\" }}\n"),
+        )
+        .with(
+            "strings/en/war_test.toml",
+            "\"war_test.reported\"=\"Report filed\"\n",
+        )
+}
+
+impl Walk {
+    /// Opens the command list, runs its command `word`, which asks for an argument, and moves the prompt to the
+    /// top-left corner, clear of the boxes (HLP-042, HLP-043).
+    fn open_command_prompt(&mut self, word: &str) {
+        self.key(KeyCode::F10, LogicalKey::Character("fixture".into()));
+        assert!(self.visible("command_list"));
+        self.named(KeyCode::Tab, NamedKey::Tab);
+        let ControlState::List(list) = &self.layout_node("command_list", "list_commands").control else {
+            unreachable!()
+        };
+        let row = list.rows().iter().position(|row| row.text == word).unwrap();
+        for _ in 0..row {
+            self.named(KeyCode::ArrowDown, NamedKey::ArrowDown);
+        }
+        self.enter();
+        assert!(self.visible("command_prompt"));
+        let id = self.front.ui.windows.named_window("command_prompt").unwrap();
+        self.front.ui.windows.move_to(id, [0, 0]);
+        self.step();
+        assert!(self.prompt_focused(), "HLP-043: `edit_arg` is focused");
+    }
+
+    fn layout_node(&self, window: &str, path: &str) -> &UiNode {
+        let window = self.front.ui.windows.named_window(window).unwrap();
+        let tree = &self.front.ui.windows.window(window).unwrap().tree;
+        tree.node(tree.find([path]).unwrap()).unwrap()
+    }
+
+    fn layout_text(&self, window: &str, path: &str) -> &str {
+        self.layout_node(window, path).text.as_deref().unwrap_or_default()
+    }
+
+    /// Whether the command prompt's `edit_arg` has the text focus.
+    fn prompt_focused(&self) -> bool {
+        let window = self.front.ui.windows.named_window("command_prompt").unwrap();
+        let tree = &self.front.ui.windows.window(window).unwrap().tree;
+        tree.focused_entry().is_some() && tree.focused_entry() == tree.find(["edit_arg"])
+    }
+
+    /// The focused box's entry text, once that box is clear of the moved prompt.
+    fn box_entry(&self) -> &str {
+        let message = self.front.ui.messages.focused().unwrap();
+        let root = message.tree.node(message.tree.root().unwrap()).unwrap().rect;
+        let prompt = self.front.ui.windows.named_window("command_prompt").unwrap();
+        let [l, t, r, b] = self.front.ui.windows.window(prompt).unwrap().rect();
+        assert!(
+            root[0] >= r || root[2] <= l || root[1] >= b || root[3] <= t,
+            "the box {root:?} covers the prompt"
+        );
+        message.prompt_text().unwrap()
+    }
+
+    /// Presses and releases `move_forward` (W) with the text a keyboard sends with it; whether the game saw the
+    /// action.
+    fn movement_key(&mut self) -> bool {
+        let event = |state| {
+            InputEvent::Key(KeyEvent {
+                physical: PhysicalKey::Code(KeyCode::KeyW),
+                logical: LogicalKey::Character("w".into()),
+                location: Default::default(),
+                state,
+                repeat: false,
+                synthetic: false,
+            })
+        };
+        self.front.queue_input(event(ButtonState::Pressed));
+        self.front
+            .queue_input(InputEvent::Text(TextEvent::Chars("w".into())));
+        self.step();
+        let moved = self
+            .front
+            .input
+            .frame
+            .actions
+            .iter()
+            .any(|action| action == "move_forward");
+        self.front.queue_input(event(ButtonState::Released));
+        self.step();
+        moved
+    }
+
+    fn click_box(&mut self, path: &str) {
+        let message = self.front.ui.messages.focused().unwrap();
+        let [l, t, r, b] = message
+            .tree
+            .node(message.tree.find([path]).unwrap())
+            .unwrap()
+            .rect;
+        self.click_at(CursorPosition {
+            x: f64::from(l + r) / 2.0,
+            y: f64::from(t + b) / 2.0,
+        });
+    }
+}
+
+// WKC-080, UIS-050A (Q-2529), HLP-043: a report run from the command prompt posts its charge box over the prompt, and
+// the box has the keyboard from the moment it opens: the charge typed goes into its entry, the prompt's stays empty,
+// and OK sends it. The prompt stays open without the caret: under the "Report filed" box that follows and once that
+// closes, typing reaches no entry and `move_forward` reaches the game, until a click on `edit_arg` gives it the keys.
+#[test]
+fn wkc_080_uis_050a_hlp_043_a_report_run_from_the_command_prompt_types_into_its_charge_box() {
+    let submit = C::Report {
+        name: "Rival".into(),
+        charge: "Charge {n}".into(),
+    };
+    let script = WorldScript::new(OWN).on_send(
+        submit.clone(),
+        [(
+            0,
+            S::ReportResult {
+                code: super::WkcCode::Ok,
+            },
+        )],
+    );
+    let mut walk = Walk::start(script, &command_prompt_fixture());
+    walk.open_command_prompt("report");
+    assert_eq!(walk.layout_text("command_prompt", "txt_command"), "/report");
+    walk.type_text("Rival");
+    walk.enter();
+    assert_eq!(walk.box_(), "Enter a charge");
+    assert!(!walk.prompt_focused(), "the box's entry has the caret");
+    walk.type_text("Charge {n}");
+    assert_eq!(walk.box_entry(), "Charge {n}");
+    assert_eq!(
+        walk.layout_text("command_prompt", "edit_arg"),
+        "",
+        "nothing reaches the prompt behind it"
+    );
+    walk.enter();
+    assert_eq!(walk.requests(), [submit]);
+    assert!(walk.visible("command_prompt"), "HLP-043: the prompt stays open");
+    assert!(!walk.prompt_focused(), "UIS-050A: the focus is not given back");
+
+    assert_eq!(walk.box_(), "Report filed");
+    walk.type_text("Other");
+    walk.escape();
+    assert!(walk.front.ui.messages.focused().is_none());
+    walk.type_text("Other");
+    assert!(walk.movement_key(), "the movement key reaches the game");
+    assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "");
+    assert!(!walk.prompt_focused());
+    walk.click_layout("command_prompt", "edit_arg");
+    assert!(walk.prompt_focused());
+    walk.type_text("Other");
+    assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "Other");
+}
+
+// WKC-080, UIS-050A (Q-2529): the GM's question entry, run from the command prompt, has the keyboard too. A click on
+// the prompt's entry gives that entry the keys while it is focused (UIS-050: a command entry is focused); a click
+// back on the box's entry takes them back, so the question goes into the box, and Escape (the box's OK) sends it. The
+// prompt stays open without the caret: once the status box that follows closes, `move_forward` reaches the game and
+// nothing reaches `edit_arg` until a click on it. A box without an entry then leaves the focused prompt its typing.
+#[test]
+fn wkc_080_uis_050a_a_click_on_the_question_box_entry_takes_the_keys_back_from_the_command_prompt() {
+    use super::{QuestionOp::*, WkcCode::Offline};
+    let ask = C::Question {
+        op: Ask,
+        name: Some("Rival".into()),
+        text: Some("Why {so}".into()),
+        count: None,
+        code: None,
+    };
+    let script =
+        WorldScript::new(OWN).on_send(ask.clone(), [(0, question(Status, None, None, Some(Offline)))]);
+    let script = push(
+        script,
+        1,
+        [S::Reported {
+            charge: "Filed against you".into(),
+        }],
+    );
+    let mut walk = Walk::start(script, &command_prompt_fixture());
+    walk.front.input.world.gm_level = 2;
+    walk.open_command_prompt("question");
+    assert_eq!(walk.layout_text("command_prompt", "txt_command"), "/question");
+    walk.type_text("Rival");
+    walk.enter();
+    assert_eq!(walk.box_(), "Enter a question");
+    assert!(!walk.prompt_focused());
+
+    walk.click_layout("command_prompt", "edit_arg");
+    assert!(walk.prompt_focused());
+    walk.type_text("p");
+    assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "p");
+    assert_eq!(walk.box_entry(), "");
+
+    walk.click_box("entry");
+    assert!(!walk.prompt_focused(), "the box's entry has the caret again");
+    walk.type_text("Why {so}");
+    assert_eq!(walk.box_entry(), "Why {so}");
+    assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "p");
+    walk.escape();
+    assert_eq!(walk.requests(), [ask]);
+    assert_eq!(walk.box_(), "Result offline");
+    assert!(!walk.prompt_focused(), "UIS-050A: the focus is not given back");
+    walk.escape();
+    assert!(walk.front.ui.messages.focused().is_none());
+    assert!(walk.visible("command_prompt"), "HLP-043: the prompt stays open");
+    assert!(walk.movement_key(), "the movement key reaches the game");
+    walk.type_text("q");
+    assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "p");
+    walk.click_layout("command_prompt", "edit_arg");
+    assert!(walk.prompt_focused());
+    // The click may leave the caret anywhere in the text.
+    walk.named(KeyCode::End, NamedKey::End);
+    walk.type_text("q");
+    assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "pq");
+
+    // UIS-050A: a box without an entry takes no text focus; the prompt keeps its keys under it and after it.
+    walk.inject(1);
+    assert_eq!(walk.box_(), "Filed against you");
+    walk.type_text("r");
+    walk.escape();
+    assert!(walk.front.ui.messages.focused().is_none());
+    assert!(walk.prompt_focused());
+    walk.type_text("s");
+    assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "pqrs");
+}
+
 fn room(id: u16, locked: bool) -> super::ArenaRoom {
     super::ArenaRoom {
         room: id,
@@ -1240,6 +1537,70 @@ fn bag() -> S {
                 },
             })
             .collect(),
+    }
+}
+
+// T-UIS-07 (UIS-023, Q-2484), WKC-072 to WKC-074: the creation form, the password dialog and the visit question are
+// attached popups of the arena list that opened them: clicks on the list leave the dialog in front with focus and
+// send nothing, typed text goes into the dialog's entry and no key binding runs, Cancel (the question's only button,
+// OK) closes the dialog and leaves the list, whose close button works afterwards; after the question's OK, which
+// asks to visit, the list waits for the answer instead.
+#[test]
+fn t_uis_07_q2484_the_arena_dialogs_take_the_lists_clicks_and_keys() {
+    for dialog in ["arena_create", "arena_password", "arena_message"] {
+        let script = push(
+            WorldScript::new(OWN),
+            1,
+            [arena_list(0, vec![room(9, false), room(10, true)])],
+        );
+        let mut walk = Walk::start(script, &fixture(false));
+        walk.inject(1);
+        assert!(walk.visible("arena_list"));
+        match dialog {
+            "arena_create" => walk.click("arena_list", "btn_create"),
+            "arena_password" => {
+                walk.named(KeyCode::ArrowDown, NamedKey::ArrowDown);
+                walk.click("arena_list", "btn_join");
+            }
+            _ => walk.click("arena_list", "btn_visit"),
+        }
+        assert!(walk.visible(dialog), "{dialog}");
+        let control =
+            |walk: &Walk, name: &str, path: &str| walk.front.hud().unwrap().m12_control(name, path).unwrap();
+        let entry = match dialog {
+            "arena_create" => Some((control(&walk, dialog, "edit_name"), "hi")),
+            "arena_password" => Some((control(&walk, dialog, "edit_password"), "hi")),
+            _ => None,
+        };
+        let cancel = if dialog == "arena_message" {
+            "btn_ok"
+        } else {
+            "btn_cancel"
+        };
+        let child = crate::child_dialogs::ChildDialog {
+            dialog,
+            owner: "arena_list",
+            entry,
+            cancel: control(&walk, dialog, cancel),
+            // The question's OK asks to visit, and the list waits for the answer, so its close is not pressed after it.
+            close: (dialog != "arena_message").then(|| control(&walk, "arena_list", "btn_close")),
+        };
+        let before = walk.requests();
+        crate::child_dialogs::check(&mut walk.front, &mut walk.clock, &child);
+        let sent: Vec<_> = walk.requests().into_iter().skip(before.len()).collect();
+        assert!(
+            sent.iter()
+                .all(|request| matches!(request, C::ArenaJoin { spectate: true, .. }))
+                || dialog != "arena_message",
+            "{dialog}: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|request| matches!(
+                request,
+                C::ArenaCreate { .. } | C::ArenaJoin { spectate: false, .. }
+            )),
+            "{dialog}: {sent:?}"
+        );
     }
 }
 
@@ -1896,6 +2257,129 @@ fn wkc_081a_q2421_selected_votes_follow_the_selection() {
     assert_eq!(walk.text("report_check", "text_cur_page"), "2");
     assert_eq!(walk.text("report_check", "text_agree0"), "");
     assert_eq!(walk.text("report_check", "text_opposite0"), "");
+}
+
+/// WKC-081A (Q-2519): with `wkc.report.votes = "text"`, `text_yesno` shows `wkc.report.votes_text` with the selected
+/// report's votes: another row, a counted vote and no selection change it, the rows' vote texts are not bound, and a
+/// layout without `text_yesno` reports it missing. `rows` and `selected` do not bind `text_yesno`.
+#[test]
+fn wkc_081a_q2519_text_votes_follow_the_selection_and_counted_votes() {
+    use super::{ReportVote::*, WkcCode::*};
+    let request = |page| C::ReportListRequest { page };
+    let vote = |report, vote| C::ReportVote { report, vote };
+    let mut theirs = report(2, "Other", false);
+    theirs.consents = 4;
+    theirs.objections = 9;
+    let mut mine = report(1, "Rival", true);
+    mine.consents = 7;
+    mine.objections = 1;
+    let mut counted = theirs.clone();
+    counted.consents = 5;
+    let script = WorldScript::new(OWN)
+        .on_send(request(1), [(0, report_list(1, vec![theirs, mine.clone()], Ok))])
+        .on_send(
+            vote(2, Consent),
+            [(0, S::ReportVoteResult { report: 2, code: Ok })],
+        )
+        .on_send(request(1), [(0, report_list(1, vec![counted, mine], Ok))])
+        .on_send(
+            vote(2, Object),
+            [(
+                0,
+                S::ReportVoteResult {
+                    report: 2,
+                    code: Already,
+                },
+            )],
+        )
+        .on_send(request(2), [(0, report_list(2, Vec::new(), Ok))]);
+    let script = push(
+        script,
+        1,
+        [S::EntityStanding {
+            id: OWN,
+            standing: super::Standing { title: 1, flags: 0 },
+        }],
+    );
+    let profile = PROFILE.replace(
+        "[wkc.report]\n",
+        "[wkc.report]\nvotes = \"text\"\nvotes_text = \"wave_b.votes\"\n",
+    );
+    assert_ne!(profile, PROFILE);
+    let source = fixture(false).with("profile/wkc.toml", profile.as_str());
+    let mut walk = Walk::start(script, &source);
+    walk.inject(1);
+    walk.command("/check");
+    assert_eq!(walk.requests(), [request(1)]);
+    let hud = walk.front.hud().unwrap();
+    for path in ["text_yesno", "text_user1"] {
+        assert!(hud.m12_control("report_check", path).is_some(), "{path}");
+    }
+    for path in ["text_agree0", "text_opposite0", "text_agree1", "text_opposite7"] {
+        assert!(hud.m12_control("report_check", path).is_none(), "{path}");
+    }
+    assert!(!hud.missing_bindings().any(|(_, path)| path == "text_yesno"));
+    let yesno = |walk: &Walk| walk.text("report_check", "text_yesno").to_owned();
+    assert_eq!(yesno(&walk), "Yes 4 No 9");
+    walk.named(KeyCode::ArrowDown, NamedKey::ArrowDown);
+    assert_eq!(walk.text("report_check", "text_target"), "Target Rival");
+    assert_eq!(yesno(&walk), "Yes 7 No 1");
+    // Unbound here, `text_agree0` is a caption: a click on it selects nothing.
+    walk.click_layout("report_check", "text_agree0");
+    assert_eq!(yesno(&walk), "Yes 7 No 1");
+    walk.click("report_check", "text_user0");
+    assert_eq!(yesno(&walk), "Yes 4 No 9");
+    // A counted vote asks for the page again, and the same report shows its new count.
+    walk.click("report_check", "btn_doing0");
+    walk.wait(2);
+    assert!(walk.requests().ends_with(&[vote(2, Consent), request(1)]));
+    assert_eq!(walk.text("report_check", "text_target"), "Target Other");
+    assert_eq!(yesno(&walk), "Yes 5 No 9");
+    // A vote that is not counted asks for nothing and changes nothing.
+    walk.click("report_check", "btn_doing1");
+    assert_eq!(walk.requests().last(), Some(&vote(2, Object)));
+    assert_eq!(walk.box_(), "Result already");
+    walk.answer(BoxAnswer::Ok, None);
+    assert_eq!(yesno(&walk), "Yes 5 No 9");
+    // An empty page selects no report: 0 and 0.
+    walk.click("report_check", "btn_next");
+    walk.wait(2);
+    assert_eq!(walk.text("report_check", "text_cur_page"), "2");
+    assert_eq!(yesno(&walk), "Yes 0 No 0");
+
+    // Without `text_yesno` the layout is missing a control.
+    let asset = "ui/war_test/report_check.cslayout";
+    let layout = String::from_utf8(source.read(asset, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    let without = layout.replace("id=\"text_yesno\"", "id=\"text_votes\"");
+    assert_ne!(without, layout);
+    let walk = Walk::start(WorldScript::new(OWN), &source.with(asset, without));
+    let hud = walk.front.hud().unwrap();
+    assert!(hud.m12_control("report_check", "text_yesno").is_none());
+    assert!(
+        hud.missing_bindings()
+            .any(|missing| missing == (asset, "text_yesno"))
+    );
+
+    // `rows` and `selected` leave `text_yesno` unbound, and a layout without it misses nothing.
+    for votes in ["rows", "selected"] {
+        let profile = PROFILE.replace("[wkc.report]\n", &format!("[wkc.report]\nvotes = \"{votes}\"\n"));
+        let source = fixture(false).with("profile/wkc.toml", profile);
+        let walk = Walk::start(WorldScript::new(OWN), &source);
+        let hud = walk.front.hud().unwrap();
+        assert!(hud.m12_control("report_check", "text_yesno").is_none(), "{votes}");
+        assert!(
+            hud.m12_control("report_check", "text_agree0").is_some(),
+            "{votes}"
+        );
+        let layout = String::from_utf8(source.read(asset, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+        let without = layout.replace("id=\"text_yesno\"", "id=\"text_votes\"");
+        let walk = Walk::start(WorldScript::new(OWN), &source.with(asset, without));
+        let hud = walk.front.hud().unwrap();
+        assert!(
+            !hud.missing_bindings().any(|(_, path)| path == "text_yesno"),
+            "{votes}"
+        );
+    }
 }
 
 #[test]

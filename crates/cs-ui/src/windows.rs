@@ -137,7 +137,9 @@ pub struct WindowPointer {
     /// None leaves the layout's drag rectangle in use.
     pub drag_handles: Option<Vec<NodeId>>,
     /// HUD-108 (Q-2283): the layout's drag rectangle starts a move beside the `drag_handles` listed, on a press that
-    /// is inside the window's hit rectangle and over no `pass_through` control.
+    /// is inside the window's hit rectangle and over no `pass_through` control. With `hits` (NQP-025, Q-2460) the
+    /// drag rectangle also counts as the window's for UIS-020, beside the shown `hits`, so a press there that no
+    /// child takes starts a drag; a press outside both is still not the window's.
     pub drag_area: bool,
 }
 
@@ -271,7 +273,14 @@ impl UiWindow {
                             .tree
                             .node(id)
                             .is_some_and(|node| contains_exclusive(node.rect, point))
-                });
+                })
+                // NQP-025 (Q-2460): with `drag_area` the layout's drag rectangle is the window's beside the `hits`.
+                || self.pointer.drag_area
+                    && self
+                        .tree
+                        .root()
+                        .and_then(|root| self.tree.node(root)?.drag)
+                        .is_some_and(|drag| contains_exclusive(drag, point));
         }
         self.pointer.popup.is_some_and(|id| self.hit_control(id, point))
             || self.pointer.entry.is_some_and(|id| self.hit_control(id, point))
@@ -574,6 +583,7 @@ impl WindowManager {
             save_position: false,
             slide: None,
             template: false,
+            close_button: None,
             form: Default::default(),
         })
     }
@@ -1242,6 +1252,8 @@ impl WindowManager {
     }
 
     fn set_focus(&mut self, id: WindowId) {
+        // UIS-023 (Q-2484): focus given to a window with a shown child dialog goes to the dialog.
+        let id = self.front_dialog(id);
         self.clear_priority_entries_except(id);
         self.raise(id);
         self.focus = Some(id);
@@ -1283,6 +1295,12 @@ impl WindowManager {
         self.registry.contains_key(name)
     }
 
+    /// The control path the registry gives window `name` as its `close_button` (LAY-040, Q-2471).
+    #[must_use]
+    pub fn close_button(&self, name: &str) -> Option<&str> {
+        self.registry.get(name)?.close_button.as_deref()
+    }
+
     /// Moves the given shown windows in front of the others, the first front-most, without changing focus.
     /// `always_on_top` windows stay in front of them (UIS-022, UIS-024); windows not shown are left alone.
     pub fn bring_to_front(&mut self, ids: &[WindowId]) {
@@ -1302,9 +1320,13 @@ impl WindowManager {
     /// UIS-022: a click on an owned window raises its owner, which keeps the owned windows in front of it. A click on
     /// a window with mouse children ([Self::set_mouse_parent]), or on one of them, raises the parent and then its shown
     /// children, which stay in front of it as children of one window would. Focus goes where it would without them.
+    /// UIS-023 (Q-2484): a click on a shown child dialog, or on its owner, raises the owner and so both, the dialog
+    /// still directly in front ([Self::order_by_style]).
     fn click(&mut self, id: WindowId) {
-        self.clear_priority_entries_except(id);
-        let top = self.owner(id).unwrap_or(id);
+        // UIS-023 (Q-2484): a click on an owner is its dialog's, so a dialog's own priority entry keeps the keyboard.
+        self.clear_priority_entries_except(self.front_dialog(id));
+        let top = self.dialog_root(id);
+        let top = self.owner(top).unwrap_or(top);
         let parent = self
             .window(top)
             .and_then(|window| window.mouse_parent)
@@ -1419,6 +1441,48 @@ impl WindowManager {
                 self.order.insert(at, id);
             }
         }
+        // UIS-023 (Q-2484): a child dialog whose owner is shown sits directly in front of its owner, and a dialog's
+        // own dialogs directly in front of it, whatever their styles, so nothing raised can come between them.
+        let attached: Vec<_> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.instances
+                    .get(id)
+                    .and_then(|window| window.dialog_owner)
+                    .is_some_and(|owner| self.order.contains(&owner))
+            })
+            .collect();
+        if !attached.is_empty() {
+            let mut order = Vec::with_capacity(self.order.len());
+            for &id in self.order.iter().filter(|id| !attached.contains(id)) {
+                self.place_with_dialogs(id, &attached, &mut order);
+            }
+            // A cycle of owners, which `show_child` refuses, keeps its order behind the rest.
+            let rest: Vec<_> = self
+                .order
+                .iter()
+                .copied()
+                .filter(|id| !order.contains(id))
+                .collect();
+            order.extend(rest);
+            self.order = order;
+        }
+    }
+
+    /// Pushes `id`'s attached child dialogs, each after its own, front to back, then `id` ([Self::order_by_style]).
+    fn place_with_dialogs(&self, id: WindowId, attached: &[WindowId], order: &mut Vec<WindowId>) {
+        for &dialog in attached {
+            if !order.contains(&dialog)
+                && self.instances.get(&dialog).and_then(|window| window.dialog_owner) == Some(id)
+            {
+                self.place_with_dialogs(dialog, attached, order);
+            }
+        }
+        if !order.contains(&id) {
+            order.push(id);
+        }
     }
 
     /// Keep a window behind another visible window, even when the lower window takes focus.
@@ -1471,6 +1535,11 @@ impl WindowManager {
     /// nothing: the behaviour that opened it sees it hidden. Refused (nothing shown) when `owner` is not showing,
     /// is `id`, or is itself a child dialog of `id`. A dialog already showing is moved to `owner` and raised.
     /// `silent` leaves out its opening sound, as for [Self::show].
+    ///
+    /// Q-2484: while shown, it is `owner`'s attached popup. It alone gets `owner`'s mouse (UIS-021) and keys
+    /// (UIS-050), it is drawn and asked directly in front of `owner` ([Self::order_by_style]), and a click on either
+    /// raises both, the dialog still in front ([Self::click]); focus given to `owner` goes to it. Its first entry
+    /// takes the keyboard each time it is shown, unless the caller has focused another ([Self::focus_child_entry]).
     pub fn show_child(&mut self, id: WindowId, owner: WindowId, silent: bool) -> bool {
         if id == owner
             || self.window(id).is_none()
@@ -1483,7 +1552,96 @@ impl WindowManager {
             window.dialog_owner = Some(owner);
         }
         self.open(id, silent);
+        self.focus_child_entry(id);
         true
+    }
+
+    /// NQP-074 (Q-2484): [Self::show_child], also before `owner` has been shown. Then `id` opens as an ordinary
+    /// window (UIS-023's three steps) and is attached to `owner` as soon as `owner` shows: `owner`'s opening leaves it
+    /// shown, it moves directly in front of `owner` and takes `owner`'s mouse and keys from then on. Its entry takes
+    /// the keyboard from the moment it shows. Refused when `owner` is `id` or a child dialog of `id`.
+    pub fn show_child_awaiting_owner(&mut self, id: WindowId, owner: WindowId, silent: bool) -> bool {
+        if self.window(owner).is_some_and(UiWindow::showing) {
+            return self.show_child(id, owner, silent);
+        }
+        if id == owner
+            || self.window(id).is_none()
+            || self.window(owner).is_none()
+            || self.child_of(owner, id)
+        {
+            return false;
+        }
+        if let Some(window) = self.window_mut(id) {
+            window.dialog_owner = None;
+        }
+        self.open(id, silent);
+        if let Some(window) = self.window_mut(id) {
+            window.dialog_owner = Some(owner);
+        }
+        self.focus_child_entry(id);
+        true
+    }
+
+    /// UIS-023 (Q-2484): a child dialog with an entry focuses it each time it is shown, so what is typed goes into it
+    /// and never to the key bindings: its first shown entry, unless one is focused already. A chat or command entry
+    /// that had the keyboard loses it. A disabled entry, or one that ignores input (UIS-030, Q-2474), is passed over.
+    fn focus_child_entry(&mut self, id: WindowId) {
+        let Some(window) = self.window_mut(id) else {
+            return;
+        };
+        if window.tree.focused_entry().is_none() {
+            let entry = window
+                .tree
+                .visible_nodes()
+                .find(|(_, node)| {
+                    !node.disabled
+                        && !node.ignores_input
+                        && matches!(node.kind, cs_formats::layout::NodeKind::Entry(_))
+                })
+                .map(|(node, _)| node);
+            window.tree.focus_entry(entry);
+        }
+        if window.tree.focused_entry().is_some() {
+            self.clear_priority_entries_except(id);
+        }
+    }
+
+    /// UIS-023 (Q-2484): the front-most shown child dialog of `owner`, its attached popup.
+    fn child_dialog(&self, owner: WindowId) -> Option<WindowId> {
+        self.order.iter().copied().find(|&id| {
+            self.window(id)
+                .is_some_and(|window| window.dialog_owner == Some(owner) && window.accepts_input())
+        })
+    }
+
+    /// The window focus given to `id` goes to: `id`'s front-most child dialog that can take focus, and that one's in
+    /// turn (UIS-023, Q-2484).
+    fn front_dialog(&self, mut id: WindowId) -> WindowId {
+        for _ in 0..self.instances.len() {
+            match self
+                .child_dialog(id)
+                .filter(|&dialog| self.window(dialog).is_some_and(UiWindow::can_focus))
+            {
+                Some(dialog) => id = dialog,
+                None => break,
+            }
+        }
+        id
+    }
+
+    /// The window a click on `id` raises as one with its child dialogs: the first owner, through shown owners, of
+    /// the child dialog `id` (UIS-023, Q-2484), else `id`.
+    fn dialog_root(&self, mut id: WindowId) -> WindowId {
+        for _ in 0..self.instances.len() {
+            match self
+                .dialog_owner(id)
+                .filter(|&owner| self.window(owner).is_some_and(UiWindow::showing))
+            {
+                Some(owner) if self.window(id).is_some_and(UiWindow::showing) => id = owner,
+                _ => break,
+            }
+        }
+        id
     }
 
     /// The window `id` last opened as a child dialog of ([Self::show_child]); `None` after an ordinary opening.
@@ -1545,7 +1703,8 @@ impl WindowManager {
             self.show_without_opening(id, silent);
         }
         if raise {
-            self.raise(id);
+            // UIS-023 (Q-2484): a child dialog moves in front with its owner, directly in front of it.
+            self.raise(if child { self.dialog_root(id) } else { id });
         } else if newly_shown {
             self.place_never_focus(id);
         }
@@ -1947,15 +2106,23 @@ impl WindowManager {
         true
     }
 
+    /// `id`'s visible attached popup ([Self::attach_popup]); a shown child dialog is its owner's attached popup, before
+    /// any other (UIS-023, Q-2484).
     fn popup(&self, id: WindowId) -> Option<WindowId> {
+        if let Some(dialog) = self.child_dialog(id) {
+            return Some(dialog);
+        }
         let popup = self.window(id)?.attached_popup?;
         self.window(popup).filter(|window| window.accepts_input())?;
         Some(popup)
     }
 
     fn input_target(&self, mut id: WindowId) -> WindowId {
-        while let Some(popup) = self.popup(id) {
-            id = popup;
+        for _ in 0..self.instances.len() {
+            match self.popup(id) {
+                Some(popup) => id = popup,
+                None => break,
+            }
         }
         id
     }
@@ -1985,6 +2152,14 @@ impl WindowManager {
             (window.priority_entry && window.accepts_input() && window.tree.focused_entry().is_some())
                 .then_some(id)
         })
+    }
+
+    /// UIS-050A (Q-2529): a message box's entry took the text focus, so every window's entry gives it up, a chat or
+    /// command entry included. Nothing gives it back when the box closes.
+    pub(crate) fn yield_entries(&mut self) {
+        for window in self.instances.values_mut() {
+            window.tree.focus_entry(None);
+        }
     }
 
     fn clear_priority_entries_except(&mut self, keep: WindowId) {
@@ -2457,6 +2632,16 @@ mod tests {
         windows.insert_layout(asset.into(), layout::read(encoded.as_bytes()).unwrap());
     }
 
+    // LAY-040 (Q-2471): the registry's `close_button` reads back per window; none without the key or the entry.
+    #[test]
+    fn lay_040_q2471_close_button_reads_from_the_registry() {
+        let registry = registry::read(b"[panel]\nclose_button = 'base/btn_x'\n[plain]\n").unwrap();
+        let windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        assert_eq!(windows.close_button("panel"), Some("base/btn_x"));
+        assert_eq!(windows.close_button("plain"), None);
+        assert_eq!(windows.close_button("missing"), None);
+    }
+
     // UIS-034, IWN-086 (Q-1893): a left press on a window's background takes its entry's text focus away, unless
     // the window keeps it.
     #[test]
@@ -2870,6 +3055,90 @@ styles = ['never_focus']
         assert_eq!(drag(&mut windows, plain, false, strip), [30, 20]);
     }
 
+    // NQP-025 (Q-2460): with `hits` and `drag_area` the layout's drag rectangle is the window's beside the shown hits,
+    // so a press there starts a drag; a press outside both is not the window's. Without `drag_area` `hits` alone holds.
+    #[test]
+    fn nqp_025_q2460_hits_with_the_drag_area_take_the_drag_rectangle() {
+        let registry = registry::read(b"[panel]\nlayout = 'ui/panel.cslayout'\nplace = 'file'").unwrap();
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        let layout = layout::read(
+            b"format = 1\ndesign_size = [400, 200]\n[root]\nkind = 'window'\nrect = [0, 0, 100, 40]\n\
+              drag = [0, 0, 100, 20]\n\
+              [[root.children]]\nkind = 'window'\nid = 'button'\nrect = [10, 25, 30, 35]",
+        )
+        .unwrap();
+        let encoded = layout::write(&layout).unwrap();
+        windows.insert_layout(
+            "ui/panel.cslayout".into(),
+            layout::read(encoded.as_bytes()).unwrap(),
+        );
+        let id = windows.create("panel", 0).unwrap();
+        assert!(windows.show(id, true));
+        let button = windows.window(id).unwrap().tree.find(["button"]).unwrap();
+        // Presses at `from` and moves 30 px right and 20 px down: whether the press was the window's, and how far the
+        // window went.
+        let drag = |windows: &mut WindowManager, drag_area: bool, from: [f64; 2]| {
+            windows.move_to(id, [0, 0]);
+            windows.set_window_pointer(
+                id,
+                WindowPointer {
+                    hits: vec![button],
+                    drag_area,
+                    ..WindowPointer::default()
+                },
+            );
+            let at = |[x, y]: [f64; 2]| Some(CursorPosition { x, y });
+            let state = |press, held, release| MouseButtonState {
+                press,
+                held,
+                release,
+                ..MouseButtonState::default()
+            };
+            let mut events = Vec::new();
+            let mut taken = Vec::new();
+            for (cursor, left) in [
+                (at(from), state(false, false, false)),
+                (at(from), state(true, true, false)),
+                (at([from[0] + 30.0, from[1] + 20.0]), state(false, true, false)),
+                (at([from[0] + 30.0, from[1] + 20.0]), state(false, false, true)),
+            ] {
+                let previous = windows.sample_cursor(cursor);
+                let input = UiInput {
+                    cursor,
+                    left,
+                    ..UiInput::default()
+                };
+                taken.push(windows.mouse(&input, &previous, &mut (), &mut events));
+            }
+            let [x, y, _, _] = windows.window(id).unwrap().rect();
+            (taken[1], [x, y])
+        };
+        let strip = [80.0, 10.0];
+        assert_eq!(drag(&mut windows, true, strip), (true, [30, 20]));
+        assert_eq!(
+            drag(&mut windows, true, [80.0, 30.0]),
+            (false, [0, 0]),
+            "outside the hits and the drag rectangle the press falls through"
+        );
+        assert_eq!(
+            drag(&mut windows, true, [20.0, 30.0]),
+            (true, [0, 0]),
+            "the hit takes its press"
+        );
+        assert_eq!(
+            drag(&mut windows, false, strip),
+            (false, [0, 0]),
+            "without `drag_area` the drag rectangle is not the window's"
+        );
+        windows.window_mut(id).unwrap().tree.set_hidden(button, true);
+        assert_eq!(
+            drag(&mut windows, true, strip),
+            (true, [30, 20]),
+            "the drag rectangle holds with every hit hidden"
+        );
+        assert_eq!(drag(&mut windows, true, [20.0, 30.0]), (false, [0, 0]));
+    }
+
     fn front_to_back(windows: &WindowManager) -> Vec<&str> {
         windows.visible().map(|(_, window)| window.name()).collect()
     }
@@ -3139,10 +3408,11 @@ styles = ['never_focus']
         windows.refocus();
         assert_eq!(front_to_back(&windows), ["top", "count", "setup", "hp_bar"]);
         assert_eq!(windows.focused(), Some(count));
-        // The owner opening again keeps its own dialog.
+        // The owner opening again keeps its own dialog, which stays in front of it with focus (Q-2484).
         windows.open(setup, true);
         assert!(windows.window(count).unwrap().visible());
-        assert_eq!(windows.focused(), Some(setup));
+        assert_eq!(front_to_back(&windows), ["top", "count", "setup", "hp_bar"]);
+        assert_eq!(windows.focused(), Some(count));
         windows.open(count, true);
         assert!(windows.hide(count));
         assert_eq!(windows.focused(), Some(setup));
@@ -3208,5 +3478,317 @@ styles = ['never_focus']
         assert!(windows.hide(count));
         assert!(shown(&windows, setup));
         assert_eq!(windows.focused(), Some(setup));
+    }
+
+    /// Records the controls that acted: a left press inside a button or an entry.
+    #[derive(Default)]
+    struct Pressed(Vec<NodeId>);
+
+    impl UiBehaviour for Pressed {
+        fn mouse(&mut self, tree: &mut UiTree, id: NodeId, input: &UiInput, _: &mut Vec<UiEvent>) -> bool {
+            let acted = tree.node(id).is_some_and(|node| {
+                matches!(
+                    node.kind,
+                    cs_formats::layout::NodeKind::Button { .. } | cs_formats::layout::NodeKind::Entry(_)
+                ) && input.left.press
+                    && input
+                        .cursor
+                        .is_some_and(|point| contains_exclusive(node.rect, point))
+            });
+            if acted {
+                self.0.push(id);
+            }
+            acted
+        }
+    }
+
+    fn press(windows: &mut WindowManager, behaviour: &mut Pressed, [x, y]: [i32; 2]) -> bool {
+        let cursor = Some(CursorPosition {
+            x: f64::from(x),
+            y: f64::from(y),
+        });
+        // The cursor arrives in a frame of its own, as it does on screen, so the window it left has its last frame.
+        let previous = windows.sample_cursor(cursor);
+        let hover = UiInput {
+            cursor,
+            ..UiInput::default()
+        };
+        windows.mouse(&hover, &previous, behaviour, &mut Vec::new());
+        let previous = windows.sample_cursor(cursor);
+        let input = UiInput {
+            cursor,
+            left: MouseButtonState {
+                press: true,
+                held: true,
+                ..MouseButtonState::default()
+            },
+            ..UiInput::default()
+        };
+        let used = windows.mouse(&input, &previous, behaviour, &mut Vec::new());
+        let previous = windows.sample_cursor(cursor);
+        let release = UiInput {
+            cursor,
+            left: MouseButtonState {
+                release: true,
+                ..MouseButtonState::default()
+            },
+            ..UiInput::default()
+        };
+        windows.mouse(&release, &previous, behaviour, &mut Vec::new());
+        used
+    }
+
+    /// An owner with a close button at its top right and a button at its bottom left, a dialog with an entry and a
+    /// Cancel over the owner's middle, another window over the owner's right part, an `always_on_top` strip and a
+    /// chat line.
+    fn popup_stack(dialog_styles: &str) -> WindowManager {
+        let registry = registry::read(
+            format!(
+                "[owner]\nlayout = 'ui/owner.cslayout'\nstyles = ['hides_others']\n\
+                 [dialog]\nlayout = 'ui/dialog.cslayout'\nstyles = [{dialog_styles}]\n\
+                 [inner]\nlayout = 'ui/inner.cslayout'\n\
+                 [other]\nlayout = 'ui/other.cslayout'\nstyles = ['keep_on_hide_all']\n\
+                 [top]\nlayout = 'ui/top.cslayout'\nstyles = ['always_on_top', 'never_focus', 'keep_on_hide_all']\n\
+                 [chat]\nlayout = 'ui/chat.cslayout'\nstyles = ['keep_on_hide_all']"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        let entry = |id: &str, rect: &str| {
+            format!(
+                "[[root.children]]\nkind = 'entry'\nid = '{id}'\nrect = {rect}\nfont = {{ role = 'ui', size = 10 }}\n"
+            )
+        };
+        let button = |id: &str, rect: &str| {
+            format!("[[root.children]]\nkind = 'button'\nid = '{id}'\nrect = {rect}\n")
+        };
+        for (asset, rect, children) in [
+            (
+                "ui/owner.cslayout",
+                "[0, 0, 200, 160]",
+                button("close", "[180, 0, 200, 20]") + &button("act", "[10, 130, 60, 150]"),
+            ),
+            (
+                "ui/dialog.cslayout",
+                "[50, 40, 150, 110]",
+                entry("edit", "[10, 10, 90, 25]") + &button("cancel", "[10, 40, 50, 60]"),
+            ),
+            (
+                "ui/inner.cslayout",
+                "[60, 50, 120, 90]",
+                button("ok", "[5, 5, 30, 20]"),
+            ),
+            (
+                "ui/other.cslayout",
+                "[150, 20, 350, 160]",
+                button("go", "[150, 100, 190, 120]"),
+            ),
+            ("ui/top.cslayout", "[300, 0, 400, 15]", String::new()),
+            (
+                "ui/chat.cslayout",
+                "[0, 170, 200, 200]",
+                entry("line", "[0, 0, 200, 30]"),
+            ),
+        ] {
+            let layout = layout::read(
+                format!(
+                    "format = 1\ndesign_size = [400, 200]\n[root]\nkind = 'window'\nrect = {rect}\n{children}"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let encoded = layout::write(&layout).unwrap();
+            windows.insert_layout(asset.into(), layout::read(encoded.as_bytes()).unwrap());
+        }
+        for name in ["owner", "dialog", "inner", "other", "top", "chat"] {
+            windows.create(name, 0).unwrap();
+        }
+        for name in ["chat", "top"] {
+            let id = windows.named_window(name).unwrap();
+            assert!(windows.show_silently(id));
+        }
+        let chat = windows.named_window("chat").unwrap();
+        windows.prioritise_entry(chat);
+        windows
+    }
+
+    fn control(windows: &WindowManager, window: WindowId, name: &str) -> NodeId {
+        windows.window(window).unwrap().tree.find([name]).unwrap()
+    }
+
+    // UIS-023 (Q-2484), UIS-021, UIS-050: a shown child dialog is its owner's attached popup. It takes the
+    // keyboard with its entry focused, even from a chat line that had it; focus given to the owner goes to it; a
+    // press on the owner, its close button included, reaches no control of the owner and raises both, the dialog
+    // directly in front; its own Cancel acts. Once it hides, the owner's controls act again.
+    #[test]
+    fn uis_023_q_2484_a_child_dialog_alone_gets_its_owners_mouse_and_keys() {
+        let mut windows = popup_stack("");
+        let [owner, dialog, other, chat] =
+            ["owner", "dialog", "other", "chat"].map(|name| windows.named_window(name).unwrap());
+        let line = control(&windows, chat, "line");
+        windows.window_mut(chat).unwrap().tree.focus_entry(Some(line));
+        assert_eq!(windows.keyboard_target(), Some(chat));
+        assert!(windows.show(other, false));
+        assert!(windows.show(owner, false));
+        assert!(windows.show_child(dialog, owner, false));
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "dialog", "owner", "other", "chat"]
+        );
+        let edit = control(&windows, dialog, "edit");
+        assert_eq!(windows.window(dialog).unwrap().tree.focused_entry(), Some(edit));
+        assert_eq!(windows.window(chat).unwrap().tree.focused_entry(), None);
+        assert_eq!(windows.focused(), Some(dialog));
+        assert_eq!(windows.keyboard_target(), Some(dialog));
+        windows.focus(owner);
+        assert_eq!(windows.focused(), Some(dialog));
+        assert_eq!(windows.keyboard_target(), Some(dialog));
+
+        let mut pressed = Pressed::default();
+        for at in [[190, 10], [30, 140], [10, 10]] {
+            assert!(press(&mut windows, &mut pressed, at), "{at:?}");
+            assert!(pressed.0.is_empty(), "{at:?}: the owner's controls get nothing");
+            assert_eq!(
+                front_to_back(&windows),
+                ["top", "dialog", "owner", "other", "chat"]
+            );
+            assert_eq!(windows.focused(), Some(dialog));
+        }
+        // Another window raised over both by a press on its button; a press on the owner raises the owner and its dialog
+        // again.
+        assert!(
+            press(&mut windows, &mut Pressed::default(), [320, 130]),
+            "the other window's button"
+        );
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "other", "dialog", "owner", "chat"]
+        );
+        assert_eq!(windows.focused(), Some(other));
+        assert!(press(&mut windows, &mut pressed, [20, 120]));
+        assert!(pressed.0.is_empty());
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "dialog", "owner", "other", "chat"]
+        );
+        assert_eq!(windows.focused(), Some(dialog));
+        assert_eq!(windows.keyboard_target(), Some(dialog));
+        // The other window raised again; a press on the dialog raises both too, and its Cancel acts.
+        assert!(
+            press(&mut windows, &mut Pressed::default(), [320, 130]),
+            "the other window's button"
+        );
+        let cancel = control(&windows, dialog, "cancel");
+        assert!(press(&mut windows, &mut pressed, [70, 90]));
+        assert_eq!(pressed.0, [cancel]);
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "dialog", "owner", "other", "chat"]
+        );
+        assert_eq!(windows.focused(), Some(dialog));
+
+        assert!(windows.hide(dialog));
+        assert_eq!(windows.focused(), Some(owner));
+        assert_eq!(windows.keyboard_target(), Some(owner));
+        assert!(press(&mut windows, &mut pressed, [190, 10]));
+        assert_eq!(pressed.0, [cancel, control(&windows, owner, "close")]);
+        // Shown again, the dialog's entry takes the keyboard again.
+        assert!(windows.show_child(dialog, owner, true));
+        assert_eq!(windows.window(dialog).unwrap().tree.focused_entry(), Some(edit));
+        assert_eq!(windows.keyboard_target(), Some(dialog));
+    }
+
+    // UIS-023 (Q-2484): whatever raises a window, a shown child dialog stays directly in front of its owner, and a
+    // dialog's own dialog in front of both: a silent show, a list of windows brought to the front, a click on
+    // another window, its own `always_on_top` style. A dialog's opening raises its owner with it; a press on the
+    // inner dialog raises all three. Hidden, it leaves the order.
+    #[test]
+    fn uis_023_q_2484_nothing_raised_comes_between_a_dialog_and_its_owner() {
+        let mut windows = popup_stack("'always_on_top'");
+        let [owner, dialog, inner, other] =
+            ["owner", "dialog", "inner", "other"].map(|name| windows.named_window(name).unwrap());
+        assert!(windows.show(owner, false));
+        assert!(windows.show_child(dialog, owner, false));
+        assert_eq!(front_to_back(&windows), ["top", "dialog", "owner", "chat"]);
+        assert!(windows.show_silently(other));
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "other", "dialog", "owner", "chat"]
+        );
+        windows.bring_to_front(&[owner, other]);
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "dialog", "owner", "other", "chat"]
+        );
+        let mut pressed = Pressed::default();
+        assert!(
+            press(&mut windows, &mut Pressed::default(), [320, 130]),
+            "the other window's button"
+        );
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "other", "dialog", "owner", "chat"]
+        );
+        assert!(windows.show_child(inner, dialog, false));
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "inner", "dialog", "owner", "other", "chat"]
+        );
+        assert_eq!(windows.focused(), Some(inner));
+        assert!(
+            press(&mut windows, &mut Pressed::default(), [320, 130]),
+            "the other window's button"
+        );
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "other", "inner", "dialog", "owner", "chat"]
+        );
+        assert!(press(&mut windows, &mut pressed, [100, 85]));
+        assert!(pressed.0.is_empty());
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "inner", "dialog", "owner", "other", "chat"]
+        );
+        assert_eq!(windows.focused(), Some(inner));
+        // The owner's mouse goes to the front-most dialog: the inner one's button acts.
+        assert!(press(&mut windows, &mut pressed, [70, 60]));
+        assert_eq!(pressed.0, [control(&windows, inner, "ok")]);
+        assert!(windows.hide(dialog));
+        assert!(!windows.window(inner).unwrap().visible());
+        assert_eq!(front_to_back(&windows), ["top", "owner", "other", "chat"]);
+        assert_eq!(windows.focused(), Some(owner));
+    }
+
+    // NQP-074 (Q-2484): a dialog opened for an owner not yet shown opens as an ordinary window with its entry
+    // focused; the owner's opening (`hides_others`) leaves it shown, it goes directly in front of the owner with
+    // focus and takes the owner's mouse, and it hides with the owner.
+    #[test]
+    fn uis_023_q_2484_a_dialog_opened_before_its_owner_is_attached_when_the_owner_shows() {
+        let mut windows = popup_stack("");
+        let [owner, dialog] = ["owner", "dialog"].map(|name| windows.named_window(name).unwrap());
+        assert!(!windows.show_child(dialog, owner, false));
+        assert!(!windows.window(dialog).unwrap().visible());
+        assert!(windows.show_child_awaiting_owner(dialog, owner, false));
+        let edit = control(&windows, dialog, "edit");
+        assert_eq!(windows.window(dialog).unwrap().tree.focused_entry(), Some(edit));
+        assert_eq!(windows.focused(), Some(dialog));
+        assert_eq!(front_to_back(&windows), ["top", "dialog", "chat"]);
+        assert!(windows.show(owner, false));
+        assert_eq!(front_to_back(&windows), ["top", "dialog", "owner", "chat"]);
+        assert_eq!(windows.focused(), Some(dialog));
+        assert_eq!(windows.keyboard_target(), Some(dialog));
+        assert_eq!(windows.window(dialog).unwrap().tree.focused_entry(), Some(edit));
+        let mut pressed = Pressed::default();
+        assert!(press(&mut windows, &mut pressed, [190, 10]));
+        assert!(pressed.0.is_empty());
+        assert_eq!(front_to_back(&windows), ["top", "dialog", "owner", "chat"]);
+        assert!(windows.hide(owner));
+        assert!(!windows.window(dialog).unwrap().visible());
+        // No owner of itself, and no cycle.
+        assert!(!windows.show_child_awaiting_owner(dialog, dialog, false));
+        assert!(windows.show(owner, false));
+        assert!(windows.show_child(dialog, owner, false));
+        assert!(!windows.show_child_awaiting_owner(owner, dialog, false));
     }
 }

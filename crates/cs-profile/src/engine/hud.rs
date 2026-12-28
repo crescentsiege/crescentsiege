@@ -78,6 +78,7 @@ scalar_settings!(HudSettings, register_scalars, {
     target_clear_dead: TargetClearDead = TargetClearDead::Death, "hud.target.clear_dead", switch(V::enumeration(&["death", "corpse"])), "When an NPC selection is cleared after its death: at the death or when it becomes a corpse.";
     target_hp_poll: f32 = 2.0, "hud.target.hp_poll", constant(V::OneOf(vec![V::float(0.0, 0.0), V::float(0.5, 60.0)])), "Target HP polling period, in seconds. Zero polls only on selection.";
     target_rate: f32 = 50.0, "hud.target.rate", constant(positive()), "Target HP bar transition rate.";
+    target_trail_rate: f32 = 40.0, "hud.target.trail_rate", constant(V::float(POSITIVE, 10_000.0)), "Rate at which a target bar's trail follows its value, per second (HUD-056, UIS-036).";
     target_hp_from_events: bool = true, "hud.target.hp_from_events", switch(V::Bool), "Update the target HP from entity and attack events.";
     target_damaged_colour: u32 = 0xffffffffu32, "hud.target.damaged_colour", constant(colour()), "Damage information line colour.";
     target_healed_colour: u32 = 0xff6565ffu32, "hud.target.healed_colour", constant(colour()), "Healing information line colour.";

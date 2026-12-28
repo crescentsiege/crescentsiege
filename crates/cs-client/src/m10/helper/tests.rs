@@ -729,6 +729,7 @@ fn nqp_091_every_named_string_has_an_english_default_with_an_empty_profile() {
         "quests.tracker.full",
         "quests.help.none",
         "warp.no_money",
+        "warp.levels",
         "reset.result.equipped",
     ]
     .map(str::to_owned)
@@ -1214,4 +1215,146 @@ fn hlp_020_gait_and_party_button_terms_follow_gait_party_and_selection() {
     assert_eq!(frame(&mut front), disband, "the leader, nothing selected");
     select(&mut front, Some(5));
     assert_eq!(frame(&mut front), invite, "the leader, the outsider again");
+}
+
+/// A runtime whose package's default language is `default` (`profile/strings.toml`), with one strings table per
+/// (language, namespace, TOML source), shown in `language`.
+fn front_in(default: &str, tables: &[(&str, &str, &str)], language: &str) -> FrontRuntime {
+    use cs_formats::strings;
+    let profile = format!("default_language='{default}'");
+    let (mut front, _) = front_parts(
+        "",
+        "",
+        &[("strings", "profile/strings.toml", profile.as_str())],
+        &[],
+        &[],
+        "",
+    );
+    let mut catalog = strings::Catalog::new(default).unwrap();
+    for (table_language, namespace, source) in tables {
+        let parsed = strings::parse_source(table_language, namespace, source.as_bytes()).unwrap();
+        catalog
+            .insert(
+                &format!("strings/{table_language}/{namespace}.csstr"),
+                strings::write(&parsed).unwrap(),
+            )
+            .unwrap();
+    }
+    front.content.strings = std::sync::Arc::new(catalog);
+    front.options.language = language.to_owned();
+    front
+}
+
+const PACKAGE_EN: &[(&str, &str, &str)] = &[
+    ("en", "warp", "warp.result.ok = 'Fixture travel to {name}.'"),
+    (
+        "en",
+        "quests",
+        "quests.more = 'Fixture more'\nquests.pick_first = 'Fixture pick'\nquests.help.none = 'Fixture none'",
+    ),
+    ("en", "reset", "reset.result.ok = 'Fixture reset'"),
+];
+
+#[test]
+fn str_004_an_empty_language_shows_the_package_string_not_built_in_english() {
+    let front = front_in("en", PACKAGE_EN, "");
+    let name = [("name", Value::Text("Dock"))];
+    assert_eq!(front.nqp_text("warp.result.ok", &name), "Fixture travel to Dock.");
+    assert_eq!(front.nqp_text("quests.more", &[]), "Fixture more");
+    assert_eq!(front.nqp_text("reset.result.ok", &[]), "Fixture reset");
+}
+
+#[test]
+fn str_004_a_language_the_package_lacks_shows_its_default_language_string() {
+    let front = front_in(
+        "fr",
+        &[
+            ("fr", "warp", "warp.result.ok = 'Default travel to {name}.'"),
+            ("fr", "quests", "quests.more = 'Default more'"),
+            ("fr", "reset", "reset.result.ok = 'Default reset'"),
+        ],
+        "xx",
+    );
+    let name = [("name", Value::Text("Dock"))];
+    assert_eq!(front.nqp_text("warp.result.ok", &name), "Default travel to Dock.");
+    assert_eq!(front.nqp_text("quests.more", &[]), "Default more");
+    assert_eq!(front.nqp_text("reset.result.ok", &[]), "Default reset");
+}
+
+#[test]
+fn str_004_a_regional_language_the_package_lacks_shows_its_default_language_string() {
+    // STR-004 has no base-language step (Q-2517): the package's `en` is skipped for its default `fr`.
+    for language in ["en-GB", "en-gb"] {
+        let front = front_in(
+            "fr",
+            &[
+                ("fr", "warp", "warp.result.ok = 'Default travel to {name}.'"),
+                ("fr", "quests", "quests.pick_first = 'Default pick'"),
+                ("en", "warp", "warp.result.ok = 'Base travel to {name}.'"),
+                ("en", "quests", "quests.pick_first = 'Base pick'"),
+            ],
+            language,
+        );
+        let name = [("name", Value::Text("Dock"))];
+        assert_eq!(
+            front.nqp_text("warp.result.ok", &name),
+            "Default travel to Dock.",
+            "{language}"
+        );
+        assert_eq!(
+            front.nqp_text("quests.pick_first", &[]),
+            "Default pick",
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn str_004_a_string_the_package_lacks_still_shows_built_in_english() {
+    for language in ["", "xx", "en-GB", "en"] {
+        let front = front_in("en", PACKAGE_EN, language);
+        let name = [("name", Value::Text("Dock"))];
+        assert_eq!(
+            front.nqp_text("warp.result.full", &name),
+            "Dock is full.",
+            "{language}"
+        );
+        assert_eq!(front.nqp_text("quests.menu.next", &[]), "Next", "{language}");
+        assert_eq!(
+            front.nqp_text("reset.result.other", &[]),
+            "The stat reset failed.",
+            "{language}"
+        );
+    }
+    let front = front_in("en", &PACKAGE_EN[..1], "xx");
+    assert_eq!(
+        help_text(&front.content, &front.options.language, "quests.help.none"),
+        "No matching topics."
+    );
+}
+
+#[test]
+fn str_004_the_help_tab_shows_the_package_string_in_any_language() {
+    for language in ["", "xx", "en-GB"] {
+        let front = front_in("en", PACKAGE_EN, language);
+        assert_eq!(
+            help_text(&front.content, &front.options.language, "quests.help.none"),
+            "Fixture none",
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn str_004_a_result_the_package_defines_in_its_default_language_is_reported() {
+    let mut front = front_in(
+        "en",
+        &[("en", "warp", "warp.result.fixture_gate = 'Fixture gate shut.'")],
+        "xx",
+    );
+    front.nqp_result("warp.result", "fixture_gate", &None, &[], true);
+    assert_eq!(
+        front.boxes.last().map(|posted| posted.text.as_str()),
+        Some("Fixture gate shut.")
+    );
 }

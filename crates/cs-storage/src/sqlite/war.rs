@@ -271,7 +271,7 @@ impl SqliteStorage {
             {
                 return Err(StorageError::non_retryable("invalid war reward cursor"));
             }
-            apply_payout(&tx, commit.world, payout)?;
+            apply_payout(&tx, commit.world, payout, self.clock.now_unix_secs())?;
         }
         let already_closed: bool = tx
             .query_row(
@@ -345,11 +345,17 @@ impl SqliteStorage {
     }
 }
 
+/// `now` (Unix seconds) is the save time of the payout's pending character state.
 pub(super) fn apply_payout(
     tx: &Transaction<'_>,
     world: WorldId,
     payout: &WarPayout,
+    now: i64,
 ) -> Result<(), StorageError> {
+    const STALE: &str = "war reward character or revision changed";
+    if let Some(state) = &payout.pending {
+        super::write_pending_state(tx, payout.character, payout.previous_revision, state, now, STALE)?;
+    }
     let id = i64_from_u64(payout.character.0, "war reward character")?;
     for &item in &payout.requires_absent {
         if holds_item(tx, world, id, item)? {
@@ -384,9 +390,7 @@ pub(super) fn apply_payout(
         )
         .map_err(map_sqlite_err)?;
     if changed == 0 {
-        return Err(StorageError::non_retryable(
-            "war reward character or revision changed",
-        ));
+        return Err(StorageError::non_retryable(STALE));
     }
     if let Some(change) = &payout.clan_change {
         super::clans::write_change(tx, change)?;

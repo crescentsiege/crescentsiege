@@ -1282,6 +1282,68 @@ btn_cancel='fixture_cancel'
         assert_eq!(setting(&seal, "base_pick/btn_cancel"), [None].into());
     }
 
+    // NQP-048 (Q-2501): the guide's search modes, list of matches and page entry are optional: a layout without them
+    // misses nothing required, and one with them binds each, the matches list by kind and the mode buttons inside
+    // their group. They are list bindings of the window like any other (UIS-035A).
+    #[test]
+    fn nqp_048_q2501_guide_search_controls_are_optional_and_bind_when_present() {
+        let profile = profile(&[], "");
+        let result = expand(&profile, "helper", 1, &fixture(""), &BTreeMap::new());
+        let missing: BTreeSet<_> = result.missing_required().collect();
+        let optional: BTreeSet<_> = result.missing_optional().collect();
+        for &path in foundation::GUIDE_SEARCH {
+            assert!(!missing.contains(path), "{path} is required");
+            assert!(optional.contains(&(path, "NQP-048")), "{path}: {optional:?}");
+        }
+        assert!(missing.contains("edit_level"), "{missing:?}");
+
+        let root = fixture(&format!(
+            "{}{}{}{}{}[[root.children.children]]\nid='btn_mode_place'\nkind='button'\nrect=[0,0,10,10]\n",
+            fixture_control("list_matches", "list"),
+            fixture_control("edit_page", "entry"),
+            fixture_control("btn_modes_open", "button"),
+            fixture_control("group_matches", "window"),
+            fixture_control("group_modes", "window"),
+        ));
+        let result = expand(&profile, "helper", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "list_matches"), Some(&[0][..]));
+        assert_eq!(resolved_path(&result, "edit_page"), Some(&[1][..]));
+        assert_eq!(resolved_path(&result, "btn_modes_open"), Some(&[2][..]));
+        assert_eq!(resolved_path(&result, "btn_mode_place"), Some(&[4, 0][..]));
+        assert_eq!(resolved_path(&result, "btn_mode_name"), None);
+        let optional: BTreeSet<_> = result.missing_optional().map(|(path, _)| path).collect();
+        assert!(
+            optional.contains("btn_mode_name") && !optional.contains("list_matches"),
+            "{optional:?}"
+        );
+        // The wrong kind leaves the control unbound.
+        let root = fixture(&fixture_control("list_matches", "text"));
+        let result = expand(&profile, "helper", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "list_matches"), None);
+        assert!(list_bindings()["helper"].contains("list_matches"));
+    }
+
+    // NQP-048 (Q-2525): the guide's `text_hint` is an optional text: a layout without it misses nothing required, one
+    // with it binds it, and one of another kind leaves it unbound.
+    #[test]
+    fn nqp_048_q2525_the_guide_hint_is_an_optional_text() {
+        let profile = profile(&[], "");
+        let result = expand(&profile, "helper", 1, &fixture(""), &BTreeMap::new());
+        assert!(!result.missing_required().any(|path| path == "text_hint"));
+        assert!(
+            result
+                .missing_optional()
+                .any(|missing| missing == ("text_hint", "NQP-048"))
+        );
+        let root = fixture(&fixture_control("text_hint", "text"));
+        let result = expand(&profile, "helper", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "text_hint"), Some(&[0][..]));
+        assert!(!result.missing_optional().any(|(path, _)| path == "text_hint"));
+        let root = fixture(&fixture_control("text_hint", "button"));
+        let result = expand(&profile, "helper", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "text_hint"), None);
+    }
+
     #[test]
     fn helper_binds_the_fallback_body_only_for_lists_without_a_page_view() {
         for (views, has_faq, needs_fallback) in [
@@ -1931,6 +1993,45 @@ npc_marks=false
         assert!(result.missing_required().any(|path| path == "btn_fee"));
     }
 
+    /// WKC-081A (Q-2519): with `wkc.report.votes = "text"`, `report_check` needs `text_yesno` and no row vote
+    /// texts; `rows` and `selected` keep theirs and do not bind `text_yesno`.
+    #[test]
+    fn wkc_081a_q2519_text_votes_need_text_yesno() {
+        let tables = BTreeMap::new();
+        let votes = |mode: &str| {
+            profile(
+                &[("profile/wkc.toml", &format!("[wkc.report]\nvotes = '{mode}'"))],
+                "'wkc'",
+            )
+        };
+        let bound = |result: &Expanded<Vec<usize>>, path: &str| {
+            result.bindings.iter().any(|entry| entry.path == path)
+        };
+        let empty = fixture("");
+        let text = expand(&votes("text"), "report_check", 1, &empty, &tables);
+        assert!(text.missing_required().any(|path| path == "text_yesno"));
+        let with_yesno = fixture(
+            &["text_yesno", "text_user0", "text_user1"]
+                .map(|id| fixture_control(id, "text"))
+                .concat(),
+        );
+        let text = expand(&votes("text"), "report_check", 1, &with_yesno, &tables);
+        assert_eq!(resolved_path(&text, "text_yesno"), Some(&[0][..]));
+        assert_eq!(resolved_path(&text, "text_user1"), Some(&[2][..]));
+        assert!(!text.missing_required().any(|path| path == "text_yesno"));
+        for path in ["text_agree0", "text_opposite0", "text_agree1", "text_opposite1"] {
+            assert!(!bound(&text, path), "{path}");
+        }
+        let selected = expand(&votes("selected"), "report_check", 1, &with_yesno, &tables);
+        assert!(!bound(&selected, "text_yesno"));
+        assert!(selected.missing_required().any(|path| path == "text_agree0"));
+        assert!(!bound(&selected, "text_agree1"));
+        let rows = expand(&votes("rows"), "report_check", 1, &with_yesno, &tables);
+        assert!(!bound(&rows, "text_yesno"));
+        assert!(rows.missing_required().any(|path| path == "text_agree0"));
+        assert!(bound(&rows, "text_opposite1"));
+    }
+
     #[test]
     fn story_skip_hint_is_optional() {
         let profile = profile(&[], "");
@@ -2255,6 +2356,48 @@ value_text='fixture.work'
         assert_eq!(resolved_path(&election, "nation_image_1"), None);
         let lookup = world::Lookup::for_nation(&tree, &profile, "election", 1).unwrap();
         assert_eq!(world::nation_images(&lookup).count(), 0);
+    }
+
+    /// WKC-110 (Q-2499): the grid cloak shop binds `btn_pattern_prev`, `btn_pattern_next` and `text_pattern_page` as
+    /// optional controls; a layout without them misses none of them. The row mode looks none of them up.
+    #[test]
+    fn wkc_110_q2499_the_grid_cloak_shop_binds_its_pattern_pages_as_optional() {
+        const PAGES: [&str; 3] = ["btn_pattern_prev", "btn_pattern_next", "text_pattern_page"];
+        let grid = profile(&[("profile/wkc.toml", "[wkc.cloak]\nmode='grid'")], "'wkc'");
+        let tables = BTreeMap::new();
+        let children: String = [
+            ("btn_pattern_prev", "button"),
+            ("btn_pattern_next", "button"),
+            ("text_pattern_page", "text"),
+        ]
+        .into_iter()
+        .map(|(id, kind)| fixture_control(id, kind))
+        .collect();
+        let paged = expand(&grid, "cloak_shop", 1, &fixture(&children), &tables);
+        for (index, path) in PAGES.into_iter().enumerate() {
+            assert_eq!(resolved_path(&paged, path), Some(&[index][..]), "{path}");
+            let requirement = paged
+                .bindings
+                .iter()
+                .find(|entry| entry.path == path)
+                .map(|entry| entry.requirement);
+            assert_eq!(
+                requirement,
+                Some(Requirement::Optional { rule: "WKC-110" }),
+                "{path}"
+            );
+        }
+        let bare = expand(&grid, "cloak_shop", 1, &fixture(""), &tables);
+        let missing: Vec<_> = bare.missing_required().collect();
+        assert!(missing.contains(&"btn_base_prev"), "{missing:?}");
+        for path in PAGES {
+            assert!(!missing.contains(&path), "{path}");
+        }
+        let rows = profile(&[("profile/wkc.toml", "[wkc.cloak]\nmode='rows'")], "'wkc'");
+        let rows = expand(&rows, "cloak_shop", 1, &fixture(&children), &tables);
+        for path in PAGES {
+            assert!(!rows.bindings.iter().any(|entry| entry.path == path), "{path}");
+        }
     }
 
     #[test]

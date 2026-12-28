@@ -326,6 +326,7 @@ impl super::Wars {
             inventory: None,
             requires_absent: Vec::new(),
             clan_change: None,
+            pending: crate::zone::pending_state(character, simulation.inventory.companion_area()),
         };
         let share = self.prepare_share(simulation, world, view, award, &mut payout)?;
         let request = cs_storage::clans::Request::WarPoints(world, Box::new(payout.clone()));

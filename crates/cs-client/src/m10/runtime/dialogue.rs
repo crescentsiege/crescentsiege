@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use cs_formats::{layout::NodeKind, table::Value};
-use cs_ui::{NodeId, UiEvent, UiFrame, windows::WindowId};
+use cs_ui::{
+    NodeId, UiEvent, UiFrame,
+    windows::{WindowId, WindowPointer},
+};
 
 use crate::{
     front::FrontRuntime,
@@ -765,6 +768,7 @@ impl FrontRuntime {
             self.nqp_hidden(name, role, text.is_none());
             self.nqp_set_text(name, role, text.cloned().unwrap_or_default());
         }
+        self.nqp_popup_pointer(window, name);
         self.nqp_texture(name, "img_npc", self.nqp_portrait(dialog.portrait).0);
         self.ui
             .windows
@@ -790,6 +794,59 @@ impl FrontRuntime {
             started: now,
             fade_started: None,
         });
+    }
+
+    /// NQP-025 (Q-2460): the popup's pointer is its shown `btn_0` and `btn_1`'s alone. Every other control in the
+    /// layout is disabled, wherever it sits in the layout order, so a control drawn over the buttons cannot take
+    /// their press; the window takes the mouse only over the shown buttons (HUD-031A's `hits`), plus its drag
+    /// area where it has one, and any other press over it goes to the window behind, else to the world. Set on
+    /// every entry shown, as a rebuilt layout gets new control ids.
+    fn nqp_popup_pointer(&mut self, window: WindowId, name: &str) {
+        let buttons: Vec<_> = ["btn_0", "btn_1"]
+            .into_iter()
+            .filter_map(|role| self.nqp_control(name, role))
+            .collect();
+        let Some(popup) = self.ui.windows.window_mut(window) else {
+            return;
+        };
+        let tree = &mut popup.tree;
+        let root = tree.root();
+        // The buttons' groups up to the root stay enabled: a disabled parent turns its children off.
+        let mut keep = BTreeSet::new();
+        for &button in &buttons {
+            let mut current = Some(button);
+            while let Some(id) = current {
+                keep.insert(id);
+                current = tree.node(id).and_then(|node| node.parent());
+            }
+        }
+        let mut pending: Vec<_> = root.into_iter().collect();
+        while let Some(id) = pending.pop() {
+            if buttons.contains(&id) {
+                continue;
+            }
+            let Some(node) = tree.node_mut(id) else {
+                continue;
+            };
+            pending.extend(node.children().iter().copied());
+            if !keep.contains(&id) {
+                node.disabled = true;
+            }
+        }
+        let pointer = if buttons.is_empty() {
+            // Without buttons nothing in the popup takes the mouse.
+            WindowPointer {
+                pass_through: root.into_iter().collect(),
+                ..WindowPointer::default()
+            }
+        } else {
+            WindowPointer {
+                hits: buttons,
+                drag_area: true,
+                ..WindowPointer::default()
+            }
+        };
+        self.ui.windows.set_window_pointer(window, pointer);
     }
 
     fn draw_nqp_dialogue(&mut self) {

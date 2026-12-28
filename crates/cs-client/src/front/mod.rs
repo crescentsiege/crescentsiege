@@ -81,7 +81,7 @@ use cs_ui::{
 };
 
 use crate::{
-    input::routing::{ClientInput, UiScope, WindowRequest},
+    input::routing::{ClientInput, EscapeFront, UiScope, WindowRequest},
     settings::{
         store::SettingsStore,
         window::{DisplayEdit, Service, SettingsWindows, Strings as SettingsStrings},
@@ -1546,6 +1546,9 @@ impl FrontRuntime {
         if self.exit_code.is_some() {
             return cs_ui::UiFrame::default();
         }
+        // UIS-050A: a box whose entry took the text focus since the last frame (one a command posted from the
+        // command prompt, say) has the keyboard before this frame's gates read who is typing.
+        self.ui.settle_entry_focus();
         let now = Duration::from_secs_f64(self.time.now);
         if self.screen == Screen::Splash && screens::splash::mouse_pressed(&self.inputs) {
             self.queue_action(ScreenAction::SplashClick);
@@ -1668,95 +1671,114 @@ impl FrontRuntime {
             tracker: self.hud_tracker_has_quests(),
             top_notice: self.hud.as_ref().is_some_and(|hud| hud.top_notice_active()),
         };
-        let mut item_key = Self::item_key_hook(&mut self.hud, &mut item_effects, &self.content.profile);
-        let mut frame = self.input.run_ui(
-            &mut self.ui,
-            input,
-            elapsed,
-            platform,
-            &mut self.controls,
-            (
-                scope,
-                trade_active,
-                |windows: &mut WindowManager| {
-                    if scene_active || (in_world && self.clan.escape(windows)) {
-                        return true;
+        // The key hooks borrow the HUD and the item effects; the block ends those borrows once the close button has
+        // had its Escape (LAY-040, Q-2471).
+        let mut frame = {
+            let mut item_key = Self::item_key_hook(&mut self.hud, &mut item_effects, &self.content.profile);
+            // INP-025: what Escape does for the window in front after its controls decline it. A close button's Escape
+            // (LAY-040, Q-2471) runs it too, with its window in front.
+            let mut after_window_escape = |windows: &mut WindowManager, front: EscapeFront| {
+                if scene_active || (in_world && self.clan.escape(windows)) {
+                    return true;
+                }
+                if in_world
+                    && status_page.is_some_and(|page| front.window == Some(page))
+                    && let Some(status) = windows.named_window("status")
+                {
+                    return windows.hide(status);
+                }
+                if let Some(id) = front
+                    .window
+                    .filter(|&id| windows.named_window("notice") == Some(id))
+                {
+                    if windows.window(id).is_some_and(|window| window.allows_hover()) {
+                        windows.hide(id);
                     }
-                    if in_world
-                        && status_page.is_some_and(|page| windows.focused() == Some(page))
-                        && let Some(status) = windows.named_window("status")
-                    {
-                        return windows.hide(status);
+                    return true;
+                }
+                if let Some(id) = front.window.filter(|id| war_windows.contains(id)) {
+                    if Some(id) != catapult {
+                        war_escape = Some(id);
                     }
-                    if let Some(id) = windows
-                        .focused()
-                        .filter(|&id| windows.named_window("notice") == Some(id))
-                    {
-                        if windows.window(id).is_some_and(|window| window.allows_hover()) {
-                            windows.hide(id);
-                        }
-                        return true;
-                    }
-                    if let Some(id) = windows.focused().filter(|id| war_windows.contains(id)) {
-                        if Some(id) != catapult {
-                            war_escape = Some(id);
-                        }
-                        return true;
-                    }
-                    if let Some(id) = windows.focused().filter(|&id| self.social.owns_escape(id)) {
-                        social_escape = Some(id);
-                        return true;
-                    }
-                    if !box_keys
-                        && windows.focused_target().is_some_and(|focus| {
-                            merchant_keys
-                                .as_ref()
-                                .is_some_and(|ids| ids.contains(&Some(focus)))
-                        })
-                    {
-                        return true;
-                    }
-                    if let Some(id) = windows.focused().filter(|&id| {
-                        self.nqp.owns_escape(id)
-                            || self.nqp.story_escape(windows, id)
-                            || nqp_runtime::party_window_owns_escape(windows, id)
-                            || windows.named_window("task_bar_sub") == Some(id)
-                            || windows.named_window("world_map") == Some(id)
-                    }) {
-                        nqp_escape = Some(id);
-                        return true;
-                    }
-                    (self
-                        .content
-                        .profile
-                        .bool("controls.chat_escape_closes")
-                        .unwrap_or(false)
-                        && hud_runtime::escape_chat(windows))
-                        || self.settings.escape(windows, &text)
-                },
-                move |key, windows| {
+                    return true;
+                }
+                if let Some(id) = front.window.filter(|&id| self.social.owns_escape(id)) {
+                    social_escape = Some(id);
+                    return true;
+                }
+                if !box_keys
+                    && front.target.is_some_and(|focus| {
+                        merchant_keys
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains(&Some(focus)))
+                    })
+                {
+                    return true;
+                }
+                if let Some(id) = front.window.filter(|&id| {
+                    self.nqp.owns_escape(id)
+                        || self.nqp.story_escape(windows, id)
+                        || nqp_runtime::party_window_owns_escape(windows, id)
+                        || windows.named_window("task_bar_sub") == Some(id)
+                        || windows.named_window("world_map") == Some(id)
+                }) {
+                    nqp_escape = Some(id);
+                    return true;
+                }
+                (self
+                    .content
+                    .profile
+                    .bool("controls.chat_escape_closes")
+                    .unwrap_or(false)
+                    && hud_runtime::escape_chat(windows))
+                    || self.settings.escape(windows, &text)
+            };
+            let mut focused_window_key =
+                move |key: &cs_ui::input::KeyboardEvent, windows: &mut WindowManager| {
                     (!box_keys && (Self::war_takes_key(windows, key) || war_key(key, windows)))
                         || item_key(key, windows)
-                },
-            ),
-        );
-        if story_blocks_keyboard {
-            self.input.frame.actions.clear();
-        }
-        if box_blocks_window_keys {
-            // Binding dispatch has used the key routes. Window-specific frame handlers must skip those keys.
-            frame.unhandled_keyboard.clear();
-            frame.input.keyboard.clear();
-            frame.key_routes.clear();
-        } else if frame.key_routes.contains(&cs_ui::KeyRoute::Suppressed) {
-            let keyboard = std::mem::take(&mut frame.input.keyboard);
-            for (key, route) in keyboard.into_iter().zip(std::mem::take(&mut frame.key_routes)) {
-                if route != cs_ui::KeyRoute::Suppressed {
-                    frame.input.keyboard.push(key);
-                    frame.key_routes.push(route);
+                };
+            let mut frame = self.input.run_ui(
+                &mut self.ui,
+                input,
+                elapsed,
+                platform,
+                &mut self.controls,
+                (
+                    scope,
+                    trade_active,
+                    &mut after_window_escape,
+                    &mut focused_window_key,
+                ),
+            );
+            if story_blocks_keyboard {
+                self.input.frame.actions.clear();
+            }
+            if box_blocks_window_keys {
+                // Binding dispatch has used the key routes. Window-specific frame handlers must skip those keys.
+                frame.unhandled_keyboard.clear();
+                frame.input.keyboard.clear();
+                frame.key_routes.clear();
+            } else if frame.key_routes.contains(&cs_ui::KeyRoute::Suppressed) {
+                let keyboard = std::mem::take(&mut frame.input.keyboard);
+                for (key, route) in keyboard.into_iter().zip(std::mem::take(&mut frame.key_routes)) {
+                    if route != cs_ui::KeyRoute::Suppressed {
+                        frame.input.keyboard.push(key);
+                        frame.key_routes.push(route);
+                    }
                 }
             }
-        }
+            if !story_blocks_keyboard {
+                self.input.close_button_escape(
+                    &mut self.ui,
+                    &mut frame,
+                    scope,
+                    &mut after_window_escape,
+                    &mut focused_window_key,
+                );
+            }
+            frame
+        };
         self.cancel_inactive_skill_pick();
         for (id, previous) in obscured {
             self.ui.windows.suspend_pointer(id, previous);

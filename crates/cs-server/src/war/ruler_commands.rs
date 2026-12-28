@@ -139,7 +139,7 @@ impl Wars {
                     .money
                     .saturating_add(amount)
                     .min(simulation.inventory.money_max);
-                payment = Some(payout(target, money, None));
+                payment = Some(payout(target, money, None, simulation.inventory.companion_area()));
                 prize_notice = Some((target.name.clone(), amount));
                 amount
             }

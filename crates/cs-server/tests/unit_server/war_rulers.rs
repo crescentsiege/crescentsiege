@@ -13,6 +13,7 @@ use cs_bot::proto::{
 use cs_storage::{InventorySlot, ItemInstance, ItemPlace, Storage};
 
 use super::clans::{Player, Social, seed_clan_with};
+use super::unsaved_sale::{fill_bag, kept, sell, selling};
 use super::war_life::next;
 use super::*;
 
@@ -1689,4 +1690,87 @@ async fn war_095_map_vote_period_voters_tally_and_reset() {
     assert!(empty.zones.iter().all(|row| row.votes == 0), "{empty:?}");
     map(&mut alice, vote, Map::Vote, Some(2), Code::Ok).await;
     social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-094 (engine#216): an unsaved NPC sale (the item gone and 300 more money in memory only),
+/// then the ruler collects the fund of 10 at once: storage as a stop would load it has the item
+/// gone and 410.
+#[tokio::test]
+async fn war_094_a_collected_fund_keeps_an_unsaved_sale() {
+    let _timed = Timed::start("war_094_unsaved_sale");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, _clock) = launch_content(
+        selling(content()),
+        &players,
+        |index, state| {
+            if index == 0 {
+                fill_bag(state);
+            }
+        },
+        |db, ids| {
+            use cs_storage::rulers::{Change, Nation, NationRows, Request};
+            use cs_storage::world::WorldRequest;
+            let nation = Nation {
+                ruler: Some(ids[0]),
+                fund: 10,
+                term_started: NOW,
+                ..Nation::default()
+            };
+            db.world_request(&WorldRequest::Rulers(Request::Commit(
+                WORLD,
+                Box::new(Change {
+                    nation: Some((
+                        1,
+                        NationRows {
+                            nation,
+                            ..NationRows::default()
+                        },
+                    )),
+                    ..Change::default()
+                }),
+            )))
+            .unwrap();
+        },
+    )
+    .await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let id = social.ids[0];
+    assert_eq!(sell(&social, &mut alice, npcs[&10], id).await, 100);
+    let funds = npcs[&8];
+    assert!(open(&mut alice, funds, p::RulerWindow::Treasury).await.is_ruler);
+    let collected = treasury(&mut alice, funds, Treasury::Collect, None, None, Code::Ok).await;
+    assert_eq!(collected.amount, Some(10));
+    kept(&social, id, 410).await;
+    drop(alice);
+    social.world.end().await;
+}
+
+/// WAR-042 (engine#216): an unsaved NPC sale, then a GM's award of national points at once (a
+/// war payout that writes the money it holds): storage as a stop would load it has the item gone
+/// and 400.
+#[tokio::test]
+async fn war_042_a_points_award_keeps_an_unsaved_sale() {
+    let _timed = Timed::start("war_042_unsaved_sale");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, _clock) = launch_content(
+        selling(content()),
+        &players,
+        |index, state| {
+            if index == 0 {
+                fill_bag(state);
+            }
+        },
+        |_, _| (),
+    )
+    .await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut gm, _, _) = enter(&social, 3).await;
+    let id = social.ids[0];
+    assert_eq!(sell(&social, &mut alice, npcs[&10], id).await, 100);
+    let points = social.saved(id).await.standing.points;
+    assert!(gm_reply(&mut gm, "points Alice 5").await.ok);
+    kept(&social, id, 400).await;
+    assert_ne!(social.saved(id).await.standing.points, points);
+    drop((alice, gm));
+    social.world.end().await;
 }

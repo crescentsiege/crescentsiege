@@ -1711,9 +1711,12 @@ impl StorageOp {
             | Self::StoreBattleReturns(world, _)
             | Self::RemoveBattleReturn(world, ..)
             | Self::LoadBattleReturns(world) => OrderKey::Wars(*world),
-            Self::CommitCastle(commit) => commit.money.map_or(OrderKey::Wars(commit.world), |money| {
-                OrderKey::Character(money.character)
-            }),
+            Self::CommitCastle(commit) => commit
+                .money
+                .as_ref()
+                .map_or(OrderKey::Wars(commit.world), |money| {
+                    OrderKey::Character(money.character)
+                }),
             Self::CommitWar(commit) => OrderKey::Wars(commit.world),
             Self::CommitEvent(event) => OrderKey::Character(event.character),
             Self::CommitItemTransfer { .. } => OrderKey::ItemTransfer,

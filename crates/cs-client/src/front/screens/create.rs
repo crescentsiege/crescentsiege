@@ -1061,12 +1061,11 @@ fn show(tree: &mut UiTree, node: Option<NodeId>, visible: bool) {
 
 fn radio(tree: &mut UiTree, node: Option<NodeId>, selected: bool) {
     if let Some(node) = node.and_then(|id| tree.node_mut(id))
-        && let (NodeKind::Button { mode, .. }, ControlState::Button(button)) =
-            (&mut node.kind, &mut node.control)
+        && let NodeKind::Button { mode, .. } = &mut node.kind
     {
         // The draft owns the radio state even when the authored button is a toggle.
         *mode = ButtonMode::Push;
-        button.set_checked(selected);
+        node.set_checked(selected);
     }
 }
 

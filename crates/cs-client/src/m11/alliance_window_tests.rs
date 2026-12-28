@@ -1,7 +1,12 @@
 //! CSC-052 (Q-2447): the alliance in a window of its own.
 
 use cs_proto::{self as p, ClientMessage as Request, ServerMessage as Reply};
-use cs_ui::{BoxAnswer, controls::ControlState};
+use cs_ui::{
+    BoxAnswer,
+    controls::ControlState,
+    input::{CursorPosition, InputEvent},
+    tree::ButtonVisual,
+};
 
 use super::{CONFIG, DECISION, WINDOW, click, corner, info, record, shown, status_tab, window_fixture_with};
 use crate::front::social_test::Fixture;
@@ -403,6 +408,81 @@ fn csc_052_q2447_an_empty_notice_and_one_too_long() {
     assert!(!ally_visible(&f, "group_notice"));
     assert!(f.requests().is_empty());
     assert_eq!(f.text(ALLY, "text_notice"), "");
+}
+
+/// A button's look and whether it is checked.
+fn look(f: &Fixture, path: &str) -> (ButtonVisual, bool) {
+    let node = f.node(ALLY, path);
+    let ControlState::Button(button) = &node.control else {
+        panic!("{path} is not a button")
+    };
+    (node.button_visual, button.checked())
+}
+
+/// One frame with the pointer moved over the middle of `path`, through the window manager's controls pass.
+fn point_at(f: &mut Fixture, path: &str) {
+    let [l, t, r, b] = f.node(ALLY, path).rect;
+    f.front.queue_input(InputEvent::CursorMoved(CursorPosition {
+        x: f64::from(l + r) / 2.0,
+        y: f64::from(t + b) / 2.0,
+    }));
+    f.front.run_ui(&mut crate::front::HeadlessPlatform);
+}
+
+/// CSC-052 (Q-2512): `clan_tab` drawn down and the tab not, through an `AllianceList` and the pointer's moves over
+/// the tab, over `clan_tab` and away.
+fn clan_tab_stays_down(f: &mut Fixture, how: &str) {
+    let down = (ButtonVisual::Pressed, true);
+    assert!(shown(f, ALLY), "{how}");
+    assert_eq!(look(f, "btn_clan"), down, "{how}: shown");
+    assert_ne!(
+        look(f, "btn_state").0,
+        ButtonVisual::Pressed,
+        "{how}: the tab is not down"
+    );
+    list(
+        f,
+        9,
+        vec![ally(9, "Paper Lanterns", &[]), ally(11, "Glass Kites", &[])],
+        "",
+    );
+    assert_eq!(look(f, "btn_clan"), down, "{how}: after the list");
+    // The pass reaches the window: the tab under the pointer shows its hover.
+    point_at(f, "btn_state");
+    assert_eq!(
+        look(f, "btn_state"),
+        (ButtonVisual::Hover, false),
+        "{how}: the tab hovered"
+    );
+    assert_eq!(look(f, "btn_clan"), down, "{how}: the pointer on the tab");
+    point_at(f, "btn_clan");
+    assert_eq!(look(f, "btn_clan"), down, "{how}: the pointer on it");
+    point_at(f, "text_notice");
+    assert_eq!(look(f, "btn_clan"), down, "{how}: the pointer gone");
+    assert_eq!(
+        look(f, "btn_state"),
+        (ButtonVisual::Normal, false),
+        "{how}: the tab left"
+    );
+    assert!(shown(f, ALLY), "{how}: still open");
+}
+
+/// CSC-052 (Q-2512): opened from the clan window's `btn_union` or by `window:alliance`, the alliance window draws
+/// `clan_tab` down (pressed and checked), as a chosen tab is, and its `tabs` not. It stays down when the list comes
+/// and while the pointer moves over it and away.
+#[test]
+fn csc_052_q2512_the_clan_tab_is_drawn_down_while_the_window_is_open() {
+    let mut f = ally_fixture(CONFIG, true);
+    info(&mut f, 1, Some(record(5, true)));
+    f.front.open_clan_page();
+    assert!(shown(&f, WINDOW));
+    click(&mut f, WINDOW, "btn_union");
+    clan_tab_stays_down(&mut f, "from the clan window");
+
+    let mut f = ally_fixture("", true);
+    info(&mut f, 1, Some(record(5, true)));
+    f.front.hud_window("alliance", true);
+    clan_tab_stays_down(&mut f, "by window:alliance");
 }
 
 /// CSC-052: without `alliances.window` no alliance window is bound: `btn_union` shows the leader page in `status` and

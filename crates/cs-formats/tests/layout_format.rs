@@ -316,3 +316,36 @@ rect = [0, 0, 0, 0]
     );
     assert!(layout.root.find_path(["missing", "confirm"]).is_none());
 }
+
+// UIS-036 (Q-2514), LAY §2: a progress control's optional trail image, role 2, reads, validates and round-trips with
+// the background and fill; a role that is not a u32 is still refused, under a progress control as anywhere.
+#[test]
+fn uis_036_q2514_progress_takes_a_role_2_trail_image() {
+    let image = |role: &str| {
+        format!(
+            "[[root.children.children]]\nkind = 'image'\nrect = [0, 0, 30, 4]\nrole = {role}\ntexture = 'ui/bar.ktx2'\n"
+        )
+    };
+    let progress = "[[root.children]]\nkind = 'progress'\nid = 'bar'\nrect = [0, 0, 30, 4]\n";
+    let source = format!(
+        "{HEADER}[root]\n{BASIC}{progress}{}{}{}",
+        image("0"),
+        image("1"),
+        image("2")
+    );
+    layout::validate(source.as_bytes()).unwrap();
+    let parsed = layout::read(source.as_bytes()).unwrap();
+    let bar = parsed.root.find_child("bar").unwrap();
+    assert!(matches!(bar.kind, NodeKind::Progress { .. }));
+    assert_eq!(
+        bar.children.iter().map(|child| child.role).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    let written = layout::write(&parsed).unwrap();
+    assert_eq!(layout::read(written.as_bytes()).unwrap(), parsed);
+
+    for role in ["-1", "'trail'", "2.5"] {
+        let source = format!("{HEADER}[root]\n{BASIC}{progress}{}{}", image("0"), image(role));
+        assert!(layout::validate(source.as_bytes()).is_err(), "{role}");
+    }
+}

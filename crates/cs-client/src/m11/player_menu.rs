@@ -7,6 +7,7 @@ use cs_ui::{NodeId, UiEvent, UiFrame, tree::UiTree};
 use cs_world::entities::{Entity, EntityId, Kind};
 
 use super::{FrontRuntime, int, string_field};
+use crate::hud::windows::set_button_labels;
 use crate::{
     front::pick::Rules,
     session::{m11::ClientMessage, messages::state_bits},
@@ -19,6 +20,9 @@ pub(super) struct Menu {
     target: Option<EntityId>,
     buttons: Vec<(NodeId, String, String)>,
     shift: i32,
+    /// CSC-102 (Q-2500): the nodes `menu.close_gaps` moved, by how far, and the pictures it hid.
+    moved: Vec<(NodeId, i32)>,
+    hid: Vec<NodeId>,
 }
 
 fn condition(value: &str, mut mark: impl FnMut(&str) -> bool) -> bool {
@@ -129,7 +133,7 @@ impl FrontRuntime {
             self.social_hidden(MENU, &image, entry.is_none());
             if let Some((label, action, arg)) = entry {
                 if let Some(window) = self.ui.windows.window_mut(id) {
-                    set_menu_label(&mut window.tree, node, label);
+                    set_button_labels(&mut window.tree, node, label);
                 }
                 buttons.push((node, action.clone(), arg.clone()));
                 last = self
@@ -140,12 +144,21 @@ impl FrontRuntime {
                 visible += 1;
             }
         }
+        let rows: Vec<_> = fixed
+            .iter()
+            .filter_map(|(path, _, _, shown)| Some((self.social_control(MENU, path)?, *shown)))
+            .collect();
         for (path, action, arg, shown) in fixed {
             self.social_hidden(MENU, &path, !shown);
             if shown && let Some(node) = self.social_control(MENU, &path) {
                 buttons.push((node, action, arg));
             }
         }
+        let gaps = if self.content.profile.bool("menu.close_gaps") == Some(true) {
+            self.close_menu_gaps(&rows)
+        } else {
+            0
+        };
 
         let trim = self
             .social_rect(MENU, "img_dynamic00")
@@ -159,15 +172,13 @@ impl FrontRuntime {
             .windows
             .scale()
             .pixels(int(&self.content.profile, "menu.offset_x", 45i32));
-        self.social.menu = Menu {
-            target: Some(target),
-            buttons,
-            shift,
-        };
+        self.social.menu.target = Some(target);
+        self.social.menu.buttons = buttons;
+        self.social.menu.shift = shift;
         self.ui.windows.show(id, true);
         if let Some(window) = self.ui.windows.window(id) {
             let [l, t, r, b] = window.rect();
-            let height = (b - t - trim).max(0);
+            let height = (b - t - trim - gaps).max(0);
             self.ui.windows.set_region(id, [l, t, r, t + height]);
             self.social_place(
                 id,
@@ -316,6 +327,18 @@ impl FrontRuntime {
     fn restore_social_menu(&mut self) {
         let shift = std::mem::take(&mut self.social.menu.shift);
         self.move_menu_base(-shift);
+        let moved = std::mem::take(&mut self.social.menu.moved);
+        let hid = std::mem::take(&mut self.social.menu.hid);
+        if let Some(id) = self.social_window(MENU)
+            && let Some(window) = self.ui.windows.window_mut(id)
+        {
+            for (node, dy) in moved {
+                shift_group(&mut window.tree, node, -dy);
+            }
+            for node in hid {
+                window.tree.set_hidden(node, false);
+            }
+        }
         if let Some(id) = self.social_window(MENU)
             && let Some(window) = self.ui.windows.window(id)
             && let Some(root) = window.tree.root()
@@ -326,6 +349,76 @@ impl FrontRuntime {
                 .windows
                 .set_region(id, [l, t, r, t.saturating_add(bottom - top)]);
         }
+    }
+
+    /// CSC-102 (Q-2500), `menu.close_gaps`: the shown fixed controls of `rows` (control, shown), in layout order,
+    /// take the tops of all of them from the first on; the pictures of `base_default` whose middle lies in the rows
+    /// freed at the end hide and those below move up. Returns the freed height, by which the window shrinks.
+    fn close_menu_gaps(&mut self, rows: &[(NodeId, bool)]) -> i32 {
+        let (Some(id), Some(base)) = (
+            self.social_window(MENU),
+            self.social_control(MENU, "base_default"),
+        ) else {
+            return 0;
+        };
+        let Some(window) = self.ui.windows.window_mut(id) else {
+            return 0;
+        };
+        let tree = &mut window.tree;
+        let mut rows: Vec<_> = rows
+            .iter()
+            .filter_map(|&(node, shown)| Some((node, shown, tree.node(node)?.rect)))
+            .collect();
+        let mut seen = Vec::new();
+        rows.retain(|(node, _, _)| {
+            let new = !seen.contains(node);
+            seen.push(*node);
+            new
+        });
+        // Stable: rows at one height keep the list's order.
+        rows.sort_by_key(|(_, _, rect)| rect[1]);
+        let tops: Vec<i32> = rows.iter().map(|(_, _, rect)| rect[1]).collect();
+        let (Some(&first), Some(end)) = (tops.first(), rows.iter().map(|(_, _, rect)| rect[3]).max()) else {
+            return 0;
+        };
+        let mut start = first;
+        let mut moved = Vec::new();
+        for (&(node, _, [_, top, _, bottom]), &place) in rows.iter().filter(|(_, shown, _)| *shown).zip(&tops)
+        {
+            let dy = place - top;
+            if dy != 0 {
+                shift_group(tree, node, dy);
+                moved.push((node, dy));
+            }
+            start = start.max(bottom + dy);
+        }
+        let freed = (end - start).max(0);
+        let mut hid = Vec::new();
+        if freed > 0 {
+            let mut pending = tree
+                .node(base)
+                .map_or_else(Vec::new, |node| node.children().to_vec());
+            while let Some(child) = pending.pop() {
+                let Some(node) = tree.node(child) else { continue };
+                match node.kind {
+                    NodeKind::Image { .. } => {
+                        let middle = (node.rect[1] + node.rect[3]) / 2;
+                        if middle >= end {
+                            shift_group(tree, child, -freed);
+                            moved.push((child, -freed));
+                        } else if middle >= start && !node.hidden {
+                            tree.set_hidden(child, true);
+                            hid.push(child);
+                        }
+                    }
+                    NodeKind::Button { .. } => {}
+                    _ => pending.extend(node.children().iter().copied()),
+                }
+            }
+        }
+        self.social.menu.moved = moved;
+        self.social.menu.hid = hid;
+        freed
     }
 
     fn move_menu_base(&mut self, dy: i32) {
@@ -360,19 +453,6 @@ fn table_flag(front: &FrontRuntime, table: &str, id: u8, column: &str, name: &st
     match inherited.get(column) {
         Some(Value::Flags(flags)) => flags.names().any(|flag| flag == name),
         _ => false,
-    }
-}
-
-fn set_menu_label(tree: &mut UiTree, button: NodeId, label: &str) {
-    let children = tree
-        .node(button)
-        .map_or_else(Vec::new, |node| node.children().to_vec());
-    for child in children {
-        if let Some(node) = tree.node_mut(child)
-            && matches!(node.kind, NodeKind::Text(_))
-        {
-            node.text = Some(label.to_owned());
-        }
     }
 }
 

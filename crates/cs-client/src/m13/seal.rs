@@ -1000,7 +1000,7 @@ mod tests {
     use super::*;
     use crate::{
         front::messages::CharacterSummary,
-        m13::tests::{Fixture, REFUSALS, caption, click, detail, escape, label},
+        m13::tests::{Fixture, REFUSALS, caption, click, detail, escape, label, state_captions},
         session::{items::Pos, messages::StatValue},
     };
 
@@ -1058,34 +1058,47 @@ page_labels=[{classes=[1],controls=['text_page']}]
         .into_iter()
         .chain(extra.iter().copied())
         .collect();
+        // IXC-044: each slot button also holds a caption and its shadow under each of its four state pictures.
+        let seal: Vec<String> = [
+            "base_start",
+            "base_start/text_intro",
+            "base_start/btn_seal",
+            "base_start/btn_unseal",
+            "base_pick",
+            "base_pick/btn_slot_0",
+            "base_pick/btn_slot_4",
+            "base_pick/btn_ok",
+            "base_code",
+            "base_code/edit_code",
+            "base_code/btn_confirm",
+            "base_code/btn_cancel",
+            "base_release",
+            "base_release/btn_slot_6",
+            "base_release/btn_ok",
+            "base_pick/btn_slot_2",
+            "base_pick/btn_slot_0/str_cap",
+            "base_pick/btn_slot_4/str_cap",
+            "base_release/btn_slot_6/str_cap",
+            "base_start/btn_close",
+            "base_code/btn_cancel",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain(
+            [
+                "base_pick/btn_slot_0",
+                "base_pick/btn_slot_2",
+                "base_pick/btn_slot_4",
+                "base_release/btn_slot_6",
+            ]
+            .into_iter()
+            .flat_map(state_captions),
+        )
+        .collect();
+        let seal: Vec<&str> = seal.iter().map(String::as_str).collect();
         let mut fixture = Fixture::new(
             &[
-                (
-                    NAME,
-                    &[
-                        "base_start",
-                        "base_start/text_intro",
-                        "base_start/btn_seal",
-                        "base_start/btn_unseal",
-                        "base_pick",
-                        "base_pick/btn_slot_0",
-                        "base_pick/btn_slot_4",
-                        "base_pick/btn_ok",
-                        "base_code",
-                        "base_code/edit_code",
-                        "base_code/btn_confirm",
-                        "base_code/btn_cancel",
-                        "base_release",
-                        "base_release/btn_slot_6",
-                        "base_release/btn_ok",
-                        "base_pick/btn_slot_2",
-                        "base_pick/btn_slot_0/str_cap",
-                        "base_pick/btn_slot_4/str_cap",
-                        "base_release/btn_slot_6/str_cap",
-                        "base_start/btn_close",
-                        "base_code/btn_cancel",
-                    ],
-                ),
+                (NAME, &seal),
                 (
                     ITEMS,
                     &[

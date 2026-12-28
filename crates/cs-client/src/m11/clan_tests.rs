@@ -384,6 +384,158 @@ social.results = [
     assert_eq!(f.front.hud().unwrap().lines().back().unwrap().colour, 0xff654321);
 }
 
+/// #178: the texts of the result rows below.
+const RESULT_TEXTS: &str = r#"
+"results.refused" = "Refused here"
+"results.done" = "Done here"
+"#;
+
+/// The information lines (text and colour) and the posted boxes' texts.
+type Shown = (Vec<(String, u32)>, Vec<String>);
+
+fn shown(f: &Fixture) -> Shown {
+    (
+        f.front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .map(|line| (line.text.clone(), line.colour))
+            .collect(),
+        f.front
+            .state()
+            .boxes
+            .iter()
+            .map(|posted| posted.text.clone())
+            .collect(),
+    )
+}
+
+/// One more line `text` in `colour` and no new box for `show = "line"`; a box `text` and no new line for `box`.
+fn printed(f: &Fixture, before: &Shown, show: &str, text: &str, colour: u32, context: &str) {
+    let (lines, boxes) = shown(f);
+    if show == "line" {
+        assert_eq!(lines.len(), before.0.len() + 1, "{context}");
+        assert_eq!(lines.last(), Some(&(text.to_owned(), colour)), "{context}");
+        assert_eq!(boxes, before.1, "{context}");
+    } else {
+        assert_eq!(lines, before.0, "{context}");
+        assert_eq!(boxes.last().map(String::as_str), Some(text), "{context}");
+    }
+}
+
+/// #178 (CSC-002, Q-2457): `action`'s results, sent by `answer`, under a `*` row with a failure text and no `ok` row,
+/// shown as a line and as a box: `ok` prints nothing, and a code with no row of its own (`offline`) prints the `*`
+/// row. With an `ok` row added after the `*` row, `ok` prints that row when `ok_answers` (the path shows `ok` by
+/// CSC-002), else still nothing.
+fn wildcard_code_rows(action: &str, ok_answers: bool, answer: impl Fn(&mut Fixture, p::SocialCode)) {
+    for show in ["line", "box"] {
+        for ok_row in [false, true] {
+            let context = format!("{action}, show {show}, ok row {ok_row}");
+            let ok = if ok_row {
+                format!(
+                    r#"{{action="{action}", code="ok", text="results.done", colour=0xff654321, show="{show}"}},"#
+                )
+            } else {
+                String::new()
+            };
+            let config = format!(
+                r#"
+social.results = [
+  {{action="{action}", code="*", text="results.refused", colour=0xff123456, show="{show}"}},
+  {ok}
+]
+"#
+            );
+            let mut f = fixture_with(&config, LAYOUTS, |source| {
+                source.insert("strings/en/results.toml", RESULT_TEXTS);
+            });
+            info(&mut f, 1, Some(record(0, false)));
+            let before = shown(&f);
+            answer(&mut f, p::SocialCode::Ok);
+            if ok_row && ok_answers {
+                printed(&f, &before, show, "Done here", 0xff654321, &context);
+            } else {
+                assert_eq!(shown(&f), before, "{context}: ok");
+            }
+            let before = shown(&f);
+            answer(&mut f, p::SocialCode::Offline);
+            printed(&f, &before, show, "Refused here", 0xff123456, &context);
+        }
+    }
+}
+
+/// #178 (CSC-002, Q-2457): a saved clan notice prints nothing from a `*` row.
+#[test]
+fn t_csc_002_q2457_clan_notice_ok_takes_only_an_ok_row() {
+    wildcard_code_rows("clan_notice", true, |f, code| {
+        result(f, p::SocialAction::ClanNotice, code, None, None)
+    });
+}
+
+/// #178 (CSC-002, Q-2457): a war declared prints nothing from a `*` row.
+#[test]
+fn t_csc_002_q2457_clan_war_ok_takes_only_an_ok_row() {
+    wildcard_code_rows("clan_war", true, |f, code| {
+        result(f, p::SocialAction::ClanWar, code, None, None)
+    });
+}
+
+/// #178 (CSC-002, Q-2457): a battle asked for prints nothing from a `*` row.
+#[test]
+fn t_csc_002_q2457_clan_battle_ok_takes_only_an_ok_row() {
+    wildcard_code_rows("clan_battle", true, |f, code| {
+        result(f, p::SocialAction::ClanBattle, code, None, None)
+    });
+}
+
+/// #178 (CSC-002, Q-2457): a symbol check prints nothing from a `*` row on `ok`, as a `SocialResult` and as
+/// `SymbolAllowed`; `SymbolAllowed { ok }` leads to the upload instead (CSC-084), so an `ok` row prints nothing there.
+#[test]
+fn t_csc_002_q2457_symbol_check_ok_takes_only_an_ok_row() {
+    wildcard_code_rows("symbol_check", true, |f, code| {
+        result(f, p::SocialAction::SymbolCheck, code, None, None)
+    });
+    wildcard_code_rows("symbol_check", false, |f, code| {
+        f.reply(Reply::SymbolAllowed(p::SymbolAllowed {
+            code,
+            cost: 0,
+            version: 0,
+        }))
+    });
+}
+
+/// CSC-002 (Q-2515): on the clan results' path, `ok` with a `detail` and no row prints nothing; a refusal with a
+/// `detail` and no row prints the detail as before, in `social.fail_colour`.
+#[test]
+fn t_csc_002_q2515_ok_with_a_detail_and_no_row_prints_nothing() {
+    let mut f = fixture("");
+    info(&mut f, 1, Some(record(0, false)));
+    let detail = || {
+        Some(p::ItemDetail {
+            text: "clans.detail".into(),
+            args: vec!["7".into()],
+        })
+    };
+    let before = shown(&f);
+    result(
+        &mut f,
+        p::SocialAction::ClanNotice,
+        p::SocialCode::Ok,
+        None,
+        detail(),
+    );
+    assert_eq!(shown(&f), before);
+    result(
+        &mut f,
+        p::SocialAction::ClanNotice,
+        p::SocialCode::NotFound,
+        None,
+        detail(),
+    );
+    printed(&f, &before, "line", "Server detail 7", 0xffff3b3b, "refusal");
+}
+
 #[test]
 fn t_csc_003_conditions_combine_real_local_and_target_marks() {
     let mut f = fixture("");

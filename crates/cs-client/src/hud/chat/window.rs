@@ -1416,14 +1416,10 @@ fn clicked(
         })
 }
 
+/// #219: the look follows the state, so a cleared button draws no pressed look.
 fn checked(tree: &mut UiTree, id: NodeId, value: bool) {
-    if let Some(node) = tree.node_mut(id)
-        && let ControlState::Button(state) = &mut node.control
-    {
-        state.set_checked(value);
-        if !value && node.button_visual == cs_ui::tree::ButtonVisual::Pressed {
-            node.button_visual = cs_ui::tree::ButtonVisual::Normal;
-        }
+    if let Some(node) = tree.node_mut(id) {
+        node.set_checked(value);
     }
 }
 

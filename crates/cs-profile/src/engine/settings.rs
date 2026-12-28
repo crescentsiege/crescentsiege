@@ -697,9 +697,18 @@ fn validate_control(at: &Check<'_>, value: &Value, schema: &Schema, windows: &Wi
             fits("value")?;
         }
         "slider" => {
-            fields.extend(["positions", "offset", "scale"]);
+            fields.extend(["positions", "offset", "scale", "max_none"]);
             at.at("kind")
                 .require(numeric || enumerated, "slider requires a number or enum")?;
+            optional_bool(at, row, "max_none")?;
+            // Q-2459: the last position stands for 0, so only a setting whose 0 means none (an integer range that
+            // also takes 0) may have it.
+            if row.get("max_none").and_then(Value::as_bool) == Some(true) {
+                at.at("max_none").require(
+                    matches!(def.ty, SettingType::Int { or_zero: true, .. }),
+                    "max_none requires a setting whose 0 means none",
+                )?;
+            }
             if let Some(value) = row.get("positions") {
                 let [min, max] =
                     at.at("positions")
@@ -877,6 +886,20 @@ commands = [{ command = "page:general", control = "missing/button" }]
         assert!(limit.ty.accepts(&Value::Integer(1000)));
     }
 
+    // SET-053 (Q-2459): `max_none` is an optional bool on a `slider`, for a setting whose 0 means none.
+    #[test]
+    fn set_053_slider_max_none_is_an_optional_bool() {
+        for binding in [
+            "{ control = 'x', kind = 'slider', setting = 'video.frame_cap', positions = [30, 120], max_none = true }",
+            "{ control = 'x', kind = 'slider', setting = 'video.frame_cap', positions = [30, 120], max_none = false }",
+            "{ control = 'x', kind = 'slider', setting = 'video.frame_cap', positions = [30, 120] }",
+            "{ control = 'x', kind = 'slider', setting = 'ui.scale', max_none = false }",
+        ] {
+            let doc = format!("[[window]]\nname = 'demo'\ncontrols = [{binding}]");
+            load(&doc).map_err(|error| format!("{binding}: {error}")).unwrap();
+        }
+    }
+
     #[test]
     fn t_set_05_refusals_name_file_and_key() {
         for (doc, key) in [
@@ -913,6 +936,22 @@ commands = [{ command = "page:general", control = "missing/button" }]
                 "custom.0.step",
             ),
             ("reserved_chords=['CapsLock+KeyC']", "reserved_chords.0"),
+            (
+                "[[window]]\nname='demo'\ncontrols=[{control='x',kind='slider',setting='video.frame_cap',max_none=1}]",
+                "window.0.controls.0.max_none",
+            ),
+            (
+                "[[window]]\nname='demo'\ncontrols=[{control='x',kind='slider',setting='ui.scale',max_none=true}]",
+                "window.0.controls.0.max_none",
+            ),
+            (
+                "[[window]]\nname='demo'\ncontrols=[{control='x',kind='slider',setting='interface.buffs_per_row',max_none=true}]",
+                "window.0.controls.0.max_none",
+            ),
+            (
+                "[[window]]\nname='demo'\ncontrols=[{control='x',kind='toggle',setting='video.vsync',max_none=true}]",
+                "window.0.controls.0.max_none",
+            ),
         ] {
             let error = load(doc).unwrap_err();
             assert_eq!(error.problems[0].file, FILE);

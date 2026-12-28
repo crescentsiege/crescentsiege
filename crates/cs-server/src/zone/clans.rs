@@ -35,6 +35,7 @@ impl Zone {
             money: player.character.state.money,
             state: &player.character.state,
             revision: player.character.state.item_revision,
+            familiar_area: player.familiar.area,
             item_busy: player.inventory.transfer_pending
                 || player.inventory.trading()
                 || self.pending_events.contains_key(&entity),
@@ -106,9 +107,9 @@ impl Zone {
                     let _ = freeze.send(());
                 }
             }
-            if let Some(counter) = write.counter() {
+            if let Some(counter) = write.counter().map(|counter| (counter.character, counter.change)) {
                 let committed = matches!(outcome, Ok(WorldResponse::Clan(Response::Changed(_))));
-                self.finish_clan_counter(counter.character, committed.then_some(counter.change));
+                self.finish_clan_counter(counter.0, committed.then_some(counter.1));
             }
             let (complete, _) = service.finish(write.plan, outcome);
             complete.queue_after_tag();
@@ -137,7 +138,8 @@ impl Zone {
             return Err(SocialCode::Busy);
         }
         player.inventory.transfer_pending = true;
-        Ok((player.character.state.clone(), view))
+        // engine#216: as a save writes it, since the refund writes it with the counter.
+        Ok((player.persistent_state(), view))
     }
 
     pub(super) fn finish_clan_counter(

@@ -146,6 +146,7 @@ pub enum NodeKind {
         #[serde(default = "io::white")]
         row_colour: u32,
     },
+    /// Images: role 0 the background, role 1 the fill, role 2 the trail (optional; UIS-036, Q-2514).
     Progress {
         #[serde(default)]
         direction: FillDirection,

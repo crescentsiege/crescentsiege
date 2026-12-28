@@ -283,4 +283,77 @@ mod tests {
         );
         assert_eq!(f.text("hp_bar", "text_id"), "Briar");
     }
+
+    /// #178 (CSC-002, Q-2457; CSC-160): a name change's result fills `name_change_ok` only. `ok` shows
+    /// `names.<kind>.ok`, never a `*` row's failure text, and an `ok` row does not replace it (CSC-160 names that
+    /// text); a code with no row of its own shows the `*` row's text. Neither prints a line or posts a box, whatever
+    /// the row's `show`.
+    #[test]
+    fn t_csc_002_q2457_name_change_ok_never_takes_the_wildcard_row() {
+        for show in ["line", "box"] {
+            for ok_row in [false, true] {
+                let context = format!("show {show}, ok row {ok_row}");
+                let ok = if ok_row {
+                    format!(r#"{{action="name_change",code="ok",text="results.done",show="{show}"}},"#)
+                } else {
+                    String::new()
+                };
+                let mut f = Fixture::new(
+                    &format!(
+                        "clans.name.chars='ascii_alnum'\nsocial.results=[{{action=\"name_change\",code=\"*\",\
+                         text=\"results.refused\",show=\"{show}\"}},{ok}]"
+                    ),
+                    &[
+                        (ENTRY, &["text_explanation", "edit_id", "btn_ok", "btn_cancel"]),
+                        (CONFIRM, &["text_01", "btn_ok", "btn_cancel"]),
+                        (OK, &["text_01", "btn_ok"]),
+                        ("hp_bar", &["text_id"]),
+                    ],
+                    |source| {
+                        source.insert(
+                            "strings/en/names.toml",
+                            "\"names.clan.confirm\" = \"Confirm clan name?\"\n\"names.clan.ok\" = \"Now named {name}\"\n",
+                        );
+                        source.insert(
+                            "strings/en/results.toml",
+                            "\"results.refused\"='Refused here'\n\"results.done\"='Done here'\n",
+                        );
+                    },
+                );
+                let shown = |f: &Fixture| {
+                    (
+                        f.front.hud().map(|hud| hud.lines().len()),
+                        f.front.state().boxes.len(),
+                    )
+                };
+                let answer = |f: &mut Fixture, code: p::SocialCode| {
+                    f.reply(Reply::NameChangeOpen(p::NameChangeOpen {
+                        ticket: 17,
+                        kind: p::NameChangeKind::Clan,
+                        reason: p::NameChangeReason::Start,
+                    }));
+                    f.set_entry(ENTRY, "edit_id", "Lantern");
+                    f.front.rename_social_input(&f.click(ENTRY, "btn_ok"));
+                    f.front.rename_social_input(&f.click(CONFIRM, "btn_ok"));
+                    assert_eq!(f.requests().len(), 1);
+                    f.reply(Reply::SocialResult(p::SocialResult {
+                        action: p::SocialAction::NameChange,
+                        code,
+                        name: None,
+                        amount: None,
+                        ids: vec![],
+                        detail: None,
+                    }));
+                };
+                let before = shown(&f);
+                answer(&mut f, p::SocialCode::Ok);
+                assert!(f.visible(OK), "{context}");
+                assert_eq!(f.text(OK, "text_01"), "Now named Lantern", "{context}");
+                assert_eq!(shown(&f), before, "{context}");
+                answer(&mut f, p::SocialCode::Offline);
+                assert_eq!(f.text(OK, "text_01"), "Refused here", "{context}");
+                assert_eq!(shown(&f), before, "{context}");
+            }
+        }
+    }
 }

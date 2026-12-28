@@ -85,6 +85,12 @@ sell = { group = "base_sell", tab = "base_buy/btn_to_sell", commit = "btn_sell",
 right_click_move = true
 swap = false
 
+[iwn.found]
+frames = []
+frame_time = 0.1
+uv = [0.0, 0.0, 1.0, 1.0]
+tint = 1191182208
+
 [iwn.loot]
 client_range = 0.0
 money_icon_item = 123
@@ -134,6 +140,7 @@ final_name = true
 confirm_at = "window"
 confirm_layout_nation = 2
 run = { frames = ["group_img_load_0", "group_img_load_1"], group = "group_fx", cover = "img_cover" }
+text_needed = "items.service.text_needed"
 
 [iwn.hotkey]
 accept = "stack_max > 1 | use_skill != null"

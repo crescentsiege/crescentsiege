@@ -469,9 +469,8 @@ impl FrontRuntime {
                 .windows
                 .window_mut(window)
                 .and_then(|window| window.tree.node_mut(node))
-            && let ControlState::Button(button) = &mut node.control
         {
-            button.set_checked(checked);
+            node.set_checked(checked);
         }
     }
 
@@ -713,11 +712,39 @@ impl FrontRuntime {
 
     pub(super) fn board_input(&mut self, frame: &UiFrame, escape: Option<WindowId>) {
         self.board_ask_input(frame, escape);
+        if let Some(dialog) = &self.nqp.board.dialog
+            && !dialog.suspended
+            && !self.board_visible(dialog.window())
+        {
+            // UIS-023 (Q-2473, Q-2484): the dialog hid with the board, or by another window's opening, and answers
+            // nothing; the board takes its own input again.
+            self.close_board_dialog();
+        }
         if self.nqp.board.dialog.is_some() {
             self.board_dialog_input(frame, escape);
+        }
+        // NQP-074 (Q-2484): a shown dialog is the board's attached popup (UIS-023), so the board gets none of its own
+        // clicks or keys while it shows and its close and Escape work again once it closes; its rows follow no cursor
+        // under it. While the too-long box holds the dialog, the board waits for the box.
+        let dialog_shown = self
+            .nqp
+            .board
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| self.board_visible(dialog.window()));
+        if !self.board_visible(BOARD)
+            || self
+                .nqp
+                .board
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.suspended)
+        {
             return;
         }
-        if !self.board_visible(BOARD) {
+        // NQP-073, NQP-074 (Q-2484): the removal question is a child dialog of the board. Asked in a box (a layout
+        // without `confirm_box`), the box has the keys (UIS-050) and the board takes none of its own clicks.
+        if self.boxes.iter().any(|posted| posted.role == REMOVE) {
             return;
         }
         if let Some([group, ok, cancel]) = self.nqp.board.remove {
@@ -836,7 +863,8 @@ impl FrontRuntime {
                 hud.chat.select_partner(entry.name);
             }
         }
-        self.render_board(frame.input.cursor, self.nqp.board.selected != previous_selection);
+        let cursor = frame.input.cursor.filter(|_| !dialog_shown);
+        self.render_board(cursor, self.nqp.board.selected != previous_selection);
     }
 
     fn board_turn(&mut self, page: u16) {
@@ -896,9 +924,21 @@ impl FrontRuntime {
         node.text = Some(value.to_owned());
         state.select_all(value);
         self.nqp.board.dialog = Some(dialog);
-        self.ui.windows.show(window, true);
-        self.ui.windows.focus(window);
+        self.show_board_dialog_window(window);
         self.render_board_toggles();
+    }
+
+    /// NQP-074 (Q-2484): a registration dialog is a child dialog of the board (UIS-023): in front of it, with its mouse
+    /// and keys and `edit_message` focused. NQP-066 opens it before the list has shown the board; it is attached as
+    /// soon as the board shows.
+    fn show_board_dialog_window(&mut self, window: WindowId) {
+        let shown = self
+            .nqp_window(BOARD)
+            .is_some_and(|board| self.ui.windows.show_child_awaiting_owner(window, board, true));
+        if !shown {
+            self.ui.windows.show(window, true);
+            self.ui.windows.focus(window);
+        }
     }
 
     fn can_register_on_board(&self, kind: BoardKind) -> bool {
@@ -1043,8 +1083,7 @@ impl FrontRuntime {
                     dialog.suspended = false;
                     let name = dialog.window();
                     if let Some(id) = self.nqp_window(name) {
-                        self.ui.windows.show(id, true);
-                        self.ui.windows.focus(id);
+                        self.show_board_dialog_window(id);
                     }
                 }
             }
@@ -1163,6 +1202,7 @@ impl FrontRuntime {
         };
         let icons = profile.list("nqp.board.class_icons").unwrap_or_default();
         let scale = window.tree.scale().factor() as f32;
+        let trim = profile.int("nqp.board.class_icon_trim").unwrap_or(6).clamp(0, 32) as f32;
         for (row, entry) in self.nqp.board.entries.iter().enumerate() {
             let Some(cell) = self
                 .nqp_control(BOARD, &format!("text_{:02}", usize::from(first) + row))
@@ -1172,10 +1212,8 @@ impl FrontRuntime {
                 continue;
             };
             let [left, top, _, bottom] = cell.rect.map(|edge| edge as f32);
-            let size = bottom - top - 6.0 * scale;
-            if size <= 0.0 {
-                continue;
-            }
+            // NQP-071 (Q-2496): the row's height less `nqp.board.class_icon_trim`, never below 1 px.
+            let size = (bottom - top - trim * scale).max(scale);
             let groups = if entry.kind == BoardKind::Seeker {
                 self.board_groups(entry.class)
             } else {

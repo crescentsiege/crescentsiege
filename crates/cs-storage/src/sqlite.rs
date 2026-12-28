@@ -1457,86 +1457,12 @@ impl Storage for SqliteStorage {
 
     fn save_character_state(&self, id: CharId, state: &CharacterState) -> Result<(), StorageError> {
         validate_character_state(state)?;
-        let raw_id = i64_from_u64(id.0, "char_id")?;
-        let experience_i64 = i64_from_u64(state.experience, "experience")?;
-        let money_i64 = i64_from_u64(state.money, "money")?;
-        let stats_json = serialize_json(&state.stats, "stats")?;
         let now = self.clock.now_unix_secs();
-
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
-        let updated = tx
-            .execute(
-                "UPDATE characters
-                 SET zone = CASE WHEN item_revision = ?14 THEN ?1 ELSE zone END,
-                     pos_x = CASE WHEN item_revision = ?14 THEN ?2 ELSE pos_x END,
-                     pos_y = CASE WHEN item_revision = ?14 THEN ?3 ELSE pos_y END,
-                     pos_z = CASE WHEN item_revision = ?14 THEN ?4 ELSE pos_z END,
-                     heading = CASE WHEN item_revision = ?14 THEN ?5 ELSE heading END,
-                     level = CASE WHEN item_revision = ?14 THEN ?6 ELSE level END,
-                     class = CASE WHEN item_revision = ?14 THEN COALESCE(?22, class) ELSE class END,
-                     experience = CASE WHEN item_revision = ?14 THEN ?7 ELSE experience END,
-                     hp = CASE WHEN item_revision = ?14 THEN ?8 ELSE hp END,
-                     mp = CASE WHEN item_revision = ?14 THEN ?9 ELSE mp END,
-                     stats = CASE WHEN item_revision = ?14 THEN ?10 ELSE stats END,
-                     money = CASE WHEN item_revision = ?14 THEN ?11 ELSE money END, last_saved_at = ?12,
-                     last_death_loss = ?15, last_killer_player = ?16,
-                     points = CASE WHEN item_revision = ?14 THEN ?17 ELSE points END,
-                     points_month = CASE WHEN item_revision = ?14 AND points_month_period <= ?21
-                                         THEN ?18 ELSE points_month END,
-                     points_month_period = MAX(points_month_period, ?21),
-                     title = ?19,
-                     standing_flags = CASE WHEN EXISTS (SELECT 1 FROM report_flags WHERE character = ?13)
-                                           THEN ((?20 & ~1) | (standing_flags & 1)) ELSE ?20 END
-                 WHERE id = ?13 AND deleted_at IS NULL",
-                params![
-                    i64::from(state.zone),
-                    f64::from(state.position[0]),
-                    f64::from(state.position[1]),
-                    f64::from(state.position[2]),
-                    f64::from(state.heading),
-                    i64::from(state.level),
-                    experience_i64,
-                    i64::from(state.hp),
-                    i64::from(state.mp),
-                    stats_json,
-                    money_i64,
-                    now,
-                    raw_id,
-                    i64_from_u64(state.item_revision, "inventory revision")?,
-                    i64::from_ne_bytes(state.last_death_loss.to_ne_bytes()),
-                    state.last_killer_player,
-                    state.standing.points,
-                    state.standing.points_month,
-                    state.standing.title,
-                    state.standing.standing_flags,
-                    state.standing.month_period,
-                    state.class,
-                ],
-            )
-            .map_err(map_sqlite_err)?;
-        if updated == 0 {
-            return Err(StorageError::CharacterNotFound);
-        }
-        let revision: i64 = tx
-            .query_row(
-                "SELECT item_revision FROM characters WHERE id = ?1",
-                [raw_id],
-                |row| row.get(0),
-            )
-            .map_err(map_sqlite_err)?;
-        if u64_from_i64(revision, "inventory revision")? == state.item_revision {
-            tx.execute("DELETE FROM inventory WHERE character = ?1", [raw_id])
-                .map_err(map_sqlite_err)?;
-            inventory::insert_inventory(&tx, raw_id, &state.inventory)?;
-            familiars::prune(&tx, raw_id)?;
-            // The free skill point pool in stats uses the same revision guard.
-            skills::write_points(&tx, raw_id, &state.skill_points)?;
-            events::write_quests(&tx, raw_id, &state.events.quests)?;
-        }
-        skills::write_timers(&tx, raw_id, &state.skill_timers)?;
+        write_character_state(&tx, id, state, now)?;
         tx.commit().map_err(map_sqlite_err)?;
         Ok(())
     }
@@ -2054,6 +1980,124 @@ fn map_sqlite_err(err: rusqlite::Error) -> StorageError {
         message: err.to_string(),
         retryable,
     }
+}
+
+/// The character save at `state.item_revision` inside `tx` (the body of
+/// [`Storage::save_character_state`]): the fields the revision guards are written only while the row's
+/// `item_revision` is the state's; the others always. `state` must be valid
+/// ([`validate_character_state`]).
+pub(super) fn write_character_state(
+    tx: &Transaction<'_>,
+    id: CharId,
+    state: &CharacterState,
+    now: i64,
+) -> Result<(), StorageError> {
+    let raw_id = i64_from_u64(id.0, "char_id")?;
+    let experience_i64 = i64_from_u64(state.experience, "experience")?;
+    let money_i64 = i64_from_u64(state.money, "money")?;
+    let stats_json = serialize_json(&state.stats, "stats")?;
+    let updated = tx
+        .execute(
+            "UPDATE characters
+                 SET zone = CASE WHEN item_revision = ?14 THEN ?1 ELSE zone END,
+                     pos_x = CASE WHEN item_revision = ?14 THEN ?2 ELSE pos_x END,
+                     pos_y = CASE WHEN item_revision = ?14 THEN ?3 ELSE pos_y END,
+                     pos_z = CASE WHEN item_revision = ?14 THEN ?4 ELSE pos_z END,
+                     heading = CASE WHEN item_revision = ?14 THEN ?5 ELSE heading END,
+                     level = CASE WHEN item_revision = ?14 THEN ?6 ELSE level END,
+                     class = CASE WHEN item_revision = ?14 THEN COALESCE(?22, class) ELSE class END,
+                     experience = CASE WHEN item_revision = ?14 THEN ?7 ELSE experience END,
+                     hp = CASE WHEN item_revision = ?14 THEN ?8 ELSE hp END,
+                     mp = CASE WHEN item_revision = ?14 THEN ?9 ELSE mp END,
+                     stats = CASE WHEN item_revision = ?14 THEN ?10 ELSE stats END,
+                     money = CASE WHEN item_revision = ?14 THEN ?11 ELSE money END, last_saved_at = ?12,
+                     last_death_loss = ?15, last_killer_player = ?16,
+                     points = CASE WHEN item_revision = ?14 THEN ?17 ELSE points END,
+                     points_month = CASE WHEN item_revision = ?14 AND points_month_period <= ?21
+                                         THEN ?18 ELSE points_month END,
+                     points_month_period = MAX(points_month_period, ?21),
+                     title = ?19,
+                     standing_flags = CASE WHEN EXISTS (SELECT 1 FROM report_flags WHERE character = ?13)
+                                           THEN ((?20 & ~1) | (standing_flags & 1)) ELSE ?20 END
+                 WHERE id = ?13 AND deleted_at IS NULL",
+            params![
+                i64::from(state.zone),
+                f64::from(state.position[0]),
+                f64::from(state.position[1]),
+                f64::from(state.position[2]),
+                f64::from(state.heading),
+                i64::from(state.level),
+                experience_i64,
+                i64::from(state.hp),
+                i64::from(state.mp),
+                stats_json,
+                money_i64,
+                now,
+                raw_id,
+                i64_from_u64(state.item_revision, "inventory revision")?,
+                i64::from_ne_bytes(state.last_death_loss.to_ne_bytes()),
+                state.last_killer_player,
+                state.standing.points,
+                state.standing.points_month,
+                state.standing.title,
+                state.standing.standing_flags,
+                state.standing.month_period,
+                state.class,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+    if updated == 0 {
+        return Err(StorageError::CharacterNotFound);
+    }
+    let revision: i64 = tx
+        .query_row(
+            "SELECT item_revision FROM characters WHERE id = ?1",
+            [raw_id],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    if u64_from_i64(revision, "inventory revision")? == state.item_revision {
+        tx.execute("DELETE FROM inventory WHERE character = ?1", [raw_id])
+            .map_err(map_sqlite_err)?;
+        inventory::insert_inventory(tx, raw_id, &state.inventory)?;
+        familiars::prune(tx, raw_id)?;
+        // The free skill point pool in stats uses the same revision guard.
+        skills::write_points(tx, raw_id, &state.skill_points)?;
+        events::write_quests(tx, raw_id, &state.events.quests)?;
+    }
+    skills::write_timers(tx, raw_id, &state.skill_timers)?;
+    Ok(())
+}
+
+/// engine#216: the pending in-memory state of a character that a paid write (a clan cost or counter)
+/// was checked against, written in that write's transaction before it, so that money, items or a
+/// counter edited in memory since the last save are what the write charges. The row must still be at
+/// the state's `item_revision` (`revision`, the write's own guard): another writer advanced it, which
+/// is a real concurrent change, and the write is refused as `stale`.
+pub(super) fn write_pending_state(
+    tx: &Transaction<'_>,
+    id: CharId,
+    revision: u64,
+    state: &CharacterState,
+    now: i64,
+    stale: &'static str,
+) -> Result<(), StorageError> {
+    validate_character_state(state)?;
+    let current: Option<i64> = tx
+        .query_row(
+            "SELECT item_revision FROM characters WHERE id = ?1 AND deleted_at IS NULL",
+            [i64_from_u64(id.0, "char_id")?],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    let current = current
+        .map(|revision| u64_from_i64(revision, "inventory revision"))
+        .transpose()?;
+    if state.item_revision != revision || current != Some(revision) {
+        return Err(StorageError::non_retryable(stale));
+    }
+    write_character_state(tx, id, state, now)
 }
 
 #[cfg(test)]

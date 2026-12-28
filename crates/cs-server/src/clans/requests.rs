@@ -122,6 +122,8 @@ pub(crate) struct Actor<'a> {
     pub(crate) money: u64,
     pub(crate) state: &'a cs_storage::CharacterState,
     pub(crate) revision: u64,
+    /// The area of the actor's familiar places, left out of [`Actor::pending`].
+    pub(crate) familiar_area: Option<u8>,
     pub(crate) item_busy: bool,
     pub(crate) npc: bool,
     pub(crate) nearby: &'a BTreeSet<EntityId>,
@@ -130,6 +132,16 @@ pub(crate) struct Actor<'a> {
 }
 
 impl Actor<'_> {
+    /// engine#216: the actor's state in memory as a character save writes it, carried by a paid
+    /// write so that money, items or a counter edited since the last save are what it charges.
+    pub(super) fn pending(&self) -> Option<Box<cs_storage::CharacterState>> {
+        Some(Box::new(crate::zone::persistent_state(
+            self.state,
+            self.class,
+            self.familiar_area,
+        )))
+    }
+
     /// GM-002 (Q-1765): whether a clan request of this actor may name `peer`; an invisible GM the
     /// actor cannot see is answered as a character that is not there.
     pub(super) fn addresses(&self, peer: &ZoneSession) -> bool {
@@ -329,9 +341,9 @@ impl Write {
     pub(crate) fn payment(&self) -> u64 {
         self.plan.payment()
     }
-    pub(crate) fn counter(&self) -> Option<store::CounterWrite> {
+    pub(crate) fn counter(&self) -> Option<&store::CounterWrite> {
         if let store::Request::Donate { counter, .. } = &self.plan.request {
-            Some(*counter)
+            Some(counter)
         } else {
             None
         }
@@ -611,6 +623,7 @@ impl ClanService {
         let chief = actor.member(0, s.chief, utc);
         let payment = (s.create_cost != 0).then(|| store::Payment {
             revision: actor.revision,
+            pending: actor.pending(),
             log: ItemLogEntry {
                 time: utc,
                 kind: ItemLogKind::Clan,

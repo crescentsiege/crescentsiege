@@ -520,7 +520,7 @@ mod tests {
     use cs_profile::engine::hud::{Action, ActionArgument};
 
     use super::*;
-    use crate::m13::tests::{Fixture, caption, click, escape, label, press, table};
+    use crate::m13::tests::{Fixture, caption, click, escape, label, press, state_captions, table};
 
     const PREVIEW_CONTROLS: &[&str] = &[
         "area_model",
@@ -673,14 +673,24 @@ entry_names = ['str_n0', 'str_n1', 'str_n2']
 entry_texts = ['str_t0', 'str_t1', 'str_t2']
 "#;
 
+    /// `controls` with a caption and its shadow under each of the four state pictures of every button in `buttons`.
+    fn with_state_captions(controls: &[&str], buttons: &[&str]) -> Vec<String> {
+        controls
+            .iter()
+            .map(|&control| control.to_owned())
+            .chain(buttons.iter().flat_map(|&button| state_captions(button)))
+            .collect()
+    }
+
     fn setup(profile: &str) -> Fixture {
         let profile = profile.to_owned();
-        let mut fixture = Fixture::new(
-            &[(PREVIEW, PREVIEW_CONTROLS), ("strip", STRIP_CONTROLS)],
-            move |source| {
-                source.insert("profile/ui/item_extras.toml", profile.as_str());
-            },
-        );
+        let preview = with_state_captions(PREVIEW_CONTROLS, &["btn_subtab_0", "btn_subtab_1"]);
+        let strip = with_state_captions(STRIP_CONTROLS, &["btn_tab_0", "btn_tab_1"]);
+        let preview: Vec<&str> = preview.iter().map(String::as_str).collect();
+        let strip: Vec<&str> = strip.iter().map(String::as_str).collect();
+        let mut fixture = Fixture::new(&[(PREVIEW, &preview), ("strip", &strip)], move |source| {
+            source.insert("profile/ui/item_extras.toml", profile.as_str());
+        });
         let mut strings = String::from(
             "\"pv.page\"='{page}/{pages}'\n\"pv.tab0\"='First tab'\n\"pv.sub0\"='All'\n\"pv.sub1\"='Some'\n\"pv.t2\"='Second text'\n",
         );
@@ -737,6 +747,20 @@ entry_texts = ['str_t0', 'str_t1', 'str_t2']
             preview.open(ui, Some(5));
             assert_eq!(preview.tab, Some(0));
             assert!(ui.effects.is_empty());
+        });
+    }
+
+    /// IXC-021: a tab's label, and a sub-tab's without `subtab_label_controls`, goes into every text below its button,
+    /// those under its state pictures too, so no state shows the layout's own text.
+    #[test]
+    fn ixc_021_tab_and_sub_tab_captions_reach_the_texts_under_every_state_picture() {
+        let mut fixture = setup(&TABS_PROFILE.replace("subtab_label_controls = ['str_cap']\n", ""));
+        fixture.ui(0.0, |ui| {
+            let mut preview = Preview::default();
+            preview.open(ui, None);
+            assert_eq!(caption(ui, TABS, "btn_tab_0"), "First tab");
+            assert_eq!(caption(ui, PREVIEW, "btn_subtab_0"), "All");
+            assert_eq!(caption(ui, PREVIEW, "btn_subtab_1"), "Some");
         });
     }
 

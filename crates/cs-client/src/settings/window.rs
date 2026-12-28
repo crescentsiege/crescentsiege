@@ -147,6 +147,9 @@ struct Binding {
     positions: Option<[f64; 2]>,
     offset: Option<f64>,
     scale: Option<f64>,
+    /// SET-053 (Q-2459): the last position sets 0, and 0 shows there.
+    #[serde(default)]
+    max_none: bool,
     prev: Option<String>,
     next: Option<String>,
     label: Option<String>,
@@ -176,6 +179,7 @@ impl Binding {
             positions: None,
             offset: None,
             scale: None,
+            max_none: false,
             prev: None,
             next: None,
             label: None,
@@ -2212,6 +2216,8 @@ fn includes_zero(ty: &SettingType) -> bool {
 
 struct SliderRange {
     zero: bool,
+    /// `max_none`: the last tick stands for 0.
+    none: bool,
     origin: f64,
     delta: f64,
     ticks: i32,
@@ -2238,6 +2244,7 @@ impl SliderRange {
                 unit
             };
         let zero = includes_zero(&setting.ty)
+            && !spec.max_none
             && spec.positions.is_none()
             && spec.offset.is_none()
             && spec.scale.is_none();
@@ -2245,6 +2252,7 @@ impl SliderRange {
             (((position_max - position_min) / position_step).round() as i32).saturating_add(i32::from(zero));
         Self {
             zero,
+            none: spec.max_none,
             origin: offset + position_min * scale,
             delta: position_step * scale,
             ticks,
@@ -2257,16 +2265,23 @@ impl SliderRange {
                 .iter()
                 .position(|s| Some(s.as_str()) == current.as_str())
                 .unwrap_or(0) as f64,
-            _ => number(current).unwrap_or(self.origin),
+            // A value that is no number (`auto`) shows at the first position (SET-053).
+            _ => match number(current) {
+                Some(n) => n,
+                None => return 0,
+            },
         };
         if self.zero && target == 0.0 {
             return 0;
+        }
+        if self.none && target == 0.0 {
+            return self.ticks;
         }
         (((target - self.origin) / self.delta).round() as i32).saturating_add(i32::from(self.zero))
     }
 
     fn value(&self, tick: i32, setting: &Setting) -> Option<Value> {
-        if self.zero && tick == 0 {
+        if (self.zero && tick == 0) || (self.none && tick >= self.ticks) {
             return Some(Value::Integer(0));
         }
         let n = self.origin + f64::from(tick - i32::from(self.zero)) * self.delta;
@@ -2388,10 +2403,19 @@ impl<'a> Strings<'a> {
     }
 
     fn label(&self, id: &str, fallback: &str) -> String {
-        self.content
-            .strings
-            .get(self.language, id)
+        self.defined(id)
             .map_or_else(|| fallback.into(), |resolved| resolved.text.into_owned())
+    }
+
+    /// STR-004: the package's string for `id` in this language or else its default language, the lookup `format`
+    /// makes; `None` when the package does not define it, so a built-in label stands in.
+    fn defined(&self, id: &str) -> Option<cs_formats::strings::Resolved<'a>> {
+        crate::hud::Text {
+            profile: &self.content.profile,
+            catalog: &self.content.strings,
+            language: self.language,
+        }
+        .optional_string(id)
     }
 
     fn resolve(&self, id: &str) -> String {
@@ -2436,17 +2460,13 @@ impl<'a> Strings<'a> {
             .filter(|_| setting.availability == Availability::Resolution);
         let plain = if let Some((width, height)) = resolution {
             let id = "settings.resolution";
-            if self.content.strings.get(self.language, id).is_some() {
+            if self.defined(id).is_some() {
                 self.format(id, &[("width", Text::Int(width)), ("height", Text::Int(height))])
             } else {
                 format!("{width} × {height}")
             }
         } else if setting.availability == Availability::RefreshRate
-            && self
-                .content
-                .strings
-                .get(self.language, "settings.refresh")
-                .is_some()
+            && self.defined("settings.refresh").is_some()
         {
             self.format("settings.refresh", &[("hz", n.unwrap_or(Text::Int(0)))])
         } else if setting.availability == Availability::Language {
@@ -2494,20 +2514,10 @@ fn disabled(tree: &mut UiTree, id: NodeId, disabled: bool) {
     }
 }
 
+/// UIS-030 (#219): the look follows the state; a disabled look stays.
 fn checked(tree: &mut UiTree, id: NodeId, checked: bool) {
-    if let Some(node) = tree.node_mut(id)
-        && let ControlState::Button(button) = &mut node.control
-    {
-        button.set_checked(checked);
-        if node.button_visual != ButtonVisual::Disabled
-            && (checked || node.button_visual == ButtonVisual::Pressed)
-        {
-            node.button_visual = if checked {
-                ButtonVisual::Pressed
-            } else {
-                ButtonVisual::Normal
-            };
-        }
+    if let Some(node) = tree.node_mut(id) {
+        node.set_checked(checked);
     }
 }
 
@@ -2709,6 +2719,171 @@ mod tests {
         assert_eq!(slider_node(&tree, slider), Some(slider));
     }
 
+    /// The fixture's preferences window with `binding` in place of its brightness slider (`primary/bright`).
+    fn slider_content(binding: &str) -> FrontContent {
+        use cs_profile::ProfileSource;
+        const BRIGHT: &str = "  { control = 'primary/bright', setting = 'video.brightness', kind = 'slider', \
+                              positions = [0, 30], offset = 0.5, scale = 0.05,\n    \
+                              enable_if = { setting = 'audio.effects', equals = true } },";
+        let file = cs_profile::engine::settings::FILE;
+        let mut source = cs_testdata::front::settings::source(8, true, false).unwrap();
+        let settings = String::from_utf8(source.read(file, 1 << 20).unwrap()).unwrap();
+        assert!(settings.contains(BRIGHT));
+        source.insert(file, settings.replace(BRIGHT, &format!("  {binding},")));
+        let profile = Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap();
+        FrontContent::load(profile, &source).unwrap()
+    }
+
+    /// The preferences window, open, with its `primary/bright` slider binding.
+    struct SliderWindow<'a> {
+        settings: SettingsWindows,
+        windows: WindowManager,
+        text: Strings<'a>,
+        entry: usize,
+        node: NodeId,
+        key: &'static str,
+    }
+
+    impl<'a> SliderWindow<'a> {
+        fn open(content: &'a FrontContent, key: &'static str) -> Self {
+            let text = Strings::new(content, "en");
+            let mut windows = WindowManager::new(
+                content.profile.front_data().windows.clone(),
+                [1024, 768],
+                UiScale::resolve(Some(1.0), 1.0),
+            )
+            .unwrap();
+            for (id, layout) in &content.layouts {
+                windows.insert_layout(id.clone(), layout.clone());
+            }
+            let mut settings = SettingsWindows::new(&content.profile, true);
+            assert!(settings.open(&mut windows, "preferences", 1, None, &text));
+            let entry = settings
+                .definitions
+                .iter()
+                .position(|definition| definition.name == "preferences")
+                .unwrap();
+            let node = settings.instances[entry]
+                .controls
+                .iter()
+                .find(|binding| binding.spec.control.as_deref() == Some("primary/bright"))
+                .and_then(|binding| binding.control)
+                .unwrap();
+            Self {
+                settings,
+                windows,
+                text,
+                entry,
+                node,
+                key,
+            }
+        }
+
+        /// The slider's position, in ticks from its first position.
+        fn tick(&mut self) -> i32 {
+            let window = self.settings.instances[self.entry].window.unwrap();
+            let tree = &mut self.windows.window_mut(window).unwrap().tree;
+            slider_state(tree, self.node).unwrap().value()
+        }
+
+        /// Refreshes the window's controls from the draft, with no input.
+        fn refresh(&mut self) -> i32 {
+            self.settings.instances[self.entry].refresh = true;
+            self.settings.refresh(self.entry, &mut self.windows, &self.text);
+            self.tick()
+        }
+
+        /// Puts `value` in the draft and returns the position the slider shows it at.
+        fn show(&mut self, value: Value) -> i32 {
+            let draft = self.settings.instances[self.entry].draft.as_mut().unwrap();
+            draft.values.insert(self.key.into(), value);
+            self.refresh()
+        }
+
+        /// Commits `value` to the store and takes it into the draft, as a frame's input pass does.
+        fn commit(&mut self, value: Value) {
+            self.settings.store.commit(self.key, value).unwrap();
+            let instance = &mut self.settings.instances[self.entry];
+            instance.refresh |= instance.draft.as_mut().unwrap().update(&self.settings.store);
+            assert!(instance.refresh);
+        }
+
+        fn draft(&self) -> Value {
+            self.settings.instances[self.entry].draft.as_ref().unwrap().values[self.key].clone()
+        }
+
+        /// Moves the slider to `tick` and returns the draft value it set.
+        fn move_to(&mut self, tick: i32) -> Value {
+            let event = UiEvent::ValueChanged {
+                node: self.node,
+                value: tick,
+            };
+            self.settings
+                .event(self.entry, &mut self.windows, &event, 0.0, |_| false, &self.text);
+            self.draft()
+        }
+    }
+
+    const FRAME_CAP: &str =
+        "{ control = 'primary/bright', setting = 'video.frame_cap', kind = 'slider', positions = [30, 120]";
+
+    // SET-053 (Q-2459): `max_none` is optional and false unless given.
+    #[test]
+    fn set_053_slider_max_none_defaults_to_false() {
+        let binding = |extra: &str| -> Binding {
+            toml::from_str(&format!("setting = 'video.frame_cap'\nkind = 'slider'\n{extra}")).unwrap()
+        };
+        assert!(!binding("").max_none);
+        assert!(!binding("max_none = false").max_none);
+        assert!(binding("max_none = true").max_none);
+    }
+
+    // SET-053 (Q-2459): with `max_none`, the last position sets 0 and the others keep offset + position × scale;
+    // 0 shows at the last position and other values where they fall.
+    #[test]
+    fn set_053_slider_max_none_last_position_is_zero() {
+        let content = slider_content(&format!("{FRAME_CAP}, max_none = true }}"));
+        let mut window = SliderWindow::open(&content, "video.frame_cap");
+        let position = |tick: i32| tick + 30;
+        let tick = |position: i32| position - 30;
+        assert_eq!(window.move_to(tick(119)), Value::Integer(119));
+        assert_eq!(window.move_to(tick(120)), Value::Integer(0));
+        assert_eq!(window.move_to(tick(30)), Value::Integer(30));
+        assert_eq!(position(window.show(Value::Integer(0))), 120);
+        assert_eq!(position(window.show(Value::Integer(60))), 60);
+        assert_eq!(position(window.show(Value::Integer(119))), 119);
+        assert_eq!(position(window.show(Value::Integer(0))), 120);
+    }
+
+    // SET-053: without `max_none`, the last position sets the value it stands for.
+    #[test]
+    fn set_053_slider_without_max_none_last_position_is_its_value() {
+        let content = slider_content(&format!("{FRAME_CAP} }}"));
+        let mut window = SliderWindow::open(&content, "video.frame_cap");
+        assert_eq!(window.move_to(90), Value::Integer(120));
+        assert_eq!(window.move_to(29), Value::Integer(59));
+        assert_eq!(window.show(Value::Integer(120)), 90);
+    }
+
+    // SET-053 (Q-2459): a value that is no number (`auto`) shows at the first position and stays in the draft
+    // until the control is moved.
+    #[test]
+    fn set_053_slider_shows_auto_at_the_first_position_until_moved() {
+        let content = slider_content(
+            "{ control = 'primary/bright', setting = 'ui.scale', kind = 'slider', positions = [0, 8], offset = 1, \
+             scale = 0.25 }",
+        );
+        let mut window = SliderWindow::open(&content, "ui.scale");
+        assert_eq!(window.show(Value::Float(2.0)), 4);
+        let auto = Value::String("auto".into());
+        window.commit(auto.clone());
+        assert_eq!(window.draft(), auto);
+        assert_eq!(window.refresh(), 0);
+        assert_eq!(window.refresh(), 0);
+        assert_eq!(window.draft(), auto);
+        assert_eq!(window.move_to(2), Value::Float(1.5));
+    }
+
     fn content_with_strings(settings: &str, languages: &str) -> FrontContent {
         use cs_profile::ProfileSource;
         let mut source = cs_testdata::front::settings::source(8, true, false).unwrap();
@@ -2750,6 +2925,49 @@ mod tests {
             label("interface.stats_corner", Value::String("top_left".into())),
             "top_left"
         );
+    }
+
+    // STR-004 with SET-055: a label the package defines in its default language is shown in a language the package
+    // lacks, an empty one or a regional one, before the built-in label.
+    #[test]
+    fn str_004_value_labels_use_the_default_language_string_in_any_language() {
+        let content = content_with_strings(
+            "\nsettings.value.\"video.msaa\".x2 = 'Double'\nsettings.refresh = '{hz} Hz'\n",
+            "lang.de = 'Deutsch'\n",
+        );
+        let schema = cs_profile::settings_schema::schema(&content.profile);
+        for language in ["", "xx", "en-GB"] {
+            let text = Strings::new(&content, language);
+            let label = |key: &str, value: Value| text.value_label(&schema[key], &value, None);
+            assert_eq!(
+                label("video.msaa", Value::String("x2".into())),
+                "Double",
+                "{language}"
+            );
+            assert_eq!(
+                label("video.refresh_rate", Value::Integer(144)),
+                "144 Hz",
+                "{language}"
+            );
+            assert_eq!(
+                label(
+                    "video.resolution",
+                    Value::Array(vec![Value::Integer(1280), Value::Integer(720)])
+                ),
+                "1280 x 720",
+                "{language}"
+            );
+            assert_eq!(
+                label("interface.language", Value::String("de".into())),
+                "Deutsch",
+                "{language}"
+            );
+            assert_eq!(
+                label("video.msaa", Value::String("x4".into())),
+                "x4",
+                "{language}"
+            );
+        }
     }
 
     // SET-057: input, interface, social and custom settings first; then audio; effects and video; view

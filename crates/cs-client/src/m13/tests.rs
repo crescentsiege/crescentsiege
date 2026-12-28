@@ -244,7 +244,11 @@ fn node(id: &str, index: usize) -> LayoutNode {
         kind,
         rect: [left, top, left + 40, top + 19],
         drag: None,
-        role: 0,
+        // `img_state<N>` is a button's state picture of role N (0 normal, 1 pressed, 2 hover, 3 disabled).
+        role: id
+            .strip_prefix("img_state")
+            .and_then(|role| role.parse().ok())
+            .unwrap_or(0),
         tooltip: None,
         sounds: Default::default(),
         resident: Default::default(),
@@ -310,22 +314,41 @@ pub(super) fn click(ui: &Ui<'_, '_>, window: &str, path: &str) -> UiFrame {
     }
 }
 
-/// The caption of a button: the text of its first text child, where `Ui::set_caption` writes.
+/// The caption of a button: the text of every text below it, those under its state pictures too and none below a
+/// nested button, which must all read the same, so no state shows another text.
 pub(super) fn caption(ui: &Ui<'_, '_>, window: &str, path: &str) -> String {
     let id = ui.id(window).unwrap();
     let tree = &ui.windows.window(id).unwrap().tree;
     let button = ui.control(window, path).unwrap();
-    let child = tree
-        .node(button)
-        .unwrap()
-        .children()
-        .iter()
-        .copied()
-        .find(|&child| {
-            tree.node(child)
-                .is_some_and(|node| matches!(node.kind, NodeKind::Text(_)))
-        });
-    ui.value(id, child.unwrap()).to_owned()
+    let mut texts = Vec::new();
+    let mut pending = tree.node(button).unwrap().children().to_vec();
+    while let Some(child) = pending.pop() {
+        let node = tree.node(child).unwrap();
+        match node.kind {
+            NodeKind::Text(_) => texts.push(ui.value(id, child).to_owned()),
+            NodeKind::Button { .. } => {}
+            _ => pending.extend(node.children().iter().copied()),
+        }
+    }
+    assert!(!texts.is_empty(), "{window}/{path} has no caption");
+    assert!(
+        texts.iter().all(|text| *text == texts[0]),
+        "{window}/{path} shows different captions by state: {texts:?}"
+    );
+    texts.swap_remove(0)
+}
+
+/// The paths of a caption and its shadow under each of the four state pictures of `button`, as packages lay out
+/// their buttons.
+pub(super) fn state_captions(button: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for role in 0..4 {
+        let image = format!("{button}/img_state{role}");
+        let texts = [format!("{image}/str_state"), format!("{image}/str_shadow")];
+        paths.push(image);
+        paths.extend(texts);
+    }
+    paths
 }
 
 pub(super) fn label(ui: &Ui<'_, '_>, window: &str, path: &str) -> String {

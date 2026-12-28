@@ -26,7 +26,7 @@ use super::{
     inventory::{self, Effect},
     moves::AreaKind,
     npc::controls,
-    tooltip::DrawnCell,
+    tooltip::{DrawnCell, ServiceCell},
 };
 use crate::m10::service_help::{Help, HelpAction};
 
@@ -1021,7 +1021,8 @@ impl Session {
         }
         let text = self.request_text(core, ui, windows, data);
         if text.is_none() && matches!(self.row.text, Text::Required | Text::Secret) {
-            core.line(data, "items.service.text_needed", data.fail_colour());
+            // IWN-088 (Q-2506): each service may name its own line; default `items.service.text_needed`.
+            core.line(data, &self.rules.text_needed, data.fail_colour());
             return Vec::new();
         }
         let seq = core.sequence();
@@ -1077,7 +1078,7 @@ impl Session {
         if matches!(self.row.text, Text::Required | Text::Secret)
             && self.request_text(core, ui, windows, data).is_none()
         {
-            core.line(data, "items.service.text_needed", data.fail_colour());
+            core.line(data, &self.rules.text_needed, data.fail_colour());
             return Vec::new();
         }
         let confirm = self
@@ -1274,6 +1275,45 @@ impl Service {
                 Some((cell.node, item.map(|item| item.count)))
             })
             .collect()
+    }
+
+    /// IWN-050A (Q-2506): the items the staged and result cells show, as their tooltips read them: a staged unit with
+    /// its staged count, a result with the values of the reply's `result` (after `perform` and `preview` alike), each
+    /// in the cell it is drawn in. None from the send until the covers or the run are done, nor while a roulette rolls.
+    pub(crate) fn hover_cells(&self, core: &Core, ui: &WindowManager, windows: &Windows) -> Vec<ServiceCell> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        if session.busy() || session.roulette.is_some() || session.cover != Cover::Hidden {
+            return Vec::new();
+        }
+        let result_cell = session
+            .result
+            .as_ref()
+            .and(session.result_cells(ui, windows).first().copied());
+        let mut cells: Vec<_> = session
+            .role_cells(ui, windows)
+            .into_iter()
+            .filter(|&(_, node)| Some(node) != result_cell)
+            .filter_map(|(cell, node)| {
+                let input = session.staged.get(&cell)?;
+                let mut item = session.staged_item(core, input)?.clone();
+                item.count = input.count;
+                Some(ServiceCell {
+                    node,
+                    item,
+                    pos: Some(input.pos),
+                })
+            })
+            .collect();
+        if let (Some(result), Some(node)) = (&session.result, result_cell) {
+            cells.push(ServiceCell {
+                node,
+                item: result.item.inst.clone(),
+                pos: result.item.pos,
+            });
+        }
+        cells
     }
 
     pub(crate) fn window(&self) -> Option<WindowId> {

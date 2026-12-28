@@ -1,6 +1,6 @@
 //! Durable clan records and the operations handled by the world storage queue.
 
-use crate::{CharId, ItemLogEntry, WorldId};
+use crate::{CharId, CharacterState, ItemLogEntry, WorldId};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Clan {
@@ -109,17 +109,24 @@ pub struct Pending {
     pub time: i64,
 }
 
+/// A clan cost taken from a character's money at `revision`. `pending` is the character's state in
+/// memory that the cost was checked against (engine#216): money, items or stats edited since the last
+/// save are written with the cost, in its transaction, so a cost the live money covers is taken.
 #[derive(Clone, Debug)]
 pub struct Payment {
     pub revision: u64,
     pub log: ItemLogEntry,
+    pub pending: Option<Box<CharacterState>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// A change of a character's clan points counter at `revision`; `pending` as in [`Payment`]: the
+/// state in memory the change was read from, written first in the same transaction.
+#[derive(Clone, Debug)]
 pub struct CounterWrite {
     pub character: CharId,
     pub revision: u64,
     pub change: CounterChange,
+    pub pending: Option<Box<CharacterState>>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -191,9 +191,10 @@ impl Merchants {
             return false;
         }
         let page = self.mall.page;
-        if clicked(frame, ui.control(NAME, "btn_page_up")) {
+        // MCH-051 (Q-2462): as in the shop, `btn_page_up` is the page before and `btn_page_down` the page after.
+        if clicked(frame, ui.control(NAME, "btn_page_down")) {
             self.mall.page = page.saturating_add(1).min(self.mall.last_page());
-        } else if clicked(frame, ui.control(NAME, "btn_page_down")) {
+        } else if clicked(frame, ui.control(NAME, "btn_page_up")) {
             self.mall.page = page.saturating_sub(1);
         }
         if self.mall.page != page {

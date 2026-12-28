@@ -7486,7 +7486,7 @@ class = "other"
 since = 0
 fields = [
     { name = "npc", type = "EntityId", since = 0 },
-    { name = "cloaks", type = "list<CloakOffer, 256>", since = 0 },
+    { name = "cloaks", type = "list<CloakOffer, 1024>", since = 0 },
     { name = "tint_points", type = "option<u64>", since = 0 },
 ]
 

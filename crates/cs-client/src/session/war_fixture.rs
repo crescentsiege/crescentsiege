@@ -180,7 +180,8 @@ pub(super) fn validate_message(message: &ServerMessage) -> Result<(), String> {
         CastleOwner {
             owner: Some(owner), ..
         } => clan_tag(owner),
-        CloakList { cloaks, .. } => limit("CloakList.cloaks", cloaks.len(), 256),
+        // WAR-106 (Q-2524): specs/32 bounds the list at 1,024 rows.
+        CloakList { cloaks, .. } => limit("CloakList.cloaks", cloaks.len(), 1024),
         _ => Ok(()),
     }
 }

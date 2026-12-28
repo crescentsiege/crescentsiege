@@ -182,9 +182,7 @@ impl FrontRuntime {
                     tree.set_hidden(id, alternate != alt || selected && active.is_some());
                     if let Some(button) = tree.node_mut(id) {
                         let pressed = selected && active.is_none();
-                        if let ControlState::Button(button) = &mut button.control {
-                            button.set_checked(pressed);
-                        }
+                        button.set_checked(pressed);
                         button.button_visual = if pressed {
                             ButtonVisual::Pressed
                         } else {

@@ -177,6 +177,20 @@ impl FrontRuntime {
             .is_some()
     }
 
+    /// UIS-023 (Q-2484): the arena window `arena_message` is a child dialog of, the one that opened it: the creation
+    /// form or the password dialog whose request it answers, else the lobby, else the list (a visit question, a
+    /// refused join). `None` when none of them shows, as for a notice after the list has closed.
+    pub(super) fn arena_message_owner(&self) -> Option<WindowId> {
+        [CREATE, PASSWORD, LOBBY, LIST].into_iter().find_map(|name| {
+            self.war_window(name).filter(|&id| {
+                self.ui
+                    .windows
+                    .window(id)
+                    .is_some_and(|window| window.accepts_input())
+            })
+        })
+    }
+
     fn dismiss_arena_dialog(&mut self) {
         self.war.competition.arena.dialog = None;
         self.competition_hide(MESSAGE);
@@ -218,11 +232,18 @@ impl FrontRuntime {
         if modal {
             return;
         }
-        if let Some(Dialog::Password(_)) = self.war.competition.arena.dialog
-            && !self.competition_visible(PASSWORD)
+        if let Some(dialog) = self.war.competition.arena.dialog
+            && !self.competition_visible(match dialog {
+                Dialog::Password(_) => PASSWORD,
+                Dialog::Visit(_) | Dialog::Notice => MESSAGE,
+            })
         {
-            // UIS-023 (Q-2473): the password dialog hid with the list it asks for, and answers nothing.
+            // UIS-023 (Q-2473, Q-2484): the dialog hid with the window it belongs to, and answers nothing.
             self.war.competition.arena.dialog = None;
+        }
+        if self.war.competition.arena.kind.is_some() && !self.competition_visible(CREATE) {
+            // UIS-023 (Q-2484): the creation form hid with the list, and creates nothing.
+            self.war.competition.arena.kind = None;
         }
         if let Some(dialog) = self.war.competition.arena.dialog {
             self.arena_dialog_input(frame, escape, dialog);

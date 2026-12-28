@@ -517,6 +517,134 @@ rect = [10, 10, 50, 18]
     );
 }
 
+/// A progress control `bar` at [10, 30, 26, 38] filling right: a grey background, a blue fill, and with `trail` a red
+/// trail image authored after the fill and narrower than the control (UIS-036, Q-2514).
+fn trail_bar(trail: Option<Rect>) -> String {
+    let mut source = "[[root.children]]\nkind = 'progress'\nid = 'bar'\nrect = [10, 30, 26, 38]\n".to_owned();
+    source.push_str(&image_node(
+        "root.children.children",
+        "back",
+        [0, 0, 16, 8],
+        0,
+        "grey",
+    ));
+    source.push_str(&image_node(
+        "root.children.children",
+        "fill",
+        [0, 0, 16, 8],
+        1,
+        "blue",
+    ));
+    if let Some(rect) = trail {
+        source.push_str(&image_node("root.children.children", "trail", rect, 2, "red"));
+    }
+    source
+}
+
+fn progress_mut<'a>(ui: &'a mut Fixture, path: &str) -> &'a mut cs_ui::controls::progress::Progress {
+    let id = ui.find(path);
+    let ControlState::Progress(state) = &mut ui.tree().node_mut(id).unwrap().control else {
+        unreachable!()
+    };
+    state
+}
+
+fn quads_of(list: &UiDrawList, asset: &str) -> Vec<(usize, [f32; 4], [f32; 4])> {
+    let texture = UiTexture::Asset(format!("ui/{asset}.png"));
+    list.quads
+        .iter()
+        .enumerate()
+        .filter(|(_, quad)| quad.texture == texture)
+        .map(|(index, quad)| (index, quad.rect, quad.uv))
+        .collect()
+}
+
+// UIS-036 (Q-2514): the trail (role 2) is drawn over the background and under the fill, though authored after the fill;
+// it is shortened by its own value from the control's whole rectangle and its own UV rectangle, though authored
+// narrower than the control, and it follows the value at the rate the behaviour names.
+#[test]
+fn uis_036_q2514_the_trail_draws_between_background_and_fill_shortened_by_its_own_value() {
+    let mut ui = Fixture::new(&trail_bar(Some([0, 2, 8, 6])));
+    let bar = progress_mut(&mut ui, "bar");
+    bar.set(0, 100, 100);
+    bar.trail_to(50, 50.0);
+    assert_eq!((bar.value(), bar.trail()), (50.0, 100.0));
+    let list = ui.draw();
+    let [back, trail, fill] = ["grey", "red", "blue"].map(|asset| quads_of(&list, asset));
+    assert_eq!(
+        trail,
+        [(trail[0].0, [10.0, 30.0, 26.0, 38.0], [0.0, 0.0, 8.0, 8.0])]
+    );
+    assert_eq!(
+        fill,
+        [(fill[0].0, [10.0, 30.0, 18.0, 38.0], [0.0, 0.0, 4.0, 8.0])]
+    );
+    assert!(
+        back[0].0 < trail[0].0 && trail[0].0 < fill[0].0,
+        "{back:?} {trail:?} {fill:?}"
+    );
+    ui.canvas
+        .assert_image(&list, [10, 30], &["BBBBBBBBRRRRRRRR", "BBBBBBBBRRRRRRRR"]);
+
+    ui.step([190.0, 110.0], 0.5, MouseButtonState::default());
+    let list = ui.draw();
+    assert_eq!(
+        quads_of(&list, "red")
+            .into_iter()
+            .map(|(_, rect, uv)| (rect, uv))
+            .collect::<Vec<_>>(),
+        [([10.0, 30.0, 22.0, 38.0], [0.0, 0.0, 6.0, 8.0])]
+    );
+    ui.canvas.assert_image(&list, [10, 30], &["BBBBBBBBRRRRgggg"]);
+
+    ui.step([190.0, 110.0], 0.5, MouseButtonState::default());
+    let list = ui.draw();
+    ui.canvas.assert_image(&list, [10, 30], &["BBBBBBBBgggggggg"]);
+    // Up the other way: the fill jumps up and the trail, under it, is hidden until it reaches the value.
+    let bar = progress_mut(&mut ui, "bar");
+    bar.trail_to(75, 50.0);
+    assert_eq!((bar.value(), bar.trail()), (75.0, 50.0));
+    let list = ui.draw();
+    ui.canvas.assert_image(&list, [10, 30], &["BBBBBBBBBBBBgggg"]);
+    assert_eq!(
+        quads_of(&list, "red")
+            .into_iter()
+            .map(|(_, rect, _)| rect)
+            .collect::<Vec<_>>(),
+        [[10.0, 30.0, 18.0, 38.0]]
+    );
+}
+
+// UIS-036 (Q-2514): a control without a trail image is unchanged: its fill is shortened from its own rectangle, an
+// image of another role keeps its authored place, and a trail rate only sets the value.
+#[test]
+fn uis_036_q2514_a_progress_without_a_trail_draws_as_before() {
+    let mut source =
+        trail_bar(None).replace("rect = [0, 0, 16, 8]\nrole = 1", "rect = [2, 0, 10, 8]\nrole = 1");
+    source.push_str(&image_node(
+        "root.children.children",
+        "tag",
+        [12, 0, 16, 8],
+        3,
+        "red",
+    ));
+    let mut ui = Fixture::new(&source);
+    let bar = progress_mut(&mut ui, "bar");
+    bar.set(0, 100, 100);
+    bar.trail_to(50, 50.0);
+    assert_eq!((bar.value(), bar.trail()), (50.0, 100.0));
+    let list = ui.draw();
+    assert_eq!(list.quads.len(), 3);
+    assert_eq!(
+        quads_of(&list, "blue")
+            .into_iter()
+            .map(|(_, rect, uv)| (rect, uv))
+            .collect::<Vec<_>>(),
+        [([12.0, 30.0, 16.0, 38.0], [0.0, 0.0, 4.0, 8.0])]
+    );
+    ui.canvas.assert_image(&list, [10, 30], &["ggBBBBggggggRRRR"]);
+}
+
 // UIS-037 (Q-2003, Q-2005): at load a track image inset from its slider keeps its layout rectangle, the thumb placed
 // along it, and a window move takes it along by the same offset. Once the slider is resized (here the host sets its
 // rectangle, as a follow rule moving its top or a stretch does) the track image takes the slider's rectangle in the

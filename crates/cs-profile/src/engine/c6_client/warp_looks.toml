@@ -1,0 +1,6 @@
+# NQP-032A (Q-2488): a warp destination's picture and level range, keyed by the string ID of the warp's name.
+column = [
+    { name = "name", type = "string", key = true, max_len = 128 },
+    { name = "picture", type = "asset", nullable = true, kinds = ["texture"] },
+    { name = "levels", type = "array<u16, 2>", nullable = true },
+]

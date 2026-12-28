@@ -44,7 +44,10 @@ const FAMILIARS: &[WindowSpec] = &[
 
 // MCH-001 stall windows and MCH-002 diagnostic cells.
 const STALLS: &[WindowSpec] = &[
-    window("stall_setup", "edit_title btn_ok btn_cancel"),
+    window(
+        "stall_setup",
+        "edit_title btn_ok btn_cancel text_total text_money",
+    ),
     window("stall_buy", "text_money text_title btn_ok btn_close"),
     window("stall_price", "text_prompt edit_price btn_ok btn_cancel"),
     window("stall_count", "text_prompt edit_count btn_ok btn_cancel"),
@@ -750,12 +753,13 @@ pub fn expand_for<T: Tree>(
             }
         }
         for path in fixed.split_ascii_whitespace() {
-            // MCH-001: the mall balance, the shop's money button and weight in the mall (Q-1662), and the
-            // stall buyer title and close button are optional.
+            // MCH-001: the mall balance, the shop's money button and weight in the mall (Q-1662), the stall
+            // buyer title and close button, and the setup window's total and money (Q-2472) are optional.
             if matches!(
                 (name, path),
                 ("mall", "text_balance" | "btn_close" | "btn_gold" | "text_weight")
                     | ("stall_buy", "text_title" | "btn_close")
+                    | ("stall_setup", "text_total" | "text_money")
             ) {
                 bindings.optional(path, expected_kind(path), "MCH-001");
             } else if (name, path) == ("familiar_state", "img_familiar") && model_area.is_some() {
@@ -876,5 +880,40 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(required.iter().any(|path| path == "area_pet"), "{required:?}");
+    }
+
+    // MCH-001, Q-2472: the stall setup's total and money texts are optional, bound as texts when the layout has them.
+    #[test]
+    fn q2472_mch_001_stall_setup_total_and_money_are_optional_texts() {
+        let schema = crate::engine::profile_schema().unwrap();
+        let tables = crate::engine::engine_tables().unwrap();
+        let profile = Profile::defaults(&schema, &tables);
+        let bare = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n",
+        )
+        .unwrap();
+        let setup = expand(&LayoutTree::new(&bare.root), &profile, "stall_setup");
+        let required: Vec<_> = setup.missing_required().collect();
+        assert!(required.contains(&"btn_ok"), "{required:?}");
+        for path in ["text_total", "text_money"] {
+            assert!(!required.contains(&path), "{path} is required: {required:?}");
+            assert!(
+                setup.missing_optional().any(|entry| entry == (path, "MCH-001")),
+                "{path} is not an optional MCH-001 control"
+            );
+        }
+        let texts = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+              [[root.children]]\nkind='text'\nid='text_total'\nrect=[0,0,10,10]\nfont={role='default',size=12}\n\
+              [[root.children]]\nkind='text'\nid='text_money'\nrect=[0,10,10,20]\nfont={role='default',size=12}\n",
+        )
+        .unwrap();
+        let setup = expand(&LayoutTree::new(&texts.root), &profile, "stall_setup");
+        for path in ["text_total", "text_money"] {
+            assert!(
+                !setup.missing_optional().any(|(missing, _)| missing == path),
+                "{path} is not bound"
+            );
+        }
     }
 }

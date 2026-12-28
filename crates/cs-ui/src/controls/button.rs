@@ -27,8 +27,22 @@ impl Button {
         self.checked
     }
 
-    pub fn set_checked(&mut self, checked: bool) {
+    /// The state alone; a behaviour sets it through [`crate::tree::UiNode::set_checked`], whose look follows (#219).
+    pub(super) fn set_checked(&mut self, checked: bool) {
         self.checked = checked;
+    }
+
+    /// UIS-030, UIS-030A: the look the button's own state gives it: pressed while a press holds it down or while it is
+    /// checked; hover with the cursor on it and no hold in progress (Q-2502: back inside while held it shows its
+    /// hover-free normal image); otherwise normal.
+    pub(super) fn look(&self) -> ButtonVisual {
+        if self.pressed() || self.checked {
+            ButtonVisual::Pressed
+        } else if self.hovered && self.held.is_none() {
+            ButtonVisual::Hover
+        } else {
+            ButtonVisual::Normal
+        }
     }
 
     /// UIS-030 (Q-2502): held and pressed, not merely held with the cursor away or not yet back for long enough.

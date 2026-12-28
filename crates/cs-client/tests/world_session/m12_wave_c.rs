@@ -823,6 +823,55 @@ fn uis_023_q2473_the_tax_dialog_keeps_the_treasury_and_hides_with_it() {
     assert_eq!(requests(&record), [rate]);
 }
 
+// T-UIS-07 (UIS-023, Q-2484), WKC-002, WKC-097, WKC-098: the tax dialog and the introduction are the treasury's
+// attached popups: clicks on the treasury leave the dialog in front with focus and send nothing, typed text goes
+// into the introduction's entry and no key binding runs, Cancel closes the dialog and changes nothing, and the
+// treasury's close button works afterwards. Both layouts have the treasury's rectangle, so the dialog is moved off
+// half of it first.
+#[test]
+fn t_uis_07_q2484_the_treasury_dialogs_take_its_clicks_and_keys() {
+    let rate = treasury(TreasuryOp::Rate, None, None);
+    let intro = treasury(TreasuryOp::Introduction, None, None);
+    for (dialog, opener, entry) in [
+        ("tax_rate", "btn_taxchange", None),
+        ("introduction", "btn_introduce", Some("edit_nation")),
+    ] {
+        let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN))
+            .on_send(
+                rate.clone(),
+                [(
+                    0,
+                    treasury_reply(TreasuryOp::Rate, WkcCode::Ok, None, Some(9), None),
+                )],
+            )
+            .on_send(
+                intro.clone(),
+                [(
+                    0,
+                    treasury_reply(TreasuryOp::Introduction, WkcCode::Ok, None, None, Some("")),
+                )],
+            );
+        let (mut front, mut clock, record) = movement_session_from(script, &source("", None, false), |_| {});
+        push(&mut front, &mut clock, 77);
+        click(&mut front, &mut clock, "treasury", opener);
+        assert!(shown(&front, dialog), "{dialog}");
+        crate::child_dialogs::uncover_owner(&mut front, dialog, "treasury");
+        let find = |front: &FrontRuntime, name: &str, control: &str| {
+            window(front, name).tree.find([control]).unwrap()
+        };
+        let child = crate::child_dialogs::ChildDialog {
+            dialog,
+            owner: "treasury",
+            entry: entry.map(|entry| (find(&front, dialog, entry), "hi")),
+            cancel: find(&front, dialog, "btn_cancel"),
+            close: Some(find(&front, "treasury", "btn_close")),
+        };
+        crate::child_dialogs::check(&mut front, &mut clock, &child);
+        let asked = if dialog == "tax_rate" { &rate } else { &intro };
+        assert_eq!(requests(&record), std::slice::from_ref(asked), "{dialog}");
+    }
+}
+
 #[test]
 fn t_wkc_08_senate_prompt_votes_without_an_npc_and_requires_its_named_purpose() {
     for omit in [None, Some(("wkc.ruler_choice", "senate_vote"))] {
@@ -2124,12 +2173,444 @@ fn wkc_108a_q2422_palette_entries_take_a_colour_by_numbers() {
     assert_eq!(colour(&front), Some(0));
     click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
     assert_eq!(colour(&front), Some(0x81_ff_00));
-    assert_eq!(entries(&front), ["129", "300", ""]);
+    // Q-2497: the entries then show the numbers used.
+    assert_eq!(entries(&front), ["129", "255", "0"]);
     pick_colour(&mut front, &mut clock);
     assert_eq!(entries(&front), ["18", "52", "86"]);
     assert_eq!(colour(&front), Some(0x12_34_56));
     click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
     assert_eq!(colour(&front), Some(0x12_34_56));
+}
+
+/// The palette layout of WKC-108A: the picker, the three entries and `apply`.
+fn number_palette() -> String {
+    format!(
+        "format=1\ndesign_size=[800,600]\n[root]\nid='root'\nkind='window'\nrect=[0,0,240,44]\n{}[[root.children]]\nid='apply'\nrect=[0,22,57,42]\nkind='button'\n",
+        layout("img_palette edit_r edit_g edit_b")
+    )
+}
+
+/// Empties an entry of the palette with End and Backspace and types `typed` into it.
+fn retype(front: &mut FrontRuntime, clock: &mut FrameLoop, entry: &str, typed: &str) {
+    click(front, clock, CLOAK_PALETTE, entry);
+    named(front, clock, KeyCode::End, NamedKey::End);
+    for _ in 0..3 {
+        named(front, clock, KeyCode::Backspace, NamedKey::Backspace);
+    }
+    if !typed.is_empty() {
+        type_text(front, clock, typed);
+    }
+    assert_eq!(text(front, CLOAK_PALETTE, entry), typed);
+}
+
+/// WKC-108A (Q-2497): `apply` with all three entries 0 takes no colour (0 means "no colour"): it shows
+/// `wkc.cloak.black_refused` in an `ok` box (no box while unset) and the colour chosen before stays. Three empty
+/// entries are 0, 0, 0; 0, 0, 1 is taken. After `apply` the entries show the numbers used: 255 for more, 0 for empty.
+#[test]
+fn wkc_108a_q2497_apply_refuses_black_and_shows_the_numbers_used() {
+    for refusal in [true, false] {
+        let mut fixture = source("", None, true)
+            .with("texture/picker.ktx2", picker())
+            .with("ui/war_test/cloak_palette.cslayout", number_palette());
+        if refusal {
+            let profile = "profile/wkc.toml";
+            let config = String::from_utf8(fixture.read(profile, 32768).unwrap()).unwrap();
+            fixture.insert(
+                profile,
+                config.replace("mode='grid'", "mode='grid'\nblack_refused='war_test.black'"),
+            );
+            let strings = "strings/en/war_test.toml";
+            let text = String::from_utf8(fixture.read(strings, 32768).unwrap()).unwrap();
+            fixture.insert(
+                strings,
+                format!("{text}\n\"war_test.black\"=\"Black is no colour\"\n"),
+            );
+        }
+        let script = WorldScript::new(OWN).on_send(
+            World::Emote { action: 77 },
+            [(0, grid_clan(1)), (0, grid_offers(None))],
+        );
+        let (mut front, mut clock, recording) = movement_session_from(script, &fixture, add_grid_designs);
+        push(&mut front, &mut clock, 77);
+        click(&mut front, &mut clock, "cloak_list", "btn_mantle");
+        click(&mut front, &mut clock, CLOAK_SHOP, "area_base0");
+        click(&mut front, &mut clock, CLOAK_SHOP, "area_pattern0");
+        let entries = |front: &FrontRuntime| {
+            ["edit_r", "edit_g", "edit_b"].map(|entry| text(front, CLOAK_PALETTE, entry).to_owned())
+        };
+        let colour = |front: &FrontRuntime| worn(front).map(|(.., colour)| colour);
+        let refused = |front: &mut FrontRuntime, clock: &mut FrameLoop| {
+            if refusal {
+                assert_eq!(
+                    front.ui.messages.focused().unwrap().request().text,
+                    "Black is no colour"
+                );
+                box_answer(front, clock, BoxAnswer::Ok);
+            }
+            assert!(front.ui.messages.focused().is_none(), "refusal {refusal}");
+        };
+        assert_eq!(entries(&front), ["", "", ""]);
+        click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
+        refused(&mut front, &mut clock);
+        assert_eq!(entries(&front), ["0", "0", "0"]);
+        assert_eq!(colour(&front), Some(0));
+        retype(&mut front, &mut clock, "edit_b", "1");
+        click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
+        assert!(front.ui.messages.focused().is_none());
+        assert_eq!(colour(&front), Some(0x00_00_01));
+        assert_eq!(entries(&front), ["0", "0", "1"]);
+        retype(&mut front, &mut clock, "edit_r", "300");
+        assert_eq!(entries(&front), ["300", "0", "1"]);
+        click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
+        assert_eq!(colour(&front), Some(0xff_00_01));
+        assert_eq!(entries(&front), ["255", "0", "1"]);
+        retype(&mut front, &mut clock, "edit_r", "0");
+        retype(&mut front, &mut clock, "edit_b", "");
+        click(&mut front, &mut clock, CLOAK_PALETTE, "apply");
+        refused(&mut front, &mut clock);
+        assert_eq!(entries(&front), ["0", "0", "0"]);
+        assert_eq!(colour(&front), Some(0xff_00_01), "refusal {refusal}");
+        assert!(requests(&recording).is_empty());
+    }
+}
+
+/// WKC-110 (Q-2499): the bases of the paged shop and its patterns' blend textures.
+const PAGED_BASES: [&str; 2] = ["texture/base-p.ktx2", "texture/base-q.ktx2"];
+const PAGED_CELLS: usize = 6;
+
+fn paged_pattern(pattern: usize) -> String {
+    format!("texture/blend-{pattern:02}.ktx2")
+}
+
+/// 17 patterns on the first base (rows 10 to 26) and the first six of them on the second (rows 40 to 45).
+fn paged_rows() -> impl Iterator<Item = (u16, usize, usize)> {
+    (0..17_u16)
+        .map(|pattern| (10 + pattern, 0, usize::from(pattern)))
+        .chain((0..6_u16).map(|pattern| (40 + pattern, 1, usize::from(pattern))))
+}
+
+fn add_paged_designs(content: &mut crate::FrontContent) {
+    let mut rows = String::new();
+    for (id, base, pattern) in paged_rows() {
+        writeln!(
+            rows,
+            "[[row]]\nid={id}\nlabel='war_test.design'\nplug_model={id}\ntexture='{}'\nblend_texture='{}'",
+            PAGED_BASES.get(base).unwrap(),
+            paged_pattern(pattern)
+        )
+        .unwrap();
+    }
+    table(content, "clan_cloaks", &rows);
+}
+
+fn paged_offers() -> S {
+    S::CloakList {
+        npc: NPC,
+        tint_points: Some(15),
+        cloaks: paged_rows()
+            .map(|(cloak, _, _)| CloakOffer {
+                cloak,
+                price: u64::from(cloak) * 1000,
+                clan_points: 0,
+            })
+            .collect(),
+    }
+}
+
+/// A grid cloak shop with two base cells and six pattern cells, and `text_pattern_page`; with `buttons`, also
+/// `btn_pattern_prev` and `btn_pattern_next`.
+fn paged_shop(buttons: bool) -> String {
+    let mut controls = String::from(
+        "btn_base_prev btn_base_next text_base_page img_current img_current_back area_current area_char btn_turn_left btn_turn_right text_price text_grade btn_buy btn_close area_base0 img_base0 area_base1 img_base1 text_pattern_page",
+    );
+    if buttons {
+        controls.push_str(" btn_pattern_prev btn_pattern_next");
+    }
+    for n in 0..PAGED_CELLS {
+        write!(controls, " area_pattern{n} img_pattern{n} img_pattern_back{n}").unwrap();
+    }
+    format!(
+        "format=1\ndesign_size=[800,600]\n[root]\nid='root'\nkind='window'\nrect=[100,40,338,300]\n{}",
+        layout(&controls)
+    )
+}
+
+fn paged_session(buttons: bool) -> (FrontRuntime, FrameLoop, WorldRecording) {
+    let fixture = source("", None, true)
+        .with("texture/picker.ktx2", picker())
+        .with("ui/war_test/cloak_shop.cslayout", paged_shop(buttons));
+    let script = WorldScript::new(OWN).on_send(
+        World::Emote { action: 77 },
+        [(0, grid_clan_cloak(0)), (0, paged_offers())],
+    );
+    let (mut front, mut clock, recording) = movement_session_from(script, &fixture, add_paged_designs);
+    push(&mut front, &mut clock, 77);
+    click(&mut front, &mut clock, "cloak_list", "btn_mantle");
+    assert!(shown(&front, CLOAK_SHOP));
+    (front, clock, recording)
+}
+
+/// The blend textures the six pattern cells show, none for a hidden cell.
+fn shown_patterns(front: &mut FrontRuntime) -> Vec<Option<String>> {
+    (0..PAGED_CELLS)
+        .map(|cell| {
+            grid_picture(front, &format!("img_pattern{cell}"))
+                .and_then(|quad| quad.texture.asset_id().map(str::to_owned))
+        })
+        .collect()
+}
+
+/// The pattern cells' textures for the patterns `from` onwards, the cells past the last pattern empty.
+fn patterns_from(from: usize, last: usize) -> Vec<Option<String>> {
+    (from..from + PAGED_CELLS)
+        .map(|pattern| (pattern <= last).then(|| paged_pattern(pattern)))
+        .collect()
+}
+
+/// WKC-110 (Q-2499): with `btn_pattern_prev` and `btn_pattern_next`, the patterns page by the number of cells, without
+/// wrapping, up to the page of the last pattern with a row for the selected base: 17 patterns over six cells are three
+/// pages, a base with six patterns one. `text_pattern_page` shows the page + 1. Choosing a base shows the first page;
+/// the selected pattern stays selected on another page, without an outline, and buying sends its row.
+#[test]
+fn wkc_110_q2499_pattern_pages_turn_by_the_cells_and_keep_the_selected_pattern() {
+    let buy = C::CloakBuy {
+        npc: NPC,
+        cloak: 23,
+        colour: 0,
+    };
+    let (mut front, mut clock, recording) = paged_session(true);
+    let page = |front: &FrontRuntime| text(front, CLOAK_SHOP, "text_pattern_page").to_owned();
+    assert_eq!(page(&front), "1");
+    assert_eq!(shown_patterns(&mut front), patterns_from(0, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "2");
+    assert_eq!(shown_patterns(&mut front), patterns_from(6, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "3");
+    assert_eq!(shown_patterns(&mut front), patterns_from(12, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "3", "no wrapping past the last page");
+    // The second base has six patterns: one page, shown from the first.
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_base1");
+    assert_eq!(page(&front), "1");
+    assert_eq!(shown_patterns(&mut front), patterns_from(0, 5));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "1");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "40.000 coins");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_prev");
+    assert_eq!(page(&front), "1", "no wrapping before the first page");
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_base0");
+    assert_eq!(page(&front), "1");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "3");
+    // Pattern 13 in the second cell of the third page: row 23.
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_pattern1");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "23.000 coins");
+    assert!(outlined(&mut front, "img_pattern1"));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_prev");
+    assert_eq!(page(&front), "2");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "23.000 coins");
+    for cell in 0..PAGED_CELLS {
+        assert!(
+            !outlined(&mut front, &format!("img_pattern{cell}")),
+            "cell {cell}"
+        );
+    }
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_prev");
+    assert_eq!(page(&front), "1");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_buy");
+    assert_eq!(
+        front.ui.messages.focused().unwrap().request().text,
+        "Buy Scout for 23.000 coins"
+    );
+    box_answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert_eq!(requests(&recording), [buy]);
+}
+
+/// WKC-110 (Q-2499): without the pattern page buttons the patterns use one page, as before: patterns past the cells
+/// are not offered and `text_pattern_page` is not written.
+#[test]
+fn wkc_110_q2499_without_the_page_buttons_the_patterns_use_one_page() {
+    let buy = C::CloakBuy {
+        npc: NPC,
+        cloak: 15,
+        colour: 0,
+    };
+    let (mut front, mut clock, recording) = paged_session(false);
+    assert_eq!(shown_patterns(&mut front), patterns_from(0, 16));
+    assert_eq!(text(&front, CLOAK_SHOP, "text_pattern_page"), "");
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_base0");
+    assert_eq!(shown_patterns(&mut front), patterns_from(0, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_pattern5");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "15.000 coins");
+    assert!(outlined(&mut front, "img_pattern5"));
+    assert_eq!(text(&front, CLOAK_SHOP, "text_pattern_page"), "");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_buy");
+    assert_eq!(
+        front.ui.messages.focused().unwrap().request().text,
+        "Buy Scout for 15.000 coins"
+    );
+    box_answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert_eq!(requests(&recording), [buy]);
+}
+
+/// WAR-106 (Q-2524): a full list of 498 designs over 30 bases and 17 patterns. Row `pattern × 30 + base` (cloak id
+/// 100 more) is that base with that pattern; the 17th pattern (16) has rows for the first 18 bases only, rows 480 to
+/// 497. Every base's patterns from the ninth on lie past row 256.
+const FULL_BASES: u16 = 30;
+const FULL_ROWS: usize = 498;
+
+fn full_base(base: u16) -> String {
+    format!("texture/base-{base:02}.ktx2")
+}
+
+/// The full list's (cloak id, base, pattern), in row order.
+fn full_rows() -> Vec<(u16, u16, u16)> {
+    let rows: Vec<_> = (0..17_u16)
+        .flat_map(|pattern| (0..FULL_BASES).map(move |base| (pattern, base)))
+        .filter(|&(pattern, base)| pattern < 16 || base < 18)
+        .map(|(pattern, base)| (100 + pattern * FULL_BASES + base, base, pattern))
+        .collect();
+    assert_eq!(rows.len(), FULL_ROWS);
+    rows
+}
+
+fn add_full_designs(content: &mut crate::FrontContent) {
+    let mut rows = String::new();
+    for (id, base, pattern) in full_rows() {
+        writeln!(
+            rows,
+            "[[row]]\nid={id}\nlabel='war_test.design'\nplug_model={id}\ntexture='{}'\nblend_texture='{}'",
+            full_base(base),
+            paged_pattern(usize::from(pattern))
+        )
+        .unwrap();
+    }
+    table(content, "clan_cloaks", &rows);
+}
+
+/// The full list as a TOML fixture, priced at the cloak id × 1,000: the `CloakList` answers an interaction with the
+/// NPC. Emote 77 makes the player the chief of a clan without a cloak.
+fn full_list_script() -> WorldScript {
+    let mut cloaks = String::new();
+    for (cloak, _, _) in full_rows() {
+        write!(
+            cloaks,
+            "{{cloak={cloak},price={},clan_points=0}},",
+            u64::from(cloak) * 1000
+        )
+        .unwrap();
+    }
+    WorldScript::parse(&format!(
+        "entity={OWN}\n[[replies]]\nrequest={{type='interact',target={NPC}}}\nmessages=[{{tick=0,message={{type='cloak_list',npc={NPC},tint_points=15,cloaks=[{cloaks}]}}}}]"
+    ))
+    .unwrap()
+    .on_send(World::Emote { action: 77 }, [(0, grid_clan_cloak(0))])
+}
+
+/// The paged grid shop (two base cells, six pattern cells, the pattern page buttons) opened on the full list.
+fn full_list_session() -> (FrontRuntime, FrameLoop, WorldRecording) {
+    let fixture = source("", None, true)
+        .with("texture/picker.ktx2", picker())
+        .with("ui/war_test/cloak_shop.cslayout", paged_shop(true));
+    let (mut front, mut clock, recording) =
+        movement_session_from(full_list_script(), &fixture, add_full_designs);
+    push(&mut front, &mut clock, 77);
+    front.send_world(World::Interact { target: NPC }).unwrap();
+    clock.run(&mut front);
+    assert!(shown(&front, "cloak_list"));
+    click(&mut front, &mut clock, "cloak_list", "btn_mantle");
+    assert!(shown(&front, CLOAK_SHOP));
+    (front, clock, recording)
+}
+
+/// WKC-110, WAR-106 (Q-2524, Q-2499): in the full list of 498 designs, the first base has 17 patterns, most of them
+/// past row 256. Over six cells they are three pattern pages, each of which can be turned to, and the 17th pattern
+/// (the fifth cell of the third page, row 480) is bought.
+#[test]
+fn wkc_110_q2524_a_base_with_17_patterns_in_a_full_list_pages_and_buys_its_last() {
+    let buy = C::CloakBuy {
+        npc: NPC,
+        cloak: 580,
+        colour: 0,
+    };
+    let (mut front, mut clock, recording) = full_list_session();
+    let page = |front: &FrontRuntime| text(front, CLOAK_SHOP, "text_pattern_page").to_owned();
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_base0");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "100.000 coins");
+    assert_eq!(page(&front), "1");
+    assert_eq!(shown_patterns(&mut front), patterns_from(0, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "2");
+    assert_eq!(shown_patterns(&mut front), patterns_from(6, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "3");
+    assert_eq!(shown_patterns(&mut front), patterns_from(12, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(page(&front), "3", "no page past the 17th pattern");
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_pattern4");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "580.000 coins");
+    assert!(outlined(&mut front, "img_pattern4"));
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_buy");
+    assert_eq!(
+        front.ui.messages.focused().unwrap().request().text,
+        "Buy Scout for 580.000 coins"
+    );
+    box_answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert_eq!(requests(&recording), [buy]);
+}
+
+/// WAR-106 (Q-2524): every base of the full list can be reached: the 30 bases page two at a time up to page 15, the
+/// last base (first used by row 29) shows its 16 patterns, and the list's last row (497, the 18th base with the 17th
+/// pattern) is bought.
+#[test]
+fn wkc_110_q2524_designs_past_row_256_can_be_reached_and_bought() {
+    let buy = C::CloakBuy {
+        npc: NPC,
+        cloak: 597,
+        colour: 0,
+    };
+    let (mut front, mut clock, recording) = full_list_session();
+    let base_page = |front: &FrontRuntime| text(front, CLOAK_SHOP, "text_base_page").to_owned();
+    let base_picture = |front: &mut FrontRuntime, cell: &str| {
+        grid_picture(front, cell).and_then(|quad| quad.texture.asset_id().map(str::to_owned))
+    };
+    assert_eq!(base_page(&front), "1");
+    for _ in 0..14 {
+        click(&mut front, &mut clock, CLOAK_SHOP, "btn_base_next");
+    }
+    assert_eq!(base_page(&front), "15");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_base_next");
+    assert_eq!(base_page(&front), "15", "no page past the 30th base");
+    assert_eq!(base_picture(&mut front, "img_base0"), Some(full_base(28)));
+    assert_eq!(base_picture(&mut front, "img_base1"), Some(full_base(29)));
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_base1");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_pattern_page"), "3");
+    assert_eq!(shown_patterns(&mut front), patterns_from(12, 15));
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_pattern3");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "579.000 coins");
+    for _ in 0..6 {
+        click(&mut front, &mut clock, CLOAK_SHOP, "btn_base_prev");
+    }
+    assert_eq!(base_page(&front), "9");
+    assert_eq!(base_picture(&mut front, "img_base1"), Some(full_base(17)));
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_base1");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_pattern_page"), "1");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_pattern_next");
+    assert_eq!(shown_patterns(&mut front), patterns_from(12, 16));
+    click(&mut front, &mut clock, CLOAK_SHOP, "area_pattern4");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "597.000 coins");
+    click(&mut front, &mut clock, CLOAK_SHOP, "btn_buy");
+    assert_eq!(
+        front.ui.messages.focused().unwrap().request().text,
+        "Buy Scout for 597.000 coins"
+    );
+    box_answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert_eq!(requests(&recording), [buy]);
 }
 
 #[test]

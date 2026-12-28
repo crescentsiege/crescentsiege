@@ -65,6 +65,8 @@ const KEEPS_LAYOUT_TEXT: &[(&str, &str, &str)] = &[
     ("symbol_preview", "*", "CSC-083"),
     ("familiar_items", "group_feed_confirm/text_msg", "FAM-034"),
     ("fortune", "base_pick/str_hint", "IXC-060"),
+    // CSC-135 (Q-2486): the letter's hint is only shown and hidden; it draws its layout text.
+    ("mail", "group_mailsend/str_warning", "CSC-135"),
     ("*", "str_label", "IWN-086"),
     ("room", "text_name", "CSC-001"),
 ];

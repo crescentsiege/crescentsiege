@@ -1158,6 +1158,126 @@ fn hlp_013_options_page_closes_by_cause_as_on_close_or_its_toggle_entry() {
     assert_eq!(music(&front), before);
 }
 
+/// The five journal tabs of NQP-048, in `nqp.helper.tabs` order, and the group each one shows.
+const FIVE_TABS: [(&str, &str); 5] = [
+    ("quests", "quests"),
+    ("guide", "guide"),
+    ("help", "list"),
+    ("story", "story"),
+    ("options", "options"),
+];
+
+/// #179: `journal_layout` with all five tab buttons (push buttons, or toggles as another look draws them) and their
+/// groups.
+fn five_tab_layout(toggles: bool) -> String {
+    let mut layout = journal_layout();
+    for (id, rect) in [
+        ("btn_tab_guide", [0, 265, 60, 290]),
+        ("btn_tab_story", [65, 265, 125, 290]),
+        ("btn_tab_options", [130, 265, 190, 290]),
+    ] {
+        layout.push_str(&node("root.children", id, "button", rect));
+    }
+    for group in ["guide", "story", "options"] {
+        layout.push_str(&node("root.children", group, "window", [0, 30, 350, 260]));
+    }
+    if toggles {
+        for (tab, _) in FIVE_TABS {
+            let head = format!("id=\"btn_tab_{tab}\"\nkind=\"button\"\n");
+            assert!(layout.contains(&head), "{tab}");
+            layout = layout.replace(&head, &format!("{head}mode='toggle'\n"));
+        }
+    }
+    layout
+}
+
+/// #179: the tab buttons drawn down (pressed or checked), in tab order.
+fn lit_tabs(front: &FrontRuntime) -> Vec<&'static str> {
+    FIVE_TABS
+        .iter()
+        .map(|&(tab, _)| tab)
+        .filter(|tab| {
+            let node = kind_node(front, "helper", &format!("btn_tab_{tab}"));
+            node.button_visual == cs_ui::tree::ButtonVisual::Pressed
+                || matches!(&node.control, cs_ui::controls::ControlState::Button(button)
+                    if button.checked() || button.pressed())
+        })
+        .collect()
+}
+
+/// #179: the cursor crosses every tab button and leaves the window, so each button's own pass redraws it.
+fn sweep_tabs(front: &mut FrontRuntime, clock: &mut FrameLoop) {
+    for (tab, _) in FIVE_TABS {
+        let [x, y] = point(front, "helper", &format!("btn_tab_{tab}"), [0.5, 0.5]);
+        front.queue_input(InputEvent::CursorMoved(CursorPosition { x, y }));
+        clock.run(front);
+    }
+    front.queue_input(InputEvent::CursorMoved(CursorPosition { x: 2.0, y: 2.0 }));
+    clock.run(front);
+}
+
+/// HLP-012, NQP-048 (#179): exactly one tab is down, the shown page's, from the moment the journal shows (its first
+/// page included), after each tab press and after closing and reopening, with push buttons and with toggles alike.
+/// The options tab hosts a settings root that checks it (SET-050 `tab`), as a converted package's does.
+#[test]
+fn t_hlp_02_179_exactly_the_shown_tabs_button_is_down() {
+    let tabs = TABS
+        .replace(
+            "    {tab='help',",
+            "    {tab='guide',groups=['guide'],talk=[]},\n    {tab='help',",
+        )
+        .replace(
+            "talk=[{nation=1,text='fixture.title',portrait=0}]},",
+            "talk=[{nation=1,text='fixture.title',portrait=0}]},\n    {tab='story',groups=['story'],talk=[]},\n    {tab='options',groups=['options'],talk=[]},",
+        );
+    assert_eq!(tabs.matches("{tab=").count(), 5);
+    for toggles in [false, true] {
+        let layout = five_tab_layout(toggles);
+        let source = guide_source(
+            &[("helper", &layout)],
+            "",
+            &tabs,
+            "bind=[{action='window:helper',keys=['F10']},{action='window_keep:helper',keys=['F9']}]",
+        )
+        .with(
+            cs_profile::engine::settings::FILE,
+            "[[window]]\nname='helper'\nroot='options'\ntab='btn_tab_options'\n\
+             hide=['quests','guide','list','story']\non_close='discard'\n",
+        );
+        let (mut front, mut clock, _) = movement_session_from(WorldScript::new(OWN), &source, topics);
+        tap(&mut front, &mut clock, KeyCode::F10);
+        assert!(visible(&front, "helper"));
+        sweep_tabs(&mut front, &mut clock);
+        assert_eq!(lit_tabs(&front), ["quests"], "toggles {toggles}: on opening");
+        for (tab, group) in FIVE_TABS[1..].iter().chain(&FIVE_TABS[..1]) {
+            ui_click_dynamic(&mut front, &mut clock, "helper", &format!("btn_tab_{tab}"));
+            assert!(
+                visible_control(&front, "helper", group),
+                "toggles {toggles}: {tab}"
+            );
+            assert_eq!(lit_tabs(&front), [*tab], "toggles {toggles}: {tab} pressed");
+            sweep_tabs(&mut front, &mut clock);
+            assert_eq!(lit_tabs(&front), [*tab], "toggles {toggles}: after {tab}");
+        }
+        // `close` reopens on the first tab (`first_keep_talk`) ...
+        ui_click_dynamic(&mut front, &mut clock, "helper", "btn_tab_story");
+        ui_click_dynamic(&mut front, &mut clock, "helper", "btn_close");
+        assert!(!visible(&front, "helper"));
+        tap(&mut front, &mut clock, KeyCode::F10);
+        assert!(visible_control(&front, "helper", "quests"));
+        sweep_tabs(&mut front, &mut clock);
+        assert_eq!(lit_tabs(&front), ["quests"], "toggles {toggles}: reopened");
+        // ... and `toggle_keep` on the tab it was on.
+        ui_click_dynamic(&mut front, &mut clock, "helper", "btn_tab_help");
+        tap(&mut front, &mut clock, KeyCode::F9);
+        assert!(!visible(&front, "helper"));
+        tap(&mut front, &mut clock, KeyCode::F9);
+        assert!(visible_control(&front, "helper", "list"));
+        sweep_tabs(&mut front, &mut clock);
+        assert_eq!(lit_tabs(&front), ["help"], "toggles {toggles}: kept");
+    }
+}
+
 #[test]
 fn t_hlp_03_subbar_window_buttons_toggle_like_their_keys() {
     let task = children(&[
@@ -1588,6 +1708,36 @@ fn command_source(commands: &str, profile: &str) -> cs_profile::MemorySource {
     }
     source.insert(path, toml::to_string(&doc).unwrap());
     source
+}
+
+// T-UIS-07 (UIS-023, Q-2484), HLP-043: the argument prompt is the command list's attached popup: clicks on the list
+// leave it in front with focus and run nothing, typed text goes into `edit_arg` and no key binding runs, its Cancel
+// closes it and leaves the list, whose close button works afterwards.
+#[test]
+fn t_uis_07_q2484_the_command_prompt_takes_the_lists_clicks_and_keys() {
+    let source = command_source(COMMANDS, "");
+    let (mut front, mut clock, _) = movement_session_from(WorldScript::new(OWN), &source, |_| {});
+    tap(&mut front, &mut clock, KeyCode::F10);
+    tap(&mut front, &mut clock, KeyCode::Tab);
+    tap(&mut front, &mut clock, KeyCode::ArrowDown);
+    tap(&mut front, &mut clock, KeyCode::Enter);
+    assert!(visible(&front, "command_prompt"));
+    // The fixture's prompt has the list's place on the screen.
+    crate::child_dialogs::uncover_owner(&mut front, "command_prompt", "command_list");
+    let lines = front.hud().unwrap().lines().len();
+    let find = |front: &FrontRuntime, window: &str, name: &str| {
+        let id = front.ui.windows.named_window(window).unwrap();
+        front.ui.windows.window(id).unwrap().tree.find([name]).unwrap()
+    };
+    let child = crate::child_dialogs::ChildDialog {
+        dialog: "command_prompt",
+        owner: "command_list",
+        entry: Some((find(&front, "command_prompt", "edit_arg"), "hi")),
+        cancel: find(&front, "command_prompt", "btn_cancel"),
+        close: Some(find(&front, "command_list", "btn_close")),
+    };
+    crate::child_dialogs::check(&mut front, &mut clock, &child);
+    assert_eq!(front.hud().unwrap().lines().len(), lines, "no command ran");
 }
 
 #[test]
