@@ -56,6 +56,23 @@ pub(super) struct Timing {
     pub(super) action_time: f64,
 }
 
+/// SKS-033: the range r a skill cast by `source` allows, `None` for `unlimited`. `reach` is a
+/// player's `attack_reach` × `range_scale`, from `began_reach` when given (the reach when the cast
+/// began, used at fire under `skills.weapon_at_fire = false`, SKS-036, Q-2453), else the current
+/// one; an NPC's is its `attack_range`.
+fn skill_range(source: &EntityRef<'_>, skill: &Skill<'_>, began_reach: Option<f64>) -> Option<f64> {
+    Some(match skill.range_mode {
+        RangeMode::Fixed => f64::from(skill.range),
+        RangeMode::Reach => match source {
+            EntityRef::Player(player) => {
+                began_reach.unwrap_or(player.rule_stats.attack_reach) * f64::from(skill.range_scale)
+            }
+            EntityRef::Npc(npc) => npc.attack_range(),
+        },
+        RangeMode::Unlimited => return None,
+    })
+}
+
 pub(super) fn cooldown_key(skill: u32, group: u16) -> CooldownKey {
     match group {
         0 => CooldownKey::Skill(skill),
@@ -74,12 +91,15 @@ impl Zone {
             .is_some_and(|skill| skill.flags.contains(SkillFlag::UsableSilenced))
     }
 
+    /// SKS-031 at the request, SKS-036 at fire (`request` false). `began_reach`, given only at
+    /// fire, is the reach a `reach` range uses instead of the caster's current one (Q-2453).
     pub(super) fn cast_check(
         &self,
         caster: EntityId,
         input: Input,
         skill: &Skill<'_>,
         request: bool,
+        began_reach: Option<f64>,
     ) -> Result<Checked, Failure> {
         let source = self.entity_ref(caster).ok_or(SkillCode::Other)?;
         let aim = input.aim(skill);
@@ -139,7 +159,8 @@ impl Zone {
         } else {
             self.simulation.skills.range_tolerance
         };
-        if !self.skill_in_range(&source, skill, aim, target, point, tolerance) {
+        let range = skill_range(&source, skill, began_reach);
+        if !self.skill_in_range(&source, range, aim, target, point, tolerance) {
             return Err(SkillCode::TooFar.into());
         }
         Ok(Checked { target, point, cost })
@@ -406,7 +427,8 @@ impl Zone {
         let point = self.npc_skill_point(Some(target), skill.aim);
         let target = self.aim_target(caster, Some(target), skill.aim, skill.affects);
         let tolerance = self.simulation.skills.range_tolerance;
-        self.skill_in_range(&source, &skill, skill.aim, target, point, tolerance)
+        let range = skill_range(&source, &skill, None);
+        self.skill_in_range(&source, range, skill.aim, target, point, tolerance)
     }
 
     pub(super) fn npc_skill_point(&self, target: Option<EntityId>, aim: Aim) -> Option<[f32; 3]> {
@@ -416,12 +438,13 @@ impl Zone {
         Some(self.entity_ref(target?)?.position())
     }
 
-    /// SKS-033: whether the target or point is within the skill's range, with `tolerance` metres
-    /// of slack (`skills.range_tolerance`, or 0 at an automatic cast's start, Q-2440).
+    /// SKS-033: whether the target or point is within `range` ([`skill_range`]; `None`, unlimited,
+    /// always is), with `tolerance` metres of slack (`skills.range_tolerance`, or 0 at an automatic
+    /// cast's start, Q-2440).
     fn skill_in_range(
         &self,
         source: &EntityRef<'_>,
-        skill: &Skill<'_>,
+        range: Option<f64>,
         aim: Aim,
         target: Option<EntityId>,
         point: Option<[f32; 3]>,
@@ -433,13 +456,8 @@ impl Zone {
         ) {
             return true;
         }
-        let range = match skill.range_mode {
-            RangeMode::Fixed => f64::from(skill.range),
-            RangeMode::Reach => match source {
-                EntityRef::Player(player) => player.rule_stats.attack_reach * f64::from(skill.range_scale),
-                EntityRef::Npc(npc) => npc.attack_range(),
-            },
-            RangeMode::Unlimited => return true,
+        let Some(range) = range else {
+            return true;
         };
         let settings = &self.simulation.skills;
         let range = range + tolerance;
@@ -467,7 +485,8 @@ impl Zone {
     ) -> bool {
         let tolerance = self.simulation.skills.range_tolerance;
         self.entity_ref(caster).is_some_and(|source| {
-            self.skill_in_range(&source, skill, Aim::Target, Some(target), None, tolerance)
+            let range = skill_range(&source, skill, None);
+            self.skill_in_range(&source, range, Aim::Target, Some(target), None, tolerance)
         })
     }
 

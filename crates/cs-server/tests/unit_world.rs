@@ -35,6 +35,8 @@ mod bot_roles;
 mod bots;
 #[path = "unit_world/combat.rs"]
 mod combat;
+#[path = "unit_world/crowd.rs"]
+mod crowd;
 #[path = "unit_world/death.rs"]
 mod death;
 #[path = "unit_world/fight.rs"]

@@ -1617,20 +1617,89 @@ pub struct ZoneTickStats {
     pub town_refusals: Vec<(TownCode, u64)>,
 }
 
+/// Whether the `cs_server::zone::tick` event is on: a log filter enables that target at `debug`
+/// or finer. Then a tick also times its phases ([`TickPhases`]).
+pub(super) fn tick_event_enabled() -> bool {
+    tracing::enabled!(target: "cs_server::zone::tick", tracing::Level::DEBUG)
+}
+
+/// One tick's work split by phase (SRV-010A), for finding what grows with a crowd: the commands
+/// handled since the previous tick (requests such as attacks, casts and posture), then the tick's
+/// own steps in their order. `fanout` counts the entity updates the zone queued for viewers
+/// (moves, actions, states, combat results), which grows with movers × viewers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TickPhases {
+    /// Requests handled between the previous tick and this one.
+    pub commands: Duration,
+    /// Party and quest bits, social and clan work, protection, statuses and ground items.
+    pub before_moves: Duration,
+    /// The players' move reports applied, with the spawns and despawns their interest changes send.
+    pub moves: Duration,
+    /// The players' due moves sent to the players around them.
+    pub move_broadcast: Duration,
+    /// Casts and their effects.
+    pub casts: Duration,
+    /// Companions and NPCs: their decisions, strikes and deaths.
+    pub npcs: Duration,
+    /// War awards, stealth interest, inventory, stalls, item extras and the mall.
+    pub after_npcs: Duration,
+    /// The NPCs' due moves sent to the players around them.
+    pub npc_move_broadcast: Duration,
+    /// Entity updates queued for viewers since the previous tick.
+    pub fanout: u64,
+}
+
+/// Times consecutive phases of a tick when on, and does nothing (no clock read) when off.
+pub(super) struct PhaseLap(Option<std::time::Instant>);
+
+impl PhaseLap {
+    pub(super) fn new(on: bool) -> Self {
+        Self(on.then(std::time::Instant::now))
+    }
+
+    /// Adds the time since the previous lap (or the start) to `phase`.
+    pub(super) fn lap(&mut self, phase: &mut Duration) {
+        if let Some(last) = &mut self.0 {
+            let now = std::time::Instant::now();
+            *phase = phase.saturating_add(now.saturating_duration_since(*last));
+            *last = now;
+        }
+    }
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// Logs one zone tick's duration under the `cs_server::zone::tick` target at `debug`, for load
-/// checks that need percentiles beyond SRV-030's mean and worst. Off unless a log filter enables
-/// that target at `debug` or finer, and then free apart from the level check.
-pub(super) fn log_tick(world: WorldId, zone: ZoneId, tick: u64, duration: Duration, budget: Duration) {
-    if tracing::enabled!(target: "cs_server::zone::tick", tracing::Level::DEBUG) {
-        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-        let budget_micros = u64::try_from(budget.as_micros()).unwrap_or(u64::MAX);
+/// checks that need percentiles beyond SRV-030's mean and worst, with its phases (SRV-010A). Off
+/// unless a log filter enables that target at `debug` or finer, and then free apart from the
+/// level check.
+pub(super) fn log_tick(
+    world: WorldId,
+    zone: ZoneId,
+    tick: u64,
+    duration: Duration,
+    budget: Duration,
+    phases: &TickPhases,
+) {
+    if tick_event_enabled() {
         tracing::debug!(
             target: "cs_server::zone::tick",
             world,
             zone,
             tick,
-            micros,
-            budget_micros,
+            micros = micros(duration),
+            budget_micros = micros(budget),
+            command_micros = micros(phases.commands),
+            before_move_micros = micros(phases.before_moves),
+            move_micros = micros(phases.moves),
+            move_broadcast_micros = micros(phases.move_broadcast),
+            cast_micros = micros(phases.casts),
+            npc_micros = micros(phases.npcs),
+            after_npc_micros = micros(phases.after_npcs),
+            npc_move_broadcast_micros = micros(phases.npc_move_broadcast),
+            fanout = phases.fanout,
             "zone tick"
         );
     }
@@ -1768,8 +1837,8 @@ mod tests {
         );
     }
 
-    /// The per-tick event: absent at the default `info`, one line per tick with the duration and
-    /// budget once the `cs_server::zone::tick` target is enabled at `debug`.
+    /// The per-tick event: absent at the default `info`, one line per tick with the duration,
+    /// budget and phases (SRV-010A) once the `cs_server::zone::tick` target is enabled at `debug`.
     #[test]
     fn srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget() {
         #[derive(Clone, Default)]
@@ -1797,7 +1866,18 @@ mod tests {
                 let mut commands = Duration::from_micros(250);
                 let duration = clock.record(&mut commands, Duration::from_micros(1_000), &mut pending);
                 assert_eq!(duration, Duration::from_micros(1_250));
-                log_tick(1, 7, 42, duration, Duration::from_millis(50));
+                let phases = TickPhases {
+                    commands: Duration::from_micros(250),
+                    before_moves: Duration::from_micros(11),
+                    moves: Duration::from_micros(300),
+                    move_broadcast: Duration::from_micros(400),
+                    casts: Duration::from_micros(12),
+                    npcs: Duration::from_micros(200),
+                    after_npcs: Duration::from_micros(13),
+                    npc_move_broadcast: Duration::from_micros(64),
+                    fanout: 9900,
+                };
+                log_tick(1, 7, 42, duration, Duration::from_millis(50), &phases);
             });
             String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
         };
@@ -1810,11 +1890,41 @@ mod tests {
             "world=1",
             "zone=7",
             "tick=42",
-            "micros=1250",
+            " micros=1250",
             "budget_micros=50000",
+            "command_micros=250",
+            "before_move_micros=11",
+            " move_micros=300",
+            "move_broadcast_micros=400",
+            "cast_micros=12",
+            " npc_micros=200",
+            "after_npc_micros=13",
+            "npc_move_broadcast_micros=64",
+            "fanout=9900",
         ] {
             assert!(line.contains(field), "{field} missing from {line}");
         }
+    }
+
+    /// SRV-010A: a lap adds the time since the previous one to its phase when on, and reads no
+    /// clock and changes nothing when off.
+    #[test]
+    fn srv_010a_phase_laps_time_consecutive_phases_only_when_on() {
+        let mut off = PhaseLap::new(false);
+        let mut phase = Duration::from_micros(5);
+        off.lap(&mut phase);
+        assert!(off.0.is_none());
+        assert_eq!(phase, Duration::from_micros(5));
+
+        let mut on = PhaseLap::new(true);
+        let started = on.0.unwrap();
+        let (mut first, mut second) = (Duration::ZERO, Duration::ZERO);
+        on.lap(&mut first);
+        let between = on.0.unwrap();
+        on.lap(&mut second);
+        let end = on.0.unwrap();
+        assert_eq!(first, between - started);
+        assert_eq!(second, end - between);
     }
 
     #[test]

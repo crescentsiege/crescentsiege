@@ -1423,6 +1423,173 @@ mod tests {
         );
     }
 
+    /// The own character (1) in the world with monsters 7 "Wolf", 8 "Boar" and 9 "Crow", nothing selected, the HUD
+    /// up under `hud.combat.damage_lines = target_hp` and `hud.target.damaged` = "{name} takes {amount} damage".
+    fn target_hp_front() -> FrontRuntime {
+        use crate::{
+            front::{FrontOptions, roles::FrontContent, stub::StubConfig},
+            hud::Hud,
+            session::messages::{CharState, EntityKind},
+            world::entities::WorldEntities,
+        };
+
+        let source = cs_testdata::hud::source_with_strings(
+            "combat.damage_lines = 'target_hp'",
+            false,
+            "\"hud.target.damaged\" = \"{name} takes {amount} damage\"",
+        )
+        .unwrap();
+        let schema = cs_profile::engine::profile_schema().unwrap();
+        let tables = cs_profile::engine::engine_tables().unwrap();
+        let (profile, _) = cs_engine::assets::load_item_profile(&source, &schema, &tables).unwrap();
+        let content = FrontContent::load(profile.profile().clone(), &source).unwrap();
+        let options = FrontOptions {
+            language: "en".into(),
+            ..FrontOptions::default()
+        };
+        let mut front = FrontRuntime::new(
+            options,
+            cs_profile::Profile::defaults(&schema, &tables),
+            Ok(content),
+            Box::new(StubConfig::default().into_port(3, "|").unwrap()),
+        )
+        .unwrap();
+        let character = CharState {
+            id: 1,
+            name: "Fixture".into(),
+            race: 1,
+            class: 1,
+            nation: 1,
+            level: 1,
+            zone: 1,
+            appearance: vec![],
+            equipment: vec![],
+            hp: 100,
+            hp_max: 100,
+            mp: 0,
+            mp_max: 0,
+            stats: vec![],
+            experience: 0,
+            experience_next: 1,
+            flags: 0,
+            social: None,
+        };
+        let monster = |id: EntityId, name: &str, x: f32| ServerMessage::EntitySpawn {
+            id,
+            kind: EntityKind::Monster,
+            template: 0,
+            name: name.into(),
+            position: [x, 0.0, 3.0],
+            heading: 0.0,
+            nation: 0,
+            level: 3,
+            hp_pct: 100,
+            state: 0,
+            appearance: Vec::new(),
+            equipment: Vec::new(),
+            zone_object: None,
+            form: None,
+            player: None,
+            wear: None,
+            social: None,
+            standing: None,
+            companion: None,
+            reach_radius: None,
+            arrival: None,
+            npc_type: None,
+        };
+        let mut world = WorldEntities::new(&front.content.profile, 1);
+        for message in [
+            ServerMessage::EnterWorld {
+                zone: 1,
+                position: [3.0, 0.0, 3.0],
+                heading: 0.0,
+                character: Box::new(character.clone()),
+                tick: 0,
+                tick_rate: 20,
+                time_of_day: 12.0,
+                entity: 1,
+            },
+            ServerMessage::ZoneEntered { zone: 1 },
+            monster(7, "Wolf", 5.0),
+            monster(8, "Boar", 6.0),
+            monster(9, "Crow", 7.0),
+        ] {
+            assert!(world.observe(&message, &front.content, 0.0), "{message:?}");
+        }
+        front.world_entities = Some(world);
+        front.hud = Some(Box::new(Hud::new(&front.content.profile, &character, 1, 0)));
+        front
+    }
+
+    /// Hands `message` to `front`'s HUD at `now`, as the world session does.
+    fn observe_hud(front: &mut FrontRuntime, message: &ServerMessage, now: f64) {
+        use crate::hud::{Text, WorldTextContext};
+
+        let world = front.world_entities.as_ref().unwrap();
+        let context = WorldTextContext {
+            entities: &world.store,
+            hostility: world.hostility(&front.content),
+            text: Text {
+                profile: &front.content.profile,
+                catalog: &front.content.strings,
+                language: "en",
+            },
+            zone: 1,
+            gm_level: 0,
+            event_player: None,
+            now,
+            symbol: &|_, _| None,
+        };
+        front.hud.as_mut().unwrap().observe(
+            &mut front.ui.windows,
+            context,
+            message,
+            None,
+            &front.content.tables,
+        );
+    }
+
+    /// TST-051 (HUD-057, Q-2455): with nothing selected, an area skill's hits on three monsters come as `TargetHp`
+    /// messages with `change` < 0; the HUD prints a damage line for each, and each line is a `damage` event at the
+    /// frame it prints on. A later tick on one of them is one more.
+    #[test]
+    fn tst_051_q_2455_damage_lines_of_unselected_targets_are_damage_events() {
+        let mut front = target_hp_front();
+        assert_eq!(target(&front), None);
+        let mut recorder = EventRecorder::new(&front, []);
+        let hp = |id, change| ServerMessage::TargetHp {
+            id,
+            hp: 50,
+            hp_max: 100,
+            change,
+        };
+        for message in [hp(7, -12), hp(8, -13), hp(9, -14)] {
+            observe_hud(&mut front, &message, 1.0);
+        }
+        recorder.read_lines(1.0, lines(&front));
+        recorder.read_lines(2.0 - FRAME, lines(&front));
+        observe_hud(&mut front, &hp(8, -5), 2.0);
+        recorder.read_lines(2.0, lines(&front));
+        let damage: Vec<_> = lines(&front)
+            .into_iter()
+            .filter(|line| line.contains(" takes "))
+            .collect();
+        assert_eq!(
+            damage,
+            [
+                "Wolf takes 12 damage",
+                "Boar takes 13 damage",
+                "Crow takes 14 damage",
+                "Boar takes 5 damage"
+            ]
+        );
+        assert_eq!(
+            kinds(&recorder.events()),
+            [(1.0, "damage"), (1.0, "damage"), (1.0, "damage"), (2.0, "damage")]
+        );
+    }
+
     #[test]
     fn tst_050_a_line_takes_the_kind_of_its_most_specific_string() {
         let template = |kind, pieces: &[&str]| Template {

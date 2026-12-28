@@ -93,7 +93,7 @@ use crate::net::SessionOutput;
 pub(crate) use self::content::{ZoneMap, ZoneMaps, load, validate_content};
 use self::simulation::Residency;
 pub(crate) use self::simulation::Simulation;
-pub use self::simulation::ZoneTickStats;
+pub use self::simulation::{TickPhases, ZoneTickStats};
 pub(crate) use self::simulation::{WorldPresence, ZoneOutput, ZoneSession};
 
 pub(crate) fn quest_updates_after_load(
@@ -1713,6 +1713,7 @@ impl ZoneSupervisor {
             regions: Regions::new(simulation.region_size, simulation.radius),
             player_regions: Regions::new(simulation.region_size, simulation.radius),
             stealth_interest: BTreeMap::new(),
+            stealthed: None,
             seed,
             companions: familiars::State::new(),
             npcs: npc::Npcs::new(&simulation.npc, hz, seed),
@@ -1731,6 +1732,7 @@ impl ZoneSupervisor {
             applying_moves: false,
             war_npc_links: BTreeMap::new(),
             quest_saves_pending: false,
+            fanout: AtomicU64::new(0),
             switch_links: objects::switch_links(&map.server.data.switches),
             closed_gates: map
                 .server
@@ -1928,6 +1930,10 @@ struct Zone {
     player_regions: Regions,
     // A pair is either fading until its deadline or already despawned.
     stealth_interest: BTreeMap<(EntityId, EntityId), Option<u64>>,
+    /// While a tick applies its move reports: every entity that may have the stealth state (each
+    /// one that has it, and perhaps others), so a move rechecks only the pairs a stealth can
+    /// change (SRV-010A). `None` at other times.
+    stealthed: Option<BTreeSet<EntityId>>,
     tick_at: Instant,
     /// When the current tick was due: the boundary a request's arrival is measured from (Q-2367).
     tick_due: Instant,
@@ -1946,6 +1952,8 @@ struct Zone {
     /// A resident has quest readiness updates waiting for their save (NQS-024): the transfer loop
     /// finishes them between ticks, as it does event runs.
     quest_saves_pending: bool,
+    /// Entity updates queued for viewers since the last tick ([`simulation::TickPhases::fanout`]).
+    fanout: AtomicU64,
 }
 
 impl Zone {
@@ -1967,9 +1975,10 @@ impl Zone {
                     self.tick_due = due;
                     let elapsed = began.duration_since(start).as_nanos() / period.as_nanos();
                     self.tick = self.tick.saturating_add(1).max(u64::try_from(elapsed).unwrap_or(u64::MAX));
-                    self.simulate_tick().await;
+                    let mut phases = self.simulate_tick(simulation::tick_event_enabled()).await;
+                    phases.commands = command_work;
                     let duration = self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
-                    simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period);
+                    simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period, &phases);
                     continue;
                 }
                 _ = transfers.tick(), if !self.queued_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending => {
@@ -2605,7 +2614,11 @@ impl Zone {
         }
     }
 
-    async fn simulate_tick(&mut self) {
+    /// One simulation tick. When `timed`, the result splits its work by phase (SRV-010A); otherwise
+    /// no clock is read and only `fanout` is counted.
+    async fn simulate_tick(&mut self, timed: bool) -> simulation::TickPhases {
+        let mut phases = simulation::TickPhases::default();
+        let mut lap = simulation::PhaseLap::new(timed);
         // What a tick starts, it starts at its boundary (Q-2367).
         self.request_offset = Duration::ZERO;
         self.clock.tick.store(self.tick, Ordering::Relaxed);
@@ -2616,10 +2629,16 @@ impl Zone {
         self.expire_protection();
         self.tick_statuses().await;
         self.tick_ground().await;
+        lap.lap(&mut phases.before_moves);
         self.step().await;
+        lap.lap(&mut phases.moves);
+        self.broadcast_player_moves();
+        lap.lap(&mut phases.move_broadcast);
         self.tick_casts().await;
+        lap.lap(&mut phases.casts);
         self.tick_companions().await;
         self.tick_npcs().await;
+        lap.lap(&mut phases.npcs);
         self.finish_war_awards().await;
         self.finish_event_placements().await;
         self.tick_stealth_interest();
@@ -2631,11 +2650,15 @@ impl Zone {
         self.tick_item_extras(check_npc_range).await;
         self.flush_item_gains();
         self.tick_mall();
+        lap.lap(&mut phases.after_npcs);
         self.flush_npc_moves();
+        lap.lap(&mut phases.npc_move_broadcast);
         self.clock.characters.store(
             u32::try_from(self.characters.len()).unwrap_or(u32::MAX),
             Ordering::Relaxed,
         );
+        phases.fanout = self.fanout.swap(0, Ordering::Relaxed);
+        phases
     }
 
     fn ruler_time_message(&self) -> ServerMessage {
@@ -3058,6 +3081,7 @@ impl Zone {
         self.characters.insert(resident.character.id, entity);
         let character = resident.character.id;
         self.residents.insert(entity, resident);
+        self.may_be_stealthed(entity);
         if let Some(parties) = self.simulation.parties(self.world) {
             parties.entered(character, entity, self.status_layers(entity));
         }

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use cs_proto::{EntityDespawnReason, EntityId, EntityState, Role, ServerMessage, entity_state_bits::HIDDEN};
 use cs_script::Value;
 use cs_storage::GmLevel;
@@ -68,20 +70,83 @@ impl Zone {
             })
     }
 
+    /// Rechecks every pair of `entity` and the players or entities around it that a stealth can
+    /// hide (WLD-063 stealth interest): `entity` as seen by each player around it, and, for a
+    /// player, each entity around it as seen by that player.
+    ///
+    /// SRV-010A: a pair changes only when its target has the stealth state or the pair is
+    /// already hidden ([`Self::refresh_stealth_pair`]), so the others are skipped unchecked: the
+    /// pairs rechecked, their order and what they send are those of checking every pair.
     pub(super) fn refresh_stealth_interest(&mut self, entity: EntityId) {
-        for viewer in self.neighbours(entity) {
-            self.refresh_stealth_pair(entity, viewer);
+        if self.skill_active(entity, StatusState::Stealth) || self.hides_from_someone(entity) {
+            for viewer in self.neighbours(entity) {
+                self.refresh_stealth_pair(entity, viewer);
+            }
         }
         if let Some(player) = self.residents.get(&entity) {
-            for target in self
-                .regions
-                .nearby(self.regions.at(player.spawn.position), entity)
-            {
+            let region = self.regions.at(player.spawn.position);
+            let targets = match &self.stealthed {
+                // While a tick applies its moves, only the entities that may be stealthed and
+                // those already hidden from this player, among the ones around it.
+                Some(stealthed) => stealthed
+                    .iter()
+                    .copied()
+                    .chain(
+                        self.stealth_interest
+                            .keys()
+                            .filter(|&&(_, viewer)| viewer == entity)
+                            .map(|&(target, _)| target),
+                    )
+                    .filter(|&target| self.regions.near(region, target, entity))
+                    .collect(),
+                None => self.regions.nearby(region, entity),
+            };
+            for target in targets {
                 self.refresh_stealth_pair(target, entity);
             }
         }
         if self.skill_active(entity, StatusState::Stealth) || self.npcs.entities.contains_key(&entity) {
             self.lose_hidden_npc_targets(entity);
+        }
+    }
+
+    /// Whether some pair with `entity` as its target is hidden or fading.
+    fn hides_from_someone(&self, entity: EntityId) -> bool {
+        self.stealth_interest
+            .range((entity, EntityId::MIN)..=(entity, EntityId::MAX))
+            .next()
+            .is_some()
+    }
+
+    /// Every entity with the stealth state now.
+    pub(super) fn stealthed_now(&self) -> BTreeSet<EntityId> {
+        self.residents
+            .keys()
+            .chain(self.npcs.entities.keys())
+            .copied()
+            .filter(|&id| self.skill_active(id, StatusState::Stealth))
+            .collect()
+    }
+
+    /// `entity`'s statuses changed: keeps the move-time stealth set ([`Zone::stealthed`]) exact.
+    pub(super) fn note_stealth(&mut self, entity: EntityId) {
+        if self.stealthed.is_some() {
+            let stealthed = self.skill_active(entity, StatusState::Stealth);
+            if let Some(set) = &mut self.stealthed {
+                if stealthed {
+                    set.insert(entity);
+                } else {
+                    set.remove(&entity);
+                }
+            }
+        }
+    }
+
+    /// `entity` came with statuses of its own (it entered, or its timers were restored): it may be
+    /// stealthed from now on.
+    pub(super) fn may_be_stealthed(&mut self, entity: EntityId) {
+        if let Some(set) = &mut self.stealthed {
+            set.insert(entity);
         }
     }
 

@@ -73,6 +73,9 @@ impl Zone {
             })
             .collect();
         self.applying_moves = true;
+        if !batches.is_empty() {
+            self.stealthed = Some(self.stealthed_now());
+        }
         for (entity, reports) in batches {
             for input in reports {
                 if !self.apply_move(entity, input, MoveSource::Tick).await {
@@ -80,8 +83,12 @@ impl Zone {
                 }
             }
         }
+        self.stealthed = None;
         self.applying_moves = false;
+    }
 
+    /// The players' due moves to the players around them, after [`Self::step`] applied the reports.
+    pub(super) fn broadcast_player_moves(&mut self) {
         let interval = self.broadcast_interval();
         // Retain the latest report and flush it on a tick even if the client sends no more.
         let due: Vec<_> = self
@@ -112,14 +119,61 @@ impl Zone {
         u64::from(self.hz).div_ceil(u64::from(self.simulation.movement.broadcast_rate))
     }
 
+    /// Sends each due move to the players around its mover, as [`Self::send_entity_update`] to
+    /// [`Self::neighbours`] would, but viewer by viewer (SRV-010A): a viewer's moves go to its
+    /// connection one after another, and what is the same for every viewer (the mover's region,
+    /// visibility and stealth) is looked up once. Each viewer gets the moves it would get mover
+    /// by mover, in the same order: the due order.
     fn broadcast_moves(&self, due: Vec<EntityMove>) {
-        for message in due {
-            self.send_entity_update(
-                message.id,
-                &self.neighbours(message.id),
-                &ServerMessage::EntityMove(message),
-            );
+        struct Mover {
+            id: EntityId,
+            region: super::interest::Region,
+            invisible: bool,
+            stealthed: bool,
+            message: ServerMessage,
         }
+        let movers: Vec<Mover> = due
+            .into_iter()
+            .filter_map(|message| {
+                let source = self.entity_ref(message.id)?;
+                Some(Mover {
+                    id: message.id,
+                    region: self.regions.at(source.position()),
+                    invisible: source.invisible(),
+                    stealthed: self.skill_active(message.id, crate::data::skills::StatusState::Stealth),
+                    message: ServerMessage::EntityMove(message),
+                })
+            })
+            .collect();
+        if movers.is_empty() {
+            return;
+        }
+        let mut queued = 0;
+        let mut seen = Vec::with_capacity(movers.len());
+        for (region, viewers) in self.player_regions.members() {
+            seen.clear();
+            seen.extend(
+                movers
+                    .iter()
+                    .filter(|mover| self.player_regions.within(mover.region, region)),
+            );
+            for &viewer in viewers {
+                let Some(player) = self.residents.get(&viewer).filter(|player| !player.frozen) else {
+                    continue;
+                };
+                for mover in &seen {
+                    if mover.id != viewer
+                        && visible_to(mover.invisible, player.gm_level)
+                        && !self.stealth_interest.contains_key(&(mover.id, viewer))
+                        && !(mover.stealthed && self.hidden_from(viewer, mover.id))
+                    {
+                        player.output.send(Role::World, mover.message.clone());
+                        queued += 1;
+                    }
+                }
+            }
+        }
+        self.fanout.fetch_add(queued, Ordering::Relaxed);
     }
 
     /// WLD-010: the character has the `stunned` or `rooted` state, or is a member of a chat room.
@@ -1064,14 +1118,17 @@ impl Zone {
         message: &ServerMessage,
     ) {
         if let Some(source) = self.entity_ref(entity) {
+            let mut queued = 0;
             for &viewer in viewers {
                 if !self.stealth_interest.contains_key(&(entity, viewer))
                     && !self.hidden_from(viewer, entity)
                     && let Some(player) = self.visible_recipient(viewer, source.invisible())
                 {
                     player.output.send(Role::World, message.clone());
+                    queued += 1;
                 }
             }
+            self.fanout.fetch_add(queued, Ordering::Relaxed);
         }
     }
 

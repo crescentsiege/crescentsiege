@@ -413,6 +413,7 @@ impl Zone {
                 if let Some(npc) = self.npcs.entities.get_mut(&id) {
                     npc.skill_timers = timers;
                     self.npcs.status_owners.insert(id);
+                    self.may_be_stealthed(id);
                 }
             }
             if let Some(player) = self.residents.get_mut(&owner) {

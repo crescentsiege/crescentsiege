@@ -1088,6 +1088,93 @@ async fn sks_064_stealth_fades_skips_area_and_npc_search_and_reveals_to_detector
     a.server.shutdown().await.unwrap();
 }
 
+/// Every message `bot` is sent up to a zone round trip (a `TargetHp` of `entity`), in order.
+async fn sent_until_barrier(bot: &mut Bot, entity: EntityId) -> Vec<ServerMessage> {
+    bot.target_hp(entity).unwrap();
+    timeout(WATCHDOG, async {
+        let mut seen = Vec::new();
+        loop {
+            match bot.recv().await.unwrap() {
+                ServerMessage::TargetHp(reply) if reply.id == entity => return seen,
+                message => seen.push(message),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// SRV-010A, SKS-064: the move reports a tick applies recheck the stealth pairs they change, as
+/// every move does: a detector walking out of its `detect_range` (5 m) of a stealth holder sees
+/// it fade (`EntityState` with `hidden`, then `EntityDespawn { out_of_range }` after the delay),
+/// and the holder walking back into range is shown to it again (`EntitySpawn` with `hidden`).
+#[tokio::test]
+async fn srv_010a_sks_064_tick_moves_fade_and_reveal_a_stealth_holder_by_detect_range() {
+    let _timed = Timed::start("srv_010a_stealth_moves");
+    use cs_bot::proto::{EntityDespawnReason, MoveMode, entity_state_bits::HIDDEN};
+    let mut a = Arena::wave_b(true).await;
+    own_status(&mut a.caster, 217, a.owner).await;
+    a.tick(6).await;
+    let reason = world_message(&mut a.observer, |message| match message {
+        ServerMessage::EntityDespawn(event) if event.id == a.owner => Some(event.reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reason, EntityDespawnReason::OutOfRange);
+    land(&mut a.observer, 218, Some(a.peer), None).await;
+    let respawn = world_message(&mut a.observer, |message| match message {
+        ServerMessage::EntitySpawn(event) if event.id == a.owner => Some(event),
+        _ => None,
+    })
+    .await;
+    assert_ne!(respawn.state & HIDDEN, 0);
+
+    // The observer (at x = 9, 3 m from the holder at x = 6) walks east, 0.2 m a tick, to 11.4.
+    let mut seen = Vec::new();
+    for step in 1..=12u16 {
+        let x = 9.0 + 0.2 * f32::from(step);
+        a.observer
+            .move_input(super::super::input([x, 0.0, 4.0], step, MoveMode::Run))
+            .unwrap();
+        seen.extend(sent_until_barrier(&mut a.observer, a.npc).await);
+        a.tick(1).await;
+    }
+    a.tick(8).await;
+    seen.extend(sent_until_barrier(&mut a.observer, a.npc).await);
+    let about_owner: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntityState(state) if state.id == a.owner => {
+                Some(("state", state.state & HIDDEN != 0))
+            }
+            ServerMessage::EntityDespawn(event) if event.id == a.owner => Some(("despawn", false)),
+            ServerMessage::EntitySpawn(event) if event.id == a.owner => Some(("spawn", false)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(about_owner, [("state", true), ("despawn", false)], "{seen:?}");
+
+    // The holder walks east to x = 6.6, within 5 m of the observer at 11.4.
+    for step in 1..=3u16 {
+        let x = 6.0 + 0.2 * f32::from(step);
+        a.caster
+            .move_input(super::super::input([x, 0.0, 4.0], step, MoveMode::Run))
+            .unwrap();
+        sent_until_barrier(&mut a.caster, a.npc).await;
+        a.tick(1).await;
+    }
+    let seen = sent_until_barrier(&mut a.observer, a.npc).await;
+    let shown: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntitySpawn(event) if event.id == a.owner => Some(event.state & HIDDEN != 0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [true], "{seen:?}");
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-008: the form columns the server applies. `clears_statuses`: casting the form on oneself
 /// first ends one's own instances; `uninterruptible`: a hit does not interrupt a main cast in the
 /// form; `classes` and `nation`: a form that excludes the caster is refused (`form`, SKS-063).

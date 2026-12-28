@@ -147,6 +147,9 @@ pub(in crate::zone) struct Cast {
     pub(super) lost_target: bool,
     /// Where the cast's target entity was when last seen: the aim of a lost target's shot.
     target_seen: Option<[f32; 3]>,
+    /// SKS-036 (Q-2453): a player caster's `attack_reach` when the cast began (`None` for an
+    /// NPC), which a `reach` range uses at fire under `skills.weapon_at_fire = false`.
+    began_reach: Option<f64>,
 }
 
 #[derive(Default)]
@@ -362,7 +365,7 @@ impl Zone {
         {
             return Err(SkillCode::NotKnown.into());
         }
-        let check = self.cast_check(caster, input, &skill, true)?;
+        let check = self.cast_check(caster, input, &skill, true, None)?;
         if !matches!(input.extra, Some(ExtraCast::Fortune)) {
             self.rule_skill_check(caster, &skill, check.target, check.point)?;
         }
@@ -421,6 +424,10 @@ impl Zone {
                 .target
                 .and_then(|target| self.entity_ref(target))
                 .map(|target| target.position()),
+            began_reach: match &source {
+                EntityRef::Player(player) => Some(player.rule_stats.attack_reach),
+                EntityRef::Npc(_) => None,
+            },
         };
         self.next_cast = id.wrapping_add(1);
         Ok(cast)
@@ -539,7 +546,12 @@ impl Zone {
             let check = if cast.lost_target {
                 self.lost_shot_check(cast.caster, input, &skill)?
             } else {
-                self.cast_check(cast.caster, input, &skill, false)?
+                // SKS-036 (Q-2453): with `skills.weapon_at_fire = false` a `reach` range is the
+                // reach of the weapon worn when the cast began, not of the one worn now.
+                let began_reach = cast
+                    .began_reach
+                    .filter(|_| !self.simulation.skills.weapon_at_fire);
+                self.cast_check(cast.caster, input, &skill, false, began_reach)?
             };
             let timing = self.skill_timing(&source, &skill);
             let (cooldown, action_time) = (timing.cooldown, timing.action_time);
@@ -1076,6 +1088,7 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
             began_silenced: false,
             lost_target: false,
             target_seen: None,
+            began_reach: None,
         },
         ready,
         origin: [0.0; 3],
@@ -1143,6 +1156,7 @@ mod tests {
                 began_silenced: false,
                 lost_target: false,
                 target_seen: None,
+                began_reach: None,
             },
             ready: 50,
             origin: [0.0; 3],
@@ -1168,6 +1182,7 @@ mod tests {
             began_silenced: false,
             lost_target: false,
             target_seen: None,
+            began_reach: None,
         }
     }
 

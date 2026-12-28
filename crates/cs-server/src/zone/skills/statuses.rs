@@ -937,6 +937,7 @@ impl Zone {
         timers.statuses.retain(|status| !removed.contains(&status.id));
         let added = incoming.as_ref().map(|status| status.id);
         timers.statuses.extend(incoming);
+        self.note_stealth(entity);
         let tables = &self.simulation.data.skills;
         let set = added
             .and_then(|id| {

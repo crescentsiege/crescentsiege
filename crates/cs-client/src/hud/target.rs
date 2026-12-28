@@ -196,27 +196,30 @@ impl Hud {
         store: &EntityStore,
         npcs: Option<&Table>,
     ) {
+        // HUD-057 (Q-2455): the hp line comes for every living entity the client knows but the player's own (HUD-022
+        // prints that), selected or not: each hit of an area skill prints one, and a burn goes on printing after the
+        // selection moves. Only the bar below is the selection's (HUD-056).
+        if let ServerMessage::TargetHp { id: from, change, .. } = *message
+            && store.own() != Some(from)
+            && let Some(entity) = store.get(from).filter(|entity| entity.life == Life::Alive)
+            && let Some((string, line)) =
+                hp_line(text, &self.settings, &text.entity_name(entity, npcs), change)
+        {
+            self.information_from(ui, string.id(), line);
+        }
         let Some((id, generation)) = self.target.selected else {
             return;
         };
-        let Some(entity) = store
+        if store
             .get(id)
-            .filter(|entity| entity.generation == generation && entity.life == Life::Alive)
-        else {
+            .is_none_or(|entity| entity.generation != generation || entity.life != Life::Alive)
+        {
             return;
-        };
+        }
         let (value, update) = match *message {
             ServerMessage::TargetHp {
-                id: from,
-                hp,
-                hp_max,
-                change,
+                id: from, hp, hp_max, ..
             } if from == id => {
-                if let Some((string, line)) =
-                    hp_line(text, &self.settings, &text.entity_name(entity, npcs), change)
-                {
-                    self.information_from(ui, string.id(), line);
-                }
                 if hp_max == 0 {
                     return;
                 }

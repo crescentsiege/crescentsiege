@@ -58,6 +58,11 @@ impl Regions {
         x.abs_diff(tx) <= self.radius as u64 && z.abs_diff(tz) <= self.radius as u64
     }
 
+    /// Each region that has members, with them.
+    pub(super) fn members(&self) -> impl Iterator<Item = (Region, &BTreeSet<EntityId>)> {
+        self.members.iter().map(|(&region, members)| (region, members))
+    }
+
     pub(super) fn insert(&mut self, region: Region, entity: EntityId) {
         self.members.entry(region).or_default().insert(entity);
     }
@@ -69,6 +74,18 @@ impl Regions {
                 self.members.remove(&region);
             }
         }
+    }
+
+    /// Whether [`Self::nearby`] of `region` and `exclude` holds `entity`, without collecting it.
+    pub(super) fn near(&self, Region(x, z): Region, entity: EntityId, exclude: EntityId) -> bool {
+        entity != exclude
+            && (x.saturating_sub(self.radius)..=x.saturating_add(self.radius)).any(|ix| {
+                (z.saturating_sub(self.radius)..=z.saturating_add(self.radius)).any(|iz| {
+                    self.members
+                        .get(&Region(ix, iz))
+                        .is_some_and(|members| members.contains(&entity))
+                })
+            })
     }
 
     pub(super) fn nearby(&self, Region(x, z): Region, exclude: EntityId) -> BTreeSet<EntityId> {
@@ -103,6 +120,38 @@ mod tests {
                 .collect();
             assert_eq!(regions.nearby(regions.at(position(n)), n), expected);
         }
+    }
+
+    /// SRV-010A: `near` answers whether `nearby` holds an entity without collecting the set, and
+    /// `members` lists each occupied region with its entities.
+    #[test]
+    fn srv_010a_near_agrees_with_nearby_and_members_lists_the_occupied_regions() {
+        let mut regions = Regions::new(16.0, 1);
+        let at = |n: u32| [n as f32 * 10.0, 0.0, (n % 3) as f32 * 20.0];
+        for n in 0..12 {
+            regions.insert(regions.at(at(n)), n);
+        }
+        for origin in 0..12 {
+            let region = regions.at(at(origin));
+            let nearby = regions.nearby(region, origin);
+            for entity in 0..14 {
+                assert_eq!(
+                    regions.near(region, entity, origin),
+                    nearby.contains(&entity),
+                    "{origin} {entity}"
+                );
+            }
+        }
+        let listed: BTreeSet<EntityId> = regions
+            .members()
+            .flat_map(|(_, members)| members.iter().copied())
+            .collect();
+        assert_eq!(listed, (0..12).collect());
+        assert!(
+            regions
+                .members()
+                .all(|(region, members)| members.iter().all(|&n| regions.at(at(n)) == region))
+        );
     }
 
     /// ARCH-083: the zone is cut into squares of the configured size, and a player is sent

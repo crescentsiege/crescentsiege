@@ -3503,6 +3503,195 @@ notices.placement = {{ show = 'top', queue = 0 }}
     }
 }
 
+/// The monsters of the HUD-057 (Q-2455) sessions, with their literal names: A nearest the player, B and C further.
+const Q_2455_MONSTERS: [(u32, &str, f32, f32); 3] = [
+    (12, "Alpha", 0.0, 2.0),
+    (13, "Bravo", 1.0, 3.0),
+    (14, "Charlie", -1.0, 3.5),
+];
+
+/// HUD-057 (Q-2455): the player beside monsters A, B and C under `hud.combat.damage_lines = target_hp`, with
+/// `hud.target.damaged` = "{name} takes {amount} damage", `hud.target.healed` = "{name} gains {amount}", one hp request
+/// at selection (`hud.target.hp_poll = 0`), answered with A at 8/10, and KeyZ selecting the nearest enemy, A.
+/// `Emote { action }` makes the server send the `TargetHp` messages of `replies`' row for that action.
+fn q_2455_session(replies: Vec<(u16, Vec<ServerMessage>)>) -> (FrontRuntime, FrameLoop, Recording) {
+    let source = cs_testdata::hud::source_with_strings(
+        "combat.damage_lines = 'target_hp'\ntarget.hp_poll = 0.0",
+        false,
+        "\"hud.target.damaged\" = \"{name} takes {amount} damage\"\n\"hud.target.healed\" = \"{name} gains {amount}\"",
+    )
+    .unwrap()
+    .with(
+        cs_profile::engine::controls::CONTROLS_FILE,
+        "[camera]\nstart_view = 'behind'",
+    )
+    .with(
+        cs_profile::engine::controls::BINDINGS_FILE,
+        "[[bind]]\naction = 'target_nearest_enemy'\nkeys = ['KeyZ']",
+    );
+    let mut script = WorldScript::new(OWN).on_send(
+        ClientMessage::TargetHpRequest { target: 12 },
+        [(
+            0,
+            ServerMessage::TargetHp {
+                id: 12,
+                hp: 8,
+                hp_max: 10,
+                change: 0,
+            },
+        )],
+    );
+    for (id, literal, x, z) in Q_2455_MONSTERS {
+        let mut spawn = target_spawn(id, EntityKind::Monster, x, z, 2, 0);
+        if let ServerMessage::EntitySpawn { name, .. } = &mut spawn {
+            *name = literal.into();
+        }
+        script = script.at(0, spawn);
+    }
+    for (action, messages) in replies {
+        script = script.on_send(
+            ClientMessage::Emote { action },
+            messages.into_iter().map(|message| (0, message)),
+        );
+    }
+    movement_session_from(script, &source, npc_templates)
+}
+
+/// A `TargetHp` about `id`: its hp out of 10 after a change of `change`.
+fn q_2455_hp(id: u32, hp: u32, change: i32) -> ServerMessage {
+    ServerMessage::TargetHp {
+        id,
+        hp,
+        hp_max: 10,
+        change,
+    }
+}
+
+/// The HUD's hp lines (HUD-057), with their colours.
+fn q_2455_lines(front: &FrontRuntime) -> Vec<(String, u32)> {
+    front
+        .hud()
+        .unwrap()
+        .lines()
+        .iter()
+        .filter(|line| line.text.contains(" takes ") || line.text.contains(" gains "))
+        .map(|line| (line.text.clone(), line.colour))
+        .collect()
+}
+
+/// HUD-057 (Q-2455): an area skill's click has left nothing selected, and its hits on three monsters come as three
+/// `TargetHp` messages with `change` < 0: each prints its `hud.target.damaged` line with its name and amount, in
+/// `hud.target.damaged_colour`; a heal of one prints `hud.target.healed` in its colour. A `TargetHp` about the own
+/// entity prints neither. No hp request is sent and the target bar stays hidden, its value untouched.
+#[test]
+fn t_hud_057_q_2455_area_hits_on_unselected_targets_print_their_lines() {
+    let (mut front, mut clock, log) = q_2455_session(vec![
+        (
+            1,
+            vec![q_2455_hp(12, 7, -3), q_2455_hp(13, 6, -4), q_2455_hp(14, 5, -5)],
+        ),
+        (2, vec![q_2455_hp(14, 9, 4)]),
+        (3, vec![q_2455_hp(OWN, 7, -3), q_2455_hp(OWN, 9, 2)]),
+    ]);
+    let mut pick = PickFixture::default();
+    target_step(&mut front, &mut clock, &mut pick);
+    assert_eq!(front.world_target(), None);
+    let bar = target_value(&front);
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    target_step(&mut front, &mut clock, &mut pick);
+    let damaged = 0xffffffff;
+    assert_eq!(
+        q_2455_lines(&front),
+        [
+            ("Alpha takes 3 damage".to_owned(), damaged),
+            ("Bravo takes 4 damage".to_owned(), damaged),
+            ("Charlie takes 5 damage".to_owned(), damaged),
+        ]
+    );
+    front.send_world(ClientMessage::Emote { action: 2 }).unwrap();
+    target_step(&mut front, &mut clock, &mut pick);
+    assert_eq!(
+        q_2455_lines(&front).last(),
+        Some(&("Charlie gains 4".to_owned(), 0xff6565ff))
+    );
+    assert_eq!(q_2455_lines(&front).len(), 4);
+    // The own entity's hp (a drain, a self-heal) prints no HUD-057 line: HUD-022 prints the character's own.
+    front.send_world(ClientMessage::Emote { action: 3 }).unwrap();
+    target_step(&mut front, &mut clock, &mut pick);
+    assert_eq!(q_2455_lines(&front).len(), 4, "{:?}", q_2455_lines(&front));
+    assert_eq!(front.world_target(), None);
+    assert!(!target_bar(&front).visible());
+    assert_eq!(target_value(&front), bar);
+    assert!(target_messages(&log).is_empty(), "{:?}", target_messages(&log));
+}
+
+/// HUD-057 (Q-2455): with A selected and its bar at 80 %, a burn on B goes on ticking: each tick's `TargetHp` about B
+/// prints B's damage line, while A stays the selection, its name and bar untouched by B's hp.
+#[test]
+fn t_hud_057_q_2455_a_burn_on_another_entity_prints_and_leaves_the_target_bar() {
+    let (mut front, mut clock, _log) = q_2455_session(vec![
+        (1, vec![q_2455_hp(13, 4, -3)]),
+        (2, vec![q_2455_hp(13, 2, -2)]),
+    ]);
+    let mut pick = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut pick, KeyCode::KeyZ);
+    target_step(&mut front, &mut clock, &mut pick);
+    assert_eq!(front.world_target(), Some(Selection::Entity(12)));
+    assert!(target_bar(&front).visible());
+    assert_eq!(target_value(&front), 80.0);
+    for action in [1, 2] {
+        front.send_world(ClientMessage::Emote { action }).unwrap();
+        for _ in 0..4 {
+            target_step(&mut front, &mut clock, &mut pick);
+            assert!(
+                (target_value(&front) - 80.0).abs() < 0.01,
+                "B's hp moved A's bar: {}",
+                target_value(&front)
+            );
+        }
+    }
+    let damaged = 0xffffffff;
+    assert_eq!(
+        q_2455_lines(&front),
+        [
+            ("Bravo takes 3 damage".to_owned(), damaged),
+            ("Bravo takes 2 damage".to_owned(), damaged),
+        ]
+    );
+    assert_eq!(front.world_target(), Some(Selection::Entity(12)));
+    assert_eq!(
+        target_control(&front, "text_target").text.as_deref(),
+        Some("Alpha")
+    );
+}
+
+/// HUD-057, HUD-056 (Q-2455): a `TargetHp` about the selected target still moves its bar (smoothly, after the first
+/// reply) and prints its line once.
+#[test]
+fn t_hud_057_q_2455_the_selected_target_s_hp_moves_its_bar_and_prints_once() {
+    let (mut front, mut clock, _log) = q_2455_session(vec![(1, vec![q_2455_hp(12, 5, -3)])]);
+    let mut pick = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut pick, KeyCode::KeyZ);
+    target_step(&mut front, &mut clock, &mut pick);
+    assert_eq!(front.world_target(), Some(Selection::Entity(12)));
+    assert_eq!(target_value(&front), 80.0);
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    target_step(&mut front, &mut clock, &mut pick);
+    assert!(target_value(&front) < 80.0, "{}", target_value(&front));
+    for _ in 0..40 {
+        target_step(&mut front, &mut clock, &mut pick);
+    }
+    assert!(
+        (target_value(&front) - 50.0).abs() < 0.01,
+        "{}",
+        target_value(&front)
+    );
+    assert_eq!(
+        q_2455_lines(&front),
+        [("Alpha takes 3 damage".to_owned(), 0xffffffff)]
+    );
+}
+
 #[test]
 fn t_hud_05_selection_requests_and_periodic_clock() {
     for interval in [0.0, 2.0] {

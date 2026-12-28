@@ -84,7 +84,7 @@ use crate::zone::{self, Simulation};
 
 pub(crate) use reload::ProfileReload;
 pub use reload::ReloadReport;
-pub use zone::ZoneTickStats;
+pub use zone::{TickPhases, ZoneTickStats};
 
 pub use crate::net::NetworkError;
 

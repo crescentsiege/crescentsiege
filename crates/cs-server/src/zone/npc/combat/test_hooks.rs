@@ -37,6 +37,9 @@ pub enum CombatTestCommand {
     /// MCS-111); answers `Count` with the zone's open stalls.
     FillStalls(usize),
     AdvanceTicks(u64),
+    /// Runs this many ticks (at most 10 000) and answers `Phases` with each one's duration and
+    /// phases (SRV-010A); the `commands` phase is zero, since a test's requests are not load.
+    AdvanceTicksTimed(u64),
     /// Sets the id the zone's next cast starts its search at (cast ids are per zone and wrap,
     /// SKS-030), so a test can reach a wrapped id without four billion casts.
     NextCastId(u32),
@@ -156,6 +159,7 @@ pub enum CombatTestReply {
         worst: Duration,
         mean: Duration,
     },
+    Phases(Vec<(Duration, crate::zone::simulation::TickPhases)>),
     Brain {
         position: [f32; 3],
         state: &'static str,
@@ -179,13 +183,22 @@ pub enum CombatTestReply {
 
 /// One stepped tick whose zone clock moves on by `clock`; returns the tick's own run time.
 async fn manual_tick(ctx: &mut Zone, clock: Duration) -> Duration {
+    manual_tick_timed(ctx, clock, false).await.0
+}
+
+/// One manual tick; with `timed`, its phases too (SRV-010A).
+async fn manual_tick_timed(
+    ctx: &mut Zone,
+    clock: Duration,
+    timed: bool,
+) -> (Duration, crate::zone::simulation::TickPhases) {
     ctx.tick += 1;
     ctx.tick_at += clock;
     ctx.tick_due = ctx.tick_at;
     ctx.test_request_offset = Duration::ZERO;
     let began = Instant::now();
-    ctx.simulate_tick().await;
-    began.elapsed()
+    let phases = ctx.simulate_tick(timed).await;
+    (began.elapsed(), phases)
 }
 
 pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> Option<CombatTestReply> {
@@ -311,6 +324,17 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
                 worst,
                 mean: total / count as u32,
             });
+        }
+        CombatTestCommand::AdvanceTicksTimed(count) => {
+            if !ctx.simulation.manual_ticks() || count == 0 || count > 10_000 {
+                return None;
+            }
+            let period = Duration::from_secs_f64(1.0 / f64::from(ctx.hz));
+            let mut ticks = Vec::new();
+            for _ in 0..count {
+                ticks.push(manual_tick_timed(ctx, period, true).await);
+            }
+            return Some(CombatTestReply::Phases(ticks));
         }
         CombatTestCommand::StallTick(clock) => {
             if !ctx.simulation.manual_ticks() {

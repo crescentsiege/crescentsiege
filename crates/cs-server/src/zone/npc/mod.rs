@@ -872,6 +872,7 @@ impl Zone {
         let id = npc.id;
         let position = npc.position;
         self.npcs.entities.insert(id, npc);
+        self.may_be_stealthed(id);
         self.initialize_switch_copy(id);
         self.add_interest(id, position);
     }

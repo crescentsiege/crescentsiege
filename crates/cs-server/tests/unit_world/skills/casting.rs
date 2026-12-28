@@ -709,6 +709,205 @@ async fn sks_039_q_2436_an_automatic_cast_at_a_lost_target_fires_only_with_targe
     a.server.shutdown().await.unwrap();
 }
 
+/// Rules over the arena's: the `derive_stats` reach is 8 m with item 9005 worn (a long-reach
+/// weapon) and 1 m with item 9004 worn (a short-reach one).
+const WORN_REACH_RULES: &str = "
+local derive = rules.derive_stats
+rules.derive_stats = function(c)
+    local stats = derive(c)
+    for _, item in c.equipment do
+        if item.id == 9005 then
+            stats.attack_reach = 8
+        elseif item.id == 9004 then
+            stats.attack_reach = 1
+        end
+    end
+    return stats
+end
+";
+
+/// An arena whose skill 34 takes 0.5 s, needs a weapon, has a `reach` range (`range_scale` 1) and
+/// strikes its target with a 5 hp spell, with `settings` added to its skill settings. Item 9004
+/// is a weapon of kind 78, which no `skills.auto_attack` row lists; [`WORN_REACH_RULES`] give the
+/// reach. The NPC (2.5 m body radius) stands 8 m away: in range with 9005 worn (8 + 2.5 m), out
+/// of range with 9004 (1 + 2.5 m + the 1 m tolerance). `long` wields 9005, else 9004.
+async fn worn_reach_arena(settings: &str, long: bool) -> Arena {
+    let row = "name = \"test.auto\"\ncast_time = 0.5\nweapon_any = true\nrange_mode = \"reach\"\n";
+    let skills = format!(
+        "{}\n{}",
+        include_str!("../../zone/skills_cast.toml").replace("name = \"test.auto\"\n", row),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n[[row]]\nskill = 34\norder = 0\nkind = \"spell\"\nhit_mode = \"always\"\namount = -5\n",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let ground_item = "name = 'test.ground_item'\nuse_skill = 32\nuse_consume = 1\n";
+    assert!(ITEMS.contains(ground_item));
+    let items = ITEMS.replace(
+        ground_item,
+        "name = 'test.short_weapon'\ncategory = 'weapon'\nkind = 78\nslots = [0]\n",
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+        ("tables/items.toml", items.as_str()),
+    ];
+    let extras = ArenaExtras {
+        rules: WORN_REACH_RULES,
+        settings,
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [14.0, 0.0, 4.0])).await;
+    if long {
+        wield_automatic(&mut a).await;
+    } else {
+        wear(&mut a, 82, 3, 13).await;
+    }
+    a
+}
+
+/// Moves the item with `serial` from bag index `from` to the right hand (`seq` answered `ok`).
+async fn wear(a: &mut Arena, seq: u16, from: u16, serial: u64) {
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq,
+            from: Pos { area: 1, index: from },
+            to: Pos { area: 0, index: 0 },
+            serial,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, seq).await;
+}
+
+/// Puts the long-reach item 9005 back in the bag and wears the short-reach item 9004.
+async fn wear_short(a: &mut Arena) {
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 81,
+            from: Pos { area: 0, index: 0 },
+            to: Pos { area: 1, index: 4 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 81).await;
+    wear(a, 82, 3, 13).await;
+}
+
+/// Skill 34's fire 0.5 s after its start, with item 9004 worn since just after the start: the
+/// fire (`Ok`, after which its landing must strike the NPC) or the failure code, followed by
+/// `SkillInterrupted { failed }`.
+async fn fire_after_wearing_short(a: &mut Arena) -> Result<SkillFire, SkillCode> {
+    wear_short(a).await;
+    a.tick(9).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    let outcome = world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(Ok(fire)),
+        ServerMessage::SkillFailed(failed) if failed.skill == 34 => Some(Err(failed.code)),
+        _ => None,
+    })
+    .await;
+    match &outcome {
+        Ok(shot) => {
+            let npc = a.npc;
+            let landed = world_message(&mut a.caster, |message| match message {
+                ServerMessage::SkillEffect(effect) if effect.cast == shot.cast => Some(effect),
+                ServerMessage::SkillFailed(failed) => panic!("unexpected {failed:?}"),
+                _ => None,
+            })
+            .await;
+            assert!(
+                landed.entries.len() == 1 && landed.entries[0].target == npc && landed.entries[0].hp < 0,
+                "{landed:?}"
+            );
+        }
+        Err(_) => {
+            let reason = world_message(&mut a.caster, |message| match message {
+                ServerMessage::SkillInterrupted(value) => Some(value.reason),
+                _ => None,
+            })
+            .await;
+            assert_eq!(reason, SkillInterruptedReason::Failed);
+        }
+    }
+    outcome
+}
+
+/// SKS-036 (Q-2453): with `skills.weapon_at_fire = false` a `reach` range at fire is the reach of
+/// the weapon worn when the cast began. Skill 34 (`range_mode = reach`) is cast with the 8 m
+/// weapon at the NPC 8 m away, and the 1 m weapon is worn during its 0.5 s cast: it fires on its
+/// tick and its spell strikes the NPC, with no `SkillFailed`. With the default
+/// `weapon_at_fire = true` the fire checks again with the weapon worn now: the weapon check passes
+/// (the short one is a weapon too) and the range, 1 m, refuses it `too_far`, then
+/// `SkillInterrupted { failed }`.
+#[tokio::test]
+async fn sks_036_q_2453_a_reach_range_at_fire_is_the_reach_when_the_cast_began_without_weapon_at_fire() {
+    let _timed = Timed::start("sks_036_q_2453_reach");
+    for at_fire in [false, true] {
+        let settings = if at_fire { "" } else { "weapon_at_fire = false" };
+        let mut a = worn_reach_arena(settings, true).await;
+        let npc = a.npc;
+        a.caster.skill_cast(request(34, Some(npc), None)).unwrap();
+        let started = start(&mut a.caster, 34).await;
+        let outcome = fire_after_wearing_short(&mut a).await;
+        match outcome {
+            Ok(shot) => {
+                assert!(!at_fire);
+                assert_eq!((shot.cast, shot.target), (started.cast, Some(npc)));
+            }
+            Err(code) => assert_eq!((at_fire, code), (true, SkillCode::TooFar)),
+        }
+        a.server.shutdown().await.unwrap();
+    }
+}
+
+/// SKS-031, SKS-036 (Q-2453): the reach kept for the fire is the one at the start, so a cast
+/// begun with the 1 m weapon at the NPC 8 m away is refused `too_far` at its request, under
+/// `weapon_at_fire = false` as by default, and starts nothing.
+#[tokio::test]
+async fn sks_031_q_2453_a_reach_range_out_of_reach_at_the_start_is_refused_without_weapon_at_fire() {
+    let _timed = Timed::start("sks_031_q_2453_short");
+    let mut a = worn_reach_arena("weapon_at_fire = false", false).await;
+    let npc = a.npc;
+    a.caster.skill_cast(request(34, Some(npc), None)).unwrap();
+    let refusal = failed(&mut a.caster, SkillCode::TooFar).await;
+    assert_eq!((refusal.seq, refusal.cast), (Some(34), None));
+    a.tick(10).await;
+    zone_barrier(&mut a.caster, npc, automatic_cast).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039, SKS-036 (Q-2453): an automatic shot is a cast of its own that begins at its start. The
+/// one `AttackStart` starts with the 8 m weapon at the NPC 8 m away fires with the 1 m weapon
+/// worn during its draw under `weapon_at_fire = false`, and its spell strikes the NPC; by default
+/// its fire is refused `too_far`, then `SkillInterrupted { failed }`.
+#[tokio::test]
+async fn sks_039_q_2453_an_automatic_shot_fires_with_the_reach_of_its_start_without_weapon_at_fire() {
+    let _timed = Timed::start("sks_039_q_2453_shot");
+    for at_fire in [false, true] {
+        let settings = if at_fire { "" } else { "weapon_at_fire = false" };
+        let mut a = worn_reach_arena(settings, true).await;
+        let npc = a.npc;
+        a.caster.attack_start(npc).unwrap();
+        automatic_start(&mut a).await;
+        let outcome = fire_after_wearing_short(&mut a).await;
+        match outcome {
+            Ok(shot) => {
+                assert!(!at_fire);
+                assert_eq!(shot.target, Some(npc));
+            }
+            Err(code) => assert_eq!((at_fire, code), (true, SkillCode::TooFar)),
+        }
+        a.server.shutdown().await.unwrap();
+    }
+}
+
 /// SKS-033, SKS-039 (Q-2440): an automatic cast's start, which no message carried, has no range
 /// tolerance; its fire keeps it, as a requested cast's start does. Skill 34 reaches 5 m + the
 /// target's 2.5 m body radius (+ 1 m tolerance). At 8 m a requested cast of it starts and fires,
