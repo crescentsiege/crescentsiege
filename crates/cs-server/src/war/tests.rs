@@ -1494,3 +1494,39 @@ fn war_081_082_q_2490_modes_that_only_move_and_their_startup_refusals() {
         assert!(error.contains(key), "{text}: {error}");
     }
 }
+
+/// A profile of the `war` part `war` over the engine schema (no other part).
+fn war_profile(war: &str) -> cs_profile::Profile {
+    use cs_profile::{MANIFEST_ID, MemorySource, Profile, engine};
+    let source = MemorySource::new()
+        .with(
+            MANIFEST_ID,
+            "name='war_test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['war']",
+        )
+        .with("profile/war.toml", war);
+    Profile::load(
+        &source,
+        &engine::profile_schema().unwrap(),
+        &engine::engine_tables().unwrap(),
+    )
+    .unwrap()
+}
+
+/// WAR-082: a `fight` battle's `clan_battle.areas` and `clan_battle.stands` are optional as a pair of
+/// two distinct areas and the stands; equal areas, or the stands without the areas, are refused at start.
+#[test]
+fn war_082_fight_refuses_equal_areas_and_stands_without_areas() {
+    let battles = |text: &str| {
+        super::battles::Settings::load(&war_profile(&format!("[clan_battle]\nzones = [2]\n{text}")))
+    };
+    assert!(battles("areas = [7, 8]\nstands = 9\n").is_ok());
+    assert!(battles("areas = [8, 7]\nstands = 9\n").is_ok());
+    for text in [
+        "areas = [7, 7]\nstands = 9\n",
+        "stands = 9\n",
+        "areas = [7]\nstands = 9\n",
+    ] {
+        let error = battles(text).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("two distinct areas"), "{text}: {error}");
+    }
+}

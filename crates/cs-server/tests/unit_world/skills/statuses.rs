@@ -10,6 +10,58 @@ async fn layers(a: &Arena, expected: &[u8]) {
     assert_eq!(layers, expected);
 }
 
+/// Skill 601: the `refuse` status 2 of skill 102 on everyone within 1 m of an NPC target.
+const AREA_REFUSE_SKILL: &str = "[[row]]\nid = 601\nname = \"test.area_refuse\"\naim = \"target\"\naffects = \"npcs\"\nrange_mode = \"unlimited\"\n";
+const AREA_REFUSE_EFFECT: &str = "[[row]]\nskill = 601\norder = 0\nkind = \"status\"\nstatus = 2\nduration = -1\nradius = 1\naffects = \"npcs\"\n";
+
+/// SKS-056: a status refused on an area only marks the entry: the second area cast of the `refuse`
+/// status on the same NPC says `refused` for it and sends no `SkillFailed { already }`, which a
+/// single-target cast would; the caster's next cast is answered as usual.
+#[tokio::test]
+async fn sks_056_a_status_refused_on_an_area_only_marks_its_entry() {
+    let _timed = Timed::start("sks_056_area_refusal");
+    let skills = format!(
+        "{}\n{}\n{AREA_REFUSE_SKILL}",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{AREA_REFUSE_EFFECT}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+    ];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, true, None, extras).await;
+    let npc = a.npc;
+    let first = land(&mut a.caster, 601, Some(npc), None).await;
+    assert!(
+        first
+            .entries
+            .iter()
+            .any(|entry| entry.target == npc && entry.result == SkillHitResult::Hit),
+        "{first:?}"
+    );
+    let second = land(&mut a.caster, 601, Some(npc), None).await;
+    assert!(
+        second
+            .entries
+            .iter()
+            .any(|entry| entry.target == npc && entry.result == SkillHitResult::Refused),
+        "{second:?}"
+    );
+    // No `SkillFailed` follows: the next casting message is the next cast's own fire.
+    let next = land(&mut a.caster, 104, Some(a.owner), None).await;
+    assert_eq!(next.entries[0].result, SkillHitResult::Hit);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-055 and SKS-056: a `status` effect applies its instance by the slot's policy, `repeat` for
 /// an enemy or NPC caster and `repeat_friendly` for self: `replace`, `refuse` (entry `refused` and
 /// `SkillFailed { already }`), `refuse_same_kind` by the beneficial flag, `separate` up to

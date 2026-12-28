@@ -334,8 +334,59 @@ impl Zone {
 
 #[cfg(test)]
 mod tests {
-    use super::Flights;
+    use std::time::Duration;
+
+    use super::{Flights, distance_to_line, flight_ticks, ticks_after_fire};
     use crate::zone::skills::casting::test_flight;
+
+    fn near(actual: f64, expected: f64) -> bool {
+        (actual - expected).abs() < 1e-4
+    }
+
+    /// SKS-038 (Q-2464): a ground cast's line runs from the caster's position at fire to the aim
+    /// point; an entity's distance off it is horizontal (height is not read), to the nearest point
+    /// of that segment: across its middle, past either end to that end, and to the point itself
+    /// when the fire stood on the aim point.
+    #[test]
+    fn sks_038_q_2464_the_distance_off_a_ground_line_is_to_its_nearest_point() {
+        let (from, to) = ([1.0, 0.0, 1.0], [4.0, 9.0, 5.0]);
+        // Across the middle: half way along (2.5, 3), then 2 m square to the line.
+        assert!(near(distance_to_line(from, to, [0.9, -7.0, 4.2]), 2.0));
+        // On the line itself, at a quarter of its length.
+        assert!(near(distance_to_line(from, to, [1.75, 3.0, 2.0]), 0.0));
+        // Past the aim point: to the aim point.
+        assert!(near(distance_to_line(from, to, [7.0, 0.0, 9.0]), 5.0));
+        // Behind the fire: to the fire's place.
+        assert!(near(distance_to_line(from, to, [-2.0, 0.0, -3.0]), 5.0));
+        // Axis-aligned, offset from the origin.
+        assert!(near(
+            distance_to_line([2.0, 0.0, -3.0], [12.0, 0.0, -3.0], [6.0, 1.0, 1.0]),
+            4.0
+        ));
+        // A fire on the aim point: the distance to that point.
+        assert!(near(
+            distance_to_line([2.0, 0.0, 2.0], [2.0, 0.0, 2.0], [5.0, 0.0, 6.0]),
+            5.0
+        ));
+    }
+
+    /// SKS-038: a flight's landing is its distance over its speed after the fire (at most 60 s);
+    /// with no speed it lands at fire.
+    #[test]
+    fn sks_038_a_flight_lands_its_distance_over_its_speed_after_the_fire_within_60_s() {
+        let offset = Duration::from_millis(30);
+        let (origin, point) = ([1.0, 0.0, 1.0], [4.0, 0.0, 5.0]);
+        assert_eq!(flight_ticks(origin, point, 0.0, offset, 10), 0);
+        assert_eq!(flight_ticks(origin, point, -2.0, offset, 10), 0);
+        let half = flight_ticks(origin, point, 2.0, offset, 10);
+        assert_eq!(half, ticks_after_fire(offset, 2.5, 10));
+        assert!(half > 0 && half < flight_ticks(origin, point, 1.0, offset, 10));
+        let far = [1.0, 0.0, 901.0];
+        assert_eq!(
+            flight_ticks(origin, far, 3.0, offset, 10),
+            ticks_after_fire(offset, 60.0, 10)
+        );
+    }
 
     /// SKS-130: a landing leaving the air frees its place in the caster's 16; once the caster has
     /// 16 in the air again the next lands at fire.

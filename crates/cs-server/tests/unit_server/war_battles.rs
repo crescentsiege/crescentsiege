@@ -191,6 +191,40 @@ async fn war_082_a_zone_without_areas_gathers_both_clans_at_its_start_point() {
     f.world.harness.shutdown().await.unwrap();
 }
 
+/// WAR-082: with `clan_battle.gather` at its default (`challenger_zone`) only the members in the
+/// challengers' zone gather at their side's area; a member of the challenged clan who is already
+/// in another zone (here the arena zone itself) is not moved.
+#[tokio::test]
+async fn war_082_by_default_only_members_in_the_challengers_zone_gather() {
+    let _timed = Timed::start("war_082_gather_default");
+    let f = Social::launch(
+        content(true),
+        &[("Alice", 1, 1), ("Bobby", 1, 1), ("Bert", 1, 2)],
+        |db, ids| {
+            seed_clan(db, &[ids[0]], "Amber");
+            seed_clan(db, &[ids[1], ids[2]], "Birch");
+        },
+    )
+    .await;
+    let (mut a, _) = f.enter(0).await;
+    let (mut b, _) = f.enter(1).await;
+    let (mut bert, _) = f.enter(2).await;
+    let ab = challenge(&f, &a, &mut b, "Bobby").await;
+    accept(&b, ab);
+    ticking(
+        &f,
+        &mut a,
+        |m| matches!(m, S::ClanWarState(state) if state.state == p::ClanWarPhase::Begun),
+    )
+    .await;
+    let [x, _, z] = moved(&f, &mut a, 2).await;
+    assert_eq!([x, z], [6.0, 4.0]);
+    let [x, _, z] = moved(&f, &mut b, 2).await;
+    assert_eq!([x, z], [8.0, 4.0]);
+    stayed(&mut bert).await;
+    f.world.harness.shutdown().await.unwrap();
+}
+
 /// Clan battles that only move (Q-2490, Q-2508) in zone 2, which has no `[[area]]`. With `places`, the
 /// challenging member goes to the point (6, 4), the accepting one to (8, 4) and the other idle members
 /// to (10, 4), each a `clan_battle.places` or `.members_place` rectangle of size 0; without, the two go
@@ -368,6 +402,65 @@ async fn war_082_q_2508_without_places_the_two_arrive_at_the_start_points_and_no
     }
     let start = moved(&f, &mut alice, 2).await;
     assert_eq!(moved(&f, &mut bobby, 2).await, start);
+    for bot in [&mut abel, &mut bella] {
+        stayed(bot).await;
+    }
+    f.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-082 (Q-2490, Q-2508): of the other members in the challenger's zone, one who is dead and one
+/// with an open duel challenge stay where they are; an idle one still goes to
+/// `clan_battle.members_place`.
+#[tokio::test]
+async fn war_082_q_2490_a_dead_member_and_one_with_an_open_duel_challenge_stay() {
+    let _timed = Timed::start("war_082_q_2490_dead_and_challenging");
+    let f = Social::launch(
+        moving_content(true),
+        &[
+            ("Admin", 1, 1),
+            ("Alice", 1, 1),
+            ("Abel", 1, 1),
+            ("Bobby", 1, 1),
+            ("Bella", 1, 1),
+            ("Bert", 1, 1),
+            ("Carol", 1, 1),
+        ],
+        |db, ids| {
+            seed_gm(db, "Admin", GmLevel::Administrator);
+            seed_clan(db, &[ids[1], ids[2]], "Amber");
+            seed_clan(db, &[ids[3], ids[4], ids[5]], "Birch");
+        },
+    )
+    .await;
+    let (mut gm, _) = f.enter(0).await;
+    let (mut alice, _) = f.enter(1).await;
+    let (mut abel, _) = f.enter(2).await;
+    let (mut bobby, _) = f.enter(3).await;
+    let (mut bella, _) = f.enter(4).await;
+    let (mut bert, _) = f.enter(5).await;
+    let (mut carol, _) = f.enter(6).await;
+    gm_kill(&f, &mut gm, "Abel").await;
+    bella
+        .send(p::ClientMessage::DuelChallenge(p::DuelChallenge {
+            target: "Carol".into(),
+        }))
+        .unwrap();
+    ticking(
+        &f,
+        &mut carol,
+        |m| matches!(m, S::DuelState(state) if state.state == p::DuelPhase::Challenged),
+    )
+    .await;
+    let ab = challenge(&f, &alice, &mut bobby, "Bobby").await;
+    accept(&bobby, ab);
+    for (bot, point) in [
+        (&mut alice, [6.0, 4.0]),
+        (&mut bobby, [8.0, 4.0]),
+        (&mut bert, [10.0, 4.0]),
+    ] {
+        let [x, _, z] = moved(&f, bot, 2).await;
+        assert_eq!([x, z], point);
+    }
     for bot in [&mut abel, &mut bella] {
         stayed(bot).await;
     }

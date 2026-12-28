@@ -473,6 +473,11 @@ async fn t_css_08_alliance_invites_capacity_removal_and_leave() {
     a.alliance_remove(AllianceRemove { clan: 999_999 }).unwrap();
     f.result(&mut a, SocialAction::AllianceRemove, SocialCode::NotMember)
         .await;
+    // CSS-071: a clan that exists but is in no alliance is not a member to remove either.
+    let d_clan = api.membership(f.ids[3]).unwrap().clan;
+    a.alliance_remove(AllianceRemove { clan: d_clan }).unwrap();
+    f.result(&mut a, SocialAction::AllianceRemove, SocialCode::NotMember)
+        .await;
     a.alliance_remove(AllianceRemove { clan: b_clan }).unwrap();
     let relations = f
         .receive(&mut b, |message| match message {

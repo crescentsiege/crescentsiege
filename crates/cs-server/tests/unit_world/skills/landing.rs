@@ -252,6 +252,130 @@ async fn sks_038_q_2464_a_ground_cast_that_meets_an_enemy_lands_on_it_alone() {
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-038 (Q-2464): only the caster's client reports a cast's hit. Another player's report for the
+/// caster's ground cast, naming the enemy on the line in time, is ignored: the timer lands the cast on
+/// the area.
+#[tokio::test]
+async fn sks_038_q_2464_a_hit_report_from_another_player_is_ignored() {
+    let _timed = Timed::start("sks_038_q_2464_other_reporter");
+    let mut a = landing_arena("ground_flight_hits = 'first'").await;
+    let [enemy, beside, _] = ground_field(&a).await;
+    let mut area = vec![enemy, beside];
+    area.sort_unstable();
+    a.caster.skill_cast(request(500, None, Some(AIM))).unwrap();
+    let shot = fire(&mut a.caster, 500).await;
+    a.tick(10).await;
+    a.observer
+        .projectile_hit(ProjectileHit {
+            cast: shot.cast,
+            target: Some(enemy),
+            point: [9.0, 0.0, 4.0],
+        })
+        .unwrap();
+    // The observer's own round trip: its report has been handled.
+    let barrier = a.passive;
+    a.observer.target_hp(barrier).unwrap();
+    timeout(WATCHDOG, async {
+        loop {
+            let message = a.observer.recv_without_social_notices().await.unwrap();
+            if matches!(&message, ServerMessage::TargetHp(reply) if reply.id == barrier) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no TargetHp reply for the observer");
+    assert!(effects_of(&drain(&mut a).await, shot.cast).is_empty());
+    a.tick(30).await;
+    let messages = drain(&mut a).await;
+    let landed = effects_of(&messages, shot.cast);
+    assert_eq!(landed.len(), 1, "{messages:#?}");
+    assert_eq!(hurt(landed[0]), area, "{:?}", landed[0]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-038: a report naming the cast's target within `skills.hit_report_early` (0.3 s, 6 ticks) of
+/// the landing, here exactly 6 ticks before it, lands a targeted flight at once; one naming another
+/// entity is ignored.
+#[tokio::test]
+async fn sks_038_a_report_naming_the_target_lands_a_targeted_flight_early() {
+    let _timed = Timed::start("sks_038_target_report");
+    let mut a = landing_arena("").await;
+    a.caster.skill_cast(request(510, Some(a.npc), None)).unwrap();
+    let shot = fire(&mut a.caster, 510).await;
+    assert_eq!(shot.landing, 1.0);
+    a.tick(14).await;
+    report(&a, shot.cast, Some(a.passive), [4.0, 0.0, 4.0]);
+    assert!(
+        effects_of(&drain(&mut a).await, shot.cast).is_empty(),
+        "another entity"
+    );
+    report(&a, shot.cast, Some(a.npc), [4.0, 0.0, 4.0]);
+    let messages = drain(&mut a).await;
+    let landed = effects_of(&messages, shot.cast);
+    assert_eq!(landed.len(), 1, "{messages:#?}");
+    assert!(!landed[0].blocked);
+    assert_eq!(hurt(landed[0]), [a.npc], "{:?}", landed[0]);
+    a.tick(10).await;
+    assert!(effects_of(&drain(&mut a).await, shot.cast).is_empty());
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-038 (Q-2464): a report naming an enemy more than `skills.ground_hit_radius` plus its radius off
+/// the line is ignored even once the flight time to it (C: 6.7 m from the fire, 34 ticks) has
+/// passed; the timer lands the cast on the area (40 ticks). One exactly that far off (D: 2 m + its
+/// 2.5 m radius, 4.5 m off the line) is at most that far: the cast lands on it alone; one 4.8 m off is not.
+#[tokio::test]
+async fn sks_038_q_2464_a_report_naming_an_enemy_off_the_line_is_ignored_when_due() {
+    let _timed = Timed::start("sks_038_q_2464_off_line_due");
+    let mut a = landing_arena("ground_flight_hits = 'first'").await;
+    let [enemy, beside, off_line] = ground_field(&a).await;
+    let mut area = vec![enemy, beside];
+    area.sort_unstable();
+    a.caster.skill_cast(request(500, None, Some(AIM))).unwrap();
+    let shot = fire(&mut a.caster, 500).await;
+    a.tick(36).await;
+    report(&a, shot.cast, Some(off_line), [9.0, 0.0, 10.0]);
+    assert!(effects_of(&drain(&mut a).await, shot.cast).is_empty());
+    a.tick(4).await;
+    let messages = drain(&mut a).await;
+    let landed = effects_of(&messages, shot.cast);
+    assert_eq!(landed.len(), 1, "{messages:#?}");
+    assert_eq!(hurt(landed[0]), area, "{:?}", landed[0]);
+
+    let at = [10.0, 0.0, 8.5];
+    let Reply::Spawned(limit) = a.command(Command::SpawnCopy { template: 1, at }).await else {
+        unreachable!()
+    };
+    a.command(Command::MoveNpc(limit, at)).await;
+    a.caster.skill_cast(request(500, None, Some(AIM))).unwrap();
+    let shot = fire(&mut a.caster, 500).await;
+    a.tick(36).await;
+    report(&a, shot.cast, Some(limit), at);
+    let messages = drain(&mut a).await;
+    let landed = effects_of(&messages, shot.cast);
+    assert_eq!(landed.len(), 1, "{messages:#?}");
+    assert_eq!(hurt(landed[0]), [limit], "{:?}", landed[0]);
+
+    // E: 4.8 m off the line, past 2 m + 2.5 m: ignored; the timer lands the cast on the area.
+    let at = [10.0, 0.0, 8.8];
+    let Reply::Spawned(past) = a.command(Command::SpawnCopy { template: 1, at }).await else {
+        unreachable!()
+    };
+    a.command(Command::MoveNpc(past, at)).await;
+    a.caster.skill_cast(request(500, None, Some(AIM))).unwrap();
+    let shot = fire(&mut a.caster, 500).await;
+    a.tick(36).await;
+    report(&a, shot.cast, Some(past), at);
+    assert!(effects_of(&drain(&mut a).await, shot.cast).is_empty());
+    a.tick(4).await;
+    let messages = drain(&mut a).await;
+    let landed = effects_of(&messages, shot.cast);
+    assert_eq!(landed.len(), 1, "{messages:#?}");
+    assert!(hurt(landed[0]).contains(&enemy), "{:?}", landed[0]);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-038 (Q-2464): with `skills.ground_flight_hits = aim` (the default) a ground cast's report
 /// naming an enemy is ignored, as before: the timer lands it on the area.
 #[tokio::test]
