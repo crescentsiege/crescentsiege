@@ -39,7 +39,7 @@ pub const WITH_MESSAGE: [&str; 3] = ["attack_refused", "skill_refused", "skill_u
 /// most 0.15 s before it, on a swing's `action_start` which of the two swing clips plays (`a` or `b`), on a
 /// refusal or a skill's use the text of its line, and on CS's `action_end` the time its blend into the next clip
 /// ends (`until`, TST-051A): the far end of the span the end may be seen in. Reference files have no `until`, and
-/// no `join`, `draw` or `periodic` (TST-051A items 7, 3 and 10).
+/// no `join`, `draw`, `periodic` or `projectile` (TST-051A items 7, 3, 10 and 12).
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -65,6 +65,10 @@ pub struct Event {
     /// come up to 0.2 s before the reference's. Written only when true; reference files have none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub periodic: bool,
+    /// TST-051A item 12 (Q-2554): on CS's side, a `damage`, `miss` or `mp_used` that answers a `ProjectileHit`, which
+    /// may come up to two frames earlier than TST-051 allows. Written only when true; reference files have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projectile: bool,
 }
 
 impl Event {
@@ -79,6 +83,7 @@ impl Event {
             join: false,
             draw: false,
             periodic: false,
+            projectile: false,
         }
     }
 
@@ -117,6 +122,12 @@ impl Event {
     /// TST-051A item 10 (Q-2540): the event is the `damage` of a periodic tick of an effect over time.
     pub fn periodic_tick(mut self) -> Self {
         self.periodic = true;
+        self
+    }
+
+    /// TST-051A item 12 (Q-2554): the event is the `damage` or `miss` that answers a `ProjectileHit`.
+    pub fn projectile_hit(mut self) -> Self {
+        self.projectile = true;
         self
     }
 
@@ -202,6 +213,14 @@ impl EventFile {
                         format!("run {}: periodic = true is taken only by a damage", index + 1).into(),
                     );
                 }
+                // TST-051A item 12 (Q-2554): a projectile's hit is a `damage` or a `miss`, with its `mp_used`.
+                if event.projectile && !matches!(event.kind.as_str(), "damage" | "miss" | "mp_used") {
+                    return Err(format!(
+                        "run {}: projectile = true is taken only by a damage, a miss or an mp_used",
+                        index + 1
+                    )
+                    .into());
+                }
                 // TST-051A: `until` ends an `action_end`'s span, so it is that event's and not before it.
                 if let Some(until) = event.until
                     && (event.kind != "action_end" || !until.is_finite() || until < event.t)
@@ -259,6 +278,9 @@ impl EventFile {
                 }
                 if event.periodic {
                     text.push_str(", periodic = true");
+                }
+                if event.projectile {
+                    text.push_str(", projectile = true");
                 }
                 text.push_str(" },\n");
             }
@@ -460,6 +482,47 @@ events = [
         for kind in ["miss", "hp_lost", "action_start"] {
             let bad =
                 format!("version = 1\n[[run]]\nevents = [{{ t = 1, kind = '{kind}', periodic = true }}]");
+            assert!(EventFile::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// TST-051A item 12 (Q-2554): a projectile's `damage`, `miss` or `mp_used` keeps `projectile = true` in a saved
+    /// line, for a later comparison; a line saved without the key reads as none, and another kind refuses it.
+    #[test]
+    fn tst_051a_q_2554_a_projectile_s_hit_is_kept_in_the_file_and_defaults_to_none() {
+        let file = EventFile {
+            version: 1,
+            runs: vec![Run {
+                frames_missed: 0,
+                events: vec![
+                    Event::new(10.6, "damage").projectile_hit(),
+                    Event::new(10.7, "miss").projectile_hit(),
+                    Event::new(10.7, "mp_used").projectile_hit(),
+                    Event::new(11.0, "damage"),
+                ],
+            }],
+            header: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(
+            text.contains("{ t = 10.600, kind = \"damage\", projectile = true }"),
+            "{text}"
+        );
+        assert!(
+            text.contains("{ t = 10.700, kind = \"miss\", projectile = true }"),
+            "{text}"
+        );
+        assert!(
+            text.contains("{ t = 10.700, kind = \"mp_used\", projectile = true }"),
+            "{text}"
+        );
+        assert!(text.contains("{ t = 11.000, kind = \"damage\" },"), "{text}");
+        assert_eq!(EventFile::parse(&text).unwrap().runs, file.runs);
+        let plain = EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'damage' }]").unwrap();
+        assert!(!plain.runs[0].events[0].projectile);
+        for kind in ["hp_lost", "regen", "action_start"] {
+            let bad =
+                format!("version = 1\n[[run]]\nevents = [{{ t = 1, kind = '{kind}', projectile = true }}]");
             assert!(EventFile::parse(&bad).is_err(), "{bad}");
         }
     }

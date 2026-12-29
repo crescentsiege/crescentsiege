@@ -412,6 +412,24 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         ProfileValue::Unset,
         "Report votes text.",
     ))?;
+    // WKC-081 (Q-2555): the page texts of `report_check`; unset, the bare number.
+    for (name, description) in [
+        (
+            "wkc.report.page_text",
+            "The current page's text ({page}); unset shows the bare number (WKC-081, Q-2555).",
+        ),
+        (
+            "wkc.report.pages_text",
+            "The page count's text ({pages}); unset shows the bare number (WKC-081, Q-2555).",
+        ),
+    ] {
+        schema.register(binding(
+            name,
+            optional(ValueType::StringId),
+            ProfileValue::Unset,
+            description,
+        ))?;
+    }
     schema.register(binding(
         "wkc.report.selected_colour",
         uint(4294967295),

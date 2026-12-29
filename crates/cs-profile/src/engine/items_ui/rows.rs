@@ -273,7 +273,15 @@ pub struct ServiceRun {
     pub group: Option<String>,
     #[serde(default)]
     pub cover: Option<String>,
+    /// IWN-089A (Q-2544, Q-2547): the steps, one every `iwn.service_frame`, in which `cover` goes from clear to full
+    /// before the second frame shows and back to clear after the last, the run's clock then starting on sending; 0 to
+    /// 20, default 0 (there and gone at once, the frames starting with the reply).
+    #[serde(default)]
+    pub fade: u8,
 }
+
+/// IWN-089A (Q-2544): the most steps `iwn.services.<key>.run.fade` takes.
+pub const MAX_RUN_FADE: u8 = 20;
 
 impl ServiceRun {
     /// IWN-089A: the binding path of `control`, a frame or the cover: in `group` when it is set and `control` names no
@@ -486,12 +494,23 @@ fn services() -> V {
                 ("final_name", V::Bool),
                 ("confirm_at", ConfirmAt::schema()),
                 ("confirm_layout_nation", V::Int { min: 0, max: 255 }),
-                // IWN-089A (Q-2414): 1 to 64 frames, the group that holds them and a cover, both optional.
+                // IWN-089A (Q-2414): 1 to 64 frames, the group that holds them and a cover, both optional; Q-2544: the
+                // cover's fade, 0 to 20 steps.
                 (
                     "run",
                     record(
                         &[("frames", V::list(CONTROL, 1, 64))],
-                        &[("group", CONTROL), ("cover", CONTROL)],
+                        &[
+                            ("group", CONTROL),
+                            ("cover", CONTROL),
+                            (
+                                "fade",
+                                V::Int {
+                                    min: 0,
+                                    max: i64::from(MAX_RUN_FADE),
+                                },
+                            ),
+                        ],
                     ),
                 ),
                 // IWN-088 (Q-2506): the service's own line for an empty required or secret text.

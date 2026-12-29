@@ -16,6 +16,19 @@ pub(crate) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Pro
         );
     }
     let at = Check::root("profile/ui/quests_party.toml");
+    // NQP-049A: `nqp.tracker.max` allows up to 100 with pages, and 16 without.
+    if let Some(max) = profile.int("nqp.tracker.max") {
+        let pages = profile
+            .int("nqp.tracker.per_page")
+            .is_some_and(|per_page| per_page > 0);
+        push(
+            problems,
+            at.at("nqp.tracker.max").require(
+                pages || max <= 16,
+                "expected at most 16 without nqp.tracker.per_page",
+            ),
+        );
+    }
     check_nation_ids(profile, complete, problems, &at);
     check_window_tables(profile, problems, &at);
     check_viewer_sections(profile, problems, &at);

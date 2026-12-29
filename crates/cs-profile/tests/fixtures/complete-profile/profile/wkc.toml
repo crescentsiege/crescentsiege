@@ -82,6 +82,8 @@ authority = "gm_level >= 2 | title:1"
 selected_colour = 4294901760
 votes = "rows"
 votes_text = "fixture.help_body"
+page_text = "fixture.help_body"
+pages_text = "fixture.help_body"
 fields = {}
 labels = {}
 

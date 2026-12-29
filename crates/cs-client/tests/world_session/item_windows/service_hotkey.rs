@@ -78,6 +78,7 @@ outcomes = [
     {{ id = 2, key = "failure", animation = "failure" }},
     {{ id = 3, key = "none", animation = "none" }},
     {{ id = 4, key = "loud", animation = "success", text = "items.service.success", sound = {SOUND_ID} }},
+    {{ id = 5, key = "loud_failure", animation = "failure", text = "items.code.failed", sound = {SOUND_ID} }},
 ]
 
 [[row]]
@@ -1891,14 +1892,15 @@ fn run_pictures(frame: usize) -> impl Iterator<Item = String> {
     (0..RUN_FRAMES.get(frame).copied().unwrap_or(0)).map(move |picture| run_picture(frame, picture))
 }
 
-/// IWN-089A: adds `group_fx` to the service layout, holding `img_cover` and the frames `group_img_load_0` to `_2`, each
-/// a group of pictures. The layout authors all of them shown.
-fn run_layout(content: &mut FrontContent) {
+/// IWN-089A: adds `group_fx` to the service layout, holding `img_cover` and the frames `group_img_load_0` and up, one
+/// for each entry of `pictures`, each a group of that many pictures (`RUN_FRAMES` for the fixture's run). The layout
+/// authors all of them shown.
+fn run_layout_with(content: &mut FrontContent, pictures: &[u8]) {
     let rect = "[90,0,108,50]";
     let image = |texture: &str| format!("kind='image'\ntexture='{texture}'\nuv=[0,0,1,1]");
     let mut controls = node("root.children", "group_fx", rect, "kind='window'");
     controls += &node("root.children.children", "img_cover", rect, &image(RUN_COVER));
-    for (frame, &pictures) in RUN_FRAMES.iter().enumerate() {
+    for (frame, &pictures) in pictures.iter().enumerate() {
         controls += &node(
             "root.children.children",
             &format!("group_img_load_{frame}"),
@@ -1925,9 +1927,31 @@ fn run_layout(content: &mut FrontContent) {
 }
 
 fn start_run(script: WorldScript) -> (FrontRuntime, FrameLoop, Recording) {
+    start_run_with(script, RUN, |_| {})
+}
+
+/// Starts the run fixture with `run` as the service's run, and `shape` applied to the content after the run's layout.
+fn start_run_with(
+    script: WorldScript,
+    run: &str,
+    shape: impl FnOnce(&mut FrontContent),
+) -> (FrontRuntime, FrameLoop, Recording) {
+    start_run_in(script, run, &RUN_FRAMES, shape)
+}
+
+/// `start_run_with` on a layout whose run has as many frames as `pictures` has entries (`run_layout_with`).
+fn start_run_in(
+    script: WorldScript,
+    run: &str,
+    pictures: &[u8],
+    shape: impl FnOnce(&mut FrontContent),
+) -> (FrontRuntime, FrameLoop, Recording) {
     // Without a roulette, `btn_ok` performs.
-    let settings = SETTINGS.replace("roulette = { '100' = [100, 501, 502] }", RUN);
-    let (mut front, mut clock, log) = start_shaped(script, false, &settings, "0.016666667", run_layout);
+    let settings = SETTINGS.replace("roulette = { '100' = [100, 501, 502] }", run);
+    let (mut front, mut clock, log) = start_shaped(script, false, &settings, "0.016666667", |content| {
+        run_layout_with(content, pictures);
+        shape(content);
+    });
     run_until(&mut front, &mut clock, |front| {
         front
             .ui
@@ -2179,6 +2203,11 @@ fn result_view(front: &mut FrontRuntime) -> (Option<String>, bool, bool) {
 /// IWN-089A (#225): opens the run fixture, stages, performs, and runs frames until the reply with `outcome` lands and
 /// its run shows its first frame.
 fn perform_run(outcome: u8, what: &str) -> (FrontRuntime, FrameLoop) {
+    perform_run_with(RUN, outcome, what)
+}
+
+/// `perform_run` with `run` as the service's run.
+fn perform_run_with(run: &str, outcome: u8, what: &str) -> (FrontRuntime, FrameLoop) {
     let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, outcome);
     let script = WorldScript::new(OWN)
         .at(
@@ -2198,7 +2227,7 @@ fn perform_run(outcome: u8, what: &str) -> (FrontRuntime, FrameLoop) {
             },
         )
         .on_send(service_request(0, ServiceAction::Perform), [(0, reply)]);
-    let (mut front, mut clock, log) = start_run(script);
+    let (mut front, mut clock, log) = start_run_with(script, run, |_| {});
     assert_eq!(result_view(&mut front), (None, false, true), "{what}: opening");
     stage(&mut front, &mut clock);
     click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
@@ -2310,4 +2339,407 @@ fn iwn_089a_q2414_a_preview_or_a_plain_outcome_shows_its_result_at_once() {
             clock.run(&mut front);
         }
     }
+}
+
+/// IWN-089A (Q-2544): the sound table the fixture's loud outcomes (4 and 5) play from.
+fn sound_table(content: &mut FrontContent) {
+    content.tables.insert(
+        "sound".into(),
+        fixture_entity_table(
+            "column=[{name='id',type='u32',key=true},{name='asset',type='asset'}]",
+            vec![RowInput::new(()).with("id", SOUND_ID).with("asset", SOUND)],
+        ),
+    );
+}
+
+/// The script of the run fixture: the bag, the opening, and `replies` to the first perform.
+fn run_script(replies: Vec<(u32, ServerMessage)>) -> WorldScript {
+    WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                1250,
+                0,
+                100,
+                vec![(at(BAG, 0), stack(100, 5)), (at(BAG, 1), stack(501, 6))],
+            ),
+        )
+        .at(
+            0,
+            ServerMessage::ServiceOpen {
+                npc: NPC,
+                service: SERVICE_ID,
+            },
+        )
+        .on_send(service_request(0, ServiceAction::Perform), replies)
+}
+
+/// Runs frames through the probe until the pending reply is handled, as `wait_for_reply` does.
+fn probe_reply(probe: &mut SoundProbe<'_>, clock: &mut FrameLoop, what: &str) {
+    let mut waited = 0;
+    while !enabled(probe.front, "btn_cancel") && run_frames_shown(probe.front).is_empty() {
+        waited += 1;
+        assert!(waited < 30, "{what}: no reply");
+        clock.run(&mut *probe);
+    }
+}
+
+/// The information lines with `text`.
+fn lines(front: &FrontRuntime, text: &str) -> usize {
+    front
+        .hud()
+        .unwrap()
+        .lines()
+        .iter()
+        .filter(|line| line.text == text)
+        .count()
+}
+
+/// How often the fixture's outcome sound has played.
+fn played(probe: &SoundProbe<'_>) -> usize {
+    probe.sounds.iter().filter(|sound| *sound == SOUND).count()
+}
+
+/// The icon drawn in the service window's cell `id`.
+fn icon_in(front: &mut FrontRuntime, id: &str) -> Option<String> {
+    let rect = window_tree(front, SERVICE)
+        .node(control(front, SERVICE, id))
+        .unwrap()
+        .rect;
+    roulette_icon(front, rect)
+}
+
+/// The alpha the run's cover draws with, when it draws.
+fn cover_alpha(front: &mut FrontRuntime) -> Option<u32> {
+    draw(front)
+        .quads
+        .iter()
+        .find(|quad| quad.texture.asset_id() == Some(RUN_COVER))
+        .map(|quad| quad.colour >> 24)
+}
+
+fn service_open(front: &FrontRuntime) -> bool {
+    front
+        .ui
+        .windows
+        .named_window(SERVICE)
+        .and_then(|id| front.ui.windows.window(id))
+        .is_some_and(|window| window.accepts_input())
+}
+
+// IWN-089A (Q-2544): with a run the whole outcome waits for its last frame. Through the frames the outcome's text has
+// not printed, its sound has not played and the prompt is the one from before; on the frame after the last all three
+// come together, for a success (outcome 4) and a failure (outcome 5) alike.
+#[test]
+fn iwn_089a_q2544_the_text_sound_and_prompt_wait_for_the_last_frame() {
+    for (outcome, text, what) in [(4, "Service complete", "success"), (5, "Move refused", "failure")] {
+        let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, outcome);
+        let (mut front, mut clock, log) = start_run_with(run_script(vec![(0, reply)]), RUN, sound_table);
+        stage(&mut front, &mut clock);
+        let mut probe = SoundProbe {
+            front: &mut front,
+            sounds: Vec::new(),
+        };
+        probe.click(&mut clock, "btn_ok");
+        assert_eq!(
+            item_messages(&log),
+            vec![service_request(0, ServiceAction::Perform)],
+            "{what}"
+        );
+        probe_reply(&mut probe, &mut clock, what);
+        for step in 0..RUN_FRAMES.len() * 6 {
+            assert_eq!(run_frames_shown(probe.front), [step / 6], "{what} step {step}");
+            assert_eq!(lines(probe.front, text), 0, "{what} step {step}: no text yet");
+            assert_eq!(played(&probe), 0, "{what} step {step}: no sound yet");
+            assert_eq!(
+                count_text(probe.front, SERVICE, &["text_prompt"]),
+                "Choose materials",
+                "{what} step {step}: the prompt from before"
+            );
+            clock.run(&mut probe);
+        }
+        assert!(
+            run_frames_shown(probe.front).is_empty(),
+            "{what}: the run is over"
+        );
+        for step in 0..12 {
+            assert_eq!(lines(probe.front, text), 1, "{what} after the run, step {step}");
+            assert_eq!(played(&probe), 1, "{what} after the run, step {step}");
+            assert_eq!(
+                count_text(probe.front, SERVICE, &["text_prompt"]),
+                text,
+                "{what} after the run, step {step}"
+            );
+            clock.run(&mut probe);
+        }
+    }
+}
+
+// IWN-089A (Q-2544): the inputs stay in their cells under the cover through the run, and the copy shows the bag as it
+// was when OK was pressed, though the reply's inventory update has already put the result in the target's place; on
+// the frame after the last the inputs go as the result shows, and the copy follows the update (the result's place
+// stays empty while the result is in its cell).
+#[test]
+fn iwn_089a_q2544_the_inputs_stay_in_their_cells_until_the_result_shows() {
+    let update = ServerMessage::InventoryUpdate {
+        changes: vec![
+            SlotChange {
+                pos: at(BAG, 0),
+                inst: Some(stack(502, 1)),
+            },
+            SlotChange {
+                pos: at(BAG, 1),
+                inst: Some(stack(501, 4)),
+            },
+        ],
+        money: None,
+        weight: None,
+        areas: None,
+        notice: None,
+        reason: InventoryReason::Service,
+    };
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, 1);
+    let (mut front, mut clock, log) = start_run(run_script(vec![(0, update), (0, reply)]));
+    stage(&mut front, &mut clock);
+    click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+    assert_eq!(
+        item_messages(&log),
+        vec![service_request(0, ServiceAction::Perform)]
+    );
+    wait_for_reply(&mut front, &mut clock, "update");
+    let material = || Some("icons/test-material-a.ktx2".to_owned());
+    for step in 0..RUN_FRAMES.len() * 6 {
+        assert_eq!(run_frames_shown(&front), [step / 6], "step {step}");
+        assert_eq!(
+            icon_in(&mut front, "target"),
+            Some(ICON.to_owned()),
+            "step {step}"
+        );
+        assert_eq!(icon_in(&mut front, "first"), material(), "step {step}");
+        assert_eq!(icon_in(&mut front, "result"), None, "step {step}");
+        assert_eq!(
+            icon_in(&mut front, "a_slot_0"),
+            Some(ICON.to_owned()),
+            "step {step}"
+        );
+        assert_eq!(count_text(&front, SERVICE, &["s_count_10"]), "4", "step {step}");
+        clock.run(&mut front);
+    }
+    assert!(run_frames_shown(&front).is_empty(), "the run is over");
+    for step in 0..12 {
+        assert_eq!(icon_in(&mut front, "target"), None, "after the run, step {step}");
+        assert_eq!(icon_in(&mut front, "first"), None, "after the run, step {step}");
+        assert_eq!(
+            icon_in(&mut front, "result"),
+            Some(RESULT_ICON.to_owned()),
+            "after the run, step {step}"
+        );
+        assert_eq!(
+            icon_in(&mut front, "a_slot_0"),
+            None,
+            "after the run, step {step}"
+        );
+        assert_eq!(
+            icon_in(&mut front, "a_slot_1"),
+            material(),
+            "after the run, step {step}"
+        );
+        clock.run(&mut front);
+    }
+}
+
+// IWN-089A (Q-2544): closing the window during a run ends it: the server's close lands a few frames into the run, and
+// the outcome's text and sound, held until then, come at once, and only once.
+#[test]
+fn iwn_089a_q2544_closing_during_a_run_gives_the_text_and_the_sound_at_once() {
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, 4);
+    let close = ServerMessage::NpcWindowClose {
+        npc: NPC,
+        window: NpcWindow::Service,
+        code: None,
+        detail: None,
+    };
+    let (mut front, mut clock, _log) =
+        start_run_with(run_script(vec![(0, reply), (3, close)]), RUN, sound_table);
+    stage(&mut front, &mut clock);
+    let mut probe = SoundProbe {
+        front: &mut front,
+        sounds: Vec::new(),
+    };
+    probe.click(&mut clock, "btn_ok");
+    probe_reply(&mut probe, &mut clock, "close");
+    let mut steps = 0;
+    while service_open(probe.front) {
+        assert!(
+            !run_frames_shown(probe.front).is_empty(),
+            "step {steps}: the run plays"
+        );
+        assert_eq!(probe.outcome_lines(), 0, "step {steps}");
+        assert_eq!(played(&probe), 0, "step {steps}");
+        steps += 1;
+        assert!(steps < RUN_FRAMES.len() * 6, "the window closes during the run");
+        clock.run(&mut probe);
+    }
+    assert!(steps > 0, "the run had begun");
+    for step in 0..30 {
+        assert_eq!(probe.outcome_lines(), 1, "after the close, step {step}");
+        assert_eq!(played(&probe), 1, "after the close, step {step}");
+        clock.run(&mut probe);
+    }
+}
+
+/// IWN-089A (Q-2547): the run fixture's run with `fade = 5`.
+fn fading_run() -> String {
+    let run = RUN.replace("cover = 'img_cover' }", "cover = 'img_cover', fade = 5 }");
+    assert_ne!(run, RUN);
+    run
+}
+
+/// The frames of a run of `count` frames that show.
+fn frames_shown_of(front: &FrontRuntime, count: usize) -> Vec<usize> {
+    (0..count).filter(|&frame| run_frame(front, frame)).collect()
+}
+
+// IWN-089A (Q-2547): with `fade = 5`, 31 frames, `iwn.service_frame` 0.1 and the reply in at once, from sending: frame
+// 1 and the cover clear at 0.0; the cover 1/5 fuller at each of 0.1 to 0.5; frame 2 at 0.6 and frame 31 at 3.5; the
+// full cover alone at 3.6; the outcome (result and text) at 3.7 with the cover at 4/5, down a fifth each frame time to
+// clear at 4.1, still locked; over at 4.2. Checked at every frame (six to a frame time at 60 Hz).
+#[test]
+fn iwn_089a_q2547_a_fade_of_5_over_31_frames_keeps_its_timeline_from_sending() {
+    const FRAMES: usize = 31;
+    let names: Vec<_> = (0..FRAMES)
+        .map(|frame| format!("'group_img_load_{frame}'"))
+        .collect();
+    let run = format!(
+        "run = {{ frames = [{}], group = 'group_fx', cover = 'img_cover', fade = 5 }}",
+        names.join(", ")
+    );
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, 1);
+    let (mut front, mut clock, log) = start_run_in(run_script(vec![(0, reply)]), &run, &[1; FRAMES], |_| {});
+    stage(&mut front, &mut clock);
+    click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+    assert_eq!(
+        item_messages(&log),
+        vec![service_request(0, ServiceAction::Perform)]
+    );
+    // The click's release sent the request; frame n after it is n / 60 s from sending.
+    for n in 1..=43 * 6 {
+        clock.run(&mut front);
+        let slot = n / 6;
+        let frames = match slot {
+            0..=5 => vec![0],
+            6..=35 => vec![slot - 5],
+            _ => Vec::new(),
+        };
+        assert_eq!(frames_shown_of(&front, FRAMES), frames, "frame {n}");
+        let alpha = match slot {
+            0..=5 => Some(slot as u32 * 51),
+            6..=36 => Some(255),
+            37..=41 => Some((41 - slot as u32) * 51),
+            _ => None,
+        };
+        assert_eq!(cover_alpha(&mut front), alpha, "frame {n}");
+        assert_eq!(run_visible(&front, "group_fx/img_cover"), slot <= 41, "frame {n}");
+        let outcome = slot >= 37;
+        assert_eq!(
+            lines(&front, "Service complete"),
+            usize::from(outcome),
+            "frame {n}"
+        );
+        assert_eq!(icon_in(&mut front, "result").is_some(), outcome, "frame {n}");
+        assert_eq!(
+            enabled(&front, "btn_cancel"),
+            slot >= 42,
+            "frame {n}: locked to the end"
+        );
+    }
+}
+
+// IWN-089A (Q-2547): with a fade the first frame waits for a late reply (0.8 s, after the 0.6 s at which the second
+// frame would show): it stays, and the second shows on the reply's frame, the third one frame time later; then the
+// full cover stands alone for a frame time before the outcome comes.
+#[test]
+fn iwn_089a_q2547_a_late_reply_keeps_the_first_frame_and_brings_the_second() {
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, 1);
+    let (mut front, mut clock, _log) = start_run_with(run_script(vec![(24, reply)]), &fading_run(), |_| {});
+    stage(&mut front, &mut clock);
+    click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+    let mut n = 0;
+    loop {
+        clock.run(&mut front);
+        n += 1;
+        assert!(n < 90, "no reply");
+        if run_frames_shown(&front) != [0] {
+            break;
+        }
+        assert_eq!(lines(&front, "Service complete"), 0, "frame {n}");
+    }
+    assert!(
+        n > 36,
+        "frame {n}: the second frame waits for the reply, past 0.6 s"
+    );
+    assert!(n <= 56, "frame {n}: the reply is due at 0.8 s");
+    assert_eq!(
+        run_frames_shown(&front),
+        [1],
+        "the second frame shows with the reply"
+    );
+    assert_eq!(cover_alpha(&mut front), Some(255));
+    run_frames(&mut front, &mut clock, 6);
+    assert_eq!(run_frames_shown(&front), [2], "one frame time later");
+    run_frames(&mut front, &mut clock, 6);
+    assert!(run_frames_shown(&front).is_empty(), "the cover alone");
+    assert_eq!(cover_alpha(&mut front), Some(255));
+    assert_eq!(lines(&front, "Service complete"), 0, "not yet");
+    run_frames(&mut front, &mut clock, 6);
+    assert_eq!(cover_alpha(&mut front), Some(204), "the first step back");
+    assert_eq!(lines(&front, "Service complete"), 1, "the outcome comes with it");
+}
+
+// IWN-089A (Q-2547): a reply without an animation that lands during a fade-in (0.2 s after sending, the first frame
+// showing and the cover part full) ends the run at once: on its frame no frame shows, the group and cover are hidden,
+// the lock is gone and its result shows.
+#[test]
+fn iwn_089a_q2547_a_reply_without_an_animation_ends_the_fade_in_at_once() {
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, 3);
+    let (mut front, mut clock, _log) = start_run_with(run_script(vec![(6, reply)]), &fading_run(), |_| {});
+    stage(&mut front, &mut clock);
+    click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+    let mut n = 0;
+    loop {
+        clock.run(&mut front);
+        n += 1;
+        assert!(n < 40, "no reply");
+        if icon_in(&mut front, "result").is_some() {
+            break;
+        }
+        assert_eq!(run_frames_shown(&front), [0], "frame {n}: the fade-in");
+        assert!(!enabled(&front, "btn_cancel"), "frame {n}: locked");
+    }
+    assert!(
+        n > 6,
+        "frame {n}: the reply lands during the fade-in, the cover part full"
+    );
+    assert!(run_frames_shown(&front).is_empty(), "frame {n}");
+    assert!(!run_visible(&front, "group_fx"), "frame {n}");
+    assert!(!run_visible(&front, "group_fx/img_cover"), "frame {n}");
+    assert_eq!(cover_alpha(&mut front), None, "frame {n}");
+    assert!(enabled(&front, "btn_cancel"), "frame {n}: unlocked");
+}
+
+// IWN-089A (Q-2544): without a fade the cover draws full from the reply through the last frame, and is gone with the
+// frames on the frame after it, when the outcome comes; the lock ends there too.
+#[test]
+fn iwn_089a_q2544_without_a_fade_the_cover_is_full_and_gone_with_the_last_frame() {
+    let (mut front, mut clock) = perform_run(1, "no fade");
+    for step in 0..RUN_FRAMES.len() * 6 {
+        assert_eq!(cover_alpha(&mut front), Some(255), "step {step}");
+        assert_eq!(lines(&front, "Service complete"), 0, "step {step}");
+        clock.run(&mut front);
+    }
+    assert!(run_frames_shown(&front).is_empty());
+    assert_eq!(cover_alpha(&mut front), None);
+    assert!(!run_visible(&front, "group_fx/img_cover"));
+    assert!(enabled(&front, "btn_cancel"));
+    assert_eq!(lines(&front, "Service complete"), 1);
 }

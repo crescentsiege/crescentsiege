@@ -17,12 +17,12 @@ use cs_ui::{
 use cs_world::effects::random::Pcg32;
 
 use self::{
-    playback::{Cover, Playback, Roulette, Timings},
+    playback::{Alpha, Cover, Playback, Roulette, Timings},
     rows::{Animation, Row, Text},
 };
 use super::{
     Windows,
-    core::{self, Cell, Core, Data, Gesture, Place, Source, place, pos},
+    core::{self, Cell, Core, Data, Gesture, Place, Places, Source, place, pos},
     inventory::{self, Effect},
     moves::AreaKind,
     npc::controls,
@@ -82,6 +82,13 @@ struct Session {
     playback: Option<Playback>,
     roulette: Option<Roulette>,
     cover: Cover,
+    /// IWN-089A (Q-2544): the opacity a run's cover draws with.
+    alpha: Alpha,
+    /// IWN-089A (Q-2544): a run's outcome, held until its last frame.
+    held: Option<Held>,
+    /// The time of the frame being handled, kept from `observe`, `reconcile` and `input`, so a request sent from a box
+    /// answer starts a run's clock on its own frame (IWN-089A, Q-2547).
+    now: f64,
     result: Option<ResultItem>,
     settled_prompt: Option<Option<String>>,
     rolling_prompt: bool,
@@ -97,6 +104,37 @@ struct Request {
     seq: u16,
     action: ServiceAction,
     failure_matches: Vec<bool>,
+    /// IWN-089A (Q-2544): with a run, the bag copy as the window showed it when the request was sent.
+    slots: Option<Places>,
+}
+
+/// What an `ok` reply's outcome changes beyond the result: the staging (after `perform`), the prompt, the outcome's
+/// text line (string ID, text, colour) and its sound.
+#[derive(Debug)]
+struct Outcome {
+    perform: bool,
+    prompt: Option<String>,
+    line: Option<(String, String, u32)>,
+    sound: Option<String>,
+}
+
+impl Outcome {
+    /// Prints the outcome's text line and plays its sound, once.
+    fn notify(&mut self, core: &mut Core) {
+        if let Some((id, text, colour)) = self.line.take() {
+            core.notice_from(&id, text, colour);
+        }
+        core.sounds.extend(self.sound.take());
+    }
+}
+
+/// IWN-089A (Q-2544): an outcome a run holds until its last frame is over. Until then the window shows the bag copy
+/// as it was when the request was sent, so the inputs stay in their cells under the cover however the reply changed
+/// the copy.
+#[derive(Debug)]
+struct Held {
+    slots: Places,
+    outcome: Outcome,
 }
 
 impl Request {
@@ -192,8 +230,9 @@ impl Service {
                 let Some(request) = session.request.take() else {
                     return Vec::new();
                 };
-                session.rolling_prompt = false;
+                session.now = now;
                 if *code != ItemCode::Ok {
+                    session.rolling_prompt = false;
                     let row = matching_failure(&session.rules.failures, &request.failure_matches, *code);
                     let text = match (detail, row) {
                         (Some(detail), _) => Some(data.detail_text(detail)),
@@ -209,37 +248,32 @@ impl Service {
                     session.settled_prompt = Some(text);
                     return Vec::new();
                 }
-                if *action == ServiceAction::Perform {
-                    session.staged.clear();
-                    session.clear_text = true;
-                }
-                let mut animation = Animation::None;
-                session.settled_prompt = Some(None);
                 // IWN-089 (Q-1870): a preview changes nothing, so it plays no frames, opens the covers at once
                 // and skips the outcome's text and sound; only its result shows.
                 let outcome = (*action == ServiceAction::Perform)
                     .then(|| session.row.outcomes.iter().find(|row| row.id == *outcome))
                     .flatten();
-                if let Some(outcome) = outcome {
-                    if let Some(text) = &outcome.text {
-                        session.settled_prompt = Some(data.text(text, &[]));
-                        core.line(data, text, outcome.colour);
-                    }
-                    if let Some(sound) = outcome.sound.and_then(|id| data.sound_id(id)) {
-                        core.sounds.push(sound.to_owned());
-                    }
-                    animation = outcome.animation;
-                }
+                let animation = outcome.map_or(Animation::None, |outcome| outcome.animation);
+                let effects = Outcome {
+                    perform: *action == ServiceAction::Perform,
+                    prompt: outcome
+                        .and_then(|outcome| outcome.text.as_deref())
+                        .and_then(|id| data.text(id, &[])),
+                    line: outcome.and_then(|outcome| {
+                        let id = outcome.text.as_ref()?;
+                        Some((id.clone(), data.text(id, &[])?, outcome.colour))
+                    }),
+                    sound: outcome
+                        .and_then(|outcome| outcome.sound)
+                        .and_then(|id| data.sound_id(id))
+                        .map(str::to_owned),
+                };
                 // IWN-089A (Q-2414): with a `run`, its frames play for a success and a failure alike; missing ones are
                 // skipped without extending the lock.
                 let frames: Vec<_> = if animation == Animation::None {
                     Vec::new()
-                } else if let Some(run) = &session.rules.run {
-                    (0..=u8::MAX)
-                        .zip(run.frame_paths())
-                        .filter(|(_, path)| windows.control(ui, &session.row.window, path).is_some())
-                        .map(|(index, _)| index)
-                        .collect()
+                } else if session.rules.run.is_some() {
+                    session.run_frames(ui, windows)
                 } else if let Some(prefix) = frame_prefix(animation) {
                     (0..=18)
                         .filter(|n| {
@@ -251,20 +285,51 @@ impl Service {
                 } else {
                     Vec::new()
                 };
-                session.playback = (animation != Animation::None).then_some(Playback {
-                    start: now,
-                    frames,
-                    animation,
-                    opens: session.rules.run.is_none(),
+                // IWN-089A (Q-2547): a run with a fade started on sending goes on with the reply's animation; any other
+                // reply ends it at once, whatever its cover shows.
+                let started = session
+                    .playback
+                    .take()
+                    .filter(|playback| playback.reply.is_none());
+                session.playback = (animation != Animation::None).then(|| match started {
+                    Some(mut playback) => {
+                        playback.animation = animation;
+                        playback.reply = Some(now);
+                        playback
+                    }
+                    None => Playback {
+                        start: now,
+                        frames,
+                        animation,
+                        opens: session.rules.run.is_none(),
+                        fade: 0,
+                        reply: Some(now),
+                    },
                 });
-                session.cover = session.playback.as_ref().map_or(Cover::Hidden, |playback| {
-                    playback.cover(Timings::new(data.profile), now)
-                });
+                let timings = Timings::new(data.profile);
+                session.cover = session
+                    .playback
+                    .as_ref()
+                    .map_or(Cover::Hidden, |playback| playback.cover(timings, now));
+                session.alpha = session
+                    .playback
+                    .as_ref()
+                    .map_or(Alpha::FULL, |playback| playback.alpha(timings, now));
                 session.result = result.clone().map(|item| ResultItem {
                     item,
                     action: *action,
                     animation,
                 });
+                // IWN-089A (Q-2544): with a run the whole outcome waits for its last frame, the inputs staying in
+                // their cells under the cover; without one, or with no frame to play, it comes with the reply.
+                if session.rules.run.is_some() && matches!(session.cover, Cover::Frame(..)) {
+                    session.held = Some(Held {
+                        slots: request.slots.unwrap_or_else(|| core.copy.slots.clone()),
+                        outcome: effects,
+                    });
+                } else {
+                    session.settle(core, effects);
+                }
                 Vec::new()
             }
             _ => Vec::new(),
@@ -300,6 +365,9 @@ impl Service {
             playback: None,
             roulette: None,
             cover: Cover::Hidden,
+            alpha: Alpha::FULL,
+            held: None,
+            now: 0.0,
             result: None,
             settled_prompt: None,
             rolling_prompt: false,
@@ -320,6 +388,10 @@ impl Service {
         let Some(session) = self.session.take() else {
             return Vec::new();
         };
+        // IWN-089A (Q-2544): closing the window during a run ends it; its outcome's text and sound come at once.
+        if let Some(mut held) = session.held {
+            held.outcome.notify(core);
+        }
         controls::close(core, ui, session.window, false);
         ui.set_keep_entry_focus(session.window, false);
         if let Some(help) = session.help {
@@ -359,6 +431,7 @@ impl Service {
         let Some(session) = &mut self.session else {
             return Vec::new();
         };
+        session.now = now;
         if !controls::showing(ui, session.window)
             && session.help.is_none_or(|help| !controls::showing(ui, help))
         {
@@ -369,25 +442,40 @@ impl Service {
             .as_ref()
             .is_some_and(|request| !core.pending(request.seq))
         {
-            // A failed send or timed-out reply releases the covers and keeps valid inputs.
+            // A failed send or timed-out reply releases the covers and keeps valid inputs; a run started on sending
+            // ends with it (IWN-089A, Q-2547).
             session.request = None;
             session.cover = Cover::Hidden;
+            session.alpha = Alpha::FULL;
+            session.playback = None;
         }
-        if session.roulette.is_none() && session.request.is_none() && !session.confirming {
+        if session.roulette.is_none()
+            && session.request.is_none()
+            && session.held.is_none()
+            && !session.confirming
+        {
             // IWN-088 (Q-2173, Q-2177): with no roll, request or confirm box left, no reply will settle
             // the roll (Stop's box declined, nothing sent, or a timeout), so the rolling prompt and its
             // hidden result cover end.
             session.rolling_prompt = false;
         }
-        if session.request.is_none() && session.revision != core.copy.revision {
-            session.rebuild(core, data);
-        }
         let timings = Timings::new(data.profile);
         if let Some(playback) = &session.playback {
             session.cover = playback.cover(timings, now);
+            session.alpha = playback.alpha(timings, now);
             if session.cover == Cover::Hidden {
                 session.playback = None;
             }
+        }
+        // IWN-089A (Q-2544, Q-2547): when the last frame's time is over (with a fade, the cover's time alone after it
+        // too), the held outcome comes on this frame, as the cover begins to clear.
+        if matches!(session.cover, Cover::Clearing(_) | Cover::Hidden)
+            && let Some(held) = session.held.take()
+        {
+            session.settle(core, held.outcome);
+        }
+        if session.request.is_none() && session.held.is_none() && session.revision != core.copy.revision {
+            session.rebuild(core, data);
         }
         session.advance_roulette(ui, windows, timings, (now, random));
         Vec::new()
@@ -439,6 +527,7 @@ impl Service {
         (now, metrics, random): (f64, &mut impl cs_ui::text::TextMetrics, &mut Pcg32),
     ) -> Option<Vec<Effect>> {
         let session = self.session.as_mut()?;
+        session.now = now;
         if core.count.is_some() {
             return None;
         }
@@ -646,6 +735,8 @@ impl Session {
         self.request = None;
         self.confirming = false;
         self.cover = Cover::Hidden;
+        self.alpha = Alpha::FULL;
+        self.held = None;
         self.playback = None;
         self.roulette = None;
         self.result = None;
@@ -655,16 +746,44 @@ impl Session {
     }
 
     /// The result as the window shows it: its icon in the result cell, its overlay (`img_upgrade`, else `img_result`)
-    /// and its final name. IWN-089A (Q-2414, #225): a run plays its frames, "then all are hidden and the result
-    /// shows", so while a frame shows the reply's result waits, for a success and a failure alike; the window looks
-    /// as with no result until the last frame. The result still holds its bag place, so the copy does not show it
-    /// meanwhile. A reply that plays no frames (a preview, an outcome without animation) shows at once, and IWN-089's
-    /// covers open over a result already in its cell.
+    /// and its final name. IWN-089A (Q-2414, #225, Q-2544): a run plays its frames, "then all are hidden and the
+    /// result shows", so while its outcome is held the reply's result waits, for a success and a failure alike; the
+    /// window looks as with no result until the last frame. A reply that plays no frames (a preview, an outcome
+    /// without animation) shows at once, and IWN-089's covers open over a result already in its cell.
     fn shown_result(&self) -> Option<&ResultItem> {
-        if self.rules.run.is_some() && matches!(self.cover, Cover::Frame(..)) {
+        if self.held.is_some() {
             return None;
         }
         self.result.as_ref()
+    }
+
+    /// The outcome comes: after `perform` the inputs leave their cells, the prompt changes, the outcome's text prints
+    /// and its sound plays.
+    fn settle(&mut self, core: &mut Core, mut outcome: Outcome) {
+        self.rolling_prompt = false;
+        if outcome.perform {
+            self.staged.clear();
+            self.clear_text = true;
+        }
+        self.settled_prompt = Some(outcome.prompt.take());
+        outcome.notify(core);
+    }
+
+    /// IWN-089A (Q-2414): the indices of the run's frames the layout has; missing ones are skipped.
+    fn run_frames(&self, ui: &WindowManager, windows: &Windows) -> Vec<u8> {
+        self.rules.run.as_ref().map_or_else(Vec::new, |run| {
+            (0..=u8::MAX)
+                .zip(run.frame_paths())
+                .filter(|(_, path)| windows.control(ui, &self.row.window, path).is_some())
+                .map(|(index, _)| index)
+                .collect()
+        })
+    }
+
+    /// The bag copy as the window shows it: while a run holds its outcome, as it was when the request was sent
+    /// (IWN-089A, Q-2544).
+    fn slots<'a>(&'a self, core: &'a Core) -> &'a Places {
+        self.held.as_ref().map_or(&core.copy.slots, |held| &held.slots)
     }
 
     fn result_cells(&self, ui: &WindowManager, windows: &Windows) -> Vec<NodeId> {
@@ -779,16 +898,15 @@ impl Session {
             .collect()
     }
 
-    fn staged_item<'a>(&self, core: &'a Core, staged: &ServiceInput) -> Option<&'a ItemInst> {
-        core.copy
-            .slots
+    fn staged_item<'a>(&'a self, core: &'a Core, staged: &ServiceInput) -> Option<&'a ItemInst> {
+        self.slots(core)
             .get(&place(staged.pos))
             .filter(|item| item.serial == staged.serial)
     }
 
     fn copy_item(&self, core: &Core, at: Place) -> Option<ItemInst> {
-        let mut item = core.copy.slots.get(&at)?.clone();
-        if self.result.as_ref().is_some_and(|result| {
+        let mut item = self.slots(core).get(&at)?.clone();
+        if self.shown_result().is_some_and(|result| {
             result.action == ServiceAction::Perform
                 && result.item.pos.is_some_and(|pos| place(pos) == at)
                 && result.item.inst.serial == item.serial
@@ -965,7 +1083,11 @@ impl Session {
     fn rebuild(&mut self, core: &Core, data: &Data<'_>) {
         self.revision = core.copy.revision;
         for (cell, staged) in mem::take(&mut self.staged) {
-            if let Some(item) = self.staged_item(core, &staged)
+            if let Some(item) = core
+                .copy
+                .slots
+                .get(&place(staged.pos))
+                .filter(|item| item.serial == staged.serial)
                 && self.validate(core, data, cell, place(staged.pos), item) == Ok(staged.count)
             {
                 self.staged.insert(cell, staged);
@@ -1057,12 +1179,37 @@ impl Session {
                 row.when.is_empty() || context.as_ref().is_some_and(|ctx| data.matches(&row.when, ctx))
             })
             .collect();
+        let run = self.rules.run.as_ref();
         self.request = Some(Request {
             seq,
             action,
             failure_matches,
+            slots: (run.is_some() && action == ServiceAction::Perform).then(|| core.copy.slots.clone()),
         });
         self.cover = Cover::Closed;
+        self.alpha = Alpha::FULL;
+        // IWN-089A (Q-2547): with a fade the run's clock starts on sending: the first frame shows at once, the cover
+        // clear.
+        let fade = run.map_or(0, |run| run.fade);
+        let frames = if fade > 0 {
+            self.run_frames(ui, windows)
+        } else {
+            Vec::new()
+        };
+        if !frames.is_empty() {
+            let playback = Playback {
+                start: self.now,
+                animation: Animation::None,
+                frames,
+                opens: false,
+                fade,
+                reply: None,
+            };
+            let timings = Timings::new(data.profile);
+            self.cover = playback.cover(timings, self.now);
+            self.alpha = playback.alpha(timings, self.now);
+            self.playback = Some(playback);
+        }
         vec![Effect::WindowRequest {
             message: ClientMessage::ServiceRequest {
                 seq,
@@ -1625,7 +1772,12 @@ impl Service {
                 controls.draw_control_tree(tree, group, &parts, list)?;
             }
             if let Some(cover) = run.cover.filter(|&node| tree.is_visible(node)) {
+                // IWN-089A (Q-2544): the cover draws at its fade's opacity, stepping linearly.
+                let first = list.quads.len();
                 controls.draw_control_tree(tree, cover, &[], list)?;
+                for quad in list.quads.iter_mut().skip(first) {
+                    quad.colour = session.alpha.apply(quad.colour);
+                }
             }
         }
         if let Some(frame) = frame.filter(|&node| tree.is_visible(node)) {

@@ -128,7 +128,8 @@ const QUESTS: &[WindowSpec] = &[
     ),
 ];
 
-// Quest tracking, helper events and quest notices (NQP-049 to NQP-053).
+// Quest tracking, helper events and quest notices (NQP-049 to NQP-053); the tracker's fold templates, title button,
+// pages and background (NQP-049A, optional: [TRACKER_OPTIONAL]).
 const QUEST_HELPER: &[WindowSpec] = &[WindowSpec::descendants(
     "quest_tracker",
     &[
@@ -142,9 +143,33 @@ const QUEST_HELPER: &[WindowSpec] = &[WindowSpec::descendants(
         "btn_line_title",
         "img_middle",
         "img_bottom",
+        "btn_line_open",
+        "btn_line_close",
+        "btn_line_quest",
+        "bar_page",
+        "btn_page_prev",
+        "btn_page_next",
+        "text_page",
+        "btn_back",
+        "img_back",
     ],
     &[],
 )];
+
+/// NQP-049A (Q-2545): the tracker's optional controls. The rows are drawn without any fold button, so
+/// `btn_line_title` is optional too: a layout may have `btn_line_open` and `btn_line_close` in its place, or none.
+pub const TRACKER_OPTIONAL: &[&str] = &[
+    "btn_line_title",
+    "btn_line_open",
+    "btn_line_close",
+    "btn_line_quest",
+    "bar_page",
+    "btn_page_prev",
+    "btn_page_next",
+    "text_page",
+    "btn_back",
+    "img_back",
+];
 
 // Party members, invites and vitals (NQP-060 to NQP-069).
 const PARTY: &[WindowSpec] = &[WindowSpec::descendants(
@@ -919,6 +944,8 @@ pub fn expand<T: Tree>(
             Optional { rule: "NQP-032A" }
         } else if name == "helper" && GUIDE_SEARCH.contains(&path) {
             Optional { rule: "NQP-048" }
+        } else if name == "quest_tracker" && TRACKER_OPTIONAL.contains(&path) {
+            Optional { rule: "NQP-049A" }
         } else if name == "task_bar" && !profile.front_data().windows.contains_key("task_bar_sub") {
             Optional { rule: "HLP-020" }
         } else if kinds_in_editor && matches!(path, "grp_note_edit/btn_kind" | "grp_kind") {
@@ -1670,5 +1697,38 @@ rect=[0,0,40,20]
             bound.contains_key("img_picture") && bound.contains_key("txt_levels"),
             "{bound:?}"
         );
+    }
+
+    /// NQP-049A (Q-2545): the tracker's fold templates, title button, page controls and background are optional,
+    /// `btn_line_title` too: missing, they are reported under the rule and are not required; present, they bind.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn nqp_049a_q2545_tracker_templates_pages_and_background_are_optional_controls() {
+        let profile = bound_profile("", "");
+        let empty = layout("");
+        let tree = LayoutTree::new(&empty);
+        let missing = expand(&tree, &profile, "quest_tracker", 1, None);
+        let optional: Vec<_> = missing.missing_optional().collect();
+        for &path in TRACKER_OPTIONAL {
+            assert!(optional.contains(&(path, "NQP-049A")), "{path}: {optional:?}");
+            assert!(!missing.missing_required().any(|found| found == path), "{path}");
+        }
+        assert!(missing.missing_required().any(|found| found == "txt_line"));
+        let full = layout(
+            "[[root.children]]\nid='btn_line_open'\nkind='button'\nrect=[0,0,10,10]\n\
+             [[root.children]]\nid='btn_line_close'\nkind='button'\nrect=[0,0,10,10]\n\
+             [[root.children]]\nid='btn_line_quest'\nkind='button'\nrect=[10,0,90,10]\n\
+             [[root.children]]\nid='bar_page'\nkind='window'\nrect=[0,50,100,60]\n\
+             [[root.children.children]]\nid='btn_page_prev'\nkind='button'\nrect=[0,0,10,10]\n\
+             [[root.children.children]]\nid='btn_page_next'\nkind='button'\nrect=[20,0,30,10]\n\
+             [[root.children.children]]\nid='text_page'\nkind='text'\nrect=[10,0,20,10]\nfont={role='ui',size=12}\n\
+             [[root.children]]\nid='btn_back'\nkind='button'\nrect=[90,0,100,10]\n\
+             [[root.children]]\nid='img_back'\nkind='image'\ntexture='ui/back.ktx2'\nrect=[0,0,100,60]\n",
+        );
+        let tree = LayoutTree::new(&full);
+        let bound = expand(&tree, &profile, "quest_tracker", 1, None).controls();
+        for path in TRACKER_OPTIONAL.iter().filter(|path| **path != "btn_line_title") {
+            assert!(bound.contains_key(*path), "{path}: {bound:?}");
+        }
     }
 }

@@ -1,6 +1,9 @@
 //! TST-051 (Q-2324): CS's event line against the reference runs of the same sequence, over a matrix row's window.
 //! TST-051A (Q-2346): the reference times less the recording's delay, and CS's action ends and starts as spans.
 //! TST-051A item 4 (Q-2363): events are paired within their kind, first with first, and each pair held to its limit.
+//! TST-051A item 6 (Q-2550): the takes are grouped by their own counts, and CS passes when it is like one group.
+//! TST-051 (Q-2552): a swing whose clip no take plays is left uncovered with what only its clip's length decides, and
+//! the row names the take whose clips a replay plays.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +35,9 @@ pub const DRAW_LATENESS: f64 = 0.23;
 /// time (`periodic`) may come, the limit included: the reference client notices a due tick up to 0.2 s late. A later
 /// one has the limit alone.
 pub const PERIODIC_EARLINESS: f64 = 0.2;
+/// TST-051A item 12 (Q-2554): how much earlier than TST-051 allows CS's `damage`, `miss` or `mp_used` that answers
+/// a `ProjectileHit` (`projectile`) may come, on top of the limit: two frames. A later one has the limit alone.
+pub const PROJECTILE_EARLINESS: f64 = 2.0 * FRAME;
 
 /// A row's verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -118,27 +124,54 @@ pub struct Outcome {
     /// CS's compared events in the window, less the ones not covered.
     pub compared: usize,
     pub differences: Vec<Difference>,
-    /// CS's events of a swing whose clip no reference run's same swing plays.
+    /// CS's events of a swing whose clip no reference run's same swing plays: its start, hits and end, and the start
+    /// that follows its end without naming a step (TST-051, Q-2552).
     pub not_covered: Vec<Event>,
     pub widened: Vec<Widened>,
     pub missed_frames: Vec<MissedFrames>,
     /// The number of reference runs (takes).
     pub runs: usize,
-    /// TST-051A item 6 (Q-2368): the reference runs compared (from 1): those whose count of every kind in the window is
-    /// CS's own, or the nearest one when none is.
+    /// TST-051A item 6 (Q-2368, Q-2550): the reference runs compared (from 1): the group of takes the row passes by,
+    /// or, when no group passes, the one with the fewest differences.
     pub takes: Vec<usize>,
-    /// The take compared when no reference run holds CS's count of every kind, with the number of events its counts
-    /// differ by: the row fails with its differences.
+    /// The first take of the group shown when no group holds CS's count of every kind, with the number of events its
+    /// counts differ by: the row fails with the group's differences.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nearest: Option<Nearest>,
+    /// TST-051A item 6 (Q-2550): the takes grouped by their own count of every kind, in the order of their first take.
+    pub groups: Vec<TakeGroup>,
+    /// TST-051 (Q-2552): where a swing is left uncovered, the play that covers it: the sequence played again with the
+    /// swing clips of the row's first take that names them, in their order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<Replay>,
 }
 
-/// TST-051A item 6: the reference run nearest to CS when none holds CS's count of every kind: the one whose counts
-/// differ from CS's by the fewest events (the sum over the kinds of the difference in count), the first of equals.
+/// TST-051 (Q-2552): a play of the sequence with a take's swing clips: the take (from 1), and the clips its swings
+/// play over its whole line as recorded, in their order. A swing past them is drawn as always.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Replay {
+    pub run: usize,
+    pub clips: Vec<String>,
+}
+
+/// TST-051A item 6: the take named when no group holds CS's count of every kind: the first of the group shown, with
+/// the events its counts differ from CS's by (the sum over the kinds of the difference in count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Nearest {
     pub run: usize,
     pub counted: usize,
+}
+
+/// TST-051A item 6 (Q-2550): a group of the takes whose own count of every kind, `action_end` and `action_start`
+/// included, is the same, and how CS compares with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TakeGroup {
+    /// Its takes (from 1).
+    pub takes: Vec<usize>,
+    /// The events its counts differ from CS's by once CS's joins left over (item 7) are out: 0 where they are CS's.
+    pub counted: usize,
+    /// The differences of CS's comparison with the group's takes.
+    pub differences: usize,
 }
 
 /// One reference run's comparison with CS's line before the takes are chosen.
@@ -151,6 +184,53 @@ struct Take {
     messages: Vec<Difference>,
     /// The measure of each CS event it pairs, by the event's index.
     measures: Vec<(usize, Measure)>,
+    /// CS's events it leaves out as a swing's whose clip its same swing does not play (TST-051).
+    unmatched: BTreeSet<usize>,
+    /// CS's events of the joins left over against it (item 7).
+    left_over: BTreeSet<usize>,
+}
+
+/// TST-051A item 6 (Q-2550): CS's comparison with one group of takes.
+#[derive(Default)]
+struct Judged {
+    /// The takes compared (from 0): the group's whose counts differ from CS's by the fewest events, which is all of
+    /// them unless a swing's clip leaves some of a take's events out.
+    takes: Vec<usize>,
+    /// The events those takes' counts differ from CS's by.
+    counted: usize,
+    differences: Vec<Difference>,
+    widened: Vec<Widened>,
+    /// CS's events not covered: every take compared leaves them out, as a swing's whose clip its same swing does not
+    /// play or as a join left over, and one as the former.
+    uncovered: BTreeSet<usize>,
+}
+
+impl Judged {
+    /// The group's verdict on CS's line of `events` events.
+    fn status(&self, events: usize) -> Status {
+        if !self.differences.is_empty() {
+            Status::Fail
+        } else if !self.uncovered.is_empty() && self.uncovered.len() == events {
+            Status::NotCovered
+        } else {
+            Status::Pass
+        }
+    }
+
+    /// How near CS the group is beside `other` (`Less` is nearer), CS's line holding `events` events: a pass before a
+    /// row not covered before a failure, and of two failures the one with fewer differences per take compared, so
+    /// that a group of more takes is not charged for each of them showing the same difference.
+    fn nearer(&self, other: &Self, events: usize) -> std::cmp::Ordering {
+        let rank = |group: &Self| match group.status(events) {
+            Status::Pass => 0,
+            Status::NotCovered => 1,
+            Status::Fail => 2,
+        };
+        let per_take = |group: &Self, by: &Self| group.differences.len() * by.takes.len().max(1);
+        rank(self)
+            .cmp(&rank(other))
+            .then_with(|| per_take(self, other).cmp(&per_take(other, self)))
+    }
 }
 
 /// Whether `t` lies in the window `[from, to)`.
@@ -217,6 +297,72 @@ fn swings<'a>(events: impl IntoIterator<Item = (usize, &'a Event)>) -> Vec<Swing
     swings
 }
 
+/// TST-051 (Q-2552): the kinds before the next of which a swing's hits come.
+const AFTER_SWING: [&str; 3] = ["skill_used", "cast_started", "action_start"];
+
+/// TST-051 (Q-2552): the swings of `events` (each event with its index in the line, in the line's order) with what
+/// only their clip's length decides, which a swing whose clip no take plays leaves uncovered on both sides: its start,
+/// its hits (`damage` or `miss`) up to the next `skill_used`, `cast_started` or `action_start`, its end, and the
+/// `action_start` that follows its end without naming a step. Its end is its first `action_end` before that bound
+/// (the reading the comparison takes): a swing that runs into the next action with no rest the line shows has no end
+/// of its own, the joined action's end is the next action's, and the shots of that action (after their `skill_used`)
+/// are not its hits. The start that follows its end is the bound itself when it names no step; another bound (a
+/// `skill_used` before it, or a start that names a step) leaves none. A swing starts at each `action_start` that names
+/// its clip, as for [`swings`], so the two give the swings in the same order.
+fn chanced<'a>(events: impl IntoIterator<Item = (usize, &'a Event)>) -> Vec<Swing> {
+    let mut swings: Vec<Swing> = Vec::new();
+    // The open swing's state: whether its end has come.
+    let mut open: Option<bool> = None;
+    for (index, event) in events {
+        let kind = event.kind.as_str();
+        if let Some(ended) = open
+            && let Some(swing) = swings.last_mut()
+        {
+            match kind {
+                "damage" | "miss" => swing.members.push(index),
+                "action_end" if !ended => {
+                    swing.members.push(index);
+                    open = Some(true);
+                }
+                "action_start" if ended && event.step.is_none() => {
+                    swing.members.push(index);
+                    open = None;
+                }
+                _ if AFTER_SWING.contains(&kind) => open = None,
+                _ => {}
+            }
+        }
+        if kind == "action_start" && event.clip.is_some() {
+            swings.push(Swing {
+                clip: event.clip.clone(),
+                members: vec![index],
+            });
+            open = Some(false);
+        }
+    }
+    swings
+}
+
+/// TST-051 (Q-2552): the play that covers a swing left uncovered by chance: the first take, in their order, whose
+/// line in the window (`runs`, by take) names a swing's clip, with the clips the swings of its whole line as recorded
+/// (`recorded`) play, in time order, so CS's swings take them from the sequence's start. `None` when no take names
+/// one.
+fn covering_replay(recorded: &[Run], runs: &[Vec<Event>]) -> Option<Replay> {
+    let names = |event: &Event| event.kind == "action_start" && event.clip.is_some();
+    let run = runs.iter().position(|events| events.iter().any(names))?;
+    let mut line: Vec<&Event> = recorded
+        .get(run)?
+        .events
+        .iter()
+        .filter(|event| names(event))
+        .collect();
+    line.sort_by(|a, b| a.t.total_cmp(&b.t));
+    Some(Replay {
+        run: run + 1,
+        clips: line.into_iter().filter_map(|event| event.clip.clone()).collect(),
+    })
+}
+
 /// TST-051A item 4 (Q-2363): what an event is paired by within a reference run: its kind ([`Event::key`], so `damage`
 /// and `miss` are one), and for a kind that carries its line ([`WITH_MESSAGE`]: a `skill_used` names its skill there,
 /// a refusal its reason) the line's words, where the run gives the line on each of its events of the kind. A run that
@@ -230,6 +376,9 @@ struct Pairing<'a> {
 
 /// A side's compared events, each with its index in the side's line.
 type Entries<'a> = Vec<(usize, &'a Event)>;
+
+/// TST-051A item 6 (Q-2550): a take's own count of each [`Pairing`].
+type Counts<'a> = Vec<(Pairing<'a>, usize)>;
 
 /// A pair: CS's event, by its index in CS's line, the reference run's, and the pair before it in its pairing
 /// (TST-051A item 11, Q-2542).
@@ -545,7 +694,9 @@ impl Measure {
 /// the action ends or is cut to the end of its blend into the next clip (`until`); an `action_start` is seen up to
 /// [`START_LATENESS`] after its frame, a bow's draw by a skill's key up to [`DRAW_LATENESS`] (item 3, Q-2383). A
 /// periodic tick's `damage` (item 10, Q-2540) reaches [`PERIODIC_EARLINESS`] less its limit `base`, so that with the
-/// limit it may come [`PERIODIC_EARLINESS`] before the reference's. Every other event is a point.
+/// limit it may come [`PERIODIC_EARLINESS`] before the reference's. A `damage`, `miss` or `mp_used` that answers a
+/// `ProjectileHit` (item 12, Q-2554) reaches [`PROJECTILE_EARLINESS`], so it may come that much earlier than the
+/// limit allows. Every other event is a point.
 fn cs_span(event: &Event, base: f64) -> f64 {
     match event.kind.as_str() {
         "action_end" => event.until.map_or(0.0, |until| (until - event.t).max(0.0)),
@@ -554,6 +705,8 @@ fn cs_span(event: &Event, base: f64) -> f64 {
         "action_start" => START_LATENESS,
         // Q-2540: earlier only; a later tick has the limit alone.
         "damage" if event.periodic => (PERIODIC_EARLINESS - base).max(0.0),
+        // Q-2554: earlier only, on top of the limit; a later hit has the limit alone.
+        "damage" | "miss" | "mp_used" if event.projectile => PROJECTILE_EARLINESS,
         _ => 0.0,
     }
 }
@@ -736,7 +889,10 @@ fn without_short_rests(events: &[Event], cs: bool) -> Vec<Event> {
 /// first, so the window holds both lines on one clock. `windows` are the windows of every row over the sequence: an
 /// event caused by a key in another row's window is that row's, not this one's ([`belongs`]). Item 9 (Q-2437): before
 /// that, a rest too short to see is taken out of both lines ([`without_short_rests`]), and in CS's line a start inside
-/// the last end's span too (Q-2535).
+/// the last end's span too (Q-2535). Item 6 (Q-2550): the takes are grouped by their own count of every kind, and CS
+/// is compared with each group whose counts are its own once its joins left over are out ([`judge`]); the row passes
+/// by the first group that passes, else it shows the nearest ([`Judged::nearer`]). Q-2551: only the fitting groups
+/// that leave the fewest CS events uncovered are asked.
 pub fn compare_delayed(
     cs: &[Event],
     reference: &[Run],
@@ -745,6 +901,8 @@ pub fn compare_delayed(
     steps: &[f64],
     delay: f64,
 ) -> Outcome {
+    // Q-2552: the takes as recorded, whose swing clips a replay plays.
+    let recorded = reference;
     // TST-051A item 9 (Q-2437): on both sides, a rest under 0.1 s is none, read from the times as recorded.
     let rested: Vec<Run> = reference
         .iter()
@@ -764,9 +922,6 @@ pub fn compare_delayed(
         .collect();
     let cs_swings = swings(cs.iter().enumerate());
     let mut takes: Vec<Take> = Vec::new();
-    // By run: CS's events left out as a swing's whose clip the run's same swing does not play, and the joins left over.
-    let mut unmatched: Vec<BTreeSet<usize>> = Vec::new();
-    let mut left_out: Vec<BTreeSet<usize>> = Vec::new();
     for (run, events) in runs.iter().enumerate() {
         let ours: Vec<(usize, &Event)> = cs.iter().enumerate().collect();
         let theirs: Vec<(usize, &Event)> = events.iter().enumerate().collect();
@@ -781,10 +936,12 @@ pub fn compare_delayed(
         // TST-051 (Q-2392): only then are the swings matched by their order, so a join the take does not show (its two
         // swings are one once it is out) moves the clip match of no later swing. A swing is compared with the run only
         // when the run's swing of its order plays its clip; a side that does not know its clip compares with every run.
-        let their_swings = swings(theirs.iter().copied());
+        // Q-2552: one the run's swing does not match is left out on both sides with what only its clip's length decides
+        // ([`chanced`]).
+        let their_swings = chanced(theirs.iter().copied());
         let mut dropped_cs = BTreeSet::new();
         let mut dropped_reference = BTreeSet::new();
-        for (index, swing) in swings(ours.iter().copied()).iter().enumerate() {
+        for (index, swing) in chanced(ours.iter().copied()).iter().enumerate() {
             let Some(theirs) = their_swings.get(index) else {
                 continue;
             };
@@ -803,8 +960,6 @@ pub fn compare_delayed(
             .into_iter()
             .filter(|(index, _)| !dropped_reference.contains(index))
             .collect();
-        unmatched.push(dropped_cs);
-        left_out.push(left_over);
         let groups = by_pairing(&ours, &theirs);
         // TST-051A item 4 (Q-2363): within each pairing, first with first, and only where both sides have it as many
         // times: an event is never paired across a missing or an extra one.
@@ -814,6 +969,8 @@ pub fn compare_delayed(
             found: Vec::new(),
             messages: Vec::new(),
             measures: Vec::new(),
+            unmatched: dropped_cs,
+            left_over,
         };
         let found = &mut take.found;
         for (pairing, sides) in &groups {
@@ -902,47 +1059,18 @@ pub fn compare_delayed(
         }
         takes.push(take);
     }
-    // A CS event is not covered where every run leaves it out, as a swing's whose clip the run's same swing does not
-    // play or as a join left over, and one run as the former.
-    let uncovered: BTreeSet<usize> = (0..cs.len())
-        .filter(|index| {
-            unmatched.iter().any(|unmatched| unmatched.contains(index))
-                && unmatched
-                    .iter()
-                    .zip(&left_out)
-                    .all(|(unmatched, left_out)| unmatched.contains(index) || left_out.contains(index))
-        })
-        .collect();
-    // TST-051A item 6 (Q-2368): CS is like one take as a whole: it is compared with the takes whose count of every kind
-    // is its own, by their times; when none is, with the nearest, whose differences fail the row.
-    let matching: Vec<usize> = (0..takes.len())
-        .filter(|&run| takes.get(run).is_some_and(|take| take.counted == 0))
-        .collect();
-    let nearest = if matching.is_empty() {
-        takes
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, take)| take.counted)
-            .map(|(run, take)| Nearest {
-                run: run + 1,
-                counted: take.counted,
-            })
-    } else {
-        None
-    };
-    let chosen = nearest.map_or(matching, |nearest| vec![nearest.run - 1]);
-    let mut differences = Vec::new();
-    let mut measures: Vec<Vec<Measure>> = cs.iter().map(|_| Vec::new()).collect();
-    for (run, take) in takes.into_iter().enumerate() {
-        if !chosen.contains(&run) {
-            continue;
-        }
-        differences.extend(take.found);
-        differences.extend(take.messages);
-        for (index, measure) in take.measures {
-            if let Some(list) = measures.get_mut(index) {
-                list.push(measure);
-            }
+    // TST-051A item 6 (Q-2550): the takes are grouped by their own count of every kind, `action_end` and
+    // `action_start` included, before any join of item 7 is left over (a CS join is no take's own).
+    let mut groups: Vec<(Counts<'_>, Vec<usize>)> = Vec::new();
+    for (run, events) in runs.iter().enumerate() {
+        let theirs: Vec<(usize, &Event)> = events.iter().enumerate().collect();
+        let counts: Counts<'_> = by_pairing(&[], &theirs)
+            .into_iter()
+            .map(|(pairing, [_, side])| (pairing, side.len()))
+            .collect();
+        match groups.iter_mut().find(|(known, _)| *known == counts) {
+            Some((_, members)) => members.push(run),
+            None => groups.push((counts, vec![run])),
         }
     }
     // A swing's end is a pass when it matches any one reference take: the takes of one swing end at different times.
@@ -951,6 +1079,129 @@ pub fn compare_delayed(
         .flat_map(|swing| swing.members.iter().copied())
         .filter(|&index| cs.get(index).is_some_and(|event| event.kind == "action_end"))
         .collect();
+    let mut judged: Vec<Judged> = groups
+        .iter()
+        .map(|(_, members)| judge(&cs, &swing_ends, &takes, members))
+        .collect();
+    // CS is compared with each group whose counts are its own once item 7 has been applied, by that group's times
+    // alone, and the row passes when one group passes; when none passes, the group with the fewest differences is
+    // shown. Where no group has CS's counts (Q-2368), every group is a candidate, and the row fails.
+    let fitting = judged.iter().any(|group| group.counted == 0);
+    // Q-2551: of the fitting groups only those that leave the fewest CS events uncovered are asked, so a group whose
+    // takes play other swing clips than CS's never hides the failure of one that can be compared; a row is not
+    // covered only when no fitting group can be compared.
+    let fewest_uncovered = judged
+        .iter()
+        .filter(|group| group.counted == 0)
+        .map(|group| group.uncovered.len())
+        .min();
+    let shown = judged
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| {
+            !fitting || (group.counted == 0 && Some(group.uncovered.len()) == fewest_uncovered)
+        })
+        .min_by(|(_, a), (_, b)| a.nearer(b, cs.len()))
+        .map(|(index, _)| index);
+    let report: Vec<TakeGroup> = judged
+        .iter()
+        .map(|group| TakeGroup {
+            takes: group.takes.iter().map(|run| run + 1).collect(),
+            counted: group.counted,
+            differences: group.differences.len(),
+        })
+        .collect();
+    let shown = shown
+        .filter(|&index| index < judged.len())
+        .map(|index| judged.swap_remove(index))
+        .unwrap_or_default();
+    let nearest = shown.takes.first().filter(|_| !fitting).map(|&run| Nearest {
+        run: run + 1,
+        counted: shown.counted,
+    });
+    // TST-051 (Q-2552): a swing left uncovered asks for a play with the clips of the row's first take that names them.
+    let replay = if shown.uncovered.is_empty() {
+        None
+    } else {
+        covering_replay(recorded, &runs)
+    };
+    let missed_frames = reference
+        .iter()
+        .zip(&runs)
+        .enumerate()
+        .filter(|(_, (run, _))| run.frames_missed > 0)
+        .map(|(index, (run, events))| MissedFrames {
+            run: index + 1,
+            frames_missed: run.frames_missed,
+            events: events.clone(),
+        })
+        .collect();
+    let status = shown.status(cs.len());
+    let Judged {
+        takes: chosen,
+        differences,
+        widened,
+        uncovered,
+        ..
+    } = shown;
+    Outcome {
+        status,
+        compared: cs.len() - uncovered.len(),
+        differences,
+        not_covered: cs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| uncovered.contains(index))
+            .map(|(_, event)| event.clone())
+            .collect(),
+        widened,
+        missed_frames,
+        runs: runs.len(),
+        takes: chosen.iter().map(|run| run + 1).collect(),
+        nearest,
+        groups: report,
+        replay,
+    }
+}
+
+/// TST-051A item 6 (Q-2368, Q-2550): CS's line `cs` compared with the takes of one `group` (by their index in `takes`),
+/// by the times of that group's takes alone: those whose counts differ from CS's by the fewest events, as a swing's
+/// clip may leave some of a take's events out (TST-051). Their differences are the row's; a limit widens to their
+/// spread only, and a swing's end (`swing_ends`, by CS's index) passes when it matches any one of them.
+fn judge(cs: &[Event], swing_ends: &BTreeSet<usize>, takes: &[Take], group: &[usize]) -> Judged {
+    let counted = group
+        .iter()
+        .filter_map(|&run| takes.get(run))
+        .map(|take| take.counted)
+        .min()
+        .unwrap_or_default();
+    let chosen: Vec<usize> = group
+        .iter()
+        .copied()
+        .filter(|&run| takes.get(run).is_some_and(|take| take.counted == counted))
+        .collect();
+    let compared: Vec<&Take> = chosen.iter().filter_map(|&run| takes.get(run)).collect();
+    // A CS event is not covered where every take compared leaves it out, as a swing's whose clip the take's same swing
+    // does not play or as a join left over, and one take as the former.
+    let uncovered: BTreeSet<usize> = (0..cs.len())
+        .filter(|index| {
+            compared.iter().any(|take| take.unmatched.contains(index))
+                && compared
+                    .iter()
+                    .all(|take| take.unmatched.contains(index) || take.left_over.contains(index))
+        })
+        .collect();
+    let mut differences = Vec::new();
+    let mut measures: Vec<Vec<&Measure>> = cs.iter().map(|_| Vec::new()).collect();
+    for take in &compared {
+        differences.extend(take.found.iter().cloned());
+        differences.extend(take.messages.iter().cloned());
+        for (index, measure) in &take.measures {
+            if let Some(list) = measures.get_mut(*index) {
+                list.push(measure);
+            }
+        }
+    }
     let mut widened = Vec::new();
     for (index, (event, measures)) in cs.iter().zip(&measures).enumerate() {
         let take = measures
@@ -1017,40 +1268,12 @@ pub fn compare_delayed(
             }
         }
     }
-    let missed_frames = reference
-        .iter()
-        .zip(&runs)
-        .enumerate()
-        .filter(|(_, (run, _))| run.frames_missed > 0)
-        .map(|(index, (run, events))| MissedFrames {
-            run: index + 1,
-            frames_missed: run.frames_missed,
-            events: events.clone(),
-        })
-        .collect();
-    let compared = cs.len() - uncovered.len();
-    let status = if !differences.is_empty() {
-        Status::Fail
-    } else if compared == 0 && !uncovered.is_empty() {
-        Status::NotCovered
-    } else {
-        Status::Pass
-    };
-    Outcome {
-        status,
-        compared,
+    Judged {
+        takes: chosen,
+        counted,
         differences,
-        not_covered: cs
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| uncovered.contains(index))
-            .map(|(_, event)| event.clone())
-            .collect(),
         widened,
-        missed_frames,
-        runs: runs.len(),
-        takes: chosen.iter().map(|run| run + 1).collect(),
-        nearest,
+        uncovered,
     }
 }
 
@@ -1966,7 +2189,7 @@ mod tests {
 
     /// TST-051A item 6 (Q-2368): where the takes hold different numbers of events, CS is compared with the takes
     /// whose count of every kind is its own, by their times; when none has its counts, the row fails with the
-    /// differences of the nearest take (the fewest events counted differently, the first of equals).
+    /// differences of the nearest group of takes (Q-2550: the fewest differences per take, the first of equals).
     #[test]
     fn tst_051a_cs_is_compared_with_the_takes_holding_its_counts() {
         let start = vec![
@@ -1996,9 +2219,218 @@ mod tests {
         let result = outcome(&struck, &takes);
         assert_eq!(result.status, Status::Fail);
         assert_eq!(result.nearest, Some(Nearest { run: 1, counted: 1 }));
-        assert_eq!(result.takes, [1]);
-        assert_eq!(kinds_of(&result), [("extra", "damage")]);
-        assert!(result.differences.iter().all(|d| d.run == 1));
+        // Q-2550: the two resting takes are one group, shown whole: one difference per take against the third's three.
+        assert_eq!(result.takes, [1, 2]);
+        assert_eq!(kinds_of(&result), [("extra", "damage"), ("extra", "damage")]);
+        assert_eq!(
+            result.differences.iter().map(|d| d.run).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(result.groups, [group(&[1, 2], 1, 2), group(&[3], 3, 3)]);
+    }
+
+    /// TST-051A item 6 (Q-2550): CS's line of a swing that goes on without resting: its first two swings are one action
+    /// (a rest of one frame, item 9), then two joins (item 7), at 3.967 s and at 4.8 s.
+    fn swinging_on() -> Vec<Event> {
+        vec![
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.033, "damage"),
+            Event::new(2.167, "action_end").with_until(2.333),
+            Event::new(2.2, "action_start").with_clip("b"),
+            Event::new(2.233, "miss"),
+            Event::new(3.433, "damage"),
+            Event::new(3.967, "action_end").with_until(4.117).joined(),
+            Event::new(3.967, "action_start").with_clip("a").joined(),
+            Event::new(4.633, "damage"),
+            Event::new(4.8, "action_end").with_until(4.95).joined(),
+            Event::new(4.8, "action_start").with_clip("b").joined(),
+        ]
+    }
+
+    /// TST-051A item 6 (Q-2550): the same line with a rest the picture shows, 2.967 to 3.4 s, in place of the first
+    /// join.
+    fn resting_once() -> Vec<Event> {
+        let mut events = swinging_on();
+        events.retain(|event| !(event.join && event.t < 4.0));
+        events.extend([
+            Event::new(2.967, "action_end").with_until(3.117),
+            Event::new(3.4, "action_start").with_clip("a"),
+        ]);
+        events
+    }
+
+    /// TST-051A item 6 (Q-2550): three takes of that sequence, as recorded: the first two swing on without resting,
+    /// the third rests once, 3.03 to 3.47 s.
+    fn three_takes() -> [Run; 3] {
+        let take = |events: &[(f64, &str)]| {
+            let mut line = vec![
+                Event::new(1.07, "action_start").with_step(0),
+                Event::new(1.07, "attack_on").with_step(0),
+            ];
+            line.extend(events.iter().map(|&(t, kind)| Event::new(t, kind)));
+            run(line)
+        };
+        [
+            take(&[
+                (1.10, "damage"),
+                (2.30, "damage"),
+                (3.50, "damage"),
+                (4.67, "miss"),
+            ]),
+            take(&[
+                (1.07, "miss"),
+                (2.27, "damage"),
+                (3.50, "damage"),
+                (4.67, "damage"),
+            ]),
+            take(&[
+                (1.07, "damage"),
+                (2.30, "damage"),
+                (3.03, "action_end"),
+                (3.47, "action_start"),
+                (3.47, "damage"),
+                (4.67, "damage"),
+            ]),
+        ]
+    }
+
+    /// TST-051A item 6 (Q-2550): the window [1, 5) of that sequence with its key at 1 s, the takes less the recording's
+    /// delay.
+    fn in_groups(cs: &[Event], takes: &[Run]) -> Outcome {
+        compare_delayed(cs, takes, [1.0, 5.0], &[], &[1.0], DEFAULT_RECORDING_DELAY)
+    }
+
+    fn group(takes: &[usize], counted: usize, differences: usize) -> TakeGroup {
+        TakeGroup {
+            takes: takes.to_vec(),
+            counted,
+            differences,
+        }
+    }
+
+    /// TST-051A item 6 (Q-2550): the takes are grouped by their own counts, `action_end` and `action_start` included,
+    /// before any join is left over: the two that swing on are one group, the one that rests another. Against the
+    /// first group both of CS's joins are left over; against the second one is, and the other pairs with its rest by
+    /// number. Both groups have CS's counts; CS is like the first as a whole and passes by it, measured by its times
+    /// alone, though the join at 3.967 s lies far from the second group's rest.
+    #[test]
+    fn tst_051a_q_2550_cs_passes_by_the_group_of_takes_it_is_like() {
+        let result = in_groups(&swinging_on(), &three_takes());
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(result.differences.is_empty(), "{result:?}");
+        assert_eq!(
+            (result.takes.as_slice(), result.nearest),
+            ([1, 2].as_slice(), None)
+        );
+        assert_eq!(result.groups, [group(&[1, 2], 0, 0), group(&[3], 0, 2)]);
+        assert_eq!(result.compared, 10);
+    }
+
+    /// TST-051A item 6 (Q-2550): the same CS line against the take that rests alone fails: its counts are the take's
+    /// once one join is left over, and the join kept is measured against the rest, a second away.
+    #[test]
+    fn tst_051a_q_2550_the_line_fails_against_the_resting_take_alone() {
+        let [_, _, resting] = three_takes();
+        let result = in_groups(&swinging_on(), &[resting]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(
+            kinds_of(&result),
+            [("timing", "action_end"), ("timing", "action_start")],
+            "{result:?}"
+        );
+        assert_eq!((result.takes.as_slice(), result.nearest), ([1].as_slice(), None));
+    }
+
+    /// TST-051A item 6 (Q-2550): a CS line that rests where the third take does passes by that take: its counts are
+    /// the third take's once its one join is left over, and not the first two's, whose counts it fails.
+    #[test]
+    fn tst_051a_q_2550_a_line_that_rests_passes_by_the_resting_take() {
+        let result = in_groups(&resting_once(), &three_takes());
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(result.differences.is_empty(), "{result:?}");
+        assert_eq!((result.takes.as_slice(), result.nearest), ([3].as_slice(), None));
+        assert_eq!(result.groups, [group(&[1, 2], 2, 4), group(&[3], 0, 0)]);
+    }
+
+    /// TST-051A item 6 (Q-2550): when no group passes, the report shows the group with the fewest differences (per
+    /// take compared), whatever its order: a resting line without its last damage line is nearest the resting take,
+    /// one damage line apart, and a line that swings on without it is nearest the two that swing on, each one apart.
+    #[test]
+    fn tst_051a_q_2550_with_no_group_passing_the_nearest_group_is_shown() {
+        let without_last = |mut events: Vec<Event>| {
+            events.retain(|event| (event.t - 4.633).abs() > 1e-9);
+            events
+        };
+        let result = in_groups(&without_last(resting_once()), &three_takes());
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(result.takes, [3]);
+        assert_eq!(result.nearest, Some(Nearest { run: 3, counted: 1 }));
+        assert_eq!(kinds_of(&result), [("count", "damage")], "{result:?}");
+        assert_eq!(result.groups, [group(&[1, 2], 3, 6), group(&[3], 1, 1)]);
+        let result = in_groups(&without_last(swinging_on()), &three_takes());
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(result.takes, [1, 2]);
+        assert_eq!(result.nearest, Some(Nearest { run: 1, counted: 1 }));
+        assert_eq!(
+            kinds_of(&result),
+            [("count", "damage"), ("count", "damage")],
+            "{result:?}"
+        );
+        assert_eq!(result.groups, [group(&[1, 2], 1, 2), group(&[3], 1, 3)]);
+    }
+
+    /// TST-051A item 6 (Q-2551): CS swings clip `a` twice, joined at 1.9 s, and its last end comes 0.3 s late. The two
+    /// takes of `a` show the join as a rest and have CS's counts, and fail on that end. The take of `b` shows no join,
+    /// so it is another group and has CS's counts once the join is left over, but its swing's clip leaves CS's swing
+    /// uncovered: it passes on `attack_on` alone. It leaves more CS events uncovered, so it is not asked, and the row
+    /// fails by the takes of `a`.
+    #[test]
+    fn tst_051a_q_2551_a_group_that_covers_less_never_hides_a_failure() {
+        let cs = [
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.4, "damage"),
+            Event::new(1.9, "action_end").with_until(2.0).joined(),
+            Event::new(1.9, "action_start").with_clip("a").joined(),
+            Event::new(2.3, "damage"),
+            Event::new(2.8, "action_end").with_until(2.9),
+        ];
+        let resting = || {
+            run(vec![
+                Event::new(1.0, "attack_on").with_step(0),
+                Event::new(1.03, "action_start").with_step(0).with_clip("a"),
+                Event::new(1.4, "damage"),
+                Event::new(1.95, "action_end"),
+                Event::new(2.1, "action_start").with_clip("a"),
+                Event::new(2.3, "damage"),
+                Event::new(2.5, "action_end"),
+            ])
+        };
+        let other_clip = run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0).with_clip("b"),
+            Event::new(1.4, "damage"),
+            Event::new(2.3, "damage"),
+            Event::new(2.85, "action_end"),
+        ]);
+        // The take of `b` alone leaves CS's swing uncovered and passes on the rest.
+        let alone = outcome(&cs, std::slice::from_ref(&other_clip));
+        assert_eq!(alone.status, Status::Pass, "{alone:?}");
+        assert_eq!(alone.not_covered.len(), 4, "{alone:?}");
+        let result = outcome(&cs, &[resting(), resting(), other_clip]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(
+            (result.takes.as_slice(), result.nearest),
+            ([1, 2].as_slice(), None)
+        );
+        assert_eq!(
+            kinds_of(&result),
+            [("timing", "action_end"), ("timing", "action_end")],
+            "{result:?}"
+        );
+        assert!(result.not_covered.is_empty(), "{result:?}");
+        assert_eq!(result.groups, [group(&[1, 2], 0, 2), group(&[3], 0, 0)]);
     }
 
     /// TST-051A item 7: CS's line of three standing swings joined twice (the second join at `second`).
@@ -2054,7 +2486,13 @@ mod tests {
         }
         let result = outcome(&cs, &takes);
         assert_eq!(result.status, Status::Pass, "{result:?}");
-        assert_eq!(result.takes, [1, 2, 3]);
+        // Q-2550: the takes' counts differ, so each is its own group; the row passes by the first, and every group
+        // has CS's counts and passes, its joins left over being no difference.
+        assert_eq!(result.takes, [1]);
+        assert_eq!(
+            result.groups,
+            [group(&[1], 0, 0), group(&[2], 0, 0), group(&[3], 0, 0)]
+        );
     }
 
     /// TST-051A item 7: a reference end and start with no CS join near them is a difference, as is one whose join
@@ -2196,7 +2634,18 @@ mod tests {
         }
         let result = outcome(&cs, &takes);
         assert_eq!(result.status, Status::Pass, "{result:?}");
-        assert_eq!(result.takes, [1, 2, 3, 4]);
+        // Q-2550: four groups, one per take's counts; the row passes by the first, and every group has CS's counts
+        // and passes once its own joins left over are out.
+        assert_eq!(result.takes, [1]);
+        assert_eq!(
+            result.groups,
+            [
+                group(&[1], 0, 0),
+                group(&[2], 0, 0),
+                group(&[3], 0, 0),
+                group(&[4], 0, 0)
+            ]
+        );
         let result = outcome(&cs, &[showing(&[1.9, 3.2, 3.7])]);
         assert_eq!(result.status, Status::Fail);
         assert_eq!(
@@ -2209,16 +2658,20 @@ mod tests {
     /// TST-051A items 6 and 7 (Q-2392): a take's counts are those of the pairing: a CS join paired with the take's end
     /// and start counts as an end and a start, and one left over counts as neither. Of a take that shows the join (its
     /// start late, as above), one that lacks it, and one that shows it and a further end and start no CS join is near,
-    /// CS is compared with the first two. A CS line without the join is compared with the take that lacks it, and
-    /// against the one that shows it alone fails on that take's counts.
+    /// the first two have CS's counts and pass (Q-2550: each its own group, the row passing by the first). A CS line
+    /// without the join is compared with the take that lacks it, and against the one that shows it alone fails on
+    /// that take's counts.
     #[test]
     fn tst_051a_q_2392_item_6_counts_a_paired_join_as_an_end_and_a_start() {
         let takes = [late_take(&[1.9]), late_take(&[]), late_take(&[1.9, 2.3])];
         let result = outcome(&one_join(), &takes);
         assert_eq!(result.status, Status::Pass, "{result:?}");
+        // Q-2550: each take is its own group; the row passes by the first, the second has CS's counts too once the
+        // join is left over and passes, and the third, with an end and a start no join is near, does not fit.
+        assert_eq!((result.takes.as_slice(), result.nearest), ([1].as_slice(), None));
         assert_eq!(
-            (result.takes.as_slice(), result.nearest),
-            ([1, 2].as_slice(), None)
+            result.groups,
+            [group(&[1], 0, 0), group(&[2], 0, 0), group(&[3], 2, 2)]
         );
         let mut plain = one_join();
         plain.retain(|event| !event.join);
@@ -2457,5 +2910,221 @@ mod tests {
             Event::new(2.8, "action_end").with_until(3.0),
         ];
         assert_eq!(without_short_rests(&joined, true), joined);
+    }
+
+    /// TST-051 (Q-2552): CS's line of a weapon change in the middle of a swing, from 1 s: a swing of clip `a` with its
+    /// hit, its end and a rest, the bow's draw that follows with no step, the shot's `skill_used` and damage, the
+    /// draw's end and a later shot's damage.
+    fn weapon_change_line() -> Vec<Event> {
+        vec![
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.033, "damage"),
+            Event::new(1.867, "action_end").with_until(2.067),
+            Event::new(2.533, "action_start"),
+            Event::new(3.8, "skill_used"),
+            Event::new(3.933, "damage"),
+            Event::new(4.5, "action_end").with_until(4.7),
+            Event::new(5.4, "damage"),
+        ]
+    }
+
+    /// TST-051 (Q-2552): a take of that sequence: its swing plays the long clip `b`, which runs into the draw without a
+    /// rest, so the shot's `skill_used` and damage (at `shot`) come within one action, whose end follows them.
+    fn long_clip_take(shot: f64) -> Run {
+        run(vec![
+            Event::new(1.07, "attack_on").with_step(0),
+            Event::new(1.07, "damage"),
+            Event::new(1.07, "action_start").with_step(0).with_clip("b"),
+            Event::new(3.83, "skill_used"),
+            Event::new(shot, "damage"),
+            Event::new(4.55, "action_end"),
+            Event::new(shot + 1.5, "damage"),
+        ])
+    }
+
+    /// TST-051 (Q-2552): the window [1, 6) of that sequence, its key at 1 s, against three takes of the long clip.
+    fn weapon_change(cs: &[Event]) -> Outcome {
+        let takes = [long_clip_take(3.92), long_clip_take(3.93), long_clip_take(3.93)];
+        compare_delayed(cs, &takes, [1.0, 6.0], &[], &[1.0], DEFAULT_RECORDING_DELAY)
+    }
+
+    /// TST-051 (Q-2552): no take plays CS's clip `a`, so CS's swing is left uncovered on both sides with what only its
+    /// clip's length decides: on CS's side its start, its hit, its end and the draw's start that follows its end
+    /// without a step; on the takes' side the swing's start and its hit, up to the shot's `skill_used`. The shot's
+    /// damage at 3.933 s is the shot's own, and the end of the takes' joined action is the draw's, so both stay. The
+    /// rest is compared and passes: the row is covered in part, not "not covered", and asks for a play with the first
+    /// take's clips. A line whose swing plays the takes' clip leaves nothing uncovered, asks for no play, and fails on
+    /// the start after its rest and its end, which the takes lack.
+    #[test]
+    fn tst_051_q_2552_a_swing_no_take_plays_leaves_what_its_clip_decides_uncovered() {
+        let result = weapon_change(&weapon_change_line());
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(result.differences.is_empty(), "{result:?}");
+        assert_eq!(
+            line_of(&result.not_covered),
+            [
+                (1.0, "action_start"),
+                (1.033, "damage"),
+                (1.867, "action_end"),
+                (2.533, "action_start")
+            ]
+        );
+        assert_eq!(result.compared, 5);
+        assert_eq!(
+            result.replay,
+            Some(Replay {
+                run: 1,
+                clips: vec!["b".to_owned()]
+            })
+        );
+        let mut same = weapon_change_line();
+        same[0].clip = Some("b".into());
+        let result = weapon_change(&same);
+        assert!(result.not_covered.is_empty(), "{result:?}");
+        assert_eq!(result.replay, None);
+        assert_eq!(result.status, Status::Fail);
+    }
+
+    /// TST-051 (Q-2552): CS's line of two swings of clip `a` with a rest between them, 1.9 to 2.3 s.
+    fn two_swings_of_a() -> Vec<Event> {
+        vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.4, "damage"),
+            Event::new(1.9, "action_end").with_until(2.0),
+            Event::new(2.3, "action_start").with_clip("a"),
+            Event::new(2.7, "damage"),
+            Event::new(3.2, "action_end").with_until(3.3),
+        ]
+    }
+
+    /// TST-051 (Q-2552): a take of those swings on CS's times, its clips `first` and `second` (`None`: not read).
+    fn two_swings_take(first: Option<&str>, second: Option<&str>) -> Run {
+        let start = |t: f64, clip: Option<&str>| {
+            let event = Event::new(t, "action_start");
+            match clip {
+                Some(clip) => event.with_clip(clip),
+                None => event,
+            }
+        };
+        run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            start(1.03, first).with_step(0),
+            Event::new(1.4, "damage"),
+            Event::new(1.95, "action_end"),
+            start(2.35, second),
+            Event::new(2.7, "damage"),
+            Event::new(3.25, "action_end"),
+        ])
+    }
+
+    /// TST-051 (Q-2552): a row with a swing left uncovered asks for a play with the swing clips of its first take that
+    /// names them, all of that take's swings in their order: `b`, `a` from takes of `b`, `a` and `b`, `b`, and `b`, `b`
+    /// the other way round. A first take that names no clip (here in a group of other counts, with an `attack_off`
+    /// more) is passed over. A row whose window starts after the first swing still asks for the whole line's clips, so
+    /// CS's swings take them from the sequence's start. Nothing uncovered asks for no play.
+    #[test]
+    fn tst_051_q_2552_an_uncovered_swing_asks_for_a_play_with_the_first_take_s_clips() {
+        let take = |first: &str, second: &str| two_swings_take(Some(first), Some(second));
+        let asked = |takes: &[Run]| outcome(&two_swings_of_a(), takes);
+        let replay = |run: usize, clips: &[&str]| {
+            Some(Replay {
+                run,
+                clips: clips.iter().map(|clip| (*clip).to_owned()).collect(),
+            })
+        };
+        let result = asked(&[take("b", "a"), take("b", "b")]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(
+            line_of(&result.not_covered),
+            [
+                (1.0, "action_start"),
+                (1.4, "damage"),
+                (1.9, "action_end"),
+                (2.3, "action_start")
+            ]
+        );
+        assert_eq!(result.replay, replay(1, &["b", "a"]));
+        assert_eq!(
+            asked(&[take("b", "b"), take("b", "a")]).replay,
+            replay(1, &["b", "b"])
+        );
+        let mut unread = two_swings_take(None, None);
+        unread.events.push(Event::new(3.5, "attack_off"));
+        let result = asked(&[unread, take("b", "a"), take("b", "b")]);
+        assert_eq!(result.takes, [2, 3], "{result:?}");
+        assert_eq!(result.replay, replay(2, &["b", "a"]));
+        let late = compare(
+            &two_swings_of_a(),
+            &[take("a", "b"), take("b", "b")],
+            [2.2, 10.0],
+            &STEPS,
+        );
+        assert_eq!(late.not_covered.len(), 3, "{late:?}");
+        assert_eq!(late.replay, replay(1, &["a", "b"]));
+        let covered = asked(&[take("a", "a")]);
+        assert!(covered.not_covered.is_empty(), "{covered:?}");
+        assert_eq!(covered.replay, None);
+    }
+
+    /// TST-051A item 12 (Q-2554): a cast whose projectile meets a monster: CS's cast starts at 9.000 s on its key and
+    /// its damage, answering the `ProjectileHit` sent at 10.567 s, shows at 10.600 s; the takes' start shows at
+    /// 9.003 s and the damage at 10.703 s. Measured from the start, CS's 1.597 s against the reference's 1.700 s is
+    /// 0.103 s early with a 0.1 s limit: marked `projectile` it passes, unmarked it fails. A marked hit may come two
+    /// frames earlier than the limit allows and no more, a `miss` alike, and later than the limit it fails, marked or
+    /// not.
+    #[test]
+    fn tst_051a_q_2554_a_projectile_s_hit_may_be_two_frames_earlier_never_later() {
+        let at = |cs: Event, reference: f64| {
+            compare(
+                &[Event::new(9.0, "action_start").with_step(0), cs],
+                &[run(vec![
+                    Event::new(9.003, "action_start").with_step(0),
+                    Event::new(reference, "damage"),
+                ])],
+                [8.0, 12.0],
+                &[9.0],
+            )
+        };
+        let hit = |t: f64| Event::new(t, "damage").projectile_hit();
+        let result = at(hit(10.6), 10.703);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        let result = at(Event::new(10.6, "damage"), 10.703);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(kinds_of(&result), [("timing", "damage")]);
+        // Earlier than the reference by the limit and two frames passes, by more fails; a miss alike.
+        let early = OTHER_LIMIT + PROJECTILE_EARLINESS;
+        assert_eq!(at(hit(10.703 - early), 10.703).status, Status::Pass);
+        assert_eq!(at(hit(10.703 - early - 0.01), 10.703).status, Status::Fail);
+        let miss = Event::new(10.703 - early, "miss").projectile_hit();
+        assert_eq!(at(miss, 10.703).status, Status::Pass);
+        // Later: the limit alone.
+        assert_eq!(at(hit(10.703 + 0.09), 10.703).status, Status::Pass);
+        let late = at(hit(10.703 + 0.12), 10.703);
+        assert_eq!(late.status, Status::Fail);
+        assert_eq!(late.differences[0].limit, Some(OTHER_LIMIT));
+        assert!((PROJECTILE_EARLINESS - 0.067).abs() < 0.001);
+        // The mana line that comes with the answer (Q-2554): CS's `damage` and `mp_used` at 10.600 s against the
+        // takes' at 10.703 s pass marked; an unmarked `mp_used` fails alone.
+        let with_mana = |mana: Event| {
+            compare(
+                &[Event::new(9.0, "action_start").with_step(0), hit(10.6), mana],
+                &[run(vec![
+                    Event::new(9.003, "action_start").with_step(0),
+                    Event::new(10.703, "damage"),
+                    Event::new(10.703, "mp_used"),
+                ])],
+                [8.0, 12.0],
+                &[9.0],
+            )
+        };
+        let result = with_mana(Event::new(10.6, "mp_used").projectile_hit());
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.compared, 3);
+        let result = with_mana(Event::new(10.6, "mp_used"));
+        assert_eq!(kinds_of(&result), [("timing", "mp_used")], "{result:?}");
+        let late = with_mana(Event::new(10.703 + 0.12, "mp_used").projectile_hit());
+        assert_eq!(late.status, Status::Fail);
     }
 }

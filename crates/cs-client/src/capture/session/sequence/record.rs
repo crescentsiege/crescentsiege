@@ -604,10 +604,16 @@ impl EventRecorder {
 
     /// TST-051A item 4 (Q-2386): the own blows the HUD took on the frame at `t` ([`FrontRuntime::take_own_blows`]),
     /// after [`Self::observe`]: each that did nothing and printed no line ([`blow_miss`]) is a `miss` at `t`, the
-    /// frame a hit's line shows on (the result's arrival for a strike, the landing for a cast's entry).
+    /// frame a hit's line shows on (the result's arrival for a strike, the landing for a cast's entry). Item 12
+    /// (Q-2554): the `miss` of an entry that answers a `ProjectileHit` is marked `projectile`.
     pub fn own_blows(&mut self, t: f64, blows: &[OwnBlow]) {
-        for _ in blows.iter().filter(|blow| blow_miss(blow)) {
-            self.push(Event::new(t, "miss"));
+        for blow in blows.iter().filter(|blow| blow_miss(blow)) {
+            let miss = Event::new(t, "miss");
+            self.push(if blow.projectile {
+                miss.projectile_hit()
+            } else {
+                miss
+            });
         }
     }
 
@@ -618,12 +624,55 @@ impl EventRecorder {
     /// landing's or a strike's `damage` is not. When the frame's `damage` events are not its damage lines one for one
     /// (a line held back for a window not yet built), none is marked.
     pub fn periodic_ticks(&mut self, t: f64, blows: &[OwnBlow], damage_lines: &[EntityId]) {
-        let mut ticked: Vec<EntityId> = blows
+        let ticked = blows
             .iter()
             .filter(|blow| blow.periodic && blow.lost > 0)
             .map(|blow| blow.target)
             .collect();
-        if ticked.is_empty() {
+        self.mark_damage(t, ticked, damage_lines, "a periodic tick", |event| {
+            event.periodic = true
+        });
+    }
+
+    /// TST-051A item 12 (Q-2554): as [`Self::periodic_ticks`], each `damage` of the frame at `t` whose line is for an
+    /// entity an own cast's entry that answers a `ProjectileHit` took hp from is marked `projectile`, one per entry,
+    /// and none when the frame's `damage` events are not its damage lines one for one. Such an entry's unprinted
+    /// `miss` is marked by [`Self::own_blows`]; a printed `missed` line, which names no entity here, is not. The
+    /// frame's `mp_used`, the mana line that comes with the answer (Q-2554), is marked when one of the frame's blows
+    /// is such an entry.
+    pub fn projectile_hits(&mut self, t: f64, blows: &[OwnBlow], damage_lines: &[EntityId]) {
+        if blows.iter().any(|blow| blow.projectile) {
+            for event in self
+                .events
+                .iter_mut()
+                .filter(|event| event.kind == "mp_used" && event.t == t)
+            {
+                event.projectile = true;
+                tracing::debug!(target: SEQUENCE_TRACE, "sequence {t:.4} s: the mp_used is a projectile's hit's");
+            }
+        }
+        let hit = blows
+            .iter()
+            .filter(|blow| blow.projectile && blow.lost > 0)
+            .map(|blow| blow.target)
+            .collect();
+        self.mark_damage(t, hit, damage_lines, "a projectile's hit", |event| {
+            event.projectile = true
+        });
+    }
+
+    /// The `damage` events of the frame at `t`, one for each of `damage_lines` (the entities of the frame's damage
+    /// lines, in print order): one whose line is for an entity of `marked` is marked by `mark`, one per entry of
+    /// `marked`. None is marked when the events are not the lines one for one.
+    fn mark_damage(
+        &mut self,
+        t: f64,
+        mut marked: Vec<EntityId>,
+        damage_lines: &[EntityId],
+        what: &str,
+        mark: fn(&mut Event),
+    ) {
+        if marked.is_empty() {
             return;
         }
         let frame: Vec<usize> = self
@@ -636,20 +685,20 @@ impl EventRecorder {
         if frame.len() != damage_lines.len() {
             tracing::debug!(
                 target: SEQUENCE_TRACE,
-                "sequence {t:.4} s: {} damage events for {} damage lines; no periodic tick marked",
+                "sequence {t:.4} s: {} damage events for {} damage lines; none marked as {what}",
                 frame.len(),
                 damage_lines.len()
             );
             return;
         }
         for (index, target) in frame.into_iter().zip(damage_lines) {
-            if let Some(at) = ticked.iter().position(|ticked| ticked == target) {
-                ticked.remove(at);
+            if let Some(at) = marked.iter().position(|known| known == target) {
+                marked.remove(at);
                 if let Some(event) = self.events.get_mut(index) {
-                    event.periodic = true;
+                    mark(event);
                     tracing::debug!(
                         target: SEQUENCE_TRACE,
-                        "sequence {t:.4} s: the damage on {target} is a periodic tick"
+                        "sequence {t:.4} s: the damage on {target} is {what}"
                     );
                 }
             }
@@ -1936,5 +1985,164 @@ mod tests {
         let kinds = LineKinds::from_strings(ids, &catalog, "en");
         assert_eq!(kinds.kind("Casting failed"), Some("cast_failed"));
         assert_eq!(kinds.kind("Casting failed: no target"), Some("skill_refused"));
+    }
+
+    /// TST-051A item 12 (Q-2554): an own cast's first `SkillEffect` after the client reported its flight's hit
+    /// (`ProjectileHit`) answers that report, and its `damage` is marked `projectile`. The cast's later tick is
+    /// `periodic` and not `projectile`, and the landing of a cast whose hit the client did not report is neither.
+    #[test]
+    fn tst_051a_q_2554_the_answer_to_a_projectile_hit_marks_its_damage() {
+        use cs_formats::table::{NoResolver, RowInput, Table, TableBuilder};
+        use cs_world::{effects::request::ProjectileHit, movement::Vec3};
+
+        let mut front = lines_front("attack_result");
+        let schemas = cs_profile::engine::engine_tables().unwrap();
+        let mut skills = TableBuilder::new(schemas.get("skills").unwrap());
+        assert!(skills.push_row(RowInput::new(()).with("id", 30u32).with("name", "skills.fixture")));
+        front.content.tables.insert(
+            "skills".into(),
+            Table::from_bytes(skills.finish(&NoResolver).unwrap().bytes()).unwrap(),
+        );
+        front.trace_own_blows();
+        let mut recorder = EventRecorder::new(&front, []);
+        let fire = |cast: u32, seq: u16| ServerMessage::SkillFire {
+            caster: OWN,
+            cast,
+            skill: 30,
+            target: Some(WOLF),
+            point: None,
+            item: None,
+            landing: 0.0,
+            seq: Some(seq),
+            cooldown: None,
+        };
+        // Each frame's time, its cast (by its wire id), whether the cast fires on it, the token the client reports its
+        // flight's hit by (the first cast's is 1), and the wolf's hp change.
+        for (at, cast, fired, reported, hp) in [
+            (1.0, 40, true, Some(1), -20),
+            (3.0, 40, false, None, -6),
+            (5.0, 41, true, None, -7),
+        ] {
+            front.time.now = at;
+            if fired {
+                front.observe_skills(&fire(cast, cast as u16));
+            }
+            if let Some(token) = reported {
+                front.skill_projectile_hit(ProjectileHit {
+                    cast: token,
+                    target: Some(WOLF),
+                    point: Vec3::ZERO,
+                });
+            }
+            front.observe_skills(&ServerMessage::SkillEffect {
+                cast,
+                skill: 30,
+                caster: Some(OWN),
+                point: None,
+                blocked: false,
+                entries: vec![entry(WOLF, SkillHitResult::Hit, hp)],
+            });
+            front.advance_skill_casts();
+            front.advance_skill_landings();
+            front.time.now = at + 1.5;
+            front.advance_skill_landings();
+            recorder.read_lines(at, lines(&front));
+            let blows = front.take_own_blows();
+            recorder.own_blows(at, &blows);
+            let damage_lines = front.take_damage_lines();
+            recorder.periodic_ticks(at, &blows, &damage_lines);
+            recorder.projectile_hits(at, &blows, &damage_lines);
+        }
+        let marked: Vec<_> = recorder
+            .events()
+            .iter()
+            .map(|event| (event.t, event.kind.clone(), event.periodic, event.projectile))
+            .collect();
+        let expected: Vec<_> = [(1.0, false, true), (3.0, true, false), (5.0, false, false)]
+            .into_iter()
+            .map(|(t, periodic, projectile)| (t, "damage".to_owned(), periodic, projectile))
+            .collect();
+        assert_eq!(marked, expected);
+    }
+
+    /// TST-051A item 12 (Q-2554): a blow that answers a `ProjectileHit` marks the `damage` of its own line, one per
+    /// blow, and none when the frame's `damage` events are not its damage lines one for one, nor for a blow that
+    /// answers none; its unprinted `miss` is marked as it is written, and another blow's is not.
+    #[test]
+    fn tst_051a_q_2554_a_projectile_s_blow_marks_its_damage_and_its_miss() {
+        let damage = || {
+            let mut recorder = bare_recorder(vec![Template {
+                kind: "damage",
+                row: 0,
+                pieces: texts(&["", " takes ", " damage"]),
+                literal: " takes  damage".len(),
+            }]);
+            recorder.read_lines(1.0, texts(&["Boar takes 9 damage", "Wolf takes 6 damage"]));
+            recorder
+        };
+        let own = Some(OWN);
+        let blow = |result, hp| OwnBlow::entry(&entry(WOLF, result, hp), own, true, hp != 0);
+        let answer = |hp| blow(SkillHitResult::Hit, hp).answering(true);
+        let marked = |blows: &[OwnBlow], lines: &[EntityId]| {
+            let mut recorder = damage();
+            recorder.projectile_hits(1.0, blows, lines);
+            recorder
+                .events()
+                .iter()
+                .map(|event| event.projectile)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&[answer(-6)], &[8, WOLF]), [false, true]);
+        assert_eq!(marked(&[answer(-6)], &[WOLF, 8]), [true, false]);
+        assert_eq!(
+            marked(&[blow(SkillHitResult::Hit, -6)], &[8, WOLF]),
+            [false, false]
+        );
+        assert_eq!(marked(&[answer(-6)], &[WOLF]), [false, false]);
+        let mut recorder = bare_recorder(Vec::new());
+        recorder.own_blows(
+            2.0,
+            &[
+                blow(SkillHitResult::Miss, 0).answering(true),
+                blow(SkillHitResult::Miss, 0),
+            ],
+        );
+        let misses: Vec<_> = recorder
+            .events()
+            .iter()
+            .map(|event| (event.kind.clone(), event.projectile))
+            .collect();
+        assert_eq!(misses, [("miss".to_owned(), true), ("miss".to_owned(), false)]);
+    }
+
+    /// TST-051A item 12 (Q-2554): the `mp_used` of the frame a blow answers a `ProjectileHit` on, the mana line that
+    /// comes with the answer, is marked `projectile`; another frame's, or the frame's when no blow answers one, is
+    /// not, and a `damage` or `miss` that answers none stays unmarked.
+    #[test]
+    fn tst_051a_q_2554_the_mana_line_of_a_projectile_s_answer_is_marked() {
+        let own = Some(OWN);
+        let blow = |hp| OwnBlow::entry(&entry(WOLF, SkillHitResult::Hit, hp), own, true, true);
+        let marked = |blows: &[OwnBlow]| {
+            let mut recorder = bare_recorder(Vec::new());
+            for (t, kind) in [(1.0, "mp_used"), (1.0, "damage"), (2.0, "mp_used")] {
+                recorder.push(Event::new(t, kind));
+            }
+            recorder.projectile_hits(1.0, blows, &[8]);
+            recorder
+                .events()
+                .iter()
+                .map(|event| (event.t, event.kind.clone(), event.projectile))
+                .collect::<Vec<_>>()
+        };
+        let line = |marks: [bool; 3]| {
+            [(1.0, "damage"), (1.0, "mp_used"), (2.0, "mp_used")]
+                .into_iter()
+                .zip(marks)
+                .map(|((t, kind), mark)| (t, kind.to_owned(), mark))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&[blow(-6).answering(true)]), line([false, true, false]));
+        assert_eq!(marked(&[blow(-6)]), line([false, false, false]));
+        assert_eq!(marked(&[]), line([false, false, false]));
     }
 }

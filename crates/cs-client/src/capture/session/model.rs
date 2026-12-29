@@ -1490,10 +1490,17 @@ pub(super) fn input_tick(t: f64, rate: f64) -> Option<u64> {
 /// TST-051A item 1 (Q-2539): in a played sequence the frame at time T takes the steps with `t` ≤ T, as a live frame
 /// takes the input that is waiting, so a step takes effect from the first frame at or after its time: a step exactly
 /// on a frame plays on it, one just after a frame on the next. Captures keep [`input_tick`] (Q-1003).
+///
+/// Step times are written to the millisecond, so a frame's own time is compared at that precision: a step at most
+/// [`STEP_PRECISION`] after a frame belongs to it (8.467 s is the frame at 8.4667 s at 30 per second, not the next).
 pub(super) fn played_tick(t: f64, rate: f64) -> Option<u64> {
     let n = t * rate;
-    (t >= 0.0 && n < f64::from(MAX_TICKS)).then_some((n - 1e-6).ceil().max(0.0) as u64)
+    (t >= 0.0 && n < f64::from(MAX_TICKS))
+        .then_some((n - STEP_PRECISION * rate - 1e-9).ceil().max(0.0) as u64)
 }
+
+/// Half the millisecond step times are written to (TST-051A item 1, Q-2539).
+pub(super) const STEP_PRECISION: f64 = 0.0005;
 
 pub(super) fn pointer_ticks(seconds: Option<f64>, rate: f64) -> Option<u64> {
     tick(seconds.unwrap_or_default(), rate).map(|ticks| ticks.max(1))
@@ -3466,6 +3473,12 @@ national_points = 1234
         assert_eq!(played_tick(0.0, 20.0), Some(0));
         assert_eq!(played_tick(0.3, 10.0), Some(3));
         assert_eq!(played_tick(-0.1, 20.0), None);
+        // A time written to the millisecond belongs to the frame it was rounded from: 8.467 s is the frame at
+        // 254 / 30 = 8.4667 s, and 6.533 s the one at 6.5333 s; 1 ms later is the next frame.
+        assert_eq!(played_tick(8.467, 30.0), Some(254));
+        assert_eq!(played_tick(6.533, 30.0), Some(196));
+        assert_eq!(played_tick(8.468, 30.0), Some(255));
+        assert_eq!(played_tick(2.367, 30.0), Some(71));
         // Q-1003 keeps captures on the next frame.
         assert_eq!(input_tick(1.0, 30.0), Some(31));
         assert_eq!(input_tick(1.01, 30.0), Some(31));

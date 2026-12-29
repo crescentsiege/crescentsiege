@@ -150,6 +150,12 @@ pub(super) struct State {
     folded: BTreeSet<u32>,
     tracker_rows: Vec<NodeId>,
     tracker_buttons: BTreeMap<NodeId, u32>,
+    /// NQP-049A (Q-2545): the `btn_line_quest` copies over active quests' titles.
+    tracker_titles: BTreeMap<NodeId, u32>,
+    /// NQP-049A: the tracker's page, from 1, with `nqp.tracker.per_page`.
+    tracker_page: usize,
+    /// NQP-049A: `btn_back` has hidden `img_back`; not saved.
+    tracker_back_hidden: bool,
     tracker_minimized: bool,
     seq: u16,
     /// REF-020A (Q-2234): the capture replay's held quests, whose NQP-050 strip item is left out; empty outside it.
@@ -288,7 +294,7 @@ impl FrontRuntime {
         if !self.nqp.quests.tracking_loaded && self.settings.store.character_ready() {
             self.nqp.quests.tracking_loaded = true;
             if self.content.profile.bool("nqp.tracker.save").unwrap_or(true) {
-                let max = self.content.profile.int("nqp.tracker.max").unwrap_or(4) as usize;
+                let max = self.nqp_tracker_max();
                 self.nqp.quests.tracked = self
                     .settings
                     .value("quests.tracked")
@@ -298,8 +304,13 @@ impl FrontRuntime {
                     .filter_map(|value| u32::try_from(value.as_integer()?).ok())
                     .take(max)
                     .collect();
-                // Restored quests start folded (NQP-049, Q-1799).
-                self.nqp.quests.folded = self.nqp.quests.tracked.iter().copied().collect();
+                // Restored quests start folded (NQP-049, Q-1799), unless `nqp.tracker.starts_folded` is false
+                // (NQP-049A).
+                self.nqp.quests.folded = if self.nqp_tracker_starts_folded() {
+                    self.nqp.quests.tracked.iter().copied().collect()
+                } else {
+                    BTreeSet::new()
+                };
             }
         }
         let keep: BTreeSet<_> = self

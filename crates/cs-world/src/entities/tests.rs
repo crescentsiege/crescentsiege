@@ -3218,3 +3218,49 @@ fn q2029_idle_clips_name_the_rows_clips_once_the_look_is_loaded() {
         runtime.main().frame
     );
 }
+
+/// TST-051 (Q-2552): a replay's clips for the own entity's swings: its next swings play the clips at the given
+/// indexes of their binding row, one each in order, and draw nothing; past them the swings draw again, as the store's
+/// draws would have gone without the fixed swings. Over the seeds the draws give both clips. A store that holds no own
+/// entity takes none.
+#[test]
+fn tst_051_q_2552_fixed_swing_clips_play_in_order_then_the_swings_draw_again() {
+    let fixture = Fixture::new();
+    let player = AnimationKind::Player;
+    // The clips of `count` own swings, a second apart, with the entity stream seeded with `seed` and `fixed` given.
+    let swings = |seed: u64, fixed: &[u16], count: u32| -> Vec<usize> {
+        let mut store = store(EntitySettings::default());
+        store.bindings = Bindings::for_test_seed(
+            vec![AnimationBinding {
+                choice: ClipChoice::Random,
+                ..binding(player, "attack", "none", &[2, 3])
+            }],
+            seed,
+        );
+        store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+        assert!(store.fix_own_swing_clips(fixed.iter().copied()));
+        let mut runtime = fixture.runtime();
+        (0..count)
+            .map(|n| {
+                let now = 1.0 + f64::from(n);
+                store.attack(attack(1, 3, Outcome::Hit), now).unwrap();
+                store.animate(1, &mut runtime, now, 0.0).unwrap();
+                runtime.main().clip
+            })
+            .collect()
+    };
+    for seed in 0..8 {
+        let drawn = swings(seed, &[], 4);
+        let replayed = swings(seed, &[1, 0, 1], 7);
+        assert_eq!(replayed[..3], [3, 2, 3], "seed {seed}");
+        assert_eq!(
+            replayed[3..],
+            drawn[..],
+            "seed {seed}: the draws go on as without the fixed swings"
+        );
+    }
+    let firsts: std::collections::BTreeSet<usize> = (0..8).map(|seed| swings(seed, &[], 1)[0]).collect();
+    assert_eq!(firsts.len(), 2, "both clips are drawn over the seeds");
+    let mut empty = EntityStore::new(EntitySettings::default(), SpeedLimits::default());
+    assert!(!empty.fix_own_swing_clips([0]));
+}

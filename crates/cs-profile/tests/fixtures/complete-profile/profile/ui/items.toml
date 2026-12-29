@@ -141,7 +141,7 @@ level_from = ""
 final_name = true
 confirm_at = "window"
 confirm_layout_nation = 2
-run = { frames = ["group_img_load_0", "group_img_load_1"], group = "group_fx", cover = "img_cover" }
+run = { frames = ["group_img_load_0", "group_img_load_1"], group = "group_fx", cover = "img_cover", fade = 5 }
 text_needed = "items.service.text_needed"
 
 [iwn.hotkey]

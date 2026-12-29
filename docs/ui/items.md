@@ -211,14 +211,39 @@ height. Later intervals remove another tenth, with the geometry and texture
 coordinates cropped together. Roulette displays its first draw on Start and
 advances every `iwn.roulette_step`.
 
-A service with `iwn.services.<key>.run = { frames, group, cover }` plays one run
-of frames for a success and a failure alike instead (IWN-089A, Q-2414). A frame
+A service with `iwn.services.<key>.run = { frames, group, cover, fade }` plays one
+run of frames for a success and a failure alike instead (IWN-089A, Q-2414). A frame
 is any control, usually a group of pictures, looked up in `group` when it is set;
 missing frames are skipped. The group and its frames stay hidden outside a run.
 Sending shows the group and the cover; a perform reply whose outcome has an
 animation shows the frames one at a time, each for one `iwn.service_frame`, then
-hides everything and shows the result. There are no cover steps, so the window's
-lock ends with the last frame. Any other reply hides the group at once.
+hides everything and shows the result. There are no cover steps, so without a fade
+the window's lock ends with the last frame. Any other reply hides the group at once.
+
+With a run the whole outcome waits for its last frame (IWN-089A, Q-2544). Until
+then the inputs stay in their cells under the cover, the copy cells show the bag as
+it was when the request was sent (even when the reply's inventory update has already
+changed it), and the result cell is empty under `img_result`. When the last frame's
+time is over, on one frame, the inputs leave their cells, the result shows with its
+overlay, the outcome's text prints, its sound plays and the prompt changes. Closing
+the window during a run ends it: the text and the sound come at once. Without a run
+the text and the sound come when the reply arrives, as before.
+
+`fade` (0 to 20, default 0) is the number of steps N, one every
+`iwn.service_frame`, in which the cover goes from clear to full and back. With 0 the
+cover is full from sending and gone with the last frame, and the frames start with
+the reply. With N > 0 the run's clock starts on sending (Q-2547): the first frame
+shows at once with the cover clear, and after each of the next N frame times the
+cover is 1/N fuller. One frame time after that the second frame shows, so the first
+stands N + 1 frame times; without the reply by then, the first frame stays until it
+comes and the second shows with it. When the last frame's time is over the full cover
+stands alone for one more frame time; then the outcome comes, on the frame of the
+first step back (1 − 1/N), and the cover clears a step each frame time. The step at
+which it is clear still holds the lock; one frame time later the run is over. A reply
+without an animation ends the run at once, whatever the cover shows. For example,
+with a fade of 5 and 31 frames: frame 1 at 0.0 s, the cover full at 0.5 s, frame 2
+at 0.6 s, frame 31 at 3.5 s, the cover alone at 3.6 s, the outcome at 3.7 s, the
+cover clear at 4.1 s and the run over at 4.2 s.
 
 The HUD hotkey window uses the slot controls in `hotkeys.window.layouts`. An
 inventory right-click configured with the `hotkey` action uses the first free

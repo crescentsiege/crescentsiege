@@ -80,6 +80,9 @@ full_colour = 0xffa03412
 save = true
 title_bytes = 20
 colours = {title = 4294967295, title_ready = 4294967295, line = 4294967295, line_ready = 4294967295}
+starts_folded = true
+row_gap = ""
+per_page = 0
 
 [nqp.party]
 name_effect = "none"

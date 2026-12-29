@@ -855,6 +855,24 @@ fn iwn_089a_q2414_service_run_defaults_parse_and_validate() {
     }
 }
 
+// IWN-089A (Q-2544): a run's `fade` is 0 (the cover there and gone at once) unless set, and takes 0 to 20 steps.
+#[test]
+fn iwn_089a_q2544_run_fade_defaults_to_0_and_takes_0_to_20() {
+    let profile = load(&source(
+        "[iwn.services.plain]\nrun = { frames = ['f'] }\n\
+         [iwn.services.fading]\nrun = { frames = ['f'], cover = 'img_cover', fade = 5 }\n\
+         [iwn.services.most]\nrun = { frames = ['f'], fade = 20 }",
+    ))
+    .unwrap();
+    let rows = Rows::from_profile(&profile);
+    let fade = |key: &str| rows.services[key].run.as_ref().unwrap().fade;
+    assert_eq!((fade("plain"), fade("fading"), fade("most")), (0, 5, 20));
+    for value in ["fade = 21", "fade = -1", "fade = '5'", "fade = 2.5"] {
+        let text = format!("[iwn.services.sample]\nrun = {{ frames = ['f'], {value} }}");
+        assert!(load(&source(&text)).is_err(), "{value} is refused");
+    }
+}
+
 // IWN-089A (Q-2414): a run's group, cover and frames bind on the service's window as optional controls, the frames in
 // their group and of any kind; without a run none of them is looked up.
 #[test]

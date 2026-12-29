@@ -121,6 +121,9 @@ struct Landing {
     /// SKS-054): its entries change hp, the target bar and the HUD lines, but it plays no `target_effect`, no shake
     /// and no `hit` overlay.
     repeat: bool,
+    /// TST-051A item 12 (Q-2554): the first `SkillEffect` of a cast whose flight's hit the client reported
+    /// (`ProjectileHit`, SKC-053): the answer to that report.
+    projectile: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -620,6 +623,7 @@ impl FrontRuntime {
                     let active = token.and_then(|token| world.skills.active.get(&token));
                     let overlay = active.and_then(|active| active.overlay);
                     let melee_target = active.and_then(|active| active.melee_target);
+                    let projectile = !repeat && active.is_some_and(|active| active.reported);
                     let caster = caster.or_else(|| active.map(|active| active.caster));
                     world.skills.pending_landings.push(Landing {
                         token,
@@ -631,6 +635,7 @@ impl FrontRuntime {
                         melee_target,
                         until: now + self.content.profile.float("skills.landing_wait").unwrap_or(1.0),
                         repeat,
+                        projectile,
                     });
                 }
                 self.update_skill_lock();
@@ -1287,8 +1292,9 @@ impl FrontRuntime {
                     &world.store,
                     self.content.tables.get(cs_profile::engine::npcs::NPC_TEMPLATES),
                     &landing.entries,
-                    // TST-051A item 10 (Q-2540): a later `SkillEffect` of a landed cast is a periodic tick.
-                    (damaging, landing.repeat, self.time.now),
+                    // TST-051A item 10 (Q-2540): a later `SkillEffect` of a landed cast is a periodic tick; item 12
+                    // (Q-2554): the first one after the client reported the flight's hit answers that report.
+                    (damaging, landing.repeat, landing.projectile, self.time.now),
                 );
             }
         }

@@ -2228,6 +2228,60 @@ fn t_wkc_08_report_entry_checks_pages_selection_and_all_votes() {
     assert_eq!(walk.box_(), "Result not_allowed");
 }
 
+/// WKC-081 (Q-2555): with `wkc.report.page_text` and `wkc.report.pages_text`, `text_cur_page` and `text_total_page`
+/// show their texts with the page and the page count, on opening and after a page change; without them, the bare
+/// numbers.
+#[test]
+fn wkc_081_q_2555_page_texts_on_opening_and_after_a_page_change() {
+    let request = |page| C::ReportListRequest { page };
+    let keyed = PROFILE.replace(
+        "[wkc.report]\n",
+        "[wkc.report]\npage_text = \"war_test.page\"\npages_text = \"war_test.pages\"\n",
+    );
+    assert_ne!(keyed, PROFILE);
+    for (profile, opened, changed) in [
+        (PROFILE.to_owned(), ["1", "2"], ["2", "2"]),
+        (keyed, ["Page 1 /", " 2"], ["Page 2 /", " 2"]),
+    ] {
+        let script = WorldScript::new(OWN)
+            .on_send(
+                request(1),
+                [(
+                    0,
+                    report_list(1, vec![report(2, "Other", false)], super::WkcCode::Ok),
+                )],
+            )
+            .on_send(request(2), [(0, report_list(2, Vec::new(), super::WkcCode::Ok))]);
+        let script = push(
+            script,
+            1,
+            [S::EntityStanding {
+                id: OWN,
+                standing: super::Standing { title: 1, flags: 0 },
+            }],
+        );
+        let source = fixture(false).with("profile/wkc.toml", profile.as_str()).with(
+            "strings/en/war_test.toml",
+            "\"war_test.page\"=\"Page {page} /\"\n\"war_test.pages\"=\" {pages}\"\n",
+        );
+        let mut walk = Walk::start(script, &source);
+        walk.inject(1);
+        walk.command("/check");
+        assert_eq!(walk.requests(), [request(1)]);
+        let pages = |walk: &Walk| {
+            [
+                walk.text("report_check", "text_cur_page").to_owned(),
+                walk.text("report_check", "text_total_page").to_owned(),
+            ]
+        };
+        assert_eq!(pages(&walk), opened);
+        walk.click("report_check", "btn_next");
+        walk.wait(2);
+        assert_eq!(walk.requests().last(), Some(&request(2)));
+        assert_eq!(pages(&walk), changed);
+    }
+}
+
 /// WKC-081A (Q-2421): with `wkc.report.votes = "selected"`, `text_agree0` and `text_opposite0` follow the
 /// selected report, the other rows' vote texts are not bound, and only the names select a row.
 #[test]

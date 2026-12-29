@@ -4,6 +4,20 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `wkc.report.page_text` and `wkc.report.pages_text` (optional string IDs, unset by default) in `profile/wkc.toml`:
+  `report_check`'s `text_cur_page` shows the first with `{page}` and `text_total_page` the second with `{pages}`
+  (WKC-081, Q-2555). Unset, each shows the bare number.
+- `iwn.services.<key>.run` in `profile/ui/items.toml` takes `fade` (optional, 0 to 20, default 0): the steps, one every
+  `iwn.service_frame`, in which the run's `cover` goes from clear to full before the second frame shows and back to
+  clear after the last, the run's clock then starting on sending (IWN-089A, Q-2544, Q-2547). New field
+  `ServiceRun::fade` and the constant `MAX_RUN_FADE`. Breaking: code that builds `ServiceRun` with a struct literal
+  must set the new field.
+- `quest_tracker` binds `btn_line_open`, `btn_line_close`, `btn_line_quest`, `bar_page`, `btn_page_prev`,
+  `btn_page_next`, `text_page`, `btn_back` and `img_back` as optional controls, and `btn_line_title` is now optional
+  too (NQP-049A, Q-2545); they are listed in `ui_bindings::foundation::TRACKER_OPTIONAL`. New keys in
+  `profile/ui/quests_party.toml`: `nqp.tracker.starts_folded` (bool, default true), `nqp.tracker.row_gap` (optional
+  integer 0 to 16, unset by default) and `nqp.tracker.per_page` (integer 0 to 16, default 0 = no pages).
+  `nqp.tracker.max` now takes 1 to 100; above 16 it is refused unless `nqp.tracker.per_page` is above 0.
 - `inventory` binds `btn_search` (a button) as an optional control, its ID mapped by `iwn.windows.inventory.ids` in
   `profile/ui/items.toml`; a layout without it still binds. `iwn.inventory.search_text` and
   `iwn.inventory.search_title` (optional string IDs, unset by default: empty) in `profile/ui/items.toml` are the text

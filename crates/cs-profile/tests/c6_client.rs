@@ -505,6 +505,62 @@ fn nqp_032a_q2488_warp_row_colours_default_and_validate() {
     }
 }
 
+/// NQP-049A (Q-2545): the tracker's `starts_folded` (true), `row_gap` (unset) and `per_page` (0) defaults and
+/// ranges; `nqp.tracker.max` takes up to 16 without pages and up to 100 with them.
+#[test]
+fn nqp_049a_q2545_tracker_keys_default_and_max_depends_on_pages() {
+    let schema = profile_schema().unwrap();
+    let tables = engine_tables().unwrap();
+    let load = |body: &str| {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['quests_party_ui']",
+            )
+            .with("profile/ui/quests_party.toml", format!("[nqp.tracker]\n{body}"));
+        Profile::load(&source, &schema, &tables)
+    };
+    use cs_profile::ProfileValue as V;
+    let defaults = load("").unwrap();
+    assert_eq!(defaults.get("nqp.tracker.starts_folded"), Some(&V::Bool(true)));
+    assert_eq!(defaults.get("nqp.tracker.row_gap"), Some(&V::Unset));
+    assert_eq!(defaults.int("nqp.tracker.per_page"), Some(0));
+    assert_eq!(defaults.int("nqp.tracker.max"), Some(4));
+    let set = load("starts_folded = false\nrow_gap = 2\nper_page = 4\nmax = 100").unwrap();
+    assert_eq!(set.get("nqp.tracker.starts_folded"), Some(&V::Bool(false)));
+    assert_eq!(set.int("nqp.tracker.row_gap"), Some(2));
+    assert_eq!(set.int("nqp.tracker.per_page"), Some(4));
+    assert_eq!(set.int("nqp.tracker.max"), Some(100));
+    for valid in [
+        "max = 16",
+        "max = 16\nper_page = 0",
+        "max = 17\nper_page = 1",
+        "row_gap = 0",
+        "row_gap = 16",
+        "per_page = 16",
+    ] {
+        assert!(load(valid).is_ok(), "{valid}");
+    }
+    let error = load("max = 17").unwrap_err().to_string();
+    assert!(
+        error.contains("nqp.tracker.max") && error.contains("without nqp.tracker.per_page"),
+        "{error}"
+    );
+    assert!(load("max = 17\nper_page = 0").is_err());
+    for invalid in [
+        "max = 101\nper_page = 4",
+        "max = 0\nper_page = 4",
+        "per_page = 17",
+        "per_page = -1",
+        "row_gap = 17",
+        "row_gap = -1",
+        "starts_folded = 1",
+    ] {
+        let error = load(invalid).unwrap_err().to_string();
+        assert!(error.contains("nqp.tracker."), "{invalid}: {error}");
+    }
+}
+
 // WKC-003: the client reads the `timer_kinds` (client) and `board_sections` (both roles, at most 8 rows) tables with
 // the columns, defaults and bounds the spec defines.
 /// HUD-052A (Q-2433): `target_frames` is a client table keyed by `template` with a `frame` u8.
@@ -661,6 +717,10 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
         defaults.get("wkc.report.reported"),
         Some(&cs_profile::ProfileValue::Unset)
     );
+    // WKC-081 (Q-2555): no page texts unless the profile names them.
+    for key in ["wkc.report.page_text", "wkc.report.pages_text"] {
+        assert_eq!(defaults.get(key), Some(&cs_profile::ProfileValue::Unset), "{key}");
+    }
     assert_eq!(defaults.bool("wkc.strip.clock_12h"), Some(true));
     assert_eq!(defaults.bool("wkc.duel.no_party"), Some(true));
     let ints = |key: &str| -> Vec<i64> {
@@ -711,6 +771,11 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
         loaded_reported.str("wkc.report.reported"),
         Some("fixture.reported")
     );
+    // WKC-081 (Q-2555): the two page texts' string IDs.
+    let loaded_pages =
+        load("[wkc.report]\npage_text = 'fixture.page'\npages_text = 'fixture.pages'".into()).unwrap();
+    assert_eq!(loaded_pages.str("wkc.report.page_text"), Some("fixture.page"));
+    assert_eq!(loaded_pages.str("wkc.report.pages_text"), Some("fixture.pages"));
     // WKC-021 (Q-1918): `default_owner` is an optional owner (u8) on a war map row.
     let war_map = |extra: &str| format!("[[wkc.war_map]]\nwindow = 'minimap'\nzones = [14]\n{extra}");
     let loaded = load(war_map("default_owner = 255")).unwrap();
@@ -737,6 +802,8 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
         "[wkc.timer]\nslots = 0".to_owned(),
         "[wkc.report]\nvotes = 'all'".into(),
         "[wkc.report]\nvotes_text = 5".into(),
+        "[wkc.report]\npage_text = 5".into(),
+        "[wkc.report]\npages_text = 5".into(),
         "[wkc.timer]\nslots = 9".into(),
         "[wkc.timer]\nrise = [128]".into(),
         "[wkc.timer]\nrise = [0, 0, 0, 0, 0, 0, 0, 0, 0]".into(),

@@ -489,6 +489,19 @@ impl FrontRuntime {
         }
     }
 
+    /// WKC-081 (Q-2555): the texts of `text_cur_page` and `text_total_page`, `wkc.report.page_text` with `{page}` and
+    /// `wkc.report.pages_text` with `{pages}`; without its key, each is the bare number.
+    fn report_page_texts(&self, page: u16, pages: u16) -> [String; 2] {
+        [
+            ("wkc.report.page_text", "page", page),
+            ("wkc.report.pages_text", "pages", pages),
+        ]
+        .map(|(key, name, number)| match self.content.profile.str(key) {
+            Some(id) => self.war_text(id, &[(name, Value::UInt(number.into()))]),
+            None => number.to_string(),
+        })
+    }
+
     fn render_report_check(&mut self) {
         let check = &self.war.competition.reports.check;
         let selected = check.selected;
@@ -522,8 +535,9 @@ impl FrontRuntime {
                 }
             }
         }
-        self.competition_set_text(CHECK, "text_cur_page", page.to_string());
-        self.competition_set_text(CHECK, "text_total_page", pages.to_string());
+        let [page_text, pages_text] = self.report_page_texts(page, pages);
+        self.competition_set_text(CHECK, "text_cur_page", page_text);
+        self.competition_set_text(CHECK, "text_total_page", pages_text);
         self.competition_hidden(CHECK, "text_waring", true);
         let row = selected.and_then(|index| rows.get(index));
         match votes {
@@ -618,7 +632,10 @@ mod tests {
             source.insert("profile/wkc.toml", wkc);
             source.insert(
                 "strings/en/report.toml",
-                "\"report.reported\"='{reporter} filed on {date}: {charge}'",
+                "\"report.reported\"='{reporter} filed on {date}: {charge}'\n\
+                 \"report.page\"='Page {page} of'\n\
+                 \"report.pages\"='{pages} in all'\n\
+                 \"report.page_book\"='Page {page} of book {book}'",
             );
         })
         .front
@@ -643,6 +660,81 @@ mod tests {
         assert_eq!(
             front.reported_text("Witness", "{a literal charge}", DATE),
             "{a literal charge}"
+        );
+    }
+
+    const PAGES: &str = "[wkc.report]\npage_text = \"report.page\"\npages_text = \"report.pages\"\n";
+
+    /// WKC-081 (Q-2555): with both keys, `text_cur_page` and `text_total_page` show their texts, each with its number.
+    #[test]
+    fn wkc_081_q_2555_page_texts_take_the_page_and_the_page_count() {
+        let front = front(PAGES);
+        assert_eq!(front.report_page_texts(1, 3), ["Page 1 of", "3 in all"]);
+        assert_eq!(front.report_page_texts(2, 3), ["Page 2 of", "3 in all"]);
+    }
+
+    /// WKC-081 (Q-2555): without the keys each shows the bare number, as before them; one key alone leaves the other
+    /// bare.
+    #[test]
+    fn wkc_081_q_2555_page_texts_without_the_keys_are_the_bare_numbers() {
+        assert_eq!(front("").report_page_texts(1, 3), ["1", "3"]);
+        let page_only = front("[wkc.report]\npage_text = \"report.page\"\n");
+        assert_eq!(page_only.report_page_texts(2, 3), ["Page 2 of", "3"]);
+    }
+
+    /// Collects each logged event's fields while it is the default subscriber.
+    struct Events(std::sync::Mutex<Vec<String>>);
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Events {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            if let Ok(mut events) = self.0.lock() {
+                events.push(fields.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// WKC-081 (Q-2555) with STR-013: a placeholder other than `{page}` is the content's problem: it shows as its own
+    /// text and is logged, and `{page}` is still filled.
+    #[test]
+    fn wkc_081_q_2555_an_unknown_placeholder_in_a_page_text_is_a_content_problem() {
+        let front = front("[wkc.report]\npage_text = \"report.page_book\"\n");
+        let events = std::sync::Arc::new(Events(std::sync::Mutex::new(Vec::new())));
+        let texts = tracing::subscriber::with_default(std::sync::Arc::clone(&events), || {
+            front.report_page_texts(2, 3)
+        });
+        assert_eq!(texts, ["Page 2 of book {book}", "3"]);
+        let events = events.0.lock().unwrap().clone();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.contains("argument=\"book\"") && event.contains("missing=true"))
+                .count(),
+            1,
+            "{events:#?}"
+        );
+        assert!(
+            !events.iter().any(|event| event.contains("argument=\"page\"")),
+            "{events:#?}"
         );
     }
 }

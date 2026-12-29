@@ -8,6 +8,10 @@ mod guide_search;
 use guide_search::GuideMode;
 pub(super) use guide_search::GuideSearch;
 
+#[cfg(test)]
+#[path = "tracker_tests.rs"]
+mod tracker_tests;
+
 impl FrontRuntime {
     pub(super) fn nqp_journal_input(&mut self, frame: &UiFrame, escape: Option<WindowId>) {
         let tabs = &self.content.profile.front_data().helper.tabs;
@@ -660,20 +664,67 @@ impl FrontRuntime {
         }
     }
 
-    fn toggle_nqp_track(&mut self, quest: u32) {
-        let max = self
-            .content
+    /// NQP-049, NQP-049A: how many quests the tracker holds, `nqp.tracker.max`: 1 to 16, or 1 to 100 with
+    /// `nqp.tracker.per_page`.
+    pub(crate) fn nqp_tracker_max(&self) -> usize {
+        let limit = if self.nqp_tracker_per_page() > 0 { 100 } else { 16 };
+        self.content
             .profile
             .int("nqp.tracker.max")
             .unwrap_or(4)
-            .clamp(1, 16) as usize;
+            .clamp(1, limit) as usize
+    }
+
+    /// NQP-049A: the quests a tracker page shows, `nqp.tracker.per_page`; 0 for no pages.
+    fn nqp_tracker_per_page(&self) -> usize {
+        self.content
+            .profile
+            .int("nqp.tracker.per_page")
+            .unwrap_or(0)
+            .clamp(0, 16) as usize
+    }
+
+    /// NQP-049A: whether a newly tracked or restored quest starts folded, `nqp.tracker.starts_folded`.
+    pub(super) fn nqp_tracker_starts_folded(&self) -> bool {
+        self.content
+            .profile
+            .bool("nqp.tracker.starts_folded")
+            .unwrap_or(true)
+    }
+
+    /// The tracked quests the tracker lists: those with a record, in tracking order.
+    fn nqp_tracker_listed(&self) -> Vec<u32> {
+        self.nqp
+            .quests
+            .tracked
+            .iter()
+            .copied()
+            .filter(|&id| self.nqp.quests.record(id).is_some())
+            .collect()
+    }
+
+    fn toggle_nqp_track(&mut self, quest: u32) {
+        let max = self.nqp_tracker_max();
         if self.nqp.quests.tracked.contains(&quest) {
+            // Untracking the last quest of the last page goes back one page: the draw keeps the page in range
+            // (NQP-049A).
             self.nqp.quests.tracked.retain(|id| *id != quest);
             self.nqp.quests.folded.remove(&quest);
         } else if self.nqp.quests.tracked.len() < max {
+            let per_page = self.nqp_tracker_per_page();
+            let listed = self.nqp_tracker_listed().len();
             self.nqp.quests.tracked.push(quest);
-            // A newly tracked quest starts folded: its fold button shows its progress lines (Q-1799).
-            self.nqp.quests.folded.insert(quest);
+            // A newly tracked quest starts folded: its fold button shows its progress lines (Q-1799), unless
+            // `nqp.tracker.starts_folded` is false (NQP-049A).
+            if self.nqp_tracker_starts_folded() {
+                self.nqp.quests.folded.insert(quest);
+            }
+            // NQP-049A (Q-2548): tracking a quest when the pages up to the current one are full goes one page on,
+            // not to the last one.
+            let page = self.nqp.quests.tracker_page.max(1);
+            if per_page > 0 && listed >= page * per_page {
+                self.nqp.quests.tracker_page = page + 1;
+            }
         } else {
             let colour = self.nqp_colour("nqp.tracker.full_colour");
             self.nqp_info(self.nqp_text("quests.tracker.full", &[]), colour);
@@ -706,8 +757,12 @@ impl FrontRuntime {
     #[cfg(any(test, feature = "dev"))]
     pub(crate) fn restore_replay_tracker(&mut self, quests: &[u32], minimized: bool) {
         self.nqp.quests.tracked = quests.to_vec();
-        // Restored quests start folded, as the per-character restore leaves them (Q-1799).
-        self.nqp.quests.folded = quests.iter().copied().collect();
+        // Restored quests start folded, as the per-character restore leaves them (Q-1799, NQP-049A).
+        self.nqp.quests.folded = if self.nqp_tracker_starts_folded() {
+            quests.iter().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
         self.nqp.quests.tracking_loaded = true;
         self.save_nqp_tracked();
         self.nqp.quests.tracker_minimized = minimized;
@@ -726,6 +781,34 @@ impl FrontRuntime {
         {
             self.nqp.quests.tracker_minimized = !self.nqp.quests.tracker_minimized;
             self.draw_nqp_tracker();
+        } else if self.nqp_clicked(frame, TRACKER, "btn_page_prev")
+            || self.nqp_clicked(frame, TRACKER, "btn_page_next")
+        {
+            // NQP-049A: the page turns do nothing at either end, nor without pages.
+            let per_page = self.nqp_tracker_per_page();
+            let pages = self.nqp_tracker_listed().len().div_ceil(per_page.max(1)).max(1);
+            let page = self.nqp.quests.tracker_page.clamp(1, pages);
+            let turned = if self.nqp_clicked(frame, TRACKER, "btn_page_next") {
+                (page + 1).min(pages)
+            } else {
+                page.saturating_sub(1).max(1)
+            };
+            if per_page > 0 && turned != page {
+                self.nqp.quests.tracker_page = turned;
+                self.draw_nqp_tracker();
+            }
+        } else if self.nqp_clicked(frame, TRACKER, "btn_back") {
+            // NQP-049A: `btn_back` hides and shows `img_back`.
+            self.nqp.quests.tracker_back_hidden = !self.nqp.quests.tracker_back_hidden;
+            self.draw_nqp_tracker();
+        } else if let Some(id) = frame.events.iter().find_map(|event| {
+            let UiEvent::Click { node } = event else {
+                return None;
+            };
+            self.nqp.quests.tracker_titles.get(node).copied()
+        }) {
+            // NQP-049A: a quest's title button opens it in the viewer, as the journal's row does.
+            self.open_journal_viewer(id);
         } else if let Some(id) = frame.events.iter().find_map(|event| {
             let UiEvent::Click { node } = event else {
                 return None;
@@ -743,18 +826,64 @@ impl FrontRuntime {
         let Some(id) = self.nqp_window(TRACKER) else {
             return;
         };
-        let tracked = self
-            .nqp
-            .quests
-            .tracked
+        let listed = self.nqp_tracker_listed();
+        if listed.is_empty() {
+            self.ui.windows.hide_immediately(id);
+            return;
+        }
+        let [
+            parent,
+            text,
+            title_button,
+            middle,
+            bottom,
+            bar_title,
+            open_button,
+            close_button,
+            quest_button,
+            bar_page,
+            back,
+        ] = [
+            "bar_list",
+            "txt_line",
+            "btn_line_title",
+            "img_middle",
+            "img_bottom",
+            "bar_title",
+            "btn_line_open",
+            "btn_line_close",
+            "btn_line_quest",
+            "bar_page",
+            "img_back",
+        ]
+        .map(|role| self.nqp_control(TRACKER, role));
+        // NQP-049A: without any fold button the quests are always unfolded.
+        let folds = title_button.is_some() || open_button.is_some() || close_button.is_some();
+        // NQP-049A: with `nqp.tracker.per_page` the list shows the current page's quests; the page stays in range.
+        let per_page = self.nqp_tracker_per_page();
+        let page = (per_page > 0).then(|| {
+            let page = self
+                .nqp
+                .quests
+                .tracker_page
+                .clamp(1, listed.len().div_ceil(per_page));
+            self.nqp.quests.tracker_page = page;
+            page
+        });
+        let shown = match page {
+            Some(page) => listed.chunks(per_page).nth(page - 1).unwrap_or_default(),
+            None => &listed[..],
+        };
+        let bytes = self.content.profile.int("nqp.tracker.title_bytes").unwrap_or(20) as usize;
+        let tracked = shown
             .iter()
             .filter_map(|&id| {
                 let record = self.nqp.quests.record(id)?;
                 let title = self.nqp_quest_title(id);
-                let bytes = self.content.profile.int("nqp.tracker.title_bytes").unwrap_or(20) as usize;
                 let suffix = self.nqp_status_suffix(Some(record.status)).unwrap_or_default();
                 let title = tracker_title(&title, bytes, &suffix);
-                let lines = if self.nqp.quests.folded.contains(&id) {
+                let folded = folds && self.nqp.quests.folded.contains(&id);
+                let lines = if folded {
                     Vec::new()
                 } else {
                     self.nqp
@@ -767,27 +896,19 @@ impl FrontRuntime {
                         .collect()
                 };
                 let ready = record.status == QuestStatus::Ready;
-                Some((id, title, lines, ready))
+                Some((id, title, lines, ready, folded))
             })
             .collect::<Vec<_>>();
-        if tracked.is_empty() {
-            self.ui.windows.hide_immediately(id);
-            return;
+        self.nqp_set_text(TRACKER, "str_title", listed.len().to_string());
+        if let Some(page) = page {
+            self.nqp_set_text(TRACKER, "text_page", page.to_string());
         }
-        self.nqp_set_text(TRACKER, "str_title", tracked.len().to_string());
         let minimized = self.nqp.quests.tracker_minimized;
         self.nqp_hidden(TRACKER, "bar_list", minimized);
         self.nqp_hidden(TRACKER, "btn_max", !minimized);
         self.nqp_hidden(TRACKER, "btn_mini", minimized);
-        let roles = [
-            "bar_list",
-            "txt_line",
-            "btn_line_title",
-            "img_middle",
-            "img_bottom",
-            "bar_title",
-        ]
-        .map(|role| self.nqp_control(TRACKER, role));
+        // NQP-049A: `bar_page` is hidden with the list (Q-2548).
+        self.nqp_hidden(TRACKER, "bar_page", minimized);
         let colours = ["title", "title_ready", "line", "line_ready"].map(|role| {
             self.content
                 .profile
@@ -800,21 +921,51 @@ impl FrontRuntime {
                 .unwrap_or(0xffff_ffff)
         });
         // Copies keep their template's x and their offset within the row (Q-1799): the title line and the progress
-        // lines at the text template's x, the fold button at the button template's x, on the title's row.
-        let offsets = match roles {
-            [Some(parent), Some(text), Some(button), ..] => self.ui.windows.window(id).and_then(|window| {
+        // lines at the text template's x, the fold button at its template's x on the title's row.
+        let places = match (parent, text) {
+            (Some(list), Some(line)) => self.ui.windows.window(id).and_then(|window| {
                 let root = &self.ui.windows.layout(window.layout_asset()?)?.root;
-                let origin = |node| layout_origin(&window.tree, root, node);
-                let [px, _] = origin(parent)?;
-                let [[tx, ty], [bx, by]] = [origin(text)?, origin(button)?];
-                let top = ty.min(by);
-                Some([[tx - px, ty - top], [bx - px, by - top]])
+                let place = |node: NodeId| {
+                    let origin = layout_origin(&window.tree, root, node)?;
+                    let [l, t, r, b] = layout_node(&window.tree, root, node)?.rect;
+                    Some((origin, [r - l, b - t]))
+                };
+                let [px, py] = place(list)?.0;
+                let [line, title, open, close, quest] =
+                    [Some(line), title_button, open_button, close_button, quest_button]
+                        .map(|node| node.and_then(place));
+                let top = [line, title, open, close]
+                    .into_iter()
+                    .flatten()
+                    .map(|([_, y], _)| y)
+                    .min()?;
+                let relative = |place: Option<([i32; 2], [i32; 2])>| {
+                    place.map(|([x, y], size)| TrackerPlace {
+                        at: [x - px, y - top],
+                        size,
+                    })
+                };
+                // NQP-049A: `bar_page` keeps its x; its position at the list's top, relative to its parent.
+                let bar = bar_page.and_then(|bar| {
+                    let holder = window.tree.node(bar)?.parent()?;
+                    let [bx, _] = layout_origin(&window.tree, root, bar)?;
+                    let [hx, hy] = layout_origin(&window.tree, root, holder)?;
+                    Some((bar, holder, [bx - hx, py - hy]))
+                });
+                Some(TrackerPlaces {
+                    text: relative(line)?,
+                    title: relative(title),
+                    open: relative(open),
+                    close: relative(close),
+                    quest: relative(quest),
+                    bar,
+                })
             }),
             _ => None,
         };
-        let [[text_x, text_dy], [button_x, button_dy]] = offsets.unwrap_or_default();
         let mut tracker_end = None;
-        if let [Some(parent), Some(text), Some(button), middle, bottom, bar_title] = roles
+        // NQP-049A: the rows are drawn whether or not the layout has a fold button.
+        if let (Some(parent), Some(text), Some(places)) = (parent, text, places)
             && let Some(window) = self.ui.windows.window_mut(id)
         {
             let tree = &mut window.tree;
@@ -822,15 +973,23 @@ impl FrontRuntime {
                 tree.remove_subtree(row);
             }
             self.nqp.quests.tracker_buttons.clear();
-            tree.set_hidden(text, true);
-            tree.set_hidden(button, true);
+            self.nqp.quests.tracker_titles.clear();
+            for template in [Some(text), title_button, open_button, close_button, quest_button]
+                .into_iter()
+                .flatten()
+            {
+                tree.set_hidden(template, true);
+            }
             if let Some(parent) = tree.node_mut(parent) {
                 parent.pointer_children = true;
             }
             use cs_ui::text::TextMetrics;
             let scale = tree.scale();
-            let pitch = match tree.node(text).map(|node| &node.kind) {
-                Some(NodeKind::Text(spec)) => {
+            // NQP-049A: with `nqp.tracker.row_gap` the rows are the text template's height + the gap apart.
+            let row_gap = self.content.profile.int("nqp.tracker.row_gap");
+            let pitch = match (row_gap, tree.node(text).map(|node| &node.kind)) {
+                (Some(gap), _) => (places.text.size[1] + gap.clamp(0, 16) as i32).max(1),
+                (None, Some(NodeKind::Text(spec))) => {
                     let height = self
                         .controls
                         .text_metrics()
@@ -840,6 +999,7 @@ impl FrontRuntime {
                 }
                 _ => 1,
             };
+            let [text_x, text_dy] = places.text.at;
             let mut y = 0;
             // Copies drop the template's control ID, so that the role still resolves to the template.
             let line = |tree: &mut cs_ui::tree::UiTree, y: i32, text_value: String, colour: u32| {
@@ -853,18 +1013,40 @@ impl FrontRuntime {
                 }
                 Some(node)
             };
-            for (quest, title, lines, ready) in tracked {
+            let copy = |tree: &mut cs_ui::tree::UiTree, template: NodeId, [x, y]: [i32; 2]| {
+                let node = tree.copy_subtree(template, parent, [x, y])?;
+                if let Some(copy) = tree.node_mut(node) {
+                    copy.control_id.clear();
+                }
+                Some(node)
+            };
+            for (quest, title, lines, ready, folded) in tracked {
                 let colour = if ready { colours[1] } else { colours[0] };
                 if let Some(node) = line(tree, y, title, colour) {
                     self.nqp.quests.tracker_rows.push(node);
                 }
-                // Copied after the title so that it stays on top for the pointer.
-                if let Some(node) = tree.copy_subtree(button, parent, [button_x, y + button_dy]) {
-                    if let Some(copy) = tree.node_mut(node) {
-                        copy.control_id.clear();
-                    }
+                // NQP-049A: `btn_line_open` on a folded quest and `btn_line_close` on an unfolded one, each at its
+                // own template's x; else `btn_line_title`. Copied after the title so that it stays on top for the
+                // pointer.
+                let fold = if folded {
+                    open_button.zip(places.open)
+                } else {
+                    close_button.zip(places.close)
+                }
+                .or(title_button.zip(places.title));
+                if let Some((template, place)) = fold
+                    && let Some(node) = copy(tree, template, [place.at[0], y + place.at[1]])
+                {
                     self.nqp.quests.tracker_rows.push(node);
                     self.nqp.quests.tracker_buttons.insert(node, quest);
+                }
+                // NQP-049A: `btn_line_quest` over an active quest's title, at the end of the fold button's template.
+                if !ready && let (Some(template), Some(place)) = (quest_button, places.quest) {
+                    let x = fold.map_or(place.at[0], |(_, fold)| fold.at[0] + fold.size[0]);
+                    if let Some(node) = copy(tree, template, [x, y + place.at[1]]) {
+                        self.nqp.quests.tracker_rows.push(node);
+                        self.nqp.quests.tracker_titles.insert(node, quest);
+                    }
                 }
                 y += pitch;
                 for text_value in lines {
@@ -875,13 +1057,14 @@ impl FrontRuntime {
                     y += pitch;
                 }
             }
+            let list_top = tree.node(parent).map(|node| node.rect[1]);
+            let list_end = list_top.map(|top| top.saturating_add(scale.pixels(y)));
             let top = if minimized {
                 bar_title
                     .and_then(|node| tree.node(node))
                     .map(|node| node.rect[3])
             } else {
-                tree.node(parent)
-                    .map(|node| node.rect[1].saturating_add(scale.pixels(y)))
+                list_end
             };
             if let Some(end) = top {
                 if let Some(middle) = middle
@@ -897,6 +1080,28 @@ impl FrontRuntime {
                     cs_ui::controls::image::set_rect(tree, bottom, [l, end, r, tail]);
                     tracker_end = Some(tail);
                 }
+            }
+            // NQP-049A: `bar_page` is moved to the end of the list each time the rows change.
+            let mut page_end = None;
+            if let Some((bar, holder, [x, list_y])) = places.bar {
+                tree.move_subtree(bar, holder, [x, list_y + y]);
+                page_end = tree.node(bar).map(|node| node.rect[3]);
+            }
+            // NQP-049A: `img_back` reaches from the list's top to the end of `bar_page`, or of the list without
+            // one; `btn_back` hides it, and so does `btn_mini` until `btn_max` (Q-2548).
+            let mut back_end = None;
+            if let Some(back) = back
+                && let Some(list_top) = list_top
+                && let Some(end) = page_end.or(list_end)
+                && let Some([l, _, r, _]) = tree.node(back).map(|node| node.rect)
+            {
+                cs_ui::controls::image::set_rect(tree, back, [l, list_top, r, end.max(list_top)]);
+                let hidden = minimized || self.nqp.quests.tracker_back_hidden;
+                tree.set_hidden(back, hidden);
+                back_end = (!hidden).then_some(end);
+            }
+            if !minimized {
+                tracker_end = tracker_end.max(page_end).max(back_end);
             }
         }
         if let Some(end) = tracker_end
@@ -918,6 +1123,25 @@ impl FrontRuntime {
             self.ui.windows.move_to(id, [w - (r - l), (h - height) / 4]);
         }
     }
+}
+
+/// NQP-049, NQP-049A: a tracker template's place: its origin relative to the list's x and the title row's top, and
+/// its authored size.
+#[derive(Clone, Copy, Debug)]
+struct TrackerPlace {
+    at: [i32; 2],
+    size: [i32; 2],
+}
+
+/// The places of the tracker's templates (NQP-049, NQP-049A).
+struct TrackerPlaces {
+    text: TrackerPlace,
+    title: Option<TrackerPlace>,
+    open: Option<TrackerPlace>,
+    close: Option<TrackerPlace>,
+    quest: Option<TrackerPlace>,
+    /// `bar_page`, its parent, and its position relative to that parent at the list's top.
+    bar: Option<(NodeId, NodeId, [i32; 2])>,
 }
 
 fn tabs_name(front: &FrontRuntime) -> Option<&str> {

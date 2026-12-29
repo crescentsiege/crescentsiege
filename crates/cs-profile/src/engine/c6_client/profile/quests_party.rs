@@ -308,11 +308,30 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         true.into(),
         "Guide title buttons open the quest viewer.",
     ))?;
+    // NQP-049A: above 16 only with `nqp.tracker.per_page` (checked).
     schema.register(binding(
         "nqp.tracker.max",
-        ValueType::int(1, 16),
+        ValueType::int(1, 100),
         4_i64.into(),
         "Tracker max.",
+    ))?;
+    schema.register(binding(
+        "nqp.tracker.starts_folded",
+        ValueType::Bool,
+        true.into(),
+        "Whether a newly tracked or restored quest starts folded in the tracker.",
+    ))?;
+    schema.register(binding(
+        "nqp.tracker.row_gap",
+        optional(ValueType::int(0, 16)),
+        ProfileValue::Unset,
+        "Tracker rows' gap below the line template's height; unset, rows are the font height + 1 apart.",
+    ))?;
+    schema.register(binding(
+        "nqp.tracker.per_page",
+        ValueType::int(0, 16),
+        0_i64.into(),
+        "Quests per tracker page; 0 for no pages.",
     ))?;
     schema.register(binding(
         "nqp.tracker.save",

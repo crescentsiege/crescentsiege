@@ -104,6 +104,10 @@ pub struct OwnBlow {
     /// TST-051A item 10 (Q-2540): an entry of a later `SkillEffect` of a cast that has already landed, a periodic
     /// tick of an effect over time (SKC-054, SKS-054). A strike and a cast's landing are none.
     pub periodic: bool,
+    /// TST-051A item 12 (Q-2554): an entry of the `SkillEffect` that answers the client's `ProjectileHit` (SKC-053),
+    /// the landing of a flight the client reported. A strike, a tick and a landing the client reported no hit for are
+    /// none.
+    pub projectile: bool,
 }
 
 impl OwnBlow {
@@ -123,6 +127,7 @@ impl OwnBlow {
                 printed,
                 target: *target,
                 periodic: false,
+                projectile: false,
             }),
             _ => None,
         }
@@ -142,12 +147,19 @@ impl OwnBlow {
             printed,
             target: hit.target,
             periodic: false,
+            projectile: false,
         }
     }
 
     /// TST-051A item 10 (Q-2540): the blow is an entry of a periodic tick when `periodic`.
     pub(crate) fn ticked(mut self, periodic: bool) -> Self {
         self.periodic = periodic;
+        self
+    }
+
+    /// TST-051A item 12 (Q-2554): the blow is an entry of the answer to a `ProjectileHit` when `projectile`.
+    pub(crate) fn answering(mut self, projectile: bool) -> Self {
+        self.projectile = projectile;
         self
     }
 }
@@ -746,7 +758,7 @@ impl Hud {
         entities: &EntityStore,
         npcs: Option<&Table>,
         entries: &[crate::session::messages::SkillHit],
-        (damaging, periodic, now): (bool, bool, f64),
+        (damaging, periodic, projectile, now): (bool, bool, bool, f64),
     ) {
         self.chat.set_time(now);
         let own = entities.own();
@@ -775,7 +787,11 @@ impl Hud {
                 ),
             });
             if let Some(blows) = &mut self.own_blows {
-                blows.push(OwnBlow::entry(hit, own, damaging, line.is_some()).ticked(periodic));
+                blows.push(
+                    OwnBlow::entry(hit, own, damaging, line.is_some())
+                        .ticked(periodic)
+                        .answering(projectile),
+                );
             }
             if let Some((string, line)) = line {
                 self.trace_damage_line(string, hit.target);
@@ -2200,7 +2216,7 @@ mod tests {
                 store,
                 None,
                 &[wolf_entry(hp)],
-                (true, false, at),
+                (true, false, false, at),
             );
             seen.push(
                 hud.lines()

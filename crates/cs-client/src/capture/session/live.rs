@@ -270,12 +270,8 @@ impl<'a> Live<'a> {
         front.set_gm_replies_shown(false);
         if let Some(recording) = recording {
             // Q-1793, Q-1794: the client-side start fields are checked against the release before the replay logs in.
-            let max = front
-                .content
-                .profile
-                .int("nqp.tracker.max")
-                .unwrap_or(4)
-                .clamp(1, 16) as usize;
+            // NQP-049A: up to 100 with `nqp.tracker.per_page`.
+            let max = front.nqp_tracker_max();
             recording
                 .manifest
                 .session
@@ -2109,8 +2105,11 @@ impl<'a> Live<'a> {
                 // TST-051A item 4 (Q-2386): the frame's own blows, a `miss` for each that did nothing unprinted.
                 let blows = self.front.take_own_blows();
                 recorder.own_blows(t, &blows);
-                // TST-051A item 10 (Q-2540): the frame's `damage` of a periodic tick is marked.
-                recorder.periodic_ticks(t, &blows, &self.front.take_damage_lines());
+                // TST-051A item 10 (Q-2540): the frame's `damage` of a periodic tick is marked, and item 12 (Q-2554)
+                // one that answers a `ProjectileHit`.
+                let damage_lines = self.front.take_damage_lines();
+                recorder.periodic_ticks(t, &blows, &damage_lines);
+                recorder.projectile_hits(t, &blows, &damage_lines);
                 // TST-051A: how long the own figure's main controller still blends into its clip.
                 let left = own
                     .and_then(|id| self.renderer.scene.session_main(id))
