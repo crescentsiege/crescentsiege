@@ -50,6 +50,8 @@ pub(crate) struct Casts {
     pending_landings: Vec<Landing>,
     pub(crate) visuals: Vec<CastVisual>,
     pub(crate) battle_music: bool,
+    /// INP-066 (Q-2564): an own ground cast with a cast time started, so the frame's world step drops the target.
+    pub(crate) drops_target: bool,
     /// INP-063, SKS-039 (Q-2441): when the last automatic cast the server announced for the own player started.
     pub(crate) automatic_started: Option<f64>,
 }
@@ -803,8 +805,15 @@ impl FrontRuntime {
         let caster = active.caster;
         let skill_id = active.skill;
         let main = active.main;
+        let placed = active.point.is_some();
         let own = world.store.own() == Some(caster);
         let first = !std::mem::replace(&mut active.prepared, true);
+        // INP-066 (Q-2564): with `aim.cast_clears_target` the start of the own ground cast drops the target, whatever
+        // the fixing press found. Only a cast with a cast time starts: a predicted one prepares only then, and the
+        // server announces no start for one without (it fires at once); a refused skill is never sent.
+        if first && own && placed && self.content.profile.bool("aim.cast_clears_target") == Some(true) {
+            world.skills.drops_target = true;
+        }
         // SKC-051 (Q-2537): a requested cast with a cast time has sent its stop before its `SkillCast`
         // (`send_checked_skill`); an item's cast, or one whose cast time only the server's `SkillCastStart` gives,
         // stops here.

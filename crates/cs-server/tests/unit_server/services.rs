@@ -1354,6 +1354,122 @@ async fn css_110_156_a_warping_characters_mail_requests_are_busy_under_their_own
     world.end().await;
 }
 
+/// Whether `message` answers a clan creation.
+fn clan_create_result(message: &ServerMessage) -> bool {
+    matches!(message, ServerMessage::SocialResult(result) if result.action == proto::SocialAction::ClanCreate)
+}
+
+/// Asks to create the clan `Drift`.
+fn create_drift(bot: &Bot) {
+    bot.clan_create(proto::ClanCreate {
+        name: "Drift".to_owned(),
+    })
+    .unwrap();
+}
+
+/// The messages queued for `bot` over `ticks` ticks, each followed by a round trip through the
+/// session: long enough for a clan write the zone took up to finish and be answered.
+async fn ticked(world: &World, bot: &mut Bot, ticks: u64) -> Vec<ServerMessage> {
+    let mut seen = Vec::new();
+    for _ in 0..ticks {
+        world.tick(1).await.unwrap();
+        seen.extend(session_barrier(bot).await);
+    }
+    seen
+}
+
+/// After a dropped `create_drift`, the same request is handled: answered `ok` (so the dropped one
+/// made no clan, or this one would be `already_in_clan`), and nothing else answers a creation.
+async fn drift_created(world: &World, bot: &mut Bot) {
+    create_drift(bot);
+    let mut seen = Vec::new();
+    let created = message_ticked(world, bot, |message| match message {
+        ServerMessage::SocialResult(result) if result.action == proto::SocialAction::ClanCreate => {
+            Some(result)
+        }
+        other => {
+            seen.push(other);
+            None
+        }
+    })
+    .await;
+    assert_eq!(created.code, proto::SocialCode::Ok, "{created:?}");
+    seen.extend(ticked(world, bot, 3).await);
+    assert!(!seen.iter().any(clan_create_result), "{seen:?}");
+}
+
+/// CSS-140 (Q-2558): a clan request from a character whose committed warp waits for its item
+/// write (a warping character) is dropped: no answer and no effect, where a mail request would be
+/// `busy` (CSS-110). After the warp the same request is handled.
+#[tokio::test]
+async fn css_140_q2558_a_warping_characters_clan_request_is_dropped() {
+    let _timed = Timed::start("css_140_q2558_warping");
+    let world = services_world("[warp]\nprice_mode='shown'", STAT_SUCCESS).await;
+    let id = world.player(Seed::new("Warper").at(4.0, 4.0)).await;
+    let (mut bot, _, _) = world.join("Warper", id).await;
+    let server = world.server();
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(true)).await,
+        Some((false, false))
+    );
+    bot.object_use(proto::ObjectUse { event_id: 3 }).unwrap();
+    timeout(WATCHDOG, async {
+        while server.test_item_transfers(WORLD, 1, id, None).await != Some((true, false)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the warp's write did not become pending");
+    create_drift(&bot);
+    let mut seen = ticked(&world, &mut bot, 3).await;
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(false)).await,
+        Some((true, false))
+    );
+    let warped = message_ticked(&world, &mut bot, |message| match message {
+        ServerMessage::WarpResult(result) => Some(result),
+        other => {
+            seen.push(other);
+            None
+        }
+    })
+    .await;
+    assert_eq!(warped.code, WarpCode::Ok, "{warped:?}");
+    seen.extend(ticked(&world, &mut bot, 3).await);
+    assert!(!seen.iter().any(clan_create_result), "{seen:?}");
+    drift_created(&world, &mut bot).await;
+    world.end().await;
+}
+
+/// CSS-140 (Q-2558): a clan request from a character moving between zones (the old zone has
+/// detached it and its `ZoneChange` is held back) is dropped: no answer and no effect. In the new
+/// zone the same request is handled.
+#[tokio::test]
+async fn css_140_q2558_a_clan_request_between_zones_is_dropped() {
+    let _timed = Timed::start("css_140_q2558_between_zones");
+    let world = services_world("", STAT_SUCCESS).await;
+    let (mut bot, entity, _) = operator(&world, "Mover", GmLevel::GameMaster).await;
+    assert!(!world.server().test_hold_zone_changes(true));
+    assert_eq!(gm(&mut bot, "zone 2").await, "entered zone 2");
+    create_drift(&bot);
+    let mut seen = ticked(&world, &mut bot, 3).await;
+    assert!(world.server().test_hold_zone_changes(false));
+    bot.target_hp(entity).unwrap();
+    let change = message(&mut bot, |message| match message {
+        ServerMessage::ZoneChange(change) => Some(change),
+        other => {
+            seen.push(other);
+            None
+        }
+    })
+    .await;
+    assert_eq!(change.zone, 2);
+    assert!(!seen.iter().any(clan_create_result), "{seen:?}");
+    bot.zone_ready(2).await.unwrap();
+    drift_created(&world, &mut bot).await;
+    world.end().await;
+}
+
 /// ZON-103 (Q-2393) with CSS-134 and NQS-104: a chat-room member's `WarpChoose` is answered
 /// `WarpResult { busy }` and moves nothing; after `RoomLeave` the same choice from a new offer
 /// teleports and answers `ok`.

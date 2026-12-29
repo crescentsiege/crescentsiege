@@ -513,6 +513,125 @@ fn t_skc_05_sight_ignore_and_ground_pick() {
     )));
 }
 
+/// Flat ground whose probes, with `wall`, hit an object 0.1 m from their start: every sight ray is blocked.
+#[derive(Debug)]
+struct WallWorld {
+    wall: bool,
+}
+
+impl cs_world::movement::MovementWorld for WallWorld {
+    fn inside(&self, _: cs_world::movement::Vec2) -> bool {
+        true
+    }
+    fn terrain_height(&self, _: cs_world::movement::Vec2) -> Option<f32> {
+        Some(0.0)
+    }
+    fn terrain_allows(&self, _: cs_world::movement::Vec2, _: cs_world::movement::Vec2) -> bool {
+        true
+    }
+    fn surface(&self, _: cs_world::movement::Vec2, _: f32) -> Option<cs_world::collision::Hit> {
+        None
+    }
+    fn probe(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        _: f32,
+        _: Option<f32>,
+    ) -> Option<cs_world::collision::Hit> {
+        self.wall.then(|| cs_world::collision::Hit {
+            t: 0.1,
+            point: origin + direction * 0.1,
+            normal: -direction,
+        })
+    }
+}
+
+// SKC-043 (Q-2563): with `skills.sight_ground` false a placed skill is tested for its range only. With the sight test
+// ordered before the range test and an object between the player and every point, a point out of range is "Too far"
+// and one in range is placed. By default the ground cast's sight test still refuses both as blocked; without the
+// object the point in range is placed.
+#[test]
+fn skc_043_q2563_a_placed_skill_without_the_ground_sight_test_is_tested_for_range_only() {
+    for (sight_ground, wall, range, expected) in [
+        (None, true, 0.0, Some("Sight Fixture")),
+        (None, true, 40.0, Some("Sight Fixture")),
+        (Some(true), true, 0.0, Some("Sight Fixture")),
+        (Some(false), true, 0.0, Some("Range Fixture")),
+        (Some(false), true, 40.0, None),
+        (None, false, 40.0, None),
+        (None, false, 0.0, Some("Range Fixture")),
+    ] {
+        let at = format!("sight_ground = {sight_ground:?}, wall = {wall}, range = {range}");
+        let ground = sight_ground
+            .map(|value| format!("\nsight_ground={value}"))
+            .unwrap_or_default();
+        let settings = format!("predict=false\ncheck_order=['target','sight','range']{ground}");
+        let (mut front, mut clock, log) = movement_session_from(world(), &source(&settings), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        RowInput::new(())
+                            .with("id", 2u32)
+                            .with("name", "skills.fixture")
+                            .with("range", range)
+                            .with("aim", "ground")
+                            .with("aim_radius", 3.0),
+                    ],
+                ),
+            );
+        });
+        let geometry = WallWorld { wall };
+        let camera = Camera {
+            target: Vec3::new(0.0, 0.0, 2.0),
+            distance: 7.0,
+            yaw: 0.0,
+            pitch: -0.4,
+            ..Camera::default()
+        };
+        let mut picks = PickFixture::default();
+        let mut step = |front: &mut FrontRuntime, clock: &mut FrameLoop| {
+            clock.run(front);
+            front.step_world_with_picks(&geometry, &mut picks, VIEWPORT, Some(&camera));
+        };
+        step(&mut front, &mut clock);
+        front.request_cast(2, None);
+        step(&mut front, &mut clock);
+        assert!(front.ground_aim().is_some(), "{at}");
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            front.queue_input(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                state,
+                position: CursorPosition { x: 400.0, y: 400.0 },
+                synthetic: false,
+            });
+            step(&mut front, &mut clock);
+        }
+        match expected {
+            Some(line) => {
+                assert_eq!(posted(&front), Some(line), "{at}");
+                assert!(casts(&log).is_empty(), "{at}");
+            }
+            None => {
+                let sent = casts(&log);
+                assert!(
+                    matches!(
+                        sent.as_slice(),
+                        [ClientMessage::SkillCast {
+                            skill: 2,
+                            point: Some(_),
+                            ..
+                        }]
+                    ),
+                    "{at}: {sent:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn t_skc_05_repeat_is_silent_and_light_check_reacts_to_vitals() {
     let statuses = vec![StatusEntry {
@@ -8710,6 +8829,102 @@ fn inp_066_q2397_the_fixing_press_acts_on_the_selection_without_moving() {
                 assert_eq!(runs(&log), 0, "{at}");
             }
         }
+    }
+}
+
+// INP-066 (Q-2397, Q-2564): with `aim.cast_clears_target` the start of a placed skill's cast drops the target. The
+// fixing press picks as any press does (`aim.ordinary_press`): on the current target it keeps it, on another monster it
+// selects that one. Then, on the frame the cast with a cast time starts, the target is cleared and auto-attack stops,
+// and the cast goes on. A skill refused as too far, one without a cast time, and the setting off keep the target.
+#[test]
+fn inp_066_q2564_the_start_of_a_placed_cast_clears_the_target() {
+    const SECOND: u32 = 43;
+    let ground = |id: u32, range: f64, cast_time: f64| {
+        RowInput::new(())
+            .with("id", id)
+            .with("name", "skills.fixture")
+            .with("range", range)
+            .with("aim", "ground")
+            .with("aim_radius", 3.0)
+            .with("cast_time", cast_time)
+    };
+    // (case, setting, skill, the press's monster, whether the cast clears the target)
+    for (case, clears, skill, pressed, cleared) in [
+        ("on the target", true, 2, OTHER, true),
+        ("too far", true, 3, OTHER, false),
+        ("no cast time", true, 4, OTHER, false),
+        ("on another monster", true, 2, SECOND, true),
+        ("setting off", false, 2, OTHER, false),
+    ] {
+        // Under `busy_through_action` auto-attack going off fails a cast before its fire (SKC-057): this one goes on.
+        let settings =
+            format!("busy_through_action=true\n[aim]\nordinary_press=true\ncast_clears_target={clears}");
+        let script = WorldScript::new(OWN)
+            .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 0.3, 2, 0))
+            .at(0, target_spawn(SECOND, EntityKind::Monster, 0.0, 0.6, 2, 0));
+        let (mut front, mut clock, log) = movement_session_from(script, &source(&settings), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![ground(2, 40.0, 1.0), ground(3, 0.0, 1.0), ground(4, 40.0, 0.0)],
+                ),
+            );
+            npc_templates(content);
+        });
+        let mut picks = PickFixture::default();
+        target_step(&mut front, &mut clock, &mut picks);
+        press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+        press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+        assert_eq!(front.world_target(), Some(Selection::Entity(OTHER)), "{case}");
+        assert!(front.world_auto_attack(), "{case}");
+        aim_after(&mut front, &mut clock, &mut picks, skill).unwrap();
+        // The press lands on `pressed`: the pick finds it, and the press selects it (or keeps it).
+        picks.body(pressed, true, true);
+        mouse_target(
+            &mut front,
+            &mut clock,
+            &mut picks,
+            MouseButton::Left,
+            ButtonState::Pressed,
+            400.0,
+        );
+        let selected = Some(Selection::Entity(pressed));
+        // Until the frame the cast goes out (here the press's own) the press's selection stands.
+        let mut frames = 0;
+        while casts(&log).is_empty() && frames < 6 {
+            assert_eq!(front.world_target(), selected, "{case}: before the cast");
+            mouse_target(
+                &mut front,
+                &mut clock,
+                &mut picks,
+                MouseButton::Left,
+                ButtonState::Released,
+                400.0,
+            );
+            frames += 1;
+        }
+        if case == "too far" {
+            assert!(casts(&log).is_empty(), "{case}");
+            assert_eq!(posted(&front), Some("Range Fixture"), "{case}");
+        } else {
+            assert_eq!(casts(&log).len(), 1, "{case}");
+        }
+        assert_eq!(
+            front.world_target(),
+            (!cleared).then_some(Selection::Entity(pressed)),
+            "{case}: on the frame of the cast"
+        );
+        assert_eq!(front.world_auto_attack(), !cleared && pressed == OTHER, "{case}");
+        for _ in 0..3 {
+            target_step(&mut front, &mut clock, &mut picks);
+        }
+        assert!(
+            !log.messages()
+                .iter()
+                .any(|entry| matches!(entry.message, ClientMessage::SkillCancel)),
+            "{case}: the cast goes on"
+        );
     }
 }
 

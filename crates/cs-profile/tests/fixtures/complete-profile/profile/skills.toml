@@ -35,6 +35,7 @@ class_change_hotkeys = "validate"
 check_order = ["dead", "target", "rule.fixture", "sight", "rule"]
 sight_affects = ["enemies", "npcs"]
 sight_short = 0.4
+sight_ground = false
 sight_ignore_zones = [14]
 aim_ring_shrink = 1.0
 queue_classes = [1]
@@ -144,3 +145,4 @@ marker_effect = ""
 marker_effects = [{ nation = 1, effect = 0 }, { nation = 2, effect = 0 }]
 retrigger = "restart"
 ordinary_press = true
+cast_clears_target = true

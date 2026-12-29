@@ -4,6 +4,11 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `skills.sight_ground` (bool, default true) and `aim.cast_clears_target` (bool, default false) in
+  `profile/skills.toml`: with the first false a ground cast has no SKC-043 sight test, only its range test (SKC-043,
+  Q-2563); with the second true the start of a ground skill's cast with a cast time clears the target and stops
+  auto-attack (INP-066, Q-2564). New fields `Settings::sight_ground` and `Settings::aim_cast_clears_target`. Breaking:
+  code that builds `skills_ui::Settings` with a struct literal must set the new fields.
 - `wkc.report.page_text` and `wkc.report.pages_text` (optional string IDs, unset by default) in `profile/wkc.toml`:
   `report_check`'s `text_cur_page` shows the first with `{page}` and `text_total_page` the second with `{pages}`
   (WKC-081, Q-2555). Unset, each shows the bare number.

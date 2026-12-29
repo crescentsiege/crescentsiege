@@ -754,12 +754,13 @@ async fn war_105_106_cloak_money_points_palette_repaint_and_free_colour() {
         buy(&mut chief, npc, 1, 0, Code::NotAllowed).await;
         // WAR-105 (Q-2145): every listed row (3 isn't), whatever the clan's tier, grade or
         // castle, so the tier-1 novice is offered 2 (tier 2) and 4 although no clan owns the
-        // castle. None outside a clan.
-        for (bot, offered) in [
-            (&mut chief, &[1, 2, 4, 5, 6, 7][..]),
-            (&mut member, &[1, 2, 4, 5, 6, 7]),
-            (&mut novice, &[1, 2, 4, 5, 6, 7]),
-            (&mut outsider, &[]),
+        // castle. None outside a clan. `tint_points` only for a tier of at least
+        // `cloaks.tint_min_tier` (2): the tier-2 clan at it, not the tier-1 one.
+        for (bot, offered, tint) in [
+            (&mut chief, &[1, 2, 4, 5, 6, 7][..], Some(4)),
+            (&mut member, &[1, 2, 4, 5, 6, 7], Some(4)),
+            (&mut novice, &[1, 2, 4, 5, 6, 7], None),
+            (&mut outsider, &[], None),
         ] {
             bot.interact(npc).unwrap();
             let S::CloakList(list) = next(bot, |m| matches!(m, S::CloakList(_))).await else {
@@ -767,6 +768,7 @@ async fn war_105_106_cloak_money_points_palette_repaint_and_free_colour() {
             };
             let ids: Vec<_> = list.cloaks.iter().map(|row| row.cloak).collect();
             assert_eq!(ids, offered);
+            assert_eq!(list.tint_points, tint);
         }
         buy(&mut outsider, npc, 1, 0, Code::NotMember).await;
         buy(&mut member, npc, 1, 0, Code::NotLeader).await;
@@ -791,9 +793,45 @@ async fn war_105_106_cloak_money_points_palette_repaint_and_free_colour() {
             (stored.cloak, stored.cloak_colour, stored.points),
             (2, repaint, 20)
         );
+        if palette == "[]" {
+            // The highest 0x00RRGGBB colour (32-messages CloakBuy) is a colour like any other.
+            buy(&mut chief, npc, 2, 0x00ff_ffff, Code::Ok).await;
+            let stored = social.stored_clan("Falcons").await.unwrap();
+            assert_eq!((stored.cloak_colour, stored.points), (0x00ff_ffff, 16));
+        }
         drop((chief, member, novice, outsider));
         social.world.end().await;
     }
+}
+
+/// WAR-106: `CloakBuy` pays the money when the chief holds at least the price: a chief holding
+/// exactly the price (25) buys and is left with none; one holding one less gets
+/// `not_enough_money` and keeps it.
+#[tokio::test]
+async fn war_106_a_cloak_price_held_exactly_is_paid_and_one_short_is_refused() {
+    let _timed = Timed::start("war_106_cloak_price_edges");
+    let players: [Player; 3] = [("Admin", 1, 1), ("Chief", 1, 1), ("Other", 1, 1)];
+    let (social, _) = launch(content("[]", SIEGE), &players, None, |db, ids| {
+        clan(db, &[ids[1]], "Falcons", 0, 2, 40);
+        clan(db, &[ids[2]], "Sparrows", 0, 2, 40);
+        set_money(db, ids[1], 25);
+        set_money(db, ids[2], 24);
+    })
+    .await;
+    let (mut chief, npcs) = join(&social, "Chief", 1).await;
+    let (mut other, _) = join(&social, "Other", 2).await;
+    let npc = npcs[&9];
+    for bot in [&mut chief, &mut other] {
+        bot.interact(npc).unwrap();
+        next(bot, |m| matches!(m, S::CloakList(_))).await;
+    }
+    buy(&mut other, npc, 1, 0, Code::NotEnoughMoney).await;
+    buy(&mut chief, npc, 1, 0, Code::Ok).await;
+    assert_eq!((money(&social, 1).await, money(&social, 2).await), (0, 24));
+    assert_eq!(social.stored_clan("Falcons").await.unwrap().cloak, 1);
+    assert_eq!(social.stored_clan("Sparrows").await.unwrap().cloak, 0);
+    drop((chief, other));
+    social.world.end().await;
 }
 
 /// CSS-063, WAR-106: a cloak bought with clan points tells the online members `ClanEvent {

@@ -7883,6 +7883,53 @@ fn tst_051a_q_2539_a_played_key_acts_on_the_frame_at_its_time() {
     }
 }
 
+/// TST-050: a played sequence whose last step is `R` held 3 s from 1.0, with a 1.5 s tail, runs and writes frames to
+/// the release plus the tail (5.5 s), not to the press plus the tail (2.5 s): the fight's events after the release
+/// at 4.0 are recorded, and the frames go on to 5.5.
+#[test]
+#[cfg(feature = "gpu")]
+fn tst_050_a_held_last_key_plays_its_tail_after_the_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = fight_release(root);
+    let sequences = root.join("sequences");
+    let folder = sequences.join("warrior/attack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        sequences.join("matrix.toml"),
+        "[matrix]\nversion = 1\nrecording_delay = 0\n\
+         [[row]]\nid = 'warrior-attack'\nline = 'warrior'\ncase = 'auto-attack held'\ninterrupter = 'none'\n\
+         during = 'swing'\nmoment = 'none'\nview = 'follow'\nsequence = 'attack'\nwindow = [0.0, 5.5]\n",
+    )
+    .unwrap();
+    fs::write(folder.join("start.toml"), fight_start("target", "")).unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[session]\nrate = 30\ntail = 1.5\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\nhold = 3.0\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("events.toml"),
+        "version = 1\n[[run]]\nframes_missed = 0\nevents = []\n",
+    )
+    .unwrap();
+    let out = root.join("report");
+    super::super::sequence::run_with_frames(&sequences, &release, &out, None, Some(0.5)).unwrap();
+    let events = super::super::sequence::events::EventFile::read(&out.join("warrior/attack/events.toml"))
+        .unwrap()
+        .runs
+        .remove(0)
+        .events;
+    assert!(
+        events.iter().any(|event| event.t > 4.0 + 0.05),
+        "no event after the release at 4.0: {events:?}"
+    );
+    let frames = out.join("warrior/attack/frames");
+    for name in ["4.500.png", "5.000.png", "5.500.png"] {
+        assert!(frames.join(name).is_file(), "no frame {name}");
+    }
+}
+
 /// What the client shows on a played start's first frame: the selection, whether auto-attack is on, the message
 /// lines, the own figure's base action, and whether its main controller still blends. (The fight release has no HUD
 /// layouts, so there is no target bar window to read.)

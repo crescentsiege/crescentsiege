@@ -19,6 +19,7 @@ use crate::{
 };
 
 use super::casting::{ExtraCast, Failure, Input};
+use super::persistence::LiveTimers;
 use super::{distance, factor, row_view};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,15 +222,8 @@ impl Zone {
             if casts.busy(input.skill, slot, settings.background_max) {
                 return Err(SkillCode::Busy.into());
             }
-            let busy =
-                |remaining: u32| f64::from(remaining) / f64::from(self.hz) > settings.cooldown_tolerance;
-            let remaining = timers.cooldown_remaining(cooldown_key(input.skill, skill.cooldown_group));
-            let global = if slot == CastSlot::Main {
-                timers.global_remaining(input.skill)
-            } else {
-                0
-            };
-            if busy(remaining.max(global)) {
+            let busy = |remaining: u32| self.cooldown_busy(remaining);
+            if self.cooling_down(timers, input.skill, skill, slot) {
                 return Err(SkillCode::Cooldown.into());
             }
             // Q-1262: a waiting or cooling `locks_background` skill refuses every background skill.
@@ -275,6 +269,29 @@ impl Zone {
             }
         }
         Ok(self.skill_cost(source, skill, input)?)
+    }
+
+    /// SKS-031 step 5 (SKS-037): `skill`'s cooldown (or its group's) or, in the main slot, the
+    /// global cooldown has more than `skills.cooldown_tolerance` to run on `timers`.
+    pub(super) fn cooling_down(
+        &self,
+        timers: &LiveTimers,
+        id: u32,
+        skill: &Skill<'_>,
+        slot: CastSlot,
+    ) -> bool {
+        let remaining = timers.cooldown_remaining(cooldown_key(id, skill.cooldown_group));
+        let global = if slot == CastSlot::Main {
+            timers.global_remaining(id)
+        } else {
+            0
+        };
+        self.cooldown_busy(remaining.max(global))
+    }
+
+    /// Whether `remaining` ticks of a cooldown are more than `skills.cooldown_tolerance`.
+    fn cooldown_busy(&self, remaining: u32) -> bool {
+        f64::from(remaining) / f64::from(self.hz) > self.simulation.skills.cooldown_tolerance
     }
 
     fn check_cast_state(

@@ -224,17 +224,20 @@ struct Shots<'a> {
     rules: &'a str,
     /// Status 4 (skill 104) as an `attack_speed` modifier of this percentage.
     attack_speed: Option<u32>,
+    /// Rows added to the skill table.
+    skills: &'a str,
 }
 
 /// As [`timing_arena`], with `shots` added.
 async fn timing_arena_with(skill_34: &str, shots: Shots<'_>) -> Arena {
     let skills = format!(
-        "{}\n{}\n{TIMING_SKILLS}",
+        "{}\n{}\n{TIMING_SKILLS}\n{}",
         include_str!("../../zone/skills_cast.toml").replace(
             "name = \"test.auto\"\n",
             &format!("name = \"test.auto\"\n{skill_34}")
         ),
         include_str!("../../zone/skills_effects.toml"),
+        shots.skills,
     );
     let effects = format!(
         "{}\n{}\n{TIMING_EFFECTS}",
@@ -629,6 +632,7 @@ async fn sks_039_q_2543_an_automatic_interval_is_never_shorter_than_the_shot_s_a
             settings: &settings,
             rules: SHOT_ACTIONS,
             attack_speed,
+            ..Shots::default()
         };
         let mut a = timing_arena_with("cast_time = 1\n", shots).await;
         wield(&a, 4, 14, 96);
@@ -665,6 +669,7 @@ async fn sks_039_q_2463_q_2543_a_weapon_change_counts_the_worn_weapon_s_bounded_
         settings: "busy_through_action = true\n",
         rules: SHOT_ACTIONS,
         attack_speed: Some(150),
+        ..Shots::default()
     };
     let mut a = timing_arena_with("cast_time = 1\n", shots).await;
     a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
@@ -690,6 +695,9 @@ async fn sks_039_q_2463_q_2543_a_weapon_change_counts_the_worn_weapon_s_bounded_
     );
     a.server.shutdown().await.unwrap();
 }
+
+#[path = "held_skill.rs"]
+mod held_skill;
 
 /// The 0.5 s weapon 9004 at 0.52 s: an interval of no whole number of ticks.
 const ODD_INTERVAL: &str = "local derive_odd = rules.derive_stats
@@ -857,6 +865,7 @@ async fn sks_039_q_2553_a_shot_that_did_not_play_is_followed_after_the_plain_int
         settings: "busy_through_action = true\nauto_attack_on_fail = 'continue'\n",
         rules: SHOT_ACTIONS,
         attack_speed: Some(150),
+        ..Shots::default()
     };
     let arena = async || {
         let mut a = timing_arena_with("cast_time = 1\n", shots()).await;

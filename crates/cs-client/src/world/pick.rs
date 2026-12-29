@@ -2400,6 +2400,7 @@ impl FrontRuntime {
         }
         self.advance_familiar_casts(world, scene);
         self.advance_skill_checks(world, scene);
+        self.drop_target_for_placed_cast();
         // INP-063, SKC-043 (Q-2441): the automatic skill's sight test, for this frame's attack decisions.
         let sight = self.automatic_sight(world, &*scene);
         if let Some(entities) = &mut self.world_entities {
@@ -2710,20 +2711,7 @@ impl FrontRuntime {
             }
             self.send_input(message);
         }
-        for (role, entity) in effects.lines {
-            if let Some(line) = cs_profile::engine::controls::message(&self.content.profile, role) {
-                let name = entity
-                    .and_then(|id| self.world_entities.as_ref()?.store.get(id))
-                    .map(|entity| self.content.entity_name(&self.options.language, entity));
-                let args = name.as_deref().map(|name| [("name", FormatValue::Text(name))]);
-                let text = self.content.format(
-                    &self.options.language,
-                    &line.text,
-                    args.as_ref().map_or(&[], |args| &args[..]),
-                );
-                self.hud_line(text, line.colour);
-            }
-        }
+        self.target_lines(effects.lines);
         if effects.sight_refused {
             self.automatic_sight_refused();
         }
@@ -2754,6 +2742,7 @@ impl FrontRuntime {
             self.cursor.set_targeting(false);
         }
         self.advance_skill_checks(&world, scene);
+        self.drop_target_for_placed_cast();
         self.update_target_bar(true);
         if let Some(entities) = &mut self.world_entities {
             entities.judge_stances(&self.content);
@@ -2795,6 +2784,51 @@ impl FrontRuntime {
         } else {
             self.open_window(name, true, false);
         }
+    }
+
+    /// The targeting lines of a frame's [`Effects`] (`controls.messages`), with the entity's name.
+    fn target_lines(&mut self, lines: Vec<(&'static str, Option<EntityId>)>) {
+        for (role, entity) in lines {
+            if let Some(line) = cs_profile::engine::controls::message(&self.content.profile, role) {
+                let name = entity
+                    .and_then(|id| self.world_entities.as_ref()?.store.get(id))
+                    .map(|entity| self.content.entity_name(&self.options.language, entity));
+                let args = name.as_deref().map(|name| [("name", FormatValue::Text(name))]);
+                let text = self.content.format(
+                    &self.options.language,
+                    &line.text,
+                    args.as_ref().map_or(&[], |args| &args[..]),
+                );
+                self.hud_line(text, line.colour);
+            }
+        }
+    }
+
+    /// INP-066 (Q-2564): an own ground cast with a cast time started (`aim.cast_clears_target`), on this frame's skill
+    /// checks: the target is dropped at once and auto-attack stops with it. That switch-off does not cut the cast
+    /// that caused it (SKC-057).
+    fn drop_target_for_placed_cast(&mut self) {
+        let Some(entities) = &mut self.world_entities else {
+            return;
+        };
+        if !std::mem::take(&mut entities.skills.drops_target) {
+            return;
+        }
+        let mut effects = Effects::default();
+        let cut = entities.targeting.action_cut;
+        entities.select(None, &mut effects);
+        entities.targeting.action_cut = cut;
+        if effects.messages.is_empty() {
+            return;
+        }
+        if let Some(controls) = &mut self.world_controls {
+            controls.stop_chase();
+        }
+        for message in effects.messages {
+            self.send_input(message);
+        }
+        self.target_lines(effects.lines);
+        self.cursor.set_auto_attack(self.world_auto_attack());
     }
 
     fn send_input(&mut self, message: ClientMessage) {

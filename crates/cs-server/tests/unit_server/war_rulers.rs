@@ -1454,14 +1454,6 @@ async fn war_093_ruler_commands_check_fields_pay_costs_and_take_effect() {
         (
             p::RulerCommand {
                 rate: Some(2),
-                name: Some("Bobby".into()),
-                ..order(King::CoinEvent)
-            },
-            Code::Invalid,
-        ),
-        (
-            p::RulerCommand {
-                rate: Some(2),
                 ..order(King::CoinEvent)
             },
             Code::Ok,
@@ -1602,6 +1594,207 @@ async fn war_093_ruler_commands_check_fields_pay_costs_and_take_effect() {
         .state
         .money;
     assert_eq!(bobby_money, 110);
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// The treasury `bot` reads through the treasury NPC `npc`.
+async fn purse(bot: &mut Bot, npc: u32) -> u64 {
+    treasury(bot, npc, Treasury::Check, None, None, Code::Ok)
+        .await
+        .amount
+        .unwrap()
+}
+
+/// WAR-093, WAR-094 (Q-2557): an op reads only its own fields. A treasury op given a stray
+/// `rate` and `text` answers and acts exactly as without them (a missing own field is still
+/// `invalid`), and a `RulerCommand` given the fields its command doesn't use is carried out as
+/// without them: the same code, the same cost (the cost rule never sees a stray field) and the
+/// same effect.
+#[tokio::test]
+async fn war_093_094_q2557_a_stray_rate_or_text_is_ignored() {
+    use p::RulerCommandKind as King;
+    let _timed = Timed::start("war_094_q2557");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    // A field its command doesn't own would make the command cost more than the treasury holds.
+    let rules = r#"return {
+        ruler_command_cost = function(command, rate, amount)
+            local rated = command == "coin_event" or command == "exp_event" or command == "weather"
+            if (rate ~= nil and not rated) or (amount ~= nil and command ~= "prize") then
+                return 100000
+            end
+            return 1
+        end,
+    }"#;
+    let (social, _clock) = launch_content(
+        content().rules(rules),
+        &players,
+        |_, _| (),
+        |db, ids| {
+            use cs_storage::rulers::{Change, Nation, NationRows, Request};
+            use cs_storage::world::WorldRequest;
+            let nation = Nation {
+                ruler: Some(ids[0]),
+                treasury: 900,
+                term_started: NOW,
+                ..Nation::default()
+            };
+            db.world_request(&WorldRequest::Rulers(Request::Commit(
+                WORLD,
+                Box::new(Change {
+                    nation: Some((
+                        1,
+                        NationRows {
+                            nation,
+                            ..NationRows::default()
+                        },
+                    )),
+                    ..Change::default()
+                }),
+            )))
+            .unwrap();
+        },
+    )
+    .await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut bobby, _, _) = enter(&social, 1).await;
+    let funds = npcs[&8];
+    open(&mut alice, funds, p::RulerWindow::Treasury).await;
+    let stray = Some("stray");
+
+    // The reading ops answer the same with and without the stray fields.
+    for op in [Treasury::Check, Treasury::Rate, Treasury::Introduction] {
+        let plain = treasury(&mut alice, funds, op, None, None, Code::Ok).await;
+        let strayed = treasury(&mut alice, funds, op, Some(9), stray, Code::Ok).await;
+        assert_eq!(strayed, plain, "{op:?}");
+    }
+    let introduction = treasury(&mut alice, funds, Treasury::Introduction, None, None, Code::Ok)
+        .await
+        .text;
+    // `set_rate` with a stray `text` sets the rate and leaves the introduction.
+    let strayed = treasury(&mut alice, funds, Treasury::SetRate, Some(5), stray, Code::Ok).await;
+    let plain = treasury(&mut alice, funds, Treasury::SetRate, Some(5), None, Code::Ok).await;
+    assert_eq!(strayed, plain);
+    assert_eq!(
+        treasury(&mut alice, funds, Treasury::Introduction, None, None, Code::Ok)
+            .await
+            .text,
+        introduction
+    );
+    // `write_introduction` with a stray `rate` writes the text and leaves the rate.
+    let strayed = treasury(
+        &mut alice,
+        funds,
+        Treasury::WriteIntroduction,
+        Some(9),
+        Some("Welcome"),
+        Code::Ok,
+    )
+    .await;
+    let plain = treasury(
+        &mut alice,
+        funds,
+        Treasury::WriteIntroduction,
+        None,
+        Some("Welcome"),
+        Code::Ok,
+    )
+    .await;
+    assert_eq!(strayed, plain);
+    let rate = treasury(&mut alice, funds, Treasury::Rate, Some(9), stray, Code::Ok).await;
+    assert_eq!(rate.rate, Some(5));
+    let text = treasury(
+        &mut alice,
+        funds,
+        Treasury::Introduction,
+        Some(9),
+        stray,
+        Code::Ok,
+    )
+    .await;
+    assert_eq!(text.text.as_deref(), Some("Welcome"));
+    // A missing own field is still invalid, whatever else the op carries.
+    treasury(&mut alice, funds, Treasury::SetRate, None, stray, Code::Invalid).await;
+    treasury(
+        &mut alice,
+        funds,
+        Treasury::WriteIntroduction,
+        Some(9),
+        None,
+        Code::Invalid,
+    )
+    .await;
+    assert_eq!(purse(&mut alice, funds).await, 900);
+
+    // Each command, without and then with every field it doesn't own: both pay the same.
+    let strays = |command: p::RulerCommand| p::RulerCommand {
+        rate: command.rate.or(Some(9)),
+        name: command.name.or(Some("Cedar".into())),
+        amount: command.amount.or(Some(7)),
+        weather: command.weather.or(Some(7)),
+        text: command.text.or(Some("stray".into())),
+        ..command
+    };
+    let commands = [
+        p::RulerCommand {
+            rate: Some(2),
+            ..order(King::CoinEvent)
+        },
+        p::RulerCommand {
+            rate: Some(10),
+            ..order(King::ExpEvent)
+        },
+        p::RulerCommand {
+            name: Some("Bobby".into()),
+            amount: Some(10),
+            ..order(King::Prize)
+        },
+        p::RulerCommand {
+            text: Some("Hold".into()),
+            ..order(King::RoyalOrder)
+        },
+    ];
+    for command in commands {
+        let kind = command.command;
+        let before = purse(&mut alice, funds).await;
+        king(&mut alice, command.clone(), Code::Ok).await;
+        let plain = purse(&mut alice, funds).await;
+        king(&mut alice, strays(command), Code::Ok).await;
+        let strayed = purse(&mut alice, funds).await;
+        assert_eq!(before - plain, plain - strayed, "{kind:?}");
+    }
+    // 900 less 1 + 1 (coin), 1 + 1 (experience), 11 + 11 (prize) and 1 + 1 (order).
+    assert_eq!(purse(&mut alice, funds).await, 872);
+    // Weather runs once (a second is `already`): with the fields it doesn't own it pays 1 and
+    // sets the weather, so the plain command after it is `already`.
+    let rain = p::RulerCommand {
+        weather: Some(7),
+        ..order(King::Weather)
+    };
+    king(&mut alice, strays(rain.clone()), Code::Ok).await;
+    assert_eq!(purse(&mut alice, funds).await, 871);
+    king(&mut alice, rain, Code::Already).await;
+    for _ in 0..2 {
+        let S::Notice(notice) = next(
+            &mut bobby,
+            |m| matches!(m, S::Notice(row) if row.text.as_deref() == Some("war.order")),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(notice.literal.as_deref(), Some("Hold"));
+    }
+    let bobby_money = social
+        .harness
+        .storage()
+        .load_character(social.ids[1])
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+        .money;
+    assert_eq!(bobby_money, 120);
     social.world.harness.shutdown().await.unwrap();
 }
 
@@ -1772,5 +1965,40 @@ async fn war_042_a_points_award_keeps_an_unsaved_sale() {
     kept(&social, id, 400).await;
     assert_ne!(social.saved(id).await.standing.points, points);
     drop((alice, gm));
+    social.world.end().await;
+}
+
+/// WAR-094: with `ruler.item_limit = bag` the ruler item is refused `already` only while the
+/// exact `ruler.item` is in a bag place: another item in the bag does not count, and the item
+/// granted then does.
+#[tokio::test]
+async fn war_094_a_bag_item_limit_counts_only_the_ruler_item_in_the_bag() {
+    let _timed = Timed::start("war_094_bag_item_limit");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let profile = PROFILE.replacen("item = 2002\n", "item = 2002\nitem_limit = \"bag\"\n", 1);
+    let (social, _clock) = launch_content(
+        content().part("war", &profile),
+        &players,
+        |index, state| {
+            if index == 0 {
+                // Another item (2001) in bag place 3.
+                fill_bag(state);
+            }
+        },
+        |_, _| (),
+    )
+    .await;
+    let (mut gm, _, _) = enter(&social, 3).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let funds = npcs[&8];
+    assert!(gm_reply(&mut gm, "ruler set 1 Alice").await.ok);
+    open(&mut alice, funds, p::RulerWindow::Treasury).await;
+    treasury(&mut alice, funds, Treasury::RulerItem, None, None, Code::Ok).await;
+    // The grant's write keeps the bag: the other item and the ruler item are both stored.
+    let saved = social.saved(social.ids[0]).await;
+    let items: Vec<_> = saved.inventory.iter().map(|slot| slot.item.item).collect();
+    assert!(items.contains(&2001) && items.contains(&2002), "{items:?}");
+    treasury(&mut alice, funds, Treasury::RulerItem, None, None, Code::Already).await;
+    drop((gm, alice));
     social.world.end().await;
 }

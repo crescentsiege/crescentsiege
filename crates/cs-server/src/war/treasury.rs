@@ -93,9 +93,13 @@ impl Wars {
         if request.op != Op::Check && nation.ruler != Some(character.id) {
             return Err(WkcCode::NotRuler);
         }
-        if (request.rate.is_some() != (request.op == Op::SetRate))
-            || (request.text.is_some() != (request.op == Op::WriteIntroduction))
-        {
+        // An op reads only its own fields; a stray `rate` or `text` is ignored (WAR-094, Q-2557).
+        let missing = match request.op {
+            Op::SetRate => request.rate.is_none(),
+            Op::WriteIntroduction => request.text.is_none(),
+            _ => false,
+        };
+        if missing {
             return Err(WkcCode::Invalid);
         }
         let settings = &self.data.rulers;

@@ -722,6 +722,24 @@ fn pressed_name(action: &Action) -> String {
     }
 }
 
+/// TST-050: when a step ends: a key's or a click's release (its `t` plus its `hold`), a drag's end (its `t` plus its
+/// `duration`), else its `t`.
+fn step_end(step: &model::Step) -> f64 {
+    let length = match &step.action {
+        Action::Key { hold, .. } => Some(*hold),
+        Action::Click { hold, .. } | Action::Dclick { hold, .. } | Action::Rclick { hold, .. } => *hold,
+        Action::Drag { duration, .. } => *duration,
+        _ => None,
+    };
+    step.t + length.unwrap_or_default()
+}
+
+/// TST-050 (Q-2556): the script time a played sequence runs and writes frames to: the latest end of any of its `steps`
+/// ([`step_end`]) plus its `tail` ([`DEFAULT_TAIL`] without one), so the tail counts from the last release.
+fn play_end(steps: &[model::Step], tail: Option<f64>) -> f64 {
+    steps.iter().map(step_end).fold(0.0, f64::max) + tail.unwrap_or(DEFAULT_TAIL)
+}
+
 /// Plays the sequence in `folder` in `view` (the start's own without one) against the embedded server, from the
 /// sequences' `root` with the content `release`, and returns CS's event line and the `t` of each step. TST-051
 /// (Q-2552): with `clips`, the own swings play them in their order, and a swing past them draws as always.
@@ -736,7 +754,7 @@ fn play(
 ) -> Result<(Vec<Event>, Vec<f64>)> {
     let (recording, tail) = Recording::read_sequence(folder, id)?;
     let steps: Vec<f64> = recording.steps.iter().map(|step| step.t).collect();
-    let end = steps.last().copied().unwrap_or(0.0) + tail.unwrap_or(DEFAULT_TAIL);
+    let end = play_end(&recording.steps, tail);
     let local = server::Embedded::start(&recording, &source, release, root)?;
     let source = match &local.client_release {
         Some(copy) => Content::open(copy)?,
@@ -1484,5 +1502,62 @@ mod tests {
         let (report, _) = read();
         assert_eq!(report["rows"][0]["status"], "fail", "{report}");
         assert_eq!(report["rows"][0]["replayed"]["first_status"], "pass");
+    }
+
+    /// The steps of a `steps.toml`'s `[[step]]` tables, one table's keys per entry.
+    fn steps(tables: &[&str]) -> Vec<model::Step> {
+        tables
+            .iter()
+            .map(|table| toml::from_str(table).unwrap())
+            .collect()
+    }
+
+    /// TST-050: a sequence whose last step is a key held 4 s from 1.0 plays its 1.5 s tail from the release at 5.0,
+    /// to 6.5, not from the press (2.5): the tail counts from the last step's end.
+    #[test]
+    fn tst_050_the_tail_counts_from_the_last_key_s_release() {
+        let held = steps(&[
+            "t = 0.5\naction = 'key'\nname = 'Z'",
+            "t = 1.0\naction = 'key'\nname = 'W'\nhold = 4.000",
+        ]);
+        assert_eq!(step_end(&held[1]), 5.0);
+        assert_eq!(play_end(&held, Some(1.5)), 6.5);
+        assert_eq!(play_end(&held, None), 5.0 + DEFAULT_TAIL);
+    }
+
+    /// TST-050: the play's end is the latest step end, not the last step's: a later short click whose release comes
+    /// after an early long hold's sets it, and a later step that ends before the hold's release does not.
+    #[test]
+    fn tst_050_the_latest_step_end_sets_the_play_s_end() {
+        let later = steps(&[
+            "t = 0.5\naction = 'key'\nname = 'W'\nhold = 2.0",
+            "t = 2.0\naction = 'click'\nx = 10\ny = 10\nhold = 0.75",
+        ]);
+        assert_eq!(play_end(&later, Some(1.0)), 3.75);
+        let within = steps(&[
+            "t = 0.5\naction = 'key'\nname = 'W'\nhold = 3.0",
+            "t = 1.0\naction = 'key'\nname = 'R'",
+            "t = 2.0\naction = 'drag'\nx1 = 0\ny1 = 0\nx2 = 5\ny2 = 5\nduration = 0.5",
+        ]);
+        assert_eq!(play_end(&within, Some(1.0)), 4.5);
+        let dragged = steps(&[
+            "t = 0.5\naction = 'key'\nname = 'W'\nhold = 1.0",
+            "t = 1.0\naction = 'drag'\nx1 = 0\ny1 = 0\nx2 = 5\ny2 = 5\nduration = 1.25",
+        ]);
+        assert_eq!(play_end(&dragged, Some(1.0)), 3.25);
+    }
+
+    /// TST-050: a sequence without holds or drags ends as before, its last step's `t` plus the tail; with no steps,
+    /// the tail alone.
+    #[test]
+    fn tst_050_a_sequence_without_holds_ends_its_tail_after_its_last_step() {
+        let plain = steps(&[
+            "t = 0.5\naction = 'key'\nname = 'Z'",
+            "t = 1.0\naction = 'click'\nx = 10\ny = 10",
+            "t = 2.25\naction = 'key'\nname = 'R'",
+        ]);
+        assert_eq!(play_end(&plain, Some(1.5)), 3.75);
+        assert_eq!(play_end(&plain, None), 2.25 + DEFAULT_TAIL);
+        assert_eq!(play_end(&[], Some(1.5)), 1.5);
     }
 }

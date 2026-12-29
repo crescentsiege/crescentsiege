@@ -53,6 +53,7 @@ pub(crate) fn contains_key(key: &str) -> bool {
                 | "aim.marker_effects"
                 | "aim.retrigger"
                 | "aim.ordinary_press"
+                | "aim.cast_clears_target"
         )
 }
 
@@ -67,6 +68,7 @@ scalar_settings!(Settings, register_scalars, {
     colour_error: u32 = 0xffff_3b3b_u32, "skills.messages.colour_error", constant(U32), "Default skill error colour.";
     colour_state: u32 = 0xffff_ff00_u32, "skills.messages.colour_state", constant(U32), "Status start and end message colour.";
     sight_short: f32 = 0.2, "skills.sight_short", constant(V::float(0.0, 5.0)), "Distance in metres left off the end of the sight ray.";
+    sight_ground: bool = true, "skills.sight_ground", switch(V::Bool), "A ground cast tests the sight from the player's mid-height to the aim point; false tests only its range (SKC-043).";
     aim_ring_shrink: f32 = 0.0, "skills.aim_ring_shrink", constant(V::float(0.0, 10.0)), "Metres subtracted from the aiming ring radius.";
     predict: bool = true, "skills.predict", switch(V::Bool), "Predict presentation of the own player's main casts.";
     request_timeout: f32 = 2.0, "skills.request_timeout", constant(V::float(0.5, 10.0)), "Seconds to wait for the first answer to a cast request.";
@@ -87,6 +89,7 @@ scalar_settings!(Settings, register_scalars, {
     flash_frame_time: f32 = 0.0, "hotkeys.cooldown.flash_frame_time", constant(seconds()), "Seconds between flash frames, or zero for one per rendered frame.";
     flash_alpha: f32 = 0.39, "hotkeys.cooldown.flash_alpha", constant(UNIT), "Ready flash opacity.";
     aim_ordinary_press: bool = false, "aim.ordinary_press", switch(V::Bool), "The left press that fixes a ground aim also selects as an ordinary left press does, without the movement (INP-066).";
+    aim_cast_clears_target: bool = false, "aim.cast_clears_target", switch(V::Bool), "The start of a ground skill's cast with a cast time clears the target and stops auto-attack (INP-066).";
 });
 
 pub fn icon_uv(profile: &Profile) -> [f32; 4] {

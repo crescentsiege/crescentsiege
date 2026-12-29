@@ -11,7 +11,7 @@ use cs_script::Value;
 use cs_storage::{CooldownKey, ItemPlace};
 
 use crate::{
-    data::skills::{Aim, CastSlot, Skill, StatusEnd, StatusState, WeaponHand},
+    data::skills::{Aim, CastSlot, Skill, SkillFlag, StatusEnd, StatusState, WeaponHand},
     zone::{
         Resident, Zone, ZoneError,
         entity::EntityRef,
@@ -183,6 +183,11 @@ impl Casts {
         self.main.is_some_and(|cast| !cast.input.automatic)
     }
 
+    /// An automatic cast (SKS-039) is casting, before its fire (Q-2565).
+    pub(in crate::zone) fn automatic_casting(&self) -> bool {
+        self.main.is_some_and(|cast| cast.input.automatic)
+    }
+
     /// Swings pause while a main cast is casting and, with `skills.busy_through_action`, until its
     /// action ends after fire (SKS-034, WLD-080). The strike interval keeps running. An automatic
     /// cast's own pause holds basic strikes, never the next `automatic` swing (Q-2435).
@@ -276,6 +281,11 @@ impl Zone {
                     };
                     id
                 } else {
+                    // SKS-039 (Q-2565): a main skill sent behind an automatic cast may be held, to
+                    // start instead of the next one; nothing is answered while it is held.
+                    if combat::hold_skill(self, caster, input).await {
+                        return;
+                    }
                     caster
                 };
                 let _ = self.request_cast(caster, input).await;
@@ -1239,18 +1249,63 @@ impl Zone {
         let interval = (duration + settings.auto_attack_gap) / speed;
         // SKS-039 (Q-2543): with `skills.busy_through_action` the interval is never shorter than
         // the shot's own action, which attack speed does not shorten.
-        let action = timing
-            .filter(|_| settings.busy_through_action)
-            .map_or(0.0, |timing| shot_action(&timing));
+        let action = timing.as_ref().map_or(0.0, shot_action);
+        let floor = if settings.busy_through_action { action } else { 0.0 };
         Some(Automatic {
             skill: row.skill,
-            interval: interval.max(action),
+            interval: interval.max(floor),
             plain: interval,
+            action,
         })
     }
 
     pub(in crate::zone) async fn cast_automatic(&mut self, caster: EntityId, skill: u32, target: EntityId) {
         self.request_cast(caster, Input::automatic(skill, target)).await;
+    }
+
+    /// SKS-039 (Q-2565): whether `input`, a `SkillCast` of `player`'s, may be held behind its
+    /// automatic cast `automatic`: the player's class is in `skills.queue_classes`, and the skill
+    /// is a main one, not `no_queue`, not the automatic skill (the one being cast) and not cooling
+    /// down; no cast of the player's own is in progress (that one is `busy` as before).
+    pub(in crate::zone) fn holdable(&self, player: &Resident, input: Input, automatic: Automatic) -> bool {
+        let Some(skill) = self.skill_row(input.skill) else {
+            return false;
+        };
+        let slot = input.slot(&skill);
+        let casting = player.casts.main.map(|cast| cast.input);
+        self.simulation
+            .skills
+            .queue_classes
+            .contains(&player.character.class)
+            && !input.familiar
+            && slot == CastSlot::Main
+            && !skill.flags.contains(SkillFlag::NoQueue)
+            && input.skill != automatic.skill
+            && casting.is_none_or(|cast| cast.automatic && cast.skill != input.skill)
+            && !self.cooling_down(&player.skill_timers, input.skill, &skill, slot)
+    }
+
+    /// SKS-039 (Q-2565): the interval a skill held behind an automatic cast counts from that
+    /// cast's start: its own cast time (`skill_timing`, SKS-034) + `skills.auto_attack_gap`,
+    /// divided by the `attack_speed` modifier.
+    pub(in crate::zone) fn held_interval(&self, player: &Resident, input: Input) -> f64 {
+        let duration = self.skill_row(input.skill).map_or(0.0, |skill| {
+            self.skill_timing(&EntityRef::Player(player), &skill).duration
+        });
+        (duration + self.simulation.skills.auto_attack_gap) / super::factor(player, "attack_speed")
+    }
+
+    /// SKS-039 (Q-2565): the held skill starts instead of the next automatic cast, at the moment
+    /// being handled: every check of SKS-031 runs now; a refusal answers with its code and the
+    /// request's `seq`, and auto-attack goes on.
+    pub(in crate::zone) async fn cast_held(&mut self, caster: EntityId, input: Input) {
+        let _ = self.request_cast(caster, input).await;
+    }
+
+    /// SKS-039 (Q-2565): a held skill that was dropped or replaced is answered `busy`, with its
+    /// request's `seq`.
+    pub(in crate::zone) fn held_dropped(&mut self, caster: EntityId, input: Input) {
+        self.skill_failed(caster, input, None, SkillCode::Busy.into());
     }
 
     pub(super) fn flight_speed(
@@ -1317,6 +1372,9 @@ pub(in crate::zone) struct Automatic {
     /// The plain interval, (cast time + gap) ÷ attack speed: behind a shot that was refused, or
     /// cancelled before its fire (Q-2553).
     pub(in crate::zone) plain: f64,
+    /// The shot's own action, its cast time × `fire_at` + `fire_delay` + `action_time`: a skill
+    /// held behind it never starts before that has run from the shot's start (Q-2565).
+    pub(in crate::zone) action: f64,
 }
 
 /// How a run of what falls due between ticks takes its moments (SKS-034, Q-2534, Q-2553).

@@ -23,6 +23,7 @@ use crate::zone::{
     log_gate::LogGate,
     rules::{EntityView, HitGrade, M6Call, Rules, StrikeKind},
     skills::Automatic,
+    skills::Input,
     skills::statuses::EffectSource,
 };
 
@@ -217,6 +218,12 @@ pub(in crate::zone) struct Targeting {
     /// SKS-039 (Q-2536): the first half of a switch-on that ends the own main cast, waiting for
     /// the other.
     cast_switch: Option<CastSwitch>,
+    /// SKS-039 (Q-2565): the main skill held behind an automatic cast, to start instead of the
+    /// next one.
+    held: Option<Input>,
+    /// SKS-039 (Q-2565): held skills dropped or replaced, still to be answered `busy`
+    /// (`settle_held_skills`).
+    dropped: Vec<Input>,
     last_combat: Option<u64>,
     /// Q-1560: rate limit of the `info` line for a due swing that did not happen.
     pause_log: LogGate,
@@ -277,6 +284,11 @@ impl Beat {
         Self::at(ctx.tick, ctx.request_offset, ctx.hz)
     }
 
+    /// `seconds` after it.
+    fn plus(self, seconds: f64, hz: u16) -> Self {
+        Self::after(self.tick, self.offset.as_secs_f64() + seconds, hz)
+    }
+
     /// The first tick boundary at or after it: where a tick takes what falls due at it.
     fn boundary(self) -> u64 {
         self.tick.saturating_add(u64::from(!self.offset.is_zero()))
@@ -309,16 +321,38 @@ struct Chain {
     /// that was refused, or cancelled before its fire, is followed after the plain interval
     /// (SKS-039, Q-2553).
     played: bool,
+    /// The last swing was an automatic cast: a main skill sent behind it may be held (SKS-039,
+    /// Q-2565).
+    shot: bool,
+}
+
+/// What a swing was (WLD-080, SKS-039).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Swung {
+    /// A basic strike: it plays its action.
+    Strike,
+    /// An automatic cast: it plays its action once it fires (Q-2553).
+    Shot,
+    /// A skill held behind an automatic cast, started instead of the next one (Q-2565): its own
+    /// cast, not a shot, so the next shot follows after the plain interval.
+    Held,
 }
 
 impl Chain {
-    fn new(first: Beat, interval: f64, played: bool) -> Self {
+    fn new(first: Beat, interval: f64, swung: Swung) -> Self {
         Self {
             first,
             interval,
             count: 1,
-            played,
+            played: swung == Swung::Strike,
+            shot: swung == Swung::Shot,
         }
+    }
+
+    /// The moment of its last swing.
+    fn last(&self, hz: u16) -> Beat {
+        self.first
+            .plus(f64::from(self.count.saturating_sub(1)) * self.interval, hz)
     }
 
     /// When the next swing of `interval` seconds falls due.
@@ -385,9 +419,19 @@ impl Targeting {
         self.selected = target;
     }
 
+    /// Auto-attack goes off, and a skill held behind its automatic cast is dropped (SKS-039,
+    /// Q-2565).
     pub(in crate::zone) fn stop(&mut self) {
         self.attacking = false;
         self.paused = None;
+        self.drop_held();
+    }
+
+    /// SKS-039 (Q-2565): the held skill, if any, is dropped, to be answered `busy`.
+    fn drop_held(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.dropped.push(held);
+        }
     }
 
     pub(super) fn died(&mut self) {
@@ -410,7 +454,7 @@ impl Targeting {
     /// is handled does). Taken by the first tick boundary at or after its due moment, it counts
     /// from that moment, and with the chain's interval it is the chain's next; otherwise it
     /// starts a new chain.
-    fn swung(&mut self, now: Beat, due: Option<Beat>, interval: f64, played: bool, hz: u16) {
+    fn swung(&mut self, now: Beat, due: Option<Beat>, interval: f64, swung: Swung, hz: u16) {
         let counted = due
             .filter(|due| {
                 now <= Beat {
@@ -422,14 +466,48 @@ impl Targeting {
         let next = self.chain.filter(|chain| {
             chain.interval.to_bits() == interval.to_bits() && chain.due(interval, hz) == counted
         });
+        let fresh = Chain::new(counted, interval, swung);
         self.chain = Some(match next {
             Some(chain) => Chain {
                 count: chain.count.saturating_add(1),
-                played,
+                played: fresh.played,
+                shot: fresh.shot,
                 ..chain
             },
-            None => Chain::new(counted, interval, played),
+            None => fresh,
         });
+    }
+
+    /// SKS-039 (Q-2565): whether a main skill sent at `now` finds the last automatic cast in
+    /// progress (`casting`), or its action or the interval behind it still running, while
+    /// auto-attack is on.
+    fn behind_shot(&self, now: Beat, casting: bool, automatic: Automatic, hz: u16) -> bool {
+        if !self.attacking || self.end_after_shot {
+            return false;
+        }
+        let Some(chain) = self.chain.filter(|chain| chain.shot) else {
+            return false;
+        };
+        let interval = self
+            .next_due(self.shot_interval(automatic), hz)
+            .is_some_and(|due| now < due);
+        let action = chain.played && now < chain.last(hz).plus(automatic.action, hz);
+        casting || interval || action
+    }
+
+    /// SKS-039 (Q-2565): when the held skill, whose own interval is `interval` seconds, starts:
+    /// one such interval after the last automatic cast started, and never before that shot's
+    /// action has ended while it is still `casting` or once it fired. `None` when the last swing
+    /// was no automatic cast.
+    fn held_due(&self, interval: f64, automatic: Automatic, casting: bool, hz: u16) -> Option<Beat> {
+        let chain = self.chain.filter(|chain| chain.shot)?;
+        let last = chain.last(hz);
+        let due = last.plus(interval, hz);
+        Some(if casting || chain.played {
+            due.max(last.plus(automatic.action, hz))
+        } else {
+            due
+        })
     }
 
     /// SKS-039 (Q-2543, Q-2553): the interval to the next automatic cast: behind a shot whose
@@ -449,7 +527,9 @@ impl Targeting {
     /// falls due one interval after the `AttackStart`, unless a running interval (a chain of
     /// casts, or of strikes) makes it later still.
     fn lose_first_shot(&mut self, at: Moment, interval: f64, hz: u16) {
-        let lost = Chain::new(Beat::at(at.tick, at.offset, hz), interval, true);
+        // The lost cast never started: the chain counts on as if a swing that played its action
+        // had been taken then, behind which nothing is held.
+        let lost = Chain::new(Beat::at(at.tick, at.offset, hz), interval, Swung::Strike);
         let running = self.next_due(interval, hz);
         if running.is_none_or(|due| due < lost.due(interval, hz)) {
             self.chain = Some(lost);
@@ -472,6 +552,9 @@ pub(in crate::zone) async fn request(player: EntityId, request: Request, ctx: &m
         // SKS-034 (Q-2289): either command ends the client's cast action, accepted or not, and the
         // strike pause after a main fire with it.
         resident.casts.end_action();
+        // SKS-039 (Q-2565): either drops a skill held behind an automatic cast (answered `busy` as
+        // the command finishes).
+        resident.targeting.drop_held();
     }
     let started = match request {
         Request::AttackStart(target) => Some(target),
@@ -1107,16 +1190,21 @@ async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId, at: SwingAt) {
         }
         return;
     }
-    let seconds = automatic.map_or(player.rule_stats.attack_interval, |automatic| {
-        player.targeting.shot_interval(automatic)
-    });
+    // SKS-039 (Q-2565): a skill held behind the last automatic cast starts instead of the next.
+    let held = automatic.and(player.targeting.held);
     // WLD-080, SKS-039 (Q-2435, Q-2463, Q-2553): the chain's first moment + k × the interval, or
     // one interval of the worn weapon after the last swing; never before it.
+    let (seconds, due) = match automatic {
+        Some(automatic) => next_start(ctx, player, automatic),
+        None => {
+            let seconds = player.rule_stats.attack_interval;
+            (seconds, player.targeting.next_due(seconds, ctx.hz))
+        }
+    };
     let now = match at {
         SwingAt::Due(moment) => moment,
         SwingAt::Tick | SwingAt::Start => Beat::now(ctx),
     };
-    let due = player.targeting.next_due(seconds, ctx.hz);
     if seconds.is_finite()
         && let Some(due) = due.filter(|&due| now < due)
     {
@@ -1128,8 +1216,10 @@ async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId, at: SwingAt) {
     }
     let ready = if seconds.is_finite() {
         // WLD-080: the reach test applies to automatic casts too, unless
-        // `skills.auto_attack_on_fail = continue` (SKS-039, Q-1293).
-        let reach_test = automatic.is_none() || !ctx.simulation.skills.auto_attack_continue;
+        // `skills.auto_attack_on_fail = continue` (SKS-039, Q-1293); a held skill has its own
+        // range check (SKS-031, Q-2565).
+        let reach_test =
+            automatic.is_none() || (held.is_none() && !ctx.simulation.skills.auto_attack_continue);
         check_swing_ready(ctx, player, target, reach_test, automatic.is_some())
     } else {
         Err("attack_interval_unavailable")
@@ -1155,11 +1245,19 @@ async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId, at: SwingAt) {
             // cast counts from (Q-2463).
             let due = due.filter(|_| at != SwingAt::Start);
             // SKS-039 (Q-2553): a shot plays its action once it fires.
-            let played = automatic.is_none();
-            player.targeting.swung(now, due, seconds, played, ctx.hz);
-            if automatic.is_some() {
+            let swung = match (automatic, held) {
+                (None, _) => Swung::Strike,
+                (Some(_), None) => Swung::Shot,
+                (Some(_), Some(_)) => Swung::Held,
+            };
+            // SKS-039 (Q-2565): the chain counts on from the held skill's start, also when it is
+            // refused.
+            player.targeting.swung(now, due, seconds, swung, ctx.hz);
+            match swung {
                 // SKS-034 (Q-2435): the new shot ends what is left of the last one's pause.
-                player.casts.end_shot();
+                Swung::Shot => player.casts.end_shot(),
+                Swung::Held => player.targeting.held = None,
+                Swung::Strike => {}
             }
         }
     }
@@ -1167,6 +1265,22 @@ async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId, at: SwingAt) {
         log_paused_swing(ctx, id, target, reason, suppressed);
     }
     if ready.is_err() {
+        return;
+    }
+    if let Some(input) = held {
+        // Q-2565: the held skill's start on the zone clock, for a replay to check.
+        debug!(
+            zone,
+            attacker = %id,
+            %target,
+            tick = ctx.tick,
+            boundary = ctx.clock_seconds(ctx.tick_due),
+            offset = offset.as_secs_f64(),
+            "auto-attack starting the held skill"
+        );
+        disarm_shot(ctx, id);
+        ctx.cast_held(id, input).await;
+        rearm_shot(ctx, id);
         return;
     }
     if let Some(Automatic { skill, .. }) = automatic {
@@ -1284,13 +1398,94 @@ pub(in crate::zone) fn rearm_shot(ctx: &mut Zone, id: EntityId) {
     let Some(automatic) = ctx.automatic_skill(player) else {
         return;
     };
-    let seconds = player.targeting.shot_interval(automatic);
-    let due = player
-        .targeting
-        .next_due(seconds, ctx.hz)
-        .filter(|&due| seconds.is_finite() && Beat::now(ctx) < due);
+    let (seconds, due) = next_start(ctx, player, automatic);
+    let due = due.filter(|&due| seconds.is_finite() && Beat::now(ctx) < due);
     if let Some(due) = due {
         arm_shot(ctx, id, due);
+    }
+}
+
+/// SKS-039 (Q-2553, Q-2565): the next automatic start of `player`, whose matching row gives
+/// `automatic`, and the interval it counts: a held skill's, at its own interval after the last
+/// automatic cast's start (never before that shot's action has ended), or else the next shot's.
+fn next_start(ctx: &Zone, player: &Resident, automatic: Automatic) -> (f64, Option<Beat>) {
+    let targeting = &player.targeting;
+    if let Some(held) = targeting.held {
+        let seconds = ctx.held_interval(player, held);
+        let casting = player.casts.automatic_casting();
+        let due = targeting
+            .held_due(seconds, automatic, casting, ctx.hz)
+            .or_else(|| targeting.next_due(seconds, ctx.hz));
+        return (seconds, due);
+    }
+    let seconds = targeting.shot_interval(automatic);
+    (seconds, targeting.next_due(seconds, ctx.hz))
+}
+
+/// SKS-039 (Q-2565): a `SkillCast` of `player`'s, a main skill that finds an automatic cast in
+/// progress, or its action or the interval behind it still running, is held when its class is in
+/// `skills.queue_classes` and the skill is not `no_queue`, not the one being cast and not cooling
+/// down. One is held at a time: one held before is answered `busy`. Nothing is answered for the
+/// held one; it starts instead of the chain's next automatic cast (at once when that moment has
+/// passed). Whether it was held.
+pub(in crate::zone) async fn hold_skill(ctx: &mut Zone, player: EntityId, input: Input) -> bool {
+    let Some(resident) = ctx.residents.get(&player).filter(|r| !r.frozen && r.alive()) else {
+        return false;
+    };
+    let Some(automatic) = ctx.automatic_skill(resident) else {
+        return false;
+    };
+    let casting = resident.casts.automatic_casting();
+    if !resident
+        .targeting
+        .behind_shot(Beat::now(ctx), casting, automatic, ctx.hz)
+        || !ctx.holdable(resident, input, automatic)
+    {
+        return false;
+    }
+    let Some(target) = resident.targeting.attack_target() else {
+        return false;
+    };
+    let replaced = ctx
+        .residents
+        .get_mut(&player)
+        .and_then(|resident| resident.targeting.held.replace(input));
+    if let Some(replaced) = replaced {
+        ctx.held_dropped(player, replaced);
+    }
+    debug!(zone = ctx.map.server.id, %player, "skill held behind the automatic cast");
+    // Its moment: the timer is set for it, or it starts now when that has passed.
+    swing(ctx, player, target, SwingAt::Due(Beat::now(ctx))).await;
+    true
+}
+
+/// SKS-039 (Q-2565): a held skill is dropped when auto-attack is off (for any cause), the player
+/// is dead or leaving, or no `skills.auto_attack` row matches any more (a worn change); every
+/// dropped or replaced one is answered `SkillFailed` with `busy` and its `seq`. Run as each
+/// command and each tick finishes.
+pub(in crate::zone) fn settle_held_skills(ctx: &mut Zone) {
+    let holding: Vec<_> = ctx
+        .residents
+        .iter()
+        .filter(|(_, player)| player.targeting.held.is_some() || !player.targeting.dropped.is_empty())
+        .map(|(&id, player)| {
+            let keep = player.targeting.attacking
+                && !player.frozen
+                && player.alive()
+                && ctx.automatic_skill(player).is_some();
+            (id, keep)
+        })
+        .collect();
+    for (id, keep) in holding {
+        let Some(player) = ctx.residents.get_mut(&id) else {
+            continue;
+        };
+        if !keep {
+            player.targeting.drop_held();
+        }
+        for input in std::mem::take(&mut player.targeting.dropped) {
+            ctx.held_dropped(id, input);
+        }
     }
 }
 
@@ -2024,7 +2219,7 @@ mod shot_chain_tests {
 
     use tokio::time::Instant;
 
-    use super::{Automatic, Beat, Moment, Targeting};
+    use super::{Automatic, Beat, Moment, Swung, Targeting};
 
     fn beat(tick: u64, millis: u64) -> Beat {
         Beat {
@@ -2044,7 +2239,7 @@ mod shot_chain_tests {
     /// moment.
     fn on_tick(targeting: &mut Targeting, tick: u64, interval: f64) {
         let due = targeting.next_due(interval, 20);
-        targeting.swung(beat(tick, 0), due, interval, true, 20);
+        targeting.swung(beat(tick, 0), due, interval, Swung::Strike, 20);
     }
 
     /// SKS-039 (Q-2435, Q-2463, Q-2553): a chain at 0.5 s from tick 100 (17 ms in) falls due on
@@ -2056,7 +2251,7 @@ mod shot_chain_tests {
     #[test]
     fn sks_039_q_2463_a_weapon_change_counts_the_worn_interval_from_the_last_cast() {
         let mut chain = Targeting::default();
-        chain.swung(beat(100, 17), None, 0.5, true, 20);
+        chain.swung(beat(100, 17), None, 0.5, Swung::Strike, 20);
         assert!(waiting(&chain, 110, 0.5) && !waiting(&chain, 111, 0.5));
         on_tick(&mut chain, 111, 0.5);
         assert!(waiting(&chain, 120, 0.5) && !waiting(&chain, 121, 0.5));
@@ -2065,12 +2260,12 @@ mod shot_chain_tests {
         assert!(waiting(&chain, 170, 1.5) && !waiting(&chain, 171, 1.5));
 
         let mut slow = Targeting::default();
-        slow.swung(beat(100, 17), None, 1.5, true, 20);
+        slow.swung(beat(100, 17), None, 1.5, Swung::Strike, 20);
         assert!(waiting(&slow, 110, 0.5) && !waiting(&slow, 111, 0.5));
         assert!(!waiting(&slow, 125, 0.5), "at once once it has passed");
 
         // A basic strike of 0.25 s on 130's boundary.
-        slow.swung(beat(130, 0), None, 0.25, true, 20);
+        slow.swung(beat(130, 0), None, 0.25, Swung::Strike, 20);
         assert!(waiting(&slow, 139, 0.5) && !waiting(&slow, 140, 0.5));
     }
 
@@ -2081,7 +2276,7 @@ mod shot_chain_tests {
     #[test]
     fn wld_080_sks_039_q_2553_a_chain_counts_from_its_due_moments() {
         let mut chain = Targeting::default();
-        chain.swung(beat(100, 17), None, 0.33, true, 20);
+        chain.swung(beat(100, 17), None, 0.33, Swung::Strike, 20);
         for k in 1..=100_u32 {
             let due = chain.next_due(0.33, 20).unwrap();
             assert_eq!(due, Beat::after(100, 0.017 + 0.33 * f64::from(k), 20), "{k}");
@@ -2089,7 +2284,7 @@ mod shot_chain_tests {
         }
         // Taken late (a pause), a swing counts from its own moment and starts a new chain.
         let due = chain.next_due(0.33, 20).unwrap();
-        chain.swung(beat(due.boundary() + 3, 0), Some(due), 0.33, true, 20);
+        chain.swung(beat(due.boundary() + 3, 0), Some(due), 0.33, Swung::Strike, 20);
         assert_eq!(
             chain.next_due(0.33, 20),
             Some(Beat::after(due.boundary() + 3, 0.33, 20))
@@ -2105,10 +2300,11 @@ mod shot_chain_tests {
             skill: 34,
             interval: 1.5,
             plain: 1.0,
+            action: 1.5,
         };
         let mut chain = Targeting::default();
         assert_eq!(chain.shot_interval(automatic), 1.5);
-        chain.swung(beat(100, 17), None, 1.5, false, 20);
+        chain.swung(beat(100, 17), None, 1.5, Swung::Shot, 20);
         assert_eq!(chain.shot_interval(automatic), 1.0);
         assert!(waiting(&chain, 120, 1.0) && !waiting(&chain, 121, 1.0));
         if let Some(shot) = chain.chain.as_mut() {
@@ -2116,6 +2312,77 @@ mod shot_chain_tests {
         }
         assert_eq!(chain.shot_interval(automatic), 1.5);
         assert!(waiting(&chain, 130, 1.5) && !waiting(&chain, 131, 1.5));
+    }
+
+    /// SKS-039 (Q-2565): a shot of 1 s (its action 0.8 s) started 17 ms into tick 100. A skill sent
+    /// while it casts, in its action after the fire (to 116, 17 ms in) or in the interval behind
+    /// it (to 120, 17 ms in) finds it, and one sent later, or behind no shot, or with auto-attack
+    /// off, does not. The held skill starts one interval of its own after the shot's start (1.5 s:
+    /// on 130, 17 ms in), never before the shot's action has ended while it casts or once it fired
+    /// (0.5 s gives 116, not 110), and behind a shot that did not play after its own interval
+    /// alone. Once it started, the next shot follows after the plain interval, and nothing is held
+    /// behind it, as it is no shot.
+    #[test]
+    fn sks_039_q_2565_a_skill_waits_behind_a_shot_for_its_own_interval() {
+        let automatic = Automatic {
+            skill: 34,
+            interval: 1.0,
+            plain: 1.0,
+            action: 0.8,
+        };
+        let mut shot = Targeting {
+            attacking: true,
+            ..Targeting::default()
+        };
+        assert!(
+            !shot.behind_shot(beat(100, 0), false, automatic, 20),
+            "no shot yet"
+        );
+        shot.swung(beat(100, 17), None, 1.0, Swung::Shot, 20);
+        assert!(shot.behind_shot(beat(105, 17), true, automatic, 20), "the draw");
+        assert_eq!(shot.held_due(1.5, automatic, true, 20), Some(beat(130, 17)));
+        assert_eq!(shot.held_due(0.5, automatic, true, 20), Some(beat(116, 17)));
+        assert_eq!(
+            shot.held_due(0.5, automatic, false, 20),
+            Some(beat(110, 17)),
+            "refused"
+        );
+        if let Some(chain) = shot.chain.as_mut() {
+            chain.played = true;
+        }
+        assert_eq!(
+            shot.held_due(0.5, automatic, false, 20),
+            Some(beat(116, 17)),
+            "fired"
+        );
+        assert!(shot.behind_shot(beat(116, 0), false, automatic, 20), "the action");
+        assert!(shot.behind_shot(beat(120, 0), false, automatic, 20), "the gap");
+        assert!(
+            !shot.behind_shot(beat(120, 17), false, automatic, 20),
+            "the next is due"
+        );
+
+        let mut off = Targeting::default();
+        off.swung(beat(100, 17), None, 1.0, Swung::Shot, 20);
+        assert!(
+            !off.behind_shot(beat(105, 17), true, automatic, 20),
+            "auto-attack off"
+        );
+        let mut strike = Targeting {
+            attacking: true,
+            ..Targeting::default()
+        };
+        strike.swung(beat(100, 17), None, 1.0, Swung::Strike, 20);
+        assert!(
+            !strike.behind_shot(beat(105, 17), false, automatic, 20),
+            "behind a strike"
+        );
+
+        shot.swung(beat(130, 20), Some(beat(130, 17)), 1.5, Swung::Held, 20);
+        assert_eq!(shot.shot_interval(automatic), 1.0);
+        assert_eq!(shot.next_due(1.0, 20), Some(beat(150, 17)));
+        assert!(!shot.behind_shot(beat(131, 0), false, automatic, 20));
+        assert_eq!(shot.held_due(1.5, automatic, false, 20), None);
     }
 
     /// WLD-080, SKS-039 (Q-2435, Q-2553): a moment just over a tick boundary counts as on it, and
@@ -2154,20 +2421,20 @@ mod shot_chain_tests {
         assert!(waiting(&fresh, 120, 0.5) && !waiting(&fresh, 121, 0.5));
 
         let mut chain = Targeting::default();
-        chain.swung(beat(95, 0), None, 0.5, true, 20);
+        chain.swung(beat(95, 0), None, 0.5, Swung::Strike, 20);
         chain.lose_first_shot(moment(100, 17), 0.5, 20);
         assert!(waiting(&chain, 110, 0.5) && !waiting(&chain, 111, 0.5));
         let mut swung = Targeting::default();
-        swung.swung(beat(98, 0), None, 0.25, true, 20);
+        swung.swung(beat(98, 0), None, 0.25, Swung::Strike, 20);
         swung.lose_first_shot(moment(100, 17), 0.5, 20);
         assert!(waiting(&swung, 110, 0.5) && !waiting(&swung, 111, 0.5));
 
         let mut later = Targeting::default();
-        later.swung(beat(105, 0), None, 0.5, true, 20);
+        later.swung(beat(105, 0), None, 0.5, Swung::Strike, 20);
         later.lose_first_shot(moment(100, 17), 0.5, 20);
         assert!(waiting(&later, 114, 0.5) && !waiting(&later, 115, 0.5));
         let mut later_swing = Targeting::default();
-        later_swing.swung(beat(104, 0), None, 0.25, true, 20);
+        later_swing.swung(beat(104, 0), None, 0.25, Swung::Strike, 20);
         later_swing.lose_first_shot(moment(100, 17), 0.5, 20);
         assert!(waiting(&later_swing, 113, 0.5) && !waiting(&later_swing, 114, 0.5));
     }

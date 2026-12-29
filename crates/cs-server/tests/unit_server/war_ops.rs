@@ -140,6 +140,12 @@ async fn war_115_every_war_command_at_and_below_its_level() {
             let result = gm_reply(bot, line).await;
             assert!(result.ok, "{line}: {result:?}");
         }
+        if line == "castle owner 1 Falcons" {
+            // The new owner is written for this world.
+            let castles = world.storage().castles(WORLD).unwrap().await.unwrap();
+            let castle = castles.iter().find(|castle| castle.id == 1);
+            assert!(castle.is_some_and(|castle| castle.owner.is_some()), "{castles:?}");
+        }
         if line == "war objective 7 3 1" {
             let row = stored(&world, 7).await;
             assert_eq!(row.owners.get(&3), Some(&1));

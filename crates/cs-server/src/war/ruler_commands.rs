@@ -55,30 +55,26 @@ impl Wars {
     fn command_effect(&self, request: &RulerCommand) -> Result<Effect, WkcCode> {
         use RulerCommandKind as Kind;
         let settings = &self.data.rulers;
-        let present = (
-            request.rate.is_some(),
-            request.name.is_some(),
-            request.amount.is_some(),
-            request.weather.is_some(),
-            request.text.is_some(),
-        );
-        match (request.command, present) {
-            (Kind::CoinEvent, (true, false, false, false, false)) => request
+        // A command reads only its own fields; any other is ignored (WAR-093, Q-2557).
+        match request.command {
+            Kind::CoinEvent => request
                 .rate
                 .filter(|n| settings.coin_rates.contains(n))
                 .map(Effect::Coin)
                 .ok_or(WkcCode::Invalid),
-            (Kind::ExpEvent, (true, false, false, false, false)) => request
+            Kind::ExpEvent => request
                 .rate
                 .filter(|n| settings.exp_rates.contains(n))
                 .map(Effect::Experience)
                 .ok_or(WkcCode::Invalid),
-            (Kind::Prize, (false, true, true, false, false)) => request
-                .amount
-                .filter(|n| (1..=settings.prize_max).contains(n))
-                .map(Effect::Prize)
-                .ok_or(WkcCode::Limit),
-            (Kind::Weather, (_, false, false, true, false)) => {
+            Kind::Prize => match (&request.name, request.amount) {
+                (Some(_), Some(amount)) if (1..=settings.prize_max).contains(&amount) => {
+                    Ok(Effect::Prize(amount))
+                }
+                (Some(_), Some(_)) => Err(WkcCode::Limit),
+                _ => Err(WkcCode::Invalid),
+            },
+            Kind::Weather => {
                 let intensity = request.rate.unwrap_or(100);
                 request
                     .weather
@@ -86,10 +82,10 @@ impl Wars {
                     .map(|preset| Effect::Weather(preset, intensity))
                     .ok_or(WkcCode::Invalid)
             }
-            (Kind::RoyalOrder, (false, false, false, false, true)) => {
-                self.royal_order(request.text.as_deref()).map(Effect::Order)
-            }
-            _ => Err(WkcCode::Invalid),
+            Kind::RoyalOrder => match request.text.as_deref() {
+                Some(text) => self.royal_order(Some(text)).map(Effect::Order),
+                None => Err(WkcCode::Invalid),
+            },
         }
     }
 
@@ -159,11 +155,17 @@ impl Wars {
             }
             _ => 0,
         };
-        let rate = request.rate.map_or(Value::Nil, |rate| Value::Int(rate.into()));
-        let price = request
-            .amount
-            .and_then(|n| i64::try_from(n).ok())
-            .map_or(Value::Nil, Value::Int);
+        // The cost rule sees only the command's own fields (Q-2557).
+        let rate = match (&effect, request.rate) {
+            (Effect::Coin(_) | Effect::Experience(_) | Effect::Weather(..), Some(rate)) => {
+                Value::Int(rate.into())
+            }
+            _ => Value::Nil,
+        };
+        let price = match &effect {
+            Effect::Prize(n) => i64::try_from(*n).map_or(Value::Nil, Value::Int),
+            _ => Value::Nil,
+        };
         let cost = self
             .call_rule(
                 "ruler_command_cost",

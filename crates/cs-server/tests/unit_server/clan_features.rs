@@ -899,7 +899,11 @@ async fn t_css_11_symbol_upload_pixels_versions_payment_and_clear() {
         );
         let cleared = gm(&mut a, "clan symbol Blue clear").await;
         assert!(cleared.contains("clan symbol cleared"), "{cleared}");
-        assert_eq!(f.stored_clan("Blue").await.unwrap().symbol.version, 0);
+        let stored = f.stored_clan("Blue").await.unwrap().symbol;
+        assert_eq!(stored.version, 0);
+        // CSS-088: the clearing records who did it, and when.
+        assert_eq!(stored.setter, Some(f.ids[0]));
+        assert!(stored.time.is_some(), "{stored:?}");
         b.symbol_request(SymbolRequest { clans: vec![clan] }).unwrap();
         let symbol = f
             .receive(&mut b, |message| match message {

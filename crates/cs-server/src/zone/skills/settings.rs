@@ -42,6 +42,9 @@ pub(in crate::zone) struct Settings {
     /// `skills.interrupt_on = strikes_and_flagged` (SKS-035, Q-1605): every resolved enemy strike
     /// and the hits of `interrupts_casts` skills roll the `hit` interruption instead of hp loss.
     pub(in crate::zone) interrupt_on_strikes: bool,
+    /// `skills.queue_classes` (SKS-039, SKC-035, Q-2565): the classes whose main skill sent behind
+    /// an automatic cast is held and starts instead of the next one.
+    pub(super) queue_classes: Vec<u16>,
 }
 
 #[derive(Debug)]
@@ -90,6 +93,15 @@ impl Settings {
             auto_attack_target_lost_fires: profile.str("skills.auto_attack_target_lost") == Some("fires"),
             weapon_at_fire: profile.bool("skills.weapon_at_fire").unwrap_or(true),
             interrupt_on_strikes: profile.str("skills.interrupt_on") == Some("strikes_and_flagged"),
+            queue_classes: profile
+                .list("skills.queue_classes")
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|class| match class {
+                    ProfileValue::Int(class) => u16::try_from(*class).ok(),
+                    _ => None,
+                })
+                .collect(),
         }
     }
 }

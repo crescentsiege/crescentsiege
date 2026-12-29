@@ -61,6 +61,10 @@ fn skc_100_defaults_and_typed_overrides() {
     assert!(options.aim_marker_effects.is_empty());
     assert_eq!(options.aim_retrigger, AimRetrigger::Cancel);
     assert!(!settings.aim_ordinary_press);
+    // INP-066 (Q-2564): the cast of a ground skill keeps the target by default.
+    assert!(!settings.aim_cast_clears_target);
+    // SKC-043 (Q-2563): a ground cast tests its sight by default.
+    assert!(settings.sight_ground);
     assert_eq!(options.slot_area_kind, None);
     assert_eq!(options.count_effect, TextEffect::Drop);
     assert_eq!(options.cooldown_shape, CooldownShape::Fan);
@@ -98,6 +102,7 @@ fn skc_100_defaults_and_typed_overrides() {
 
     let profile = load(&skill_source(r#"
         sight_short = 5.0
+        sight_ground = false
         aim_ring_shrink = 10
         request_timeout = 0.5
         landing_wait = 5
@@ -121,6 +126,7 @@ fn skc_100_defaults_and_typed_overrides() {
         aim.marker_effects = [{ nation = 2, effect = 4294967295 }, { nation = 255, effect = 0 }]
         aim.retrigger = "restart"
         aim.ordinary_press = true
+        aim.cast_clears_target = true
     "#).with(ENGLISH, OFFER).with("ui/test.ktx2", Vec::<u8>::new())).unwrap();
     let options = Options::from_profile(&profile);
     let settings = Settings::from_profile(&profile);
@@ -142,6 +148,8 @@ fn skc_100_defaults_and_typed_overrides() {
     assert_eq!(options.aim_retrigger, AimRetrigger::Restart);
     assert_eq!(AimRetrigger::Restart.name(), "restart");
     assert!(settings.aim_ordinary_press);
+    assert!(!settings.sight_ground);
+    assert!(settings.aim_cast_clears_target);
     assert_eq!(options.ready_sound, Some(u32::MAX));
     assert_eq!(options.blink_pages, Some(vec![1, 15]));
     assert_eq!(options.count_effect, TextEffect::Drop);
@@ -226,8 +234,11 @@ fn skc_100_rejects_out_of_range_and_mistyped_values() {
         ("aim.retrigger", "'again'"),
         ("aim.retrigger", "true"),
         ("aim.ordinary_press", "'true'"),
+        ("aim.cast_clears_target", "1"),
         ("aim_ring_shrink", "11"),
         ("sight_short", "5.1"),
+        ("sight_ground", "'false'"),
+        ("sight_ground", "0"),
         ("sight_affects", "['all']"),
         ("sight_ignore_zones", "[65536]"),
         ("request_timeout", "0.49"),

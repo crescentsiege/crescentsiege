@@ -1405,13 +1405,20 @@ impl<'a> Context<'a> {
             .ok_or(SkillString::TooFar)
     }
 
+    /// SKC-043: whether this cast is tested for its sight. A ground cast is, from mid-height to the aim point, only
+    /// while `skills.sight_ground` holds; without it only its range is tested (Q-2563).
     fn checks_sight(&self, rows: &Rows, target: Option<EntityId>, point: Option<Vec3>) -> bool {
-        (point.is_some() || target.is_some_and(|id| id != self.own.id))
+        let profile = &self.front.content.profile;
+        let ground = point.is_some();
+        if ground && !profile.bool("skills.sight_ground").unwrap_or(true) {
+            return false;
+        }
+        (ground || target.is_some_and(|id| id != self.own.id))
             && rows
                 .sight_affects
                 .iter()
                 .any(|affects| Some(affects.name()) == self.skill.name("affects"))
-            && !Options::from_profile(&self.front.content.profile)
+            && !Options::from_profile(profile)
                 .sight_ignore_zones
                 .contains(&self.zone)
     }

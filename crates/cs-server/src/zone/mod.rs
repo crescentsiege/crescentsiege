@@ -2715,6 +2715,8 @@ impl Zone {
     /// What follows each command, and each fire between ticks (SKS-034, Q-2534), before the
     /// zone waits again.
     async fn finish_request(&mut self) {
+        // SKS-039 (Q-2565): a held skill the command dropped is answered now.
+        npc::combat::settle_held_skills(self);
         self.finish_war_awards().await;
         self.finish_event_placements().await;
         self.flush_stall_changes();
@@ -2781,6 +2783,8 @@ impl Zone {
         self.tick_item_extras(check_npc_range).await;
         self.flush_item_gains();
         self.tick_mall();
+        // SKS-039 (Q-2565): a held skill the tick dropped is answered in it.
+        npc::combat::settle_held_skills(self);
         lap.lap(&mut phases.after_npcs);
         self.flush_npc_moves();
         lap.lap(&mut phases.npc_move_broadcast);

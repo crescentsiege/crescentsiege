@@ -70,6 +70,8 @@ mod clan_last_online;
 mod clan_live_payments;
 #[path = "unit_server/clan_notes.rs"]
 mod clan_notes;
+#[path = "unit_server/clan_point_bounds.rs"]
+mod clan_point_bounds;
 #[path = "unit_server/clan_refunds.rs"]
 mod clan_refunds;
 #[path = "unit_server/clan_requests.rs"]
