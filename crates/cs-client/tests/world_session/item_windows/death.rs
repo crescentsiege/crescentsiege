@@ -586,6 +586,68 @@ fn uis_035a_q2408_resurrection_rows_select_by_button_and_choose_by_double_click(
     }
 }
 
+// UIS-035A (Q-2408), HUD-172: with three choices in two rows, the wheel over the rows scrolls them by one while the
+// resurrection window has the focus.
+#[test]
+fn uis_035a_q2408_resurrection_rows_follow_the_wheel_while_the_window_has_the_focus() {
+    const SECOND: u32 = SCROLL - 1;
+    let mut source = rows_source();
+    source.insert(
+        "strings/en/items.toml",
+        "\"items.scroll_a\" = \"Scroll A\"\n\"items.scroll_b\" = \"Scroll B\"\n",
+    );
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                0,
+                0,
+                100,
+                vec![(at(BAG, 0), stack(SCROLL, 1)), (at(BAG, 1), stack(SECOND, 1))],
+            ),
+        )
+        .at(30, death());
+    let (mut front, mut clock, _log) = movement_session_from(script, &source, |content| {
+        configure(content);
+        let schemas = engine_tables().unwrap();
+        let mut builder = cs_formats::table::TableBuilder::new(schemas.get("items").unwrap());
+        for (id, name) in [(SCROLL, "items.scroll_a"), (SECOND, "items.scroll_b")] {
+            assert!(
+                builder.push_row(
+                    RowInput::new(())
+                        .with("id", id)
+                        .with("name", name)
+                        .with("category", "other")
+                        .with("use_dead", true)
+                        .with("use_skill", SKILL)
+                )
+            );
+        }
+        let compiled = builder.finish(&cs_formats::table::NoResolver).unwrap();
+        content.tables.insert(
+            "items".into(),
+            cs_formats::table::Table::from_bytes(compiled.bytes()).unwrap(),
+        );
+    });
+    wait_for_choice(&mut front, &mut clock, true);
+    let id = front.ui.windows.named_window(WINDOW).unwrap();
+    front.ui.windows.move_to(id, [450, 280]);
+    front.ui.windows.focus(id);
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.focused(), Some(id));
+    let rows = |front: &FrontRuntime| [row_text(front, "row_0/text_0"), row_text(front, "row_1/text_1")];
+    assert_eq!(rows(&front), ["Return to the field", "Use Scroll B"]);
+    front.queue_input(InputEvent::CursorMoved(row_point(&front, "row_1/text_1")));
+    front.queue_input(InputEvent::Wheel(cs_platform::input::WheelSteps {
+        x: 0.0,
+        y: -1.0,
+        source: cs_platform::input::WheelSource::Lines,
+    }));
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.focused(), Some(id));
+    assert_eq!(rows(&front), ["Use Scroll B", "Use Scroll A"]);
+}
+
 #[test]
 fn t_hud_16_killer_line_uses_the_last_killing_strike_and_the_interval() {
     let hit = |kind| ServerMessage::AttackResult {

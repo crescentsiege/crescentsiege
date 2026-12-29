@@ -2355,6 +2355,14 @@ impl<'a> Live<'a> {
                     }
                 }
                 for event in gestures.take(tick, front.input.cursor_hold()) {
+                    // TST-050: each key and button the frame takes, on the sequence's clock.
+                    if tracing::enabled!(target: crate::net::SEQUENCE_TRACE, tracing::Level::DEBUG) {
+                        tracing::debug!(
+                            target: crate::net::SEQUENCE_TRACE,
+                            "frame {tick}: sequence {:.4} s: takes {event:?}",
+                            tick as f64 / self.rate,
+                        );
+                    }
                     front.queue_input(event);
                 }
                 Ok(())

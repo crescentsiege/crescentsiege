@@ -1735,6 +1735,8 @@ impl ZoneSupervisor {
             &simulation.rule_source,
             simulation.clans(world).cloned(),
         )?);
+        // The first tick's boundary: a request before it counts from here.
+        let created = Instant::now();
         let mut zone = Zone {
             hz,
             regions: Regions::new(simulation.region_size, simulation.radius),
@@ -1753,10 +1755,12 @@ impl ZoneSupervisor {
             maps,
             tick: 0,
             moves_tick: 0,
-            tick_at: Instant::now(),
-            tick_due: Instant::now(),
+            tick_at: created,
+            tick_due: created,
             request_offset: Duration::ZERO,
             test_request_offset: Duration::ZERO,
+            due_casts: BTreeSet::new(),
+            landing_moment: Duration::ZERO,
             applying_moves: false,
             war_npc_links: BTreeMap::new(),
             quest_saves_pending: false,
@@ -1974,6 +1978,13 @@ struct Zone {
     /// Under manual ticks, the test clock's `request_offset` for the commands up to the next tick
     /// (`CombatTestCommand::RequestOffset`).
     test_request_offset: Duration,
+    /// The players' main casts waiting to fire between ticks, by the moment each is due and its
+    /// cast ID (SKS-034, Q-2534). An entry whose cast has since fired or ended is skipped.
+    due_casts: BTreeSet<(Instant, u32)>,
+    /// How far into the current tick the landing being applied happens: a landing at its fire,
+    /// at the fire's own moment; zero for one in a tick. The statuses it puts on count from it
+    /// (SKS-034, Q-2534).
+    landing_moment: Duration,
     /// Set while move reports are applied (a tick's batches, or a leave's waiting reports): a
     /// zone change one of them causes does not apply the mover's waiting reports again.
     applying_moves: bool,
@@ -1997,7 +2008,23 @@ impl Zone {
         transfers.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut command_work = Duration::ZERO;
         let mut pending_ticks = TickWindow::default();
+        // SKS-034 (Q-2534): one timer for the earliest player main cast due between ticks, set
+        // again whenever that changes; none under manual ticks, which have no wall clock.
+        let fire_timer = tokio::time::sleep_until(start);
+        tokio::pin!(fire_timer);
+        let mut fire_armed: Option<Instant> = None;
         loop {
+            let next_fire = self
+                .due_casts
+                .first()
+                .map(|&(at, _)| at)
+                .filter(|_| !self.simulation.manual_ticks());
+            if next_fire != fire_armed {
+                if let Some(at) = next_fire {
+                    fire_timer.as_mut().reset(at);
+                }
+                fire_armed = next_fire;
+            }
             let command = tokio::select! {
                 biased;
                 due = timer.tick(), if !self.simulation.manual_ticks() => {
@@ -2010,6 +2037,15 @@ impl Zone {
                     phases.commands = command_work;
                     let duration = self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
                     simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period, &phases);
+                    continue;
+                }
+                () = &mut fire_timer, if fire_armed.is_some() => {
+                    // A completed timer is set again before it is polled next.
+                    fire_armed = None;
+                    let began = Instant::now();
+                    self.fire_due_casts(None).await;
+                    self.finish_request().await;
+                    command_work = command_work.saturating_add(began.elapsed());
                     continue;
                 }
                 _ = transfers.tick(), if !self.queued_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending => {
@@ -2618,22 +2654,28 @@ impl Zone {
                 #[cfg(feature = "test-hooks")]
                 Command::Panic => panic_zone_for_test(),
             }
-            self.finish_war_awards().await;
-            self.finish_event_placements().await;
-            self.flush_stall_changes();
-            self.flush_item_gains();
-            // NQS-024: a command's quest readiness changes start their save now, and the transfer loop
-            // sends them once it commits, as an event run's are; not a tick or two later.
-            if self
-                .residents
-                .values()
-                .any(|player| player.inventory.quest_save_pending())
-            {
-                self.complete_quest_inventory_updates();
-            }
-            self.request_offset = Duration::ZERO;
+            self.finish_request().await;
             command_work = command_work.saturating_add(began.elapsed());
         }
+    }
+
+    /// What follows each command, and each fire between ticks (SKS-034, Q-2534), before the
+    /// zone waits again.
+    async fn finish_request(&mut self) {
+        self.finish_war_awards().await;
+        self.finish_event_placements().await;
+        self.flush_stall_changes();
+        self.flush_item_gains();
+        // NQS-024: a command's quest readiness changes start their save now, and the transfer loop
+        // sends them once it commits, as an event run's are; not a tick or two later.
+        if self
+            .residents
+            .values()
+            .any(|player| player.inventory.quest_save_pending())
+        {
+            self.complete_quest_inventory_updates();
+        }
+        self.request_offset = Duration::ZERO;
     }
 
     /// How long after the current tick's boundary a command handled at `now` arrived (Q-2367):

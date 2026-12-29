@@ -397,6 +397,17 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
         ),
         ("iwn.inventory.with_windows", windows(16), EMPTY),
         ("iwn.inventory.closes", windows(16), EMPTY),
+        // IWN-021A (Q-2538): the text and title of the box the inventory's search button posts; unset is empty.
+        (
+            "iwn.inventory.search_text",
+            optional(V::StringId),
+            ProfileValue::Unset,
+        ),
+        (
+            "iwn.inventory.search_title",
+            optional(V::StringId),
+            ProfileValue::Unset,
+        ),
         (
             "iwn.trade.blocks",
             windows(16),

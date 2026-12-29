@@ -129,7 +129,7 @@ pub fn expected_kind(canonical: &str) -> Kind {
 }
 
 /// UIS-035A (Q-2408): the controls a list made of rows names, with the kind each must have: every row's label (a
-/// text), button and group, and the selection image.
+/// text), button and group, its marks (Q-2482, of any kind), and the selection image.
 pub fn row_list_controls(rows: &hud::ListRows) -> impl Iterator<Item = (&str, Kind)> {
     rows.rows
         .iter()
@@ -139,6 +139,8 @@ pub fn row_list_controls(rows: &hud::ListRows) -> impl Iterator<Item = (&str, Ki
                 row.button.as_deref().map(|path| (path, Kind::Button)),
                 row.group.as_deref().map(|path| (path, Kind::Window)),
             ]
+            .into_iter()
+            .chain(row.marks.values().map(|path| Some((path.as_str(), Kind::Any))))
         })
         .chain([rows.select.as_deref().map(|path| (path, Kind::Image))])
         .flatten()

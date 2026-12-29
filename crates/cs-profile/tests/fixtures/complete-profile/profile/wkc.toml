@@ -76,6 +76,7 @@ rule = {}
 prompt = "fixture.help_body"
 empty = "fixture.help_body"
 too_long = "fixture.help_body"
+reported = "fixture.help_body"
 max_bytes = 30
 authority = "gm_level >= 2 | title:1"
 selected_colour = 4294901760

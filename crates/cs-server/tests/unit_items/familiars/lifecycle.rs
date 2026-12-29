@@ -449,6 +449,36 @@ async fn fms_003_110_111_guard_duration_limit_stance_and_owner_death() {
     world.end().await;
 }
 
+/// SKS-034, FMS-110 (Q-2534): a guard summoned by an instant fire 17 ms into its tick lives its
+/// 2 s from the fire's own moment: it is still there 40 ticks after and expires on the 41st
+/// boundary, the first at or after the fire + 2 s. Old code counted from the boundary before the
+/// fire and let it expire on the 40th.
+#[tokio::test]
+async fn sks_034_fms_110_q_2534_a_guard_lives_from_the_fire_moment() {
+    let _timed = Timed::start("fms_110_q_2534");
+    let world = start(&[]).await;
+    let id = owner(&world, "Warden", GmLevel::Player, CharacterState::default()).await;
+    let (mut bot, _, _) = world.join("Warden", id).await;
+    run(
+        &world,
+        Command::RequestOffset(std::time::Duration::from_millis(17)),
+    )
+    .await;
+    let guard = summon(&mut bot, 1, 3).await;
+    assert_eq!(guard.expires, Some(2));
+    ticks(&world, 40).await;
+    assert!(
+        matches!(run(&world, Command::Inspect(guard.id)).await, Reply::Npc { .. }),
+        "the guard expired before 2 s after the fire"
+    );
+    ticks(&world, 1).await;
+    assert_eq!(
+        wait_gone(&mut bot, CompanionGoneReason::Expired).await.id,
+        guard.id
+    );
+    world.end().await;
+}
+
 /// FMS-032: a familiar dragged past `companions.leash` (40) is placed back next to its owner.
 /// FMS-120: `FamiliarSpeak` goes to viewers as `CompanionSpeech`, at most once per
 /// `companions.speech_interval` (5 s). FMS-055: a familiar killed is dismissed `died` and cannot

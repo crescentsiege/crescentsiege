@@ -1,7 +1,7 @@
 //! Translating between zone tick timers and saved character state (SKS-090 to SKS-093).
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cs_proto::{
     CooldownEntry, CooldownKey as WireKey, Cooldowns, ServerMessage, SkillPointsReason, StatusUpdate,
@@ -365,8 +365,19 @@ impl LiveTimers {
         self.cooldowns.get(&key).map_or(0, |cooldown| cooldown.remaining)
     }
 
-    pub(super) fn start_cooldown(&mut self, key: CooldownKey, total: f32, cast: u32, clock: Clock) -> bool {
-        let remaining = super::ticks(f64::from(total), clock.hz) as u32;
+    /// Starts the cooldown `key` of `total` seconds for `cast`, fired `offset` into the current
+    /// tick: it ends on the first boundary at or after the fire's own moment + `total` (SKS-037,
+    /// SKS-034, Q-2534).
+    pub(super) fn start_cooldown(
+        &mut self,
+        key: CooldownKey,
+        total: f32,
+        cast: u32,
+        offset: Duration,
+        clock: Clock,
+    ) -> bool {
+        let remaining =
+            u32::try_from(super::ticks_from(offset, f64::from(total), clock.hz)).unwrap_or(u32::MAX);
         if remaining == 0 {
             self.cooldowns.remove(&key);
             return true;
@@ -580,10 +591,16 @@ ends_on=[]
     fn sks_130_cooldowns_evict_the_shortest_remaining() {
         let mut timers = LiveTimers::new(0);
         for id in 1..=256 {
-            assert!(timers.start_cooldown(CooldownKey::Skill(id), id as f32, id, clock(0, 0)));
+            assert!(timers.start_cooldown(
+                CooldownKey::Skill(id),
+                id as f32,
+                id,
+                Duration::ZERO,
+                clock(0, 0)
+            ));
         }
-        assert!(timers.start_cooldown(CooldownKey::Group(1), 300.0, 257, clock(0, 0)));
-        assert!(!timers.start_cooldown(CooldownKey::Skill(258), 0.5, 258, clock(0, 0)));
+        assert!(timers.start_cooldown(CooldownKey::Group(1), 300.0, 257, Duration::ZERO, clock(0, 0)));
+        assert!(!timers.start_cooldown(CooldownKey::Skill(258), 0.5, 258, Duration::ZERO, clock(0, 0)));
         assert_eq!(timers.full_cooldowns(20).entries.len(), 256);
         assert_eq!(timers.cooldown_remaining(CooldownKey::Skill(1)), 0);
         assert!(timers.cooldown_remaining(CooldownKey::Group(1)) > 0);

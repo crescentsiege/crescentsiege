@@ -51,6 +51,8 @@ with_windows = []
 closes = ["skills"]
 bag_buttons = []
 bag_confirm = false
+search_title = ""
+search_text = ""
 right_click = [
     { when = "holds_character", action = "seal_info" },
     { when = "worn", action = "unequip" },

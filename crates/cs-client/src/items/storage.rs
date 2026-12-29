@@ -1,11 +1,9 @@
 //! NPC storage paging, transfers and search.
 
-use std::collections::BTreeSet;
-
-use cs_profile::{ProfileValue, engine::items_ui::CellRole};
+use cs_profile::engine::items_ui::CellRole;
 use cs_ui::{
     UiFrame,
-    draw::{UiDrawList, UiFilter, UiQuad, UiTexture},
+    draw::UiDrawList,
     windows::{WindowId, WindowManager},
 };
 
@@ -14,6 +12,7 @@ use crate::session::messages::{ClientMessage, EntityId, ItemCode, MoneyPlace, Np
 use super::{
     Windows,
     core::{Cell, Core, CountPrompt, Data, Hand, Place, Source, pos},
+    found::Found,
     inventory::Effect,
     moves::{self, AreaKind, Refusal},
     npc::controls,
@@ -26,12 +25,8 @@ pub struct Storage {
     session: Option<(EntityId, u8)>,
     page: u8,
     pending: Option<Transfer>,
-    /// IWN-070A (Q-2499): the item instances (serials) of the storage area the last search marked.
-    found: BTreeSet<u64>,
-    /// IWN-070A: when the marks were made; `iwn.found.frames` play from then.
-    found_at: f64,
-    /// The time of the current frame, for the marks' frames.
-    now: f64,
+    /// IWN-070A (Q-2499): the item instances of the storage area the last search marked.
+    found: Found,
     /// The own character's name, for a tooltip name's `{selfname}` (IWN-070A: names as the tooltip shows them).
     pub(super) own_name: String,
 }
@@ -39,8 +34,6 @@ pub struct Storage {
 /// IWN-070A (Q-2499): the search entry and its button.
 const SEARCH_ENTRY: &str = "edit_search";
 const SEARCH_BUTTON: &str = "btn_search";
-/// IWN-070A: `iwn.found.tint`'s default.
-const FOUND_TINT: u32 = 0x46FF_FF80;
 
 /// Which storage place each `storage` cell shows on the current page (IWN-070: index = page × cells per page + cell
 /// number). The storage window draws its cells and the item tooltip finds the hovered item through this one map.
@@ -253,33 +246,21 @@ impl Storage {
         data: &Data<'_>,
         id: WindowId,
     ) {
-        self.found.clear();
-        self.found_at = self.now;
         let text = windows
             .control(ui, NAME, SEARCH_ENTRY)
             .and_then(move |node| ui.window(id)?.tree.node(node)?.text.as_deref())
-            .unwrap_or_default()
-            .to_lowercase();
-        let Some(storage) = core.copy.storage.as_ref() else {
+            .unwrap_or_default();
+        let Some((area, per_page)) = core
+            .copy
+            .storage
+            .as_ref()
+            .map(|storage| (storage.area, storage.size / u16::from(storage.pages.max(1))))
+        else {
+            self.found.clear();
             return;
         };
-        if text.is_empty() {
-            return;
-        }
-        let mut first = None;
-        for (&(_, index), item) in core
-            .copy
-            .slots
-            .range((storage.area, 0)..=(storage.area, u16::MAX))
-        {
-            let name = super::tooltip::display_name(data, item.item, &self.own_name).to_lowercase();
-            if name.contains(&text) {
-                self.found.insert(item.serial);
-                first.get_or_insert(index);
-            }
-        }
-        let per_page = storage.size / u16::from(storage.pages.max(1));
-        if let Some(index) = first
+        let first = self.found.search(core, data, &self.own_name, text, &[area]);
+        if let Some((_, index)) = first
             && per_page > 0
         {
             let page = i32::from(index / per_page);
@@ -291,23 +272,8 @@ impl Storage {
     /// IWN-070A (Q-2499): keeps the frame's time for the marks' frames, and takes the mark off every item instance
     /// that has left the storage area.
     pub(super) fn tick(&mut self, core: &Core, now: f64) {
-        self.now = now;
-        if self.found.is_empty() {
-            return;
-        }
-        let stored: BTreeSet<u64> = core
-            .copy
-            .storage
-            .as_ref()
-            .map(|storage| {
-                core.copy
-                    .slots
-                    .range((storage.area, 0)..=(storage.area, u16::MAX))
-                    .map(|(_, item)| item.serial)
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.found.retain(|serial| stored.contains(serial));
+        let area = core.copy.storage.as_ref().map(|storage| storage.area);
+        self.found.tick(core, now, area.as_slice());
     }
 
     /// IWN-070A (Q-2499): a picture over each marked icon's cell, drawn after the icon and its tint: the frames of
@@ -321,75 +287,8 @@ impl Storage {
         cells: &[Cell],
         list: &mut UiDrawList,
     ) {
-        if self.found.is_empty() {
-            return;
-        }
-        let profile = data.profile;
-        let frames: Vec<&str> = profile
-            .list("iwn.found.frames")
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|frame| match frame {
-                ProfileValue::Str(id) => Some(id.as_str()),
-                _ => None,
-            })
-            .collect();
-        let frame_time = profile.float("iwn.found.frame_time").unwrap_or(0.1);
-        let frame = (frame_time > 0.0)
-            .then(|| ((self.now - self.found_at) / frame_time).floor())
-            .filter(|step| step.is_finite() && *step >= 0.0)
-            .map_or(0, |step| step as usize);
-        let texture = frames.get(frame.checked_rem(frames.len()).unwrap_or(0)).copied();
-        let mut uv = [0.0, 0.0, 1.0, 1.0];
-        if let Some(values) = profile.list("iwn.found.uv") {
-            for (target, value) in uv.iter_mut().zip(values) {
-                *target = match value {
-                    ProfileValue::Float(value) => *value as f32,
-                    ProfileValue::Int(value) => *value as f32,
-                    _ => *target,
-                };
-            }
-        }
-        let tint = profile
-            .int("iwn.found.tint")
-            .and_then(|tint| u32::try_from(tint).ok())
-            .unwrap_or(FOUND_TINT);
-        for cell in cells.iter().filter(|cell| cell.role == CellRole::Storage) {
-            if core.icon_held(cell.node)
-                || !core
-                    .item(cell.source)
-                    .is_some_and(|item| self.found.contains(&item.serial))
-            {
-                continue;
-            }
-            let Some(node) = ui
-                .window(cell.window)
-                .filter(|window| window.tree.is_visible(cell.node))
-                .and_then(|window| window.tree.node(cell.node))
-            else {
-                continue;
-            };
-            let rect = node.rect.map(|value| value as f32);
-            list.quads.push(match texture {
-                Some(id) => UiQuad {
-                    rect,
-                    texture: UiTexture::MappedAsset {
-                        id: id.into(),
-                        angle: 0.0,
-                    },
-                    uv,
-                    colour: u32::MAX,
-                    filter: UiFilter::Point,
-                },
-                None => UiQuad {
-                    rect,
-                    texture: UiTexture::Solid,
-                    uv: [0.0; 4],
-                    colour: tint,
-                    filter: UiFilter::Point,
-                },
-            });
-        }
+        let cells = cells.iter().filter(|cell| cell.role == CellRole::Storage);
+        self.found.draw(core, ui, data, cells, list);
     }
 
     pub(super) fn step_page(&mut self, core: &mut Core, id: WindowId, delta: i16) {

@@ -4,6 +4,18 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `inventory` binds `btn_search` (a button) as an optional control, its ID mapped by `iwn.windows.inventory.ids` in
+  `profile/ui/items.toml`; a layout without it still binds. `iwn.inventory.search_text` and
+  `iwn.inventory.search_title` (optional string IDs, unset by default: empty) in `profile/ui/items.toml` are the text
+  and title of the box it posts. The inventory search marks with `iwn.found.*` (IWN-021A, Q-2538).
+- A row of `hud.windows.<window>.rows.<list>` in `profile/hud.toml` takes `marks` (optional, default none, at most 8
+  entries `{ <state> = <control path> }`): the controls inside the row's `group` of which the row shows only its
+  entry's state's (UIS-035A, Q-2482). A mark outside the row's group, or on a row without one, is refused; an empty
+  path is no mark. `ui_bindings::hud::row_list_controls` lists the marks as required controls of any kind. New field
+  `hud::ListRow::marks` and the constant `hud::MAX_ROW_MARKS`; `ListRow` now derives `Default`. Breaking: code that
+  builds `ListRow` with a struct literal must set the new field.
+- `wkc.report.reported` (optional string ID, unset by default) in `profile/wkc.toml`: the text of the box a reported
+  player gets, with `{reporter}`, `{charge}` and `{date}` (WKC-080, Q-2533). Unset, the box shows the bare charge.
 - `stall_setup` binds the optional texts `text_total` and `text_money` (MCH-001, Q-2472): the sum of price ×
   count over the filled stall places and the player's money. A layout without them still binds.
 - A `slider` control binding in `profile/ui/settings.toml` takes `max_none` (optional bool, default false): its last

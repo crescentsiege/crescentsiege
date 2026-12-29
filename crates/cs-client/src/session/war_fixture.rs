@@ -114,7 +114,10 @@ pub(super) fn validate_message(message: &ServerMessage) -> Result<(), String> {
             text_len("LobbyChat.text", text, 256)
         }
         LobbyBets { slots, .. } => limit("LobbyBets.slots", slots.len(), 4),
-        Reported { charge } => text_len("Reported.charge", charge, 64),
+        Reported { reporter, charge, .. } => {
+            text_len("Reported.reporter", reporter, 32)?;
+            text_len("Reported.charge", charge, 64)
+        }
         ReportList { rows, .. } => {
             limit("ReportList.rows", rows.len(), 8)?;
             for row in rows {

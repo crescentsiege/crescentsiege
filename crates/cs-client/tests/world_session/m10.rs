@@ -1180,6 +1180,124 @@ fn uis_035a_q2408_warp_rows_select_show_the_notice_and_travel_on_a_double_click(
     assert!(!visible(&front, "warp_list"));
 }
 
+// UIS-035A (Q-2408), NQP-032: with four destinations in three rows, the wheel over the rows scrolls them by one while
+// the warp list has the focus.
+#[test]
+fn uis_035a_q2408_warp_rows_follow_the_wheel_while_the_window_has_the_focus() {
+    use cs_platform::input::{CursorPosition, InputEvent, WheelSource, WheelSteps};
+    use cs_profile::ProfileSource;
+    let mut controls = String::new();
+    for row in 0..3 {
+        let [top, bottom] = [5 + 20 * row, 25 + 20 * row];
+        write!(
+            controls,
+            "[[root.children]]\nkind='button'\nid='btn_warp{row}'\nrect=[10,{top},200,{bottom}]\n\
+             [[root.children]]\nkind='text'\nid='str_warp{row}'\nrect=[20,{top},190,{bottom}]\nfont={{role='ui',size=12}}\n"
+        )
+        .unwrap();
+    }
+    controls.push_str(
+        "[[root.children]]\nkind='text'\nid='txt_notice'\nrect=[10,70,310,95]\nfont={role='ui',size=12}\n\
+         [[root.children]]\nkind='button'\nid='btn_ok'\nrect=[10,100,80,125]\n\
+         [[root.children]]\nkind='button'\nid='btn_cancel'\nrect=[90,100,160,125]\n",
+    );
+    let mut source = audit::audit_source(&[("warp_list", &controls)], "");
+    let hud = String::from_utf8(
+        source
+            .read("profile/hud.toml", cs_profile::MAX_FILE_BYTES)
+            .unwrap(),
+    )
+    .unwrap();
+    let rows = (0..3)
+        .map(|row| format!("{{label='str_warp{row}',button='btn_warp{row}'}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    source.insert(
+        "profile/hud.toml",
+        format!("{hud}\n[windows.warp_list.rows]\nlist_warps={{rows=[{rows}]}}\n"),
+    );
+    let use_object = ClientMessage::ObjectUse { event_id: 19 };
+    let warp = |id: u32, name: &str| WarpEntry {
+        id,
+        name: self::id(name),
+        notice: None,
+        price: 8,
+        zone: 14,
+        min_level: 1,
+    };
+    let script = WorldScript::new(OWN).on_send(
+        use_object.clone(),
+        [
+            (
+                0,
+                ServerMessage::Inventory {
+                    money: 100,
+                    weight: 0,
+                    capacity: 100,
+                    areas: vec![],
+                    slots: vec![],
+                },
+            ),
+            (
+                0,
+                ServerMessage::WarpList {
+                    token: 33,
+                    source: WarpSource::Object,
+                    source_id: 19,
+                    entries: vec![
+                        warp(3, "fixture.warp"),
+                        warp(4, "fixture.item"),
+                        warp(5, "fixture.kill"),
+                        warp(6, "fixture.title"),
+                    ],
+                },
+            ),
+        ],
+    );
+    let (mut front, mut clock, _recording) = super::movement_session_from(script, &source, |_| {});
+    front.send_world(use_object).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "warp_list"));
+    let id = front.ui.windows.named_window("warp_list").unwrap();
+    front.ui.windows.focus(id);
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.focused(), Some(id));
+    let rows = |front: &cs_client::front::FrontRuntime| {
+        (0..3)
+            .map(|row| text_control(front, "warp_list", &format!("str_warp{row}")))
+            .collect::<Vec<_>>()
+    };
+    let before = rows(&front);
+    assert!(before.iter().all(|name| !name.is_empty()), "{before:?}");
+    let node = front
+        .hud()
+        .unwrap()
+        .m10_control("warp_list", "str_warp1")
+        .unwrap();
+    let [l, t, r, b] = front.ui.windows.window(id).unwrap().tree.node(node).unwrap().rect;
+    front.queue_input(InputEvent::CursorMoved(CursorPosition {
+        x: f64::from(l + r) / 2.0,
+        y: f64::from(t + b) / 2.0,
+    }));
+    front.queue_input(InputEvent::Wheel(WheelSteps {
+        x: 0.0,
+        y: -1.0,
+        source: WheelSource::Lines,
+    }));
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.focused(), Some(id));
+    let after = rows(&front);
+    assert_eq!(
+        after[..2],
+        before[1..],
+        "the rows moved up by one: {before:?} {after:?}"
+    );
+    assert!(
+        !after[2].is_empty() && !before.contains(&after[2]),
+        "{before:?} {after:?}"
+    );
+}
+
 fn ui_click(
     front: &mut cs_client::front::FrontRuntime,
     clock: &mut cs_engine::frame::FrameLoop,

@@ -2183,6 +2183,8 @@ fn t_iwn_12_loot_from_corpse_and_bundle() {
     assert!(item_core(&front).copy.loot.is_none());
 }
 
+#[path = "inventory_search.rs"]
+mod inventory_search;
 #[path = "shop_basket.rs"]
 mod shop_basket;
 #[path = "storage_search.rs"]

@@ -16,6 +16,7 @@ use cs_ui::{
 use super::{
     Windows,
     core::{self, Cell, Changes, Core, CountPrompt, Data, Gesture, Hand, Place, Source, pos},
+    found::Found,
     moves::{self, AreaKind, Refusal},
     preview,
     tooltip::DrawnCell,
@@ -27,6 +28,12 @@ use crate::{
 
 pub const NAME: &str = "inventory";
 pub const DROP_CONFIRM: &str = "items.drop_confirm";
+/// IWN-021A (Q-2538): the role of the `ok` box with an entry that `btn_search` posts.
+pub const SEARCH_BOX: &str = "iwn.inventory.search";
+/// IWN-021A: the optional search button and the string IDs of its box's text and title.
+const SEARCH_BUTTON: &str = "btn_search";
+const SEARCH_TEXT: &str = "iwn.inventory.search_text";
+const SEARCH_TITLE: &str = "iwn.inventory.search_title";
 const DESTROY_CONTROLS: &[&str] = &[
     "img_Destroy_top",
     "img_Destroy_middle",
@@ -58,6 +65,8 @@ pub struct Inventory {
     parked: Option<Parked>,
     /// IWN-026 (Q-2085): what the shown destroy panel changed in the window's mouse routing, undone when it hides.
     panel_pointer: Option<PanelPointer>,
+    /// IWN-021A (Q-2538): the bag's and extra areas' item instances the last search marked.
+    found: Found,
 }
 
 /// The destroy panel's mouse routing (IWN-026, Q-2085): the controls outside the panel it set to ignore input, and
@@ -138,6 +147,12 @@ pub enum Effect {
     CancelBox {
         id: &'static str,
         text: String,
+    },
+    /// UIS-051: an `ok` box with an entry, cleared and focused, for a prompt that needs text (IWN-021A).
+    EntryBox {
+        id: &'static str,
+        text: String,
+        title: Option<String>,
     },
     DismissBox(&'static str),
     Hotkey {
@@ -313,6 +328,10 @@ impl Inventory {
         if visible && !self.opening {
             self.extra = false;
             self.selected_area = data.rows.bag_buttons.first().map(|row| row.area.clone());
+        }
+        if visible != self.opening {
+            // IWN-021A (Q-2538): opening or closing the window takes all marks off.
+            self.found.clear();
         }
         self.opening = visible;
         if !visible {
@@ -707,6 +726,9 @@ impl Inventory {
         if clicked("btn_close") {
             return self.close(core, ui, windows, id);
         }
+        if clicked(SEARCH_BUTTON) {
+            return vec![Self::search_box(data)];
+        }
         let point = frame.input.cursor;
         core.cursor = point;
         let top = point.and_then(|point| core::window_at(ui, point, |_| true));
@@ -761,6 +783,42 @@ impl Inventory {
             Gesture::Right(cell, item) => self.right_click(core, ui, windows, data, (cell, item), input),
             _ => Vec::new(),
         }
+    }
+
+    /// IWN-021A (Q-2538): the `ok` box with an entry that `btn_search` posts, its text `iwn.inventory.search_text` and
+    /// title `iwn.inventory.search_title` (both empty when unset).
+    fn search_box(data: &Data<'_>) -> Effect {
+        let text = |key| data.profile.str(key).and_then(|id| data.text(id, &[]));
+        Effect::EntryBox {
+            id: SEARCH_BOX,
+            text: text(SEARCH_TEXT).unwrap_or_default(),
+            title: text(SEARCH_TITLE),
+        }
+    }
+
+    /// IWN-021A (Q-2538): the search box's OK, while the window shows. It first takes all marks off, then marks every
+    /// item of the bag and of the extra areas whose name as its tooltip shows it contains `text`, letters compared
+    /// without regard to case, as IWN-070A does; worn items are never marked and an empty entry marks nothing. Nothing
+    /// is sent. A hidden window has no marks (opening and closing take them off), and an OK while it is hidden does
+    /// nothing.
+    pub(crate) fn search(
+        &mut self,
+        core: &Core,
+        (ui, windows): (&WindowManager, &Windows),
+        data: &Data<'_>,
+        own_name: &str,
+        text: &str,
+    ) {
+        if windows.id(NAME).is_some_and(|id| core::visible(ui, id)) {
+            self.found
+                .search(core, data, own_name, text, &search_areas(core, data));
+        }
+    }
+
+    /// IWN-021A (Q-2538): keeps the frame's time for the marks' frames, and takes the mark off every item instance that
+    /// has left the bag and the extra areas.
+    pub(crate) fn tick(&mut self, core: &Core, data: &Data<'_>, now: f64) {
+        self.found.tick(core, now, &search_areas(core, data));
     }
 
     fn drop_inside(
@@ -1219,6 +1277,13 @@ impl Inventory {
             core.draw_cell(ui, data, cell, list);
         }
         self.draw_parked(ui, windows, data, tree, list);
+        // IWN-021A (Q-2538): the search's marks over the bag's and extra areas' cells, after the icons and their tints.
+        let areas = search_areas(core, data);
+        let marked = cells.iter().filter(|cell| {
+            Some(cell.node) != parked
+                && matches!(cell.source, Source::Place((area, _)) if areas.contains(&area))
+        });
+        self.found.draw(core, ui, data, marked, list);
         for count in counts.into_iter().filter(|count| tree.is_visible(*count)) {
             controls.draw_control_tree(tree, count, &[], list)?;
         }
@@ -1530,6 +1595,16 @@ enum Confirmed {
     Equip(Place),
     Destroy,
     Drop(u32),
+}
+
+/// IWN-021A (Q-2538): the areas whose items a search marks, the bag and the extra areas; never the worn area.
+fn search_areas(core: &Core, data: &Data<'_>) -> Vec<u8> {
+    core.copy
+        .areas(data)
+        .into_iter()
+        .filter(|area| matches!(area.kind, AreaKind::Bag | AreaKind::Extra))
+        .map(|area| area.id)
+        .collect()
 }
 
 fn close_repair(npc: EntityId) -> ClientMessage {

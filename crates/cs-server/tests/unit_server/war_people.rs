@@ -346,6 +346,39 @@ async fn war_086_reports_list_votes_flag_durably_and_expire() {
     world.end().await;
 }
 
+/// WAR-086 (Q-2533): the target's `Reported` names the reporter and carries the stored report's
+/// date, the one `ReportList` shows for that report.
+#[tokio::test]
+async fn war_086_reported_names_the_reporter_and_the_stored_date() {
+    let _timed = Timed::start("war_086_reported");
+    let world = World::start(Content::new()).await;
+    let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
+    let b = person(&world, "Bobby", 1, 1, 1, 100, GmLevel::Player).await;
+    let g = person(&world, "Warden", 1, 1, 1, 100, GmLevel::GameMaster).await;
+    let (mut alice, _, _) = world.join("Alice", a).await;
+    let (mut bobby, _, _) = world.join("Bobby", b).await;
+    let (mut warden, _, _) = world.join("Warden", g).await;
+    report(&mut alice, "Bobby", "spams the market", p::WkcCode::Ok).await;
+    let S::Reported(reported) = next(&mut bobby, |m| matches!(m, S::Reported(_))).await else {
+        unreachable!()
+    };
+    let rows = reports(&mut warden, 1, p::WkcCode::Ok).await;
+    let [row] = rows.as_slice() else {
+        panic!("expected one report, found {rows:?}");
+    };
+    assert_eq!(
+        reported,
+        p::Reported {
+            reporter: "Alice".into(),
+            charge: "spams the market".into(),
+            date: row.date,
+        }
+    );
+    assert_ne!(reported.date, 0);
+    drop((alice, bobby, warden));
+    world.end().await;
+}
+
 fn question(bot: &Bot, op: p::QuestionOp, name: Option<&str>, text: Option<&str>) {
     bot.send(C::Question(p::Question {
         op,

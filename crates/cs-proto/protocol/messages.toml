@@ -7164,7 +7164,9 @@ reliable = true
 class = "other"
 since = 0
 fields = [
+    { name = "reporter", type = "Name", since = 0, doc = "The reporter's character name (WAR-086, Q-2533)." },
     { name = "charge", type = "string<64>", since = 0 },
+    { name = "date", type = "UtcTime", since = 0, doc = "When the report was filed, as stored; the same value as its ReportRow.date." },
 ]
 
 [[messages]]

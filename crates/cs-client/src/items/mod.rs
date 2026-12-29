@@ -3,6 +3,7 @@
 pub(crate) mod checks;
 pub mod core;
 pub mod durability;
+pub(crate) mod found;
 pub mod hotkey;
 pub mod inventory;
 pub mod loot;

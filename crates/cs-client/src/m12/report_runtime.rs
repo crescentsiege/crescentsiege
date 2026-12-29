@@ -9,6 +9,7 @@ use crate::{
     m10::{field, profile_str},
     session::{
         messages::ServerMessage,
+        scenes::UtcTime,
         war::{ClientMessage, QuestionOp, ReportRow, ReportVote, WkcCode},
     },
 };
@@ -18,6 +19,7 @@ const REPORT: &str = "wkc.report.prompt";
 const ASK: &str = "wkc.question.prompt";
 const ANSWER: &str = "wkc.question.asked";
 const DETAIN: &str = "wkc.question.detain";
+const REPORTED: &str = "wkc.report.reported";
 const ANSWER_SECONDS: f64 = 60.0;
 
 #[derive(Default)]
@@ -197,7 +199,11 @@ impl FrontRuntime {
                 self.war.competition.reports.charge_wait = None;
                 self.war_result("ReportResult", None, *code);
             }
-            ServerMessage::Reported { charge } => self.war_box(charge.clone()),
+            ServerMessage::Reported {
+                reporter,
+                charge,
+                date,
+            } => self.war_box(self.reported_text(reporter, charge, *date)),
             ServerMessage::ReportList {
                 page,
                 pages,
@@ -296,6 +302,40 @@ impl FrontRuntime {
             }
             _ => {}
         }
+    }
+
+    /// WKC-080 (Q-2533): the reported box's text, `wkc.report.reported` with `{reporter}`, `{charge}` and `{date}`
+    /// (the report's date as WKC-081 writes it); without the key, the bare charge.
+    fn reported_text(&self, reporter: &str, charge: &str, date: UtcTime) -> String {
+        let Some(id) = self.content.profile.str(REPORTED) else {
+            return charge.to_owned();
+        };
+        let date = self.report_date(date);
+        self.war_text(
+            id,
+            &[
+                ("reporter", Value::Text(reporter)),
+                ("charge", Value::Text(charge)),
+                ("date", Value::Text(&date)),
+            ],
+        )
+    }
+
+    /// WKC-081: a report's date, the UTC calendar date of `date` in the player's language; empty when it is not a
+    /// date.
+    fn report_date(&self, date: UtcTime) -> String {
+        i64::try_from(date)
+            .ok()
+            .and_then(|date| time::OffsetDateTime::from_unix_timestamp(date).ok())
+            .and_then(|date| {
+                calendar_date(
+                    &self.options.language,
+                    date.year(),
+                    date.month().into(),
+                    date.day(),
+                )
+            })
+            .unwrap_or_default()
     }
 
     fn replace_reports(&mut self, page: u16, pages: u16, rows: &[ReportRow]) {
@@ -507,17 +547,7 @@ impl FrontRuntime {
                 self.competition_set_text(CHECK, "text_yesno", text);
             }
         }
-        let date = row
-            .and_then(|row| {
-                let date = time::OffsetDateTime::from_unix_timestamp(i64::try_from(row.date).ok()?).ok()?;
-                calendar_date(
-                    &self.options.language,
-                    date.year(),
-                    date.month().into(),
-                    date.day(),
-                )
-            })
-            .unwrap_or_default();
+        let date = row.map(|row| self.report_date(row.date)).unwrap_or_default();
         for (control, field_key, bare) in [
             ("text_target", "target", row.map(|r| r.name.clone())),
             ("text_reporting", "reporter", row.map(|r| r.reporter.clone())),
@@ -569,5 +599,50 @@ impl FrontRuntime {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::front::{FrontRuntime, social_test::Fixture};
+
+    // 1,700,000,000 seconds is 2023-11-14 22:13:20 UTC.
+    const DATE: u64 = 1_700_000_000;
+
+    fn front(wkc: &str) -> FrontRuntime {
+        Fixture::new("", &[], |source| {
+            source.insert(
+                cs_profile::MANIFEST_ID,
+                "name='report-fixture'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['social','hud','wkc']",
+            );
+            source.insert("profile/wkc.toml", wkc);
+            source.insert(
+                "strings/en/report.toml",
+                "\"report.reported\"='{reporter} filed on {date}: {charge}'",
+            );
+        })
+        .front
+    }
+
+    /// WKC-080 (Q-2533): with `wkc.report.reported` the box names the reporter, shows the charge literally and the
+    /// report's date in WKC-081's form (the UTC calendar date in the player's language, here `en`).
+    #[test]
+    fn wkc_080_q_2533_reported_text_names_the_reporter_the_charge_and_the_date() {
+        let front = front("[wkc.report]\nreported = \"report.reported\"\n");
+        assert_eq!(front.report_date(DATE), "11/14/2023");
+        assert_eq!(
+            front.reported_text("Witness", "{a literal charge}", DATE),
+            "Witness filed on 11/14/2023: {a literal charge}"
+        );
+    }
+
+    /// WKC-080 (Q-2533): without `wkc.report.reported` the box shows the bare charge, as before the key.
+    #[test]
+    fn wkc_080_q_2533_reported_text_without_the_key_is_the_bare_charge() {
+        let front = front("");
+        assert_eq!(
+            front.reported_text("Witness", "{a literal charge}", DATE),
+            "{a literal charge}"
+        );
     }
 }

@@ -949,8 +949,12 @@ pub enum ServerMessage {
     ReportResult {
         code: WkcCode,
     },
+    /// WAR-086 (Q-2533): the reporter's name, the charge and the report's date (as `ReportRow.date`).
     Reported {
+        reporter: Name,
         charge: String,
+        #[serde(deserialize_with = "super::items::read_u64")]
+        date: UtcTime,
     },
     ReportList {
         page: u16,

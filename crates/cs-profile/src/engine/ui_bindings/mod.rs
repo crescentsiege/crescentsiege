@@ -1054,6 +1054,36 @@ Btn_Unblock=''
         assert!(rows.iter().all(|path| resolved_path(&result, path).is_some()));
     }
 
+    #[test] // UIS-035A (Q-2482): a row's marks are controls the friends page needs, of any kind, inside its group.
+    fn uis_035a_q2482_friends_row_marks_are_required_controls() {
+        let profile = profile(
+            &[
+                (
+                    "profile/hud.toml",
+                    "windows.friends.rows.List_Friends={rows=[{label='base_0/name',group='base_0',\
+                     marks={online='base_0/icon_on',party='base_0/btn_party',offline=''}}]}",
+                ),
+                ("profile/social.toml", ""),
+            ],
+            "'hud','social'",
+        );
+        let result = expand(&profile, "friends", 1, &fixture(""), &BTreeMap::new());
+        let missing: Vec<_> = result.missing_required().collect();
+        for path in ["base_0", "base_0/name", "base_0/icon_on", "base_0/btn_party"] {
+            assert!(missing.contains(&path), "{path}: {missing:?}");
+        }
+        // An empty mark path is no mark.
+        assert!(!missing.iter().any(|path| path.is_empty()), "{missing:?}");
+        let group = "[[root.children]]\nid='base_0'\nkind='window'\nrect=[0,0,10,10]\n\
+                     [[root.children.children]]\nid='name'\nkind='text'\nrect=[0,0,10,10]\nfont={role='ui',size=12}\n\
+                     [[root.children.children]]\nid='icon_on'\nkind='image'\nrect=[0,0,10,10]\n\
+                     [[root.children.children]]\nid='btn_party'\nkind='button'\nrect=[0,0,10,10]\n";
+        let result = expand(&profile, "friends", 1, &fixture(group), &BTreeMap::new());
+        for path in ["base_0", "base_0/name", "base_0/icon_on", "base_0/btn_party"] {
+            assert!(resolved_path(&result, path).is_some(), "{path}");
+        }
+    }
+
     #[test]
     fn name_change_result_cancel_is_optional() {
         let profile = profile(&[], "");

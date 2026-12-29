@@ -848,14 +848,22 @@ layout = 'ui/panel.cslayout'",
         },
         BoxControls::default(),
     );
+    // UIS-050A (Q-2532): the panel's entry has the text focus, so the character key is the entry's and reaches no
+    // binding. Escape, which the box does not take, reaches the bindings and not the window.
     keys(&mut front, &mut frames, &[(KeyC, Pressed), (Escape, Pressed)]);
-    actions(&front, &["escape", "sit"]);
+    actions(&front, &["escape"]);
     assert_eq!(front.state().visible_windows, ["panel"]);
     assert!(front.ui.messages.focused().is_some());
     assert_eq!(
         front.ui.windows.window(panel).unwrap().tree.focused_entry(),
         Some(entry)
     );
+    keys(&mut front, &mut frames, &[(KeyC, Released), (Escape, Released)]);
+    // With no entry focused, the character key the box does not take reaches its binding too.
+    front.ui.windows.window_mut(panel).unwrap().tree.focus_entry(None);
+    keys(&mut front, &mut frames, &[(KeyC, Pressed)]);
+    actions(&front, &["sit"]);
+    assert!(front.ui.messages.focused().is_some());
 }
 
 #[test]

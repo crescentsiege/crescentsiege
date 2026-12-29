@@ -1,5 +1,6 @@
 //! A list made of ready row controls (UIS-035A, Q-2408): a window's list binding written into a run of rows, each a
-//! label, a button and a group, with a picture on the selected entry's row, instead of a list node (UIS-035).
+//! label, a button and a group, with a picture on the selected entry's row and the mark of each entry's state
+//! (Q-2482), instead of a list node (UIS-035).
 
 use std::collections::HashMap;
 
@@ -15,12 +16,14 @@ use cs_ui::{
     tree::{UiNode, UiTree},
 };
 
-/// One row's controls in the window's tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One row's controls in the window's tree; `marks`, by state, the controls of which the row shows only its
+/// entry's state's (Q-2482).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowNodes {
     pub label: NodeId,
     pub button: Option<NodeId>,
     pub group: Option<NodeId>,
+    pub marks: Vec<(String, NodeId)>,
 }
 
 /// A `hud.windows.<window>.rows` binding resolved in the window's tree (UIS-035A).
@@ -32,7 +35,8 @@ pub(crate) struct RowControls {
 
 impl RowControls {
     /// Resolves `binding` in `tree` with `find`. `None`, as for a missing list node, when a control it names is
-    /// missing or of another kind: a label must be a text, a button a button, a group a group and `select` an image.
+    /// missing or of another kind: a label must be a text, a button a button, a group a group and `select` an image;
+    /// a mark (Q-2482) may be any control inside its row's group.
     pub(crate) fn resolve(
         binding: &ListRows,
         tree: &UiTree,
@@ -52,7 +56,18 @@ impl RowControls {
                 Some(path) => Some(control(path, |kind| matches!(kind, NodeKind::Window { .. }))?),
                 None => None,
             };
-            rows.push(RowNodes { label, button, group });
+            let mut marks = Vec::with_capacity(row.marks.len());
+            for (state, path) in &row.marks {
+                let mark = control(path, |_| true)?;
+                group.filter(|&group| inside(tree, mark, group))?;
+                marks.push((state.clone(), mark));
+            }
+            rows.push(RowNodes {
+                label,
+                button,
+                group,
+                marks,
+            });
         }
         let select = match &binding.select {
             Some(path) => Some(control(path, |kind| matches!(kind, NodeKind::Image { .. }))?),
@@ -101,6 +116,8 @@ struct Authored {
 #[derive(Debug, Default)]
 pub(crate) struct RowList {
     entries: Vec<Row>,
+    /// Each entry's state (Q-2482), the behaviour's name for it, `None` for a list without states.
+    states: Vec<Option<String>>,
     first: usize,
     selected: Option<usize>,
     remainder: f32,
@@ -112,9 +129,15 @@ impl RowList {
         &self.entries
     }
 
-    /// As the list's rows (UIS-035): the first entry shown and the selection stay when still in range.
+    /// As the list's rows (UIS-035): the first entry shown and the selection stay when still in range. A list set
+    /// this way has no states: its rows show no mark.
     pub(crate) fn set_entries(&mut self, entries: Vec<Row>) {
-        self.entries = entries;
+        self.set_entries_with_states(entries.into_iter().map(|entry| (entry, None)).collect());
+    }
+
+    /// As [`Self::set_entries`], each entry with its state (Q-2482): its row shows the mark named for that state.
+    pub(crate) fn set_entries_with_states(&mut self, entries: Vec<(Row, Option<String>)>) {
+        (self.entries, self.states) = entries.into_iter().unzip();
         self.set_first(self.first);
         self.set_selected(self.selected);
     }
@@ -202,12 +225,18 @@ impl RowList {
         events
     }
 
-    /// UIS-035A: shows the entries in the rows. Entry f + i goes into row i's label, its layout text never shown; an
-    /// entry's colour other than 0xEFFFFFFF colours its label, else the label keeps its layout colour; its tooltip
-    /// is the label's and the button's. A row without an entry is hidden: its group when given, else its label and
-    /// button. The selected entry's button is held down, and `select` is shown on its row at its layout distance
-    /// from row 0's label, hidden while the selected entry is not among those shown.
+    /// UIS-035A: shows the entries in the rows, f kept within 0 … entries − rows. Entry f + i goes into row i's
+    /// label, its layout text never shown; an entry's colour other than 0xEFFFFFFF colours its label, else the label
+    /// keeps its layout colour; its tooltip is the label's and the button's. A row without an entry is hidden: its
+    /// group when given, else its label and button. The selected entry's button is held down, and `select` is
+    /// shown on its row at its layout distance from row 0's label, hidden while the selected entry is not among those
+    /// shown. Of a row's marks (Q-2482) only its entry's state's is shown; a row without an entry or whose entry has
+    /// no state shows none.
     pub(crate) fn sync(&mut self, tree: &mut UiTree, controls: &RowControls) {
+        // f stays within 0 … entries − rows: with fewer entries left than rows from f, the rows show the last ones.
+        self.first = self
+            .first
+            .min(self.entries.len().saturating_sub(controls.rows.len()));
         for (index, row) in controls.rows.iter().enumerate() {
             let entry = self.first + index;
             let shown = self.entries.get(entry).cloned();
@@ -237,6 +266,10 @@ impl RowList {
                     state.spans = None;
                     state.first_line = 0;
                 }
+            }
+            let state = self.states.get(entry).and_then(Option::as_deref);
+            for (mark, id) in &row.marks {
+                tree.set_hidden(*id, shown.is_none() || state != Some(mark.as_str()));
             }
             match (shown.is_some(), row.group) {
                 (false, Some(group)) => tree.set_hidden(group, true),
@@ -321,6 +354,18 @@ pub(crate) fn move_layout(tree: &mut UiTree, node: NodeId, [x, y]: [i32; 2]) {
     tree.move_subtree(node, parent, [authored(x - left), authored(y - top)]);
 }
 
+/// Whether `node` lies inside `group`, below it in the tree.
+fn inside(tree: &UiTree, node: NodeId, group: NodeId) -> bool {
+    let mut current = tree.node(node).and_then(UiNode::parent);
+    while let Some(id) = current {
+        if id == group {
+            return true;
+        }
+        current = tree.node(id).and_then(UiNode::parent);
+    }
+    false
+}
+
 /// Whole wheel notches as rows, up negative, the rest kept for the next frame (as the list's wheel, UIS-035).
 fn wheel_delta(remainder: &mut f32, notches: f32) -> i32 {
     if !notches.is_finite() {
@@ -348,8 +393,8 @@ mod tests {
 
     /// Three 20 px rows at 10, 30 and 50, each a group `row_N` holding (its children placed from the group's corner)
     /// the text `label_N` (layout text "layout",
-    /// colour [`LAYOUT_COLOUR`]) and the button `btn_N`; a fourth row at 70 of a label only, `label_3`; and the
-    /// image `img_select` 4 px left of and 2 px above row 0's label.
+    /// colour [`LAYOUT_COLOUR`]), the button `btn_N` and the images `on_N` and `off_N`; a fourth row at 70 of a
+    /// label only, `label_3`; and the image `img_select` 4 px left of and 2 px above row 0's label.
     fn tree() -> TestResult<UiTree> {
         let mut source =
             String::from("format=1\ndesign_size=[200,100]\n[root]\nkind='window'\nrect=[0,0,200,100]\n");
@@ -359,7 +404,9 @@ mod tests {
                 "[[root.children]]\nid='row_{row}'\nkind='window'\nrect=[0,{top},200,{bottom}]\n\
                  [[root.children.children]]\nid='btn_{row}'\nkind='button'\nrect=[0,0,200,20]\n\
                  [[root.children.children]]\nid='label_{row}'\nkind='text'\nfont={{role='ui',size=12}}\n\
-                 colour={LAYOUT_COLOUR}\ntext={{literal='layout'}}\nrect=[10,0,190,20]\n",
+                 colour={LAYOUT_COLOUR}\ntext={{literal='layout'}}\nrect=[10,0,190,20]\n\
+                 [[root.children.children]]\nid='on_{row}'\nkind='image'\ntexture='ui/on.ktx2'\nrect=[0,0,8,8]\n\
+                 [[root.children.children]]\nid='off_{row}'\nkind='image'\ntexture='ui/off.ktx2'\nrect=[0,0,8,8]\n",
                 bottom = top + 20
             ));
         }
@@ -380,6 +427,7 @@ mod tests {
             label: format!("row_{index}/label_{index}"),
             button: Some(format!("row_{index}/btn_{index}")),
             group: Some(format!("row_{index}")),
+            marks: Default::default(),
         };
         let binding = ListRows {
             rows: vec![
@@ -390,6 +438,7 @@ mod tests {
                     label: "label_3".into(),
                     button: None,
                     group: None,
+                    marks: Default::default(),
                 },
             ],
             select: Some("img_select".into()),
@@ -398,6 +447,58 @@ mod tests {
             RowControls::resolve(&binding, tree, |path| tree.find(path.split('/')))
                 .ok_or("rows not resolved")?,
         )
+    }
+
+    /// The three grouped rows of [`tree`] with the marks `online` = `on_N` and `offline` = `off_N` (Q-2482), no
+    /// button, no `select`.
+    fn marked_controls(tree: &UiTree) -> TestResult<RowControls> {
+        let binding = ListRows {
+            rows: (0..3)
+                .map(|index| ListRow {
+                    label: format!("row_{index}/label_{index}"),
+                    button: None,
+                    group: Some(format!("row_{index}")),
+                    marks: [("online", "on"), ("offline", "off")]
+                        .map(|(state, mark)| (state.to_owned(), format!("row_{index}/{mark}_{index}")))
+                        .into(),
+                })
+                .collect(),
+            select: None,
+        };
+        Ok(
+            RowControls::resolve(&binding, tree, |path| tree.find(path.split('/')))
+                .ok_or("rows not resolved")?,
+        )
+    }
+
+    /// Each grouped row's marks shown, "on" or "off", empty when none; `None` when the row is hidden.
+    fn marks(tree: &UiTree) -> TestResult<Vec<Option<String>>> {
+        (0..3)
+            .map(|row| -> TestResult<Option<String>> {
+                let group = tree.find([format!("row_{row}")]).ok_or("missing row")?;
+                if !tree.is_visible(group) {
+                    return Ok(None);
+                }
+                let mut shown = Vec::new();
+                for mark in ["on", "off"] {
+                    let id = tree
+                        .find([format!("row_{row}"), format!("{mark}_{row}")])
+                        .ok_or("missing mark")?;
+                    if tree.is_visible(id) {
+                        shown.push(mark);
+                    }
+                }
+                Ok(Some(shown.join(",")))
+            })
+            .collect()
+    }
+
+    /// Entries named `name` with their states.
+    fn stated(entries: &[(&str, Option<&str>)]) -> Vec<(Row, Option<String>)> {
+        entries
+            .iter()
+            .map(|&(name, state)| (Row::new(name), state.map(str::to_owned)))
+            .collect()
     }
 
     fn entries(count: usize) -> Vec<Row> {
@@ -689,6 +790,95 @@ mod tests {
         Ok(())
     }
 
+    #[test] // UIS-035A (Q-2482): a row shows its entry's state's mark only; no state, or none named, shows none.
+    fn uis_035a_q2482_each_state_shows_its_mark_only() -> TestResult {
+        let mut tree = tree()?;
+        let controls = marked_controls(&tree)?;
+        let mut list = RowList::default();
+        list.set_entries_with_states(stated(&[
+            ("Ash", Some("online")),
+            ("Elm", Some("offline")),
+            ("Mica", Some("party")),
+        ]));
+        list.sync(&mut tree, &controls);
+        let some = |marks: [&str; 3]| marks.map(|mark| Some(mark.to_owned())).to_vec();
+        // `party` names no control on these rows: its row shows no mark.
+        assert_eq!(marks(&tree)?, some(["on", "off", ""]));
+        list.set_entries_with_states(stated(&[("Ash", Some("offline")), ("Elm", None)]));
+        list.sync(&mut tree, &controls);
+        assert_eq!(marks(&tree)?, [Some("off".to_owned()), Some(String::new()), None]);
+        // A list without states shows no mark.
+        list.set_entries(entries(3));
+        list.sync(&mut tree, &controls);
+        assert_eq!(marks(&tree)?, some(["", "", ""]));
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2482): a state change shows the new state's mark at once, and a row reused after scrolling
+    // shows the mark of the entry it now holds.
+    fn uis_035a_q2482_a_changed_state_and_a_reused_row_show_the_new_mark() -> TestResult {
+        let mut tree = tree()?;
+        let controls = marked_controls(&tree)?;
+        let mut list = RowList::default();
+        let some = |marks: [&str; 3]| marks.map(|mark| Some(mark.to_owned())).to_vec();
+        let five = |third: &str| {
+            stated(&[
+                ("Ash", Some("online")),
+                ("Elm", Some("online")),
+                ("Fir", Some(third)),
+                ("Mica", Some("offline")),
+                ("Oak", Some("online")),
+            ])
+        };
+        list.set_entries_with_states(five("online"));
+        list.sync(&mut tree, &controls);
+        assert_eq!(marks(&tree)?, some(["on", "on", "on"]));
+        list.set_entries_with_states(five("offline"));
+        list.sync(&mut tree, &controls);
+        assert_eq!(marks(&tree)?, some(["on", "on", "off"]));
+        // The wheel over the rows moves f by one: each row shows the next entry's mark.
+        let over = Some([100.0, 40.0]);
+        for (first, expected) in [(1, ["on", "off", "off"]), (2, ["off", "off", "on"])] {
+            list.input(&tree, &controls, &frame(vec![], over, false), -1.0);
+            list.sync(&mut tree, &controls);
+            assert_eq!(list.first(), first);
+            assert_eq!(marks(&tree)?, some(expected), "{first}");
+        }
+        list.set_first(0);
+        list.sync(&mut tree, &controls);
+        assert_eq!(marks(&tree)?, some(["on", "on", "off"]));
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2482): a mark that is missing or not inside its row's group leaves the rows unresolved.
+    fn uis_035a_q2482_a_mark_outside_its_group_is_unresolved() -> TestResult {
+        let tree = tree()?;
+        let find = |path: &str| tree.find(path.split('/'));
+        for (group, mark) in [
+            (Some("row_0"), "row_0/missing"),
+            (Some("row_0"), "row_1/on_1"),
+            (Some("row_0"), "img_select"),
+            (None, "row_0/on_0"),
+        ] {
+            let binding = ListRows {
+                rows: vec![ListRow {
+                    label: "row_0/label_0".into(),
+                    button: None,
+                    group: group.map(str::to_owned),
+                    marks: [("online".to_owned(), mark.to_owned())].into(),
+                }],
+                select: None,
+            };
+            assert_eq!(
+                RowControls::resolve(&binding, &tree, find),
+                None,
+                "{group:?} {mark}"
+            );
+        }
+        assert!(marked_controls(&tree).is_ok());
+        Ok(())
+    }
+
     #[test] // UIS-035A: a binding whose control is missing or of another kind is unresolved, as a missing list.
     fn uis_035a_q2408_rows_with_a_missing_or_wrong_control_are_unresolved() -> TestResult {
         let tree = tree()?;
@@ -704,6 +894,7 @@ mod tests {
                     label: label.into(),
                     button: button.map(str::to_owned),
                     group: None,
+                    marks: Default::default(),
                 }],
                 select: select.map(str::to_owned),
             };

@@ -1882,7 +1882,7 @@ fn key_code(ch: char) -> Option<KeyCode> {
 
 /// Types `text` as the platform reports it: per character a physical key press with its text, then the release, a
 /// frame each. Returns the actions the key bindings gave on those frames.
-fn type_keys(front: &mut FrontRuntime, clock: &mut FrameLoop, text: &str) -> Vec<String> {
+pub(super) fn type_keys(front: &mut FrontRuntime, clock: &mut FrameLoop, text: &str) -> Vec<String> {
     let mut actions = Vec::new();
     for ch in text.chars() {
         let logical = if ch == ' ' {
@@ -1910,7 +1910,7 @@ fn type_keys(front: &mut FrontRuntime, clock: &mut FrameLoop, text: &str) -> Vec
 }
 
 /// Enter pressed and released, a frame each, with the actions the key bindings gave.
-fn type_enter(front: &mut FrontRuntime, clock: &mut FrameLoop) -> Vec<String> {
+pub(super) fn type_enter(front: &mut FrontRuntime, clock: &mut FrameLoop) -> Vec<String> {
     let mut actions = Vec::new();
     for state in [ButtonState::Pressed, ButtonState::Released] {
         front.queue_input(InputEvent::Key(KeyEvent {
@@ -2064,4 +2064,286 @@ fn csc_124_q2479_typed_pm_then_a_sentence_whispers_from_a_single_line_entry() {
 #[test]
 fn csc_124_q2480_typed_pm_then_a_sentence_whispers_from_a_multi_line_entry() {
     typed_pm_then_sentence_whispers(true);
+}
+
+/// UIS-035A (Q-2482): [`source`] whose friends page shows `List_Friends` in three rows of controls, each a group
+/// `group_row{N}` with the label `str_name`, no button, and the marks `img_on`, `img_party` and `img_off` for the
+/// states `online`, `party` and `offline`; `img_choice` on the selected row, and `scrollbar_list` with its up and
+/// down buttons and its slider.
+fn friend_rows_source() -> MemorySource {
+    let mut source = source();
+    let mut rows: Vec<_> = (0..3)
+        .map(|row| {
+            pane(
+                &format!("group_row{row}"),
+                [0, row * 20, 110, row * 20 + 20],
+                vec![
+                    image("img_on", [2, 4, 14, 16]),
+                    image("img_party", [2, 4, 14, 16]),
+                    image("img_off", [2, 4, 14, 16]),
+                    field("str_name", 16, 0, 90),
+                ],
+            )
+        })
+        .collect();
+    rows.insert(0, image("img_choice", [0, 0, 110, 20]));
+    let mut up = button("btn_up", 0, 0);
+    up.rect = [0, 0, 10, 10];
+    let mut down = button("btn_down", 0, 50);
+    down.rect = [0, 50, 10, 60];
+    down.role = 1;
+    let mut thumb = button("btn_thumb", 0, 0);
+    thumb.rect = [0, 0, 10, 10];
+    let slider = node("slider", [0, 10, 10, 50], NodeKind::Slider { vertical: true });
+    let slider = LayoutNode {
+        children: vec![thumb],
+        ..slider
+    };
+    let scroll = LayoutNode {
+        children: vec![up, down, slider],
+        ..node(
+            "scrollbar_list",
+            [112, 0, 122, 60],
+            NodeKind::Scrollbar { vertical: true },
+        )
+    };
+    rows.extend([
+        scroll,
+        list("List_Blocked", [125, 0, 220, 90]),
+        button("Btn_Refresh", 0, 97),
+        button("Btn_Add", 32, 97),
+        button("Btn_Delete", 64, 97),
+        button("Btn_Whisper", 96, 97),
+        button("Btn_Party", 128, 97),
+    ]);
+    source.insert(
+        "ui/social-test/friends.cslayout",
+        layout::write(&layout::Layout {
+            format: layout::FORMAT_VERSION,
+            design_size: [800, 600],
+            root: pane("root", [0, 0, 220, 168], rows),
+        })
+        .unwrap(),
+    );
+    let hud = source
+        .read(cs_profile::engine::hud::FILE, cs_profile::MAX_FILE_BYTES)
+        .unwrap();
+    let rows = (0..3)
+        .map(|row| {
+            format!(
+                "{{label='group_row{row}/str_name',group='group_row{row}',marks={{online='group_row{row}/img_on',\
+                 party='group_row{row}/img_party',offline='group_row{row}/img_off'}}}}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    source.insert(
+        cs_profile::engine::hud::FILE,
+        format!(
+            "windows.friends.rows.List_Friends={{rows=[{rows}],select='img_choice'}}\n{}",
+            String::from_utf8(hud).unwrap()
+        ),
+    );
+    source
+}
+
+/// Each friend row's name and the marks it shows, `None` for a hidden row.
+fn friend_rows(front: &FrontRuntime) -> Vec<Option<(String, Vec<&'static str>)>> {
+    let window = front.ui.windows.window(id(front, "friends")).unwrap();
+    let tree = &window.tree;
+    (0..3)
+        .map(|row| {
+            let group = format!("group_row{row}");
+            let visible = |path: &str| tree.is_visible(tree.find([group.as_str(), path]).unwrap());
+            visible("str_name").then(|| {
+                let name = tree
+                    .node(tree.find([group.as_str(), "str_name"]).unwrap())
+                    .unwrap();
+                let marks = [("img_on", "on"), ("img_party", "party"), ("img_off", "off")]
+                    .into_iter()
+                    .filter(|(path, _)| visible(path))
+                    .map(|(_, mark)| mark)
+                    .collect();
+                (name.text.clone().unwrap_or_default(), marks)
+            })
+        })
+        .collect()
+}
+
+fn marked(rows: [(&str, &'static str); 3]) -> Vec<Option<(String, Vec<&'static str>)>> {
+    rows.iter()
+        .map(|&(name, mark)| Some((name.to_owned(), vec![mark])))
+        .collect()
+}
+
+fn wheel_over(front: &mut FrontRuntime, clock: &mut FrameLoop, position: CursorPosition, steps: f32) {
+    front.queue_input(InputEvent::CursorMoved(position));
+    front.queue_input(InputEvent::Wheel(cs_platform::input::WheelSteps {
+        x: 0.0,
+        y: steps,
+        source: cs_platform::input::WheelSource::Lines,
+    }));
+    clock.run(front);
+}
+
+/// UIS-035A (Q-2482, Q-2408), CSC-110, CSC-111: the friends page as rows, played by the pointer: five friends in three
+/// rows, each row showing its friend's state mark only; the wheel and the scroll bar's buttons scroll one line, the
+/// rows reused showing their new friend's mark; a press on a name selects it, `img_choice` follows it, and Party,
+/// Add, Delete and Whisper act on it; a removed friend and a friend who logs off change the rows at once.
+#[test]
+fn csc_110_q2482_friend_rows_with_marks_select_scroll_and_act_by_pointer() {
+    use cs_client::session::m10::ClientMessage as M10;
+
+    use super::FriendEntry;
+
+    let friend = |name: &str, online, party| FriendEntry {
+        name: name.into(),
+        online,
+        party,
+    };
+    let status = |name: &str, online, removed| Reply::FriendStatus {
+        name: name.into(),
+        old_name: None,
+        online,
+        party: false,
+        removed,
+    };
+    let script = WorldScript::new(OWN)
+        .on_send(
+            M11::FriendListRequest {},
+            [(
+                0,
+                Reply::FriendList {
+                    friends: vec![
+                        friend("Elm", false, false),
+                        friend("Dune", true, false),
+                        friend("cedar", true, true),
+                        friend("Birch", true, false),
+                        friend("Ash", false, false),
+                    ],
+                },
+            )],
+        )
+        .on_send(
+            M11::FriendRemove { name: "cedar".into() },
+            [
+                (0, status("cedar", true, true)),
+                (0, status("Dune", false, false)),
+            ],
+        );
+    let (mut front, mut clock, log) = movement_session_from(script, &friend_rows_source(), |_| {});
+    front.resize_ui([800, 600], cs_ui::placement::UiScale::default());
+    clock.run(&mut front);
+    front.open_window("friends", true, false).unwrap();
+    run_until(&mut front, &mut clock, |front| {
+        friend_rows(front)[0]
+            .as_ref()
+            .is_some_and(|(name, _)| name == "Ash")
+    });
+    assert_eq!(
+        friend_rows(&front),
+        marked([("Ash", "off"), ("Birch", "on"), ("cedar", "party")])
+    );
+    assert!(
+        !control(&front, "friends", "scrollbar_list").hidden,
+        "five friends overflow three rows"
+    );
+    assert!(
+        !front
+            .ui
+            .windows
+            .window(id(&front, "friends"))
+            .unwrap()
+            .tree
+            .is_visible(
+                front
+                    .ui
+                    .windows
+                    .window(id(&front, "friends"))
+                    .unwrap()
+                    .tree
+                    .find(["img_choice"])
+                    .unwrap()
+            )
+    );
+
+    // The wheel over the rows scrolls one line; the rows reused show their new friends' marks.
+    let over = point(control(&front, "friends", "group_row1/str_name"));
+    wheel_over(&mut front, &mut clock, over, -1.0);
+    assert_eq!(
+        friend_rows(&front),
+        marked([("Birch", "on"), ("cedar", "party"), ("Dune", "on")])
+    );
+    // The scroll bar's down and up buttons scroll by a line.
+    click(&mut front, &mut clock, "friends", "scrollbar_list/btn_down");
+    assert_eq!(
+        friend_rows(&front),
+        marked([("cedar", "party"), ("Dune", "on"), ("Elm", "off")])
+    );
+    click(&mut front, &mut clock, "friends", "scrollbar_list/btn_down");
+    assert_eq!(
+        friend_rows(&front)[0].as_ref().unwrap().0,
+        "cedar",
+        "no further than the last friend"
+    );
+    click(&mut front, &mut clock, "friends", "scrollbar_list/btn_up");
+    assert_eq!(friend_rows(&front)[0].as_ref().unwrap().0, "Birch");
+
+    // A press on cedar's name selects it; `img_choice` shows on its row and follows it when the wheel scrolls.
+    let choice = |front: &FrontRuntime| {
+        let tree = &front.ui.windows.window(id(front, "friends")).unwrap().tree;
+        let node = tree.find(["img_choice"]).unwrap();
+        tree.is_visible(node).then(|| tree.node(node).unwrap().rect[1])
+    };
+    let row_top =
+        |front: &FrontRuntime, row: usize| control(front, "friends", &format!("group_row{row}")).rect[1];
+    click(&mut front, &mut clock, "friends", "group_row1/str_name");
+    assert_eq!(choice(&front), Some(row_top(&front, 1)));
+    wheel_over(&mut front, &mut clock, over, -1.0);
+    assert_eq!(friend_rows(&front)[0].as_ref().unwrap().0, "cedar");
+    assert_eq!(choice(&front), Some(row_top(&front, 0)), "the selection is kept");
+
+    // Party invites the selected friend; Add without a selected player says so; Delete removes the selected friend.
+    click(&mut front, &mut clock, "friends", "Btn_Party");
+    assert!(
+        log.requests().iter().any(|record| matches!(
+            &record.request,
+            WorldRequest::M10(M10::PartyInvite { name }) if name == "cedar"
+        )),
+        "a party invitation for cedar"
+    );
+    click(&mut front, &mut clock, "friends", "Btn_Add");
+    assert!(
+        front
+            .hud()
+            .unwrap()
+            .chat_lines(true)
+            .any(|line| line.text.contains("Select a player"))
+    );
+    click(&mut front, &mut clock, "friends", "Btn_Delete");
+    for _ in 0..3 {
+        clock.run(&mut front);
+    }
+    assert!(requests(&log).contains(&M11::FriendRemove { name: "cedar".into() }));
+    // cedar is gone and Dune has logged off: four friends, the last three shown, Dune's mark changed at once.
+    assert_eq!(
+        friend_rows(&front),
+        marked([("Birch", "on"), ("Dune", "off"), ("Elm", "off")])
+    );
+    assert_eq!(choice(&front), None);
+
+    // Whisper opens a whisper to the friend selected by a press on its name.
+    click(&mut front, &mut clock, "friends", "group_row0/str_name");
+    click(&mut front, &mut clock, "friends", "Btn_Whisper");
+    let (_, whisper) = front
+        .ui
+        .windows
+        .visible()
+        .find(|(_, window)| window.name() == "whisper_open")
+        .expect("a whisper window");
+    let partner = whisper
+        .tree
+        .node(whisper.tree.find(["exit_id"]).unwrap())
+        .unwrap();
+    assert_eq!(partner.text.as_deref(), Some("Birch"));
 }

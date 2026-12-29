@@ -38,7 +38,8 @@ pub const WITH_MESSAGE: [&str; 3] = ["attack_refused", "skill_refused", "skill_u
 /// One event: its time in seconds from the script's t = 0, its kind, the `[[step]]` (from 0) whose key went down at
 /// most 0.15 s before it, on a swing's `action_start` which of the two swing clips plays (`a` or `b`), on a
 /// refusal or a skill's use the text of its line, and on CS's `action_end` the time its blend into the next clip
-/// ends (`until`, TST-051A): the far end of the span the end may be seen in. Reference files have no `until`.
+/// ends (`until`, TST-051A): the far end of the span the end may be seen in. Reference files have no `until`, and
+/// no `join` or `draw` (TST-051A items 7 and 3).
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -56,6 +57,10 @@ pub struct Event {
     /// follows another on the frame it ends. Written only when true; reference files have none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub join: bool,
+    /// TST-051A item 3 (Q-2383): on CS's side, the `action_start` of a bow's shot by a skill's key, whose draw begins
+    /// nearly still for longer. Written only when true; reference files have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draw: bool,
 }
 
 impl Event {
@@ -68,6 +73,7 @@ impl Event {
             message: None,
             until: None,
             join: false,
+            draw: false,
         }
     }
 
@@ -94,6 +100,12 @@ impl Event {
     /// TST-051A item 7: the event is one of a join's two.
     pub fn joined(mut self) -> Self {
         self.join = true;
+        self
+    }
+
+    /// TST-051A item 3 (Q-2383): the event is the start of a bow's draw by a skill's key.
+    pub fn drawn(mut self) -> Self {
+        self.draw = true;
         self
     }
 
@@ -167,6 +179,12 @@ impl EventFile {
                     )
                     .into());
                 }
+                // TST-051A item 3: a bow's draw is an action's start.
+                if event.draw && event.kind != "action_start" {
+                    return Err(
+                        format!("run {}: draw = true is taken only by an action_start", index + 1).into(),
+                    );
+                }
                 // TST-051A: `until` ends an `action_end`'s span, so it is that event's and not before it.
                 if let Some(until) = event.until
                     && (event.kind != "action_end" || !until.is_finite() || until < event.t)
@@ -218,6 +236,9 @@ impl EventFile {
                 }
                 if event.join {
                     text.push_str(", join = true");
+                }
+                if event.draw {
+                    text.push_str(", draw = true");
                 }
                 text.push_str(" },\n");
             }
@@ -359,6 +380,33 @@ events = [
             ..file
         };
         assert!(!written.to_toml().contains("join"));
+    }
+
+    /// TST-051A item 3 (Q-2383): a bow's draw by a skill's key keeps `draw = true` in a saved line, for a later
+    /// comparison; a reference file without the key reads as none, and another kind refuses it.
+    #[test]
+    fn tst_051a_q_2383_a_draw_is_kept_in_the_file_and_defaults_to_none() {
+        let file = EventFile {
+            version: 1,
+            runs: vec![Run {
+                frames_missed: 0,
+                events: vec![Event::new(1.2, "action_start").with_step(0).drawn()],
+            }],
+            header: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(
+            text.contains("{ t = 1.200, kind = \"action_start\", step = 0, draw = true }"),
+            "{text}"
+        );
+        assert_eq!(EventFile::parse(&text).unwrap().runs, file.runs);
+        let plain =
+            EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'action_start' }]").unwrap();
+        assert!(!plain.runs[0].events[0].draw);
+        assert!(
+            EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'action_end', draw = true }]")
+                .is_err()
+        );
     }
 
     /// TST-051A: CS's `action_end` carries `until`, the end of its blend, which a saved file keeps for a later

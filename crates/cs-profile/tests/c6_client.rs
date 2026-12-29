@@ -656,6 +656,11 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
         defaults.get("wkc.report.votes_text"),
         Some(&cs_profile::ProfileValue::Unset)
     );
+    // WKC-080 (Q-2533): no reported box text unless the profile names one.
+    assert_eq!(
+        defaults.get("wkc.report.reported"),
+        Some(&cs_profile::ProfileValue::Unset)
+    );
     assert_eq!(defaults.bool("wkc.strip.clock_12h"), Some(true));
     assert_eq!(defaults.bool("wkc.duel.no_party"), Some(true));
     let ints = |key: &str| -> Vec<i64> {
@@ -700,6 +705,12 @@ fn wkc_130_wkc_keys_default_and_bound_as_specified() {
     let loaded_votes = load("[wkc.report]\nvotes = 'text'\nvotes_text = 'fixture.votes'".into()).unwrap();
     assert_eq!(loaded_votes.str("wkc.report.votes"), Some("text"));
     assert_eq!(loaded_votes.str("wkc.report.votes_text"), Some("fixture.votes"));
+    // WKC-080 (Q-2533): the reported box's string ID.
+    let loaded_reported = load("[wkc.report]\nreported = 'fixture.reported'".into()).unwrap();
+    assert_eq!(
+        loaded_reported.str("wkc.report.reported"),
+        Some("fixture.reported")
+    );
     // WKC-021 (Q-1918): `default_owner` is an optional owner (u8) on a war map row.
     let war_map = |extra: &str| format!("[[wkc.war_map]]\nwindow = 'minimap'\nzones = [14]\n{extra}");
     let loaded = load(war_map("default_owner = 255")).unwrap();

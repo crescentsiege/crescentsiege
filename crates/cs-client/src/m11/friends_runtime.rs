@@ -233,23 +233,28 @@ impl FrontRuntime {
                 .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(default)
         };
-        let rows: Vec<_> = self
+        // CSC-110 (Q-2482): an entry's state, `party`, `online` or `offline`, by the rule that picks its colour.
+        let (rows, states): (Vec<_>, Vec<_>) = self
             .social
             .friends
             .entries
             .values()
-            .map(|entry| Row {
-                text: entry.name.clone(),
-                colour: if entry.party {
-                    colour("party", 0xffff0000)
+            .map(|entry| {
+                let (state, default) = if entry.party {
+                    ("party", 0xffff0000)
                 } else if entry.online {
-                    colour("online", 0xff00ff00)
+                    ("online", 0xff00ff00)
                 } else {
-                    colour("offline", 0xff808080)
-                },
-                tooltip: None,
+                    ("offline", 0xff808080)
+                };
+                let row = Row {
+                    text: entry.name.clone(),
+                    colour: colour(state, default),
+                    tooltip: None,
+                };
+                (row, Some(state.to_owned()))
             })
-            .collect();
+            .unzip();
         let blocked: Vec<_> = self
             .social
             .friends
@@ -258,7 +263,8 @@ impl FrontRuntime {
             .cloned()
             .map(Row::new)
             .collect();
-        for (path, rows) in [(FRIENDS, rows), (BLOCKED, blocked)] {
+        let blocked_states = vec![None; blocked.len()];
+        for (path, rows, states) in [(FRIENDS, rows, states), (BLOCKED, blocked, blocked_states)] {
             let key = self
                 .selected_friend_row(path)
                 .map(|name| fold_case(&name).into_owned());
@@ -267,12 +273,13 @@ impl FrontRuntime {
                     .and_then(|key| rows.iter().position(|row| fold_case(&row.text) == *key))
             };
             match self.friend_list(path) {
-                // UIS-035A (Q-2408): the names go into the rows, coloured as the list's lines.
+                // UIS-035A (Q-2408): the names go into the rows, coloured as the list's lines; each friend's row
+                // shows the mark of its state (Q-2482), a blocked name's none.
                 Some(FriendList::Rows(controls)) => {
                     let selected = position(&rows);
                     let window = self.social_window(PAGE);
                     let list = self.social.friends.rows_mut(path);
-                    list.set_entries(rows);
+                    list.set_entries_with_states(rows.into_iter().zip(states).collect());
                     list.set_selected(selected);
                     if let Some(view) = window.and_then(|id| self.ui.windows.window_mut(id)) {
                         list.sync(&mut view.tree, &controls);
@@ -360,6 +367,7 @@ impl FrontRuntime {
         let over = frame.input.cursor.is_some_and(|point| {
             crate::items::core::window_at(&self.ui.windows, point, |_| true) == Some(window)
         });
+        let messages_free = self.ui.messages.focused().is_none();
         for path in [FRIENDS, BLOCKED] {
             let Some(FriendList::Rows(controls)) = self.friend_list(path) else {
                 continue;
@@ -382,8 +390,10 @@ impl FrontRuntime {
             }) {
                 list.set_first(first.min(max));
             }
-            let wheel = if over && max > 0 {
-                frame.camera_wheel[1]
+            // The page's own wheel, not what the camera keeps: while the page has the focus the windows take the
+            // wheel from the camera, and the rows must still scroll under it.
+            let wheel = if over && max > 0 && messages_free {
+                frame.input.wheel[1]
             } else {
                 0.0
             };
@@ -773,9 +783,9 @@ mod tests {
                     x: f64::from(l + r) / 2.0,
                     y: f64::from(t + b) / 2.0,
                 }),
+                wheel: [0.0, -1.0],
                 ..Default::default()
             },
-            camera_wheel: [0.0, -1.0],
             ..UiFrame::default()
         };
         for _ in 0..2 {
@@ -820,6 +830,136 @@ mod tests {
         }));
         assert_eq!(f.front.social.friends.friend_rows.selected(), Some(2));
         assert_eq!(shown(&f)[1], ("mica".to_owned(), 0xffff0000));
+    }
+
+    /// UIS-035A (Q-2482), CSC-110: with marks each friend's row shows the mark of its state only; a friend who logs
+    /// off or joins the party changes it at once, and a row reused after scrolling shows its new friend's mark.
+    #[test]
+    fn csc_110_q2482_friend_rows_show_the_mark_of_each_state() {
+        const MARKS: [(&str, &str); 3] = [("online", "on"), ("party", "party"), ("offline", "off")];
+        let mut layout = Vec::new();
+        for row in 0..3 {
+            layout.extend([format!("group_{row}"), format!("group_{row}/name_{row}")]);
+            layout.extend(MARKS.map(|(_, mark)| format!("group_{row}/img_{mark}_{row}")));
+        }
+        layout.extend(["scrollbar_list", "Btn_Delete", "Btn_Refresh"].map(str::to_owned));
+        let layout: Vec<_> = layout.iter().map(String::as_str).collect();
+        let rows = (0..3)
+            .map(|row| {
+                let marks = MARKS
+                    .map(|(state, mark)| format!("{state}='group_{row}/img_{mark}_{row}'"))
+                    .join(",");
+                format!("{{label='group_{row}/name_{row}',group='group_{row}',marks={{{marks}}}}}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut f = Fixture::new("", &[(PAGE, &layout)], |source| {
+            source.insert(
+                "profile/hud.toml",
+                format!(
+                    "{}\nwindows.friends.rows.List_Friends={{rows=[{rows}]}}\n",
+                    crate::front::social_test::DEFAULT_HUD
+                ),
+            );
+        });
+        f.front.social_show(PAGE).unwrap();
+        f.front.friends_input(&UiFrame::default());
+        let friend = |name: &str, online, party| p::FriendEntry {
+            name: name.into(),
+            online,
+            party,
+        };
+        f.reply(Reply::FriendList(p::FriendList {
+            friends: vec![
+                friend("Zinnia", true, false),
+                friend("mica", true, true),
+                friend("Elm", true, false),
+                friend("Ash", false, false),
+            ],
+        }));
+        // Each row: its name and the marks shown.
+        let shown = |f: &Fixture| -> Vec<(String, Vec<&str>)> {
+            let tree = &f.front.ui.windows.window(f.window(PAGE)).unwrap().tree;
+            (0..3)
+                .map(|row| {
+                    let name = f.node(PAGE, &format!("group_{row}/name_{row}")).text.clone();
+                    let marks = MARKS
+                        .iter()
+                        .filter(|(_, mark)| {
+                            tree.is_visible(f.control(PAGE, &format!("group_{row}/img_{mark}_{row}")))
+                        })
+                        .map(|(_, mark)| *mark)
+                        .collect();
+                    (name.unwrap_or_default(), marks)
+                })
+                .collect()
+        };
+        let lines = |rows: [(&str, &str); 3]| -> Vec<(String, Vec<&'static str>)> {
+            rows.iter()
+                .map(|&(name, mark)| {
+                    let mark = MARKS
+                        .iter()
+                        .find(|(_, shown)| *shown == mark)
+                        .map(|(_, shown)| *shown);
+                    (name.to_owned(), mark.into_iter().collect())
+                })
+                .collect()
+        };
+        assert_eq!(
+            shown(&f),
+            lines([("Ash", "off"), ("Elm", "on"), ("mica", "party")])
+        );
+        // Elm logs off and Ash joins the party: their marks change at once.
+        let status = |name: &str, online, party| {
+            Reply::FriendStatus(p::FriendStatus {
+                name: name.into(),
+                old_name: None,
+                online,
+                party,
+                removed: false,
+            })
+        };
+        f.reply(status("Elm", false, false));
+        assert_eq!(
+            shown(&f),
+            lines([("Ash", "off"), ("Elm", "off"), ("mica", "party")])
+        );
+        f.reply(status("Ash", true, true));
+        assert_eq!(
+            shown(&f),
+            lines([("Ash", "party"), ("Elm", "off"), ("mica", "party")])
+        );
+        // The wheel over the rows scrolls one line: each row shows the mark of the friend it now holds.
+        let [l, t, r, b] = f.node(PAGE, "group_1").rect;
+        let wheel = UiFrame {
+            input: cs_ui::input::UiInput {
+                cursor: Some(cs_ui::input::CursorPosition {
+                    x: f64::from(l + r) / 2.0,
+                    y: f64::from(t + b) / 2.0,
+                }),
+                wheel: [0.0, -1.0],
+                ..Default::default()
+            },
+            ..UiFrame::default()
+        };
+        f.front.friends_input(&wheel);
+        assert_eq!(
+            shown(&f),
+            lines([("Elm", "off"), ("mica", "party"), ("Zinnia", "on")])
+        );
+        // Zinnia leaves: the rows scroll back, Ash's row shows Ash's mark again.
+        f.reply(Reply::FriendStatus(p::FriendStatus {
+            name: "Zinnia".into(),
+            old_name: None,
+            online: true,
+            party: false,
+            removed: true,
+        }));
+        f.front.friends_input(&UiFrame::default());
+        assert_eq!(
+            shown(&f),
+            lines([("Ash", "party"), ("Elm", "off"), ("mica", "party")])
+        );
     }
 
     #[test]

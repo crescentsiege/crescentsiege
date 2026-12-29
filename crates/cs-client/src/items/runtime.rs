@@ -462,6 +462,7 @@ impl FrontRuntime {
             &hud.item_windows,
             &data,
         );
+        hud.items.inventory.tick(&hud.items.core, &data, self.time.now);
         effects.extend(hud.items.npc_windows.reconcile_npc_items(
             &mut hud.items.core,
             &mut self.ui.windows,
@@ -1123,6 +1124,7 @@ impl FrontRuntime {
                     );
                 }
                 Effect::CancelBox { id, text } => self.post_item_box(id, text, MessageStyle::Cancel),
+                Effect::EntryBox { id, text, title } => self.post_item_entry_box(id, text, title),
                 Effect::DismissBox(id) => {
                     self.close_box(id);
                     if let Some(hud) = &mut self.hud
@@ -1283,6 +1285,64 @@ impl FrontRuntime {
         } else {
             self.item_box_answer(role, BoxAnswer::No);
         }
+    }
+
+    /// UIS-051: an `ok` box with its entry shown, cleared and focused (single line, 32 bytes), for a prompt that needs
+    /// text (IWN-021A). A message-box layout without an entry cannot ask, and the box goes again.
+    fn post_item_entry_box(&mut self, id: &'static str, text: String, title: Option<String>) {
+        self.close_box(id);
+        self.post_resolved_box(PostedBox {
+            role: id.into(),
+            text,
+            text_id: id.into(),
+            title_id: None,
+            title,
+            style: MessageStyle::Ok,
+            behaviour: MessageBehaviour::None,
+        });
+        let asks = self
+            .ui
+            .messages
+            .focused_mut()
+            .is_some_and(|message| message.request().role == id && message.configure_prompt(32));
+        if !asks {
+            self.close_box(id);
+        }
+    }
+
+    /// IWN-021A (Q-2538): the inventory search box's OK marks the items of the bag and of the extra areas whose names
+    /// contain its entry's text. Closing the box without OK changes nothing.
+    pub(super) fn item_search_answer(&mut self, role: &str, answer: BoxAnswer, text: Option<&str>) -> bool {
+        if role != inventory::SEARCH_BOX {
+            return false;
+        }
+        if answer != BoxAnswer::Ok {
+            return true;
+        }
+        let own_name = self
+            .player
+            .as_ref()
+            .map(|player| player.character.summary.name.clone())
+            .unwrap_or_default();
+        if let Some(hud) = &mut self.hud {
+            let options = Options::from_profile(&self.content.profile);
+            let ItemUi {
+                core,
+                inventory,
+                player,
+                rows,
+                ..
+            } = &mut hud.items;
+            let data = data(&self.content, &self.options.language, player, rows, &options);
+            inventory.search(
+                core,
+                (&self.ui.windows, &hud.item_windows),
+                &data,
+                &own_name,
+                text.unwrap_or_default(),
+            );
+        }
+        true
     }
 
     pub(crate) fn post_item_box(&mut self, id: &str, text: String, style: MessageStyle) {

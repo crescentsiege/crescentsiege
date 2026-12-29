@@ -373,9 +373,11 @@ impl MessageBox {
             });
         let result = self.mouse_pass(input, previous_cursor, behaviour, events);
         // UIS-050A (Q-2529): a click back on the box's entry gives it the keys again from an entry focused since
-        // the box was posted.
-        if entry_press && self.entry.is_some() && self.tree.focused_entry() == self.entry {
-            self.took_entry = true;
+        // the box was posted. Q-2532: that entry may have given up the focus to it (UIS-034: a click in an entry
+        // focuses it).
+        if entry_press && self.entry.is_some() {
+            self.tree.focus_entry(self.entry);
+            self.took_entry |= self.tree.focused_entry() == self.entry;
         }
         result
     }
@@ -527,6 +529,13 @@ impl MessageBoxes {
             took |= std::mem::take(&mut message.took_entry);
         }
         took
+    }
+
+    /// UIS-050A (Q-2532): a window's entry took the text focus, so every box's entry gives it up until a click on it.
+    pub(crate) fn yield_entries(&mut self) {
+        for message in &mut self.boxes {
+            message.tree.focus_entry(None);
+        }
     }
 
     pub(crate) fn reflow(&mut self, windows: &WindowManager) {

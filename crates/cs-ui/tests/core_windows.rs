@@ -1031,6 +1031,11 @@ fn uis_050a_a_box_entry_takes_the_keys_from_a_command_entry_and_does_not_give_th
     run(&mut ui, &mut controls, released(x, y));
     assert_eq!(focused(&ui), Some(edit));
     assert!(ui.typing_chat_or_command());
+    assert_eq!(
+        ui.messages.focused().unwrap().tree.focused_entry(),
+        None,
+        "Q-2532: the box's entry gave the focus up"
+    );
     keys(&mut ui, &mut controls, vec![typed("x")]);
     assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("abc"));
 
@@ -1076,6 +1081,112 @@ fn uis_050a_a_box_entry_takes_the_keys_from_a_command_entry_and_does_not_give_th
     keys(&mut ui, &mut controls, vec![typed("z")]);
     assert_eq!(focused(&ui), Some(edit));
     assert!(ui.typing_chat_or_command());
+}
+
+/// A character key as a keyboard sends it: the press, then its text.
+fn typed_key(code: KeyCode, text: &str) -> [KeyboardEvent; 2] {
+    [
+        KeyboardEvent::Key(KeyEvent {
+            physical: PhysicalKey::Code(code),
+            logical: LogicalKey::Character(text.into()),
+            location: KeyLocation::Standard,
+            state: ButtonState::Pressed,
+            repeat: false,
+            synthetic: false,
+        }),
+        typed(text),
+    ]
+}
+
+// UIS-050, UIS-050A (Q-2532): typing goes to the entry with the text focus, in whatever window it is, also while a
+// box is shown. With no entry focused, a letter goes to a box without an entry and, untaken, on to the bindings. A
+// click into another window's entry beside that box gives the entry the characters and the editing keys, none of
+// them unhandled; Escape still answers the box and leaves the entry its focus. A box with an entry has the keys from
+// its posting until a click into the window's entry takes the focus from it; Enter then answers the box with the
+// box's own text.
+#[test]
+fn uis_050a_typing_reaches_another_windows_entry_while_a_box_is_shown() {
+    let mut ui = runtime(BOX_REGISTRY);
+    let mut controls = Controls::default();
+    let mail = ui.windows.create("background", 0).unwrap();
+    ui.windows.show(mail, true);
+    ui.windows.focus(mail);
+    let edit = node(&ui, mail, "edit");
+    let mail_root = ui.windows.window(mail).unwrap().tree.root().unwrap();
+    let focused = |ui: &UiRuntime| ui.windows.window(mail).unwrap().tree.focused_entry();
+    post(&mut ui, "reported", "Reported", BoxStyle::Ok, false, false);
+    let box_root = ui.messages.focused().unwrap().tree.root().unwrap();
+
+    // UIS-050: no entry has the focus, so the letter is the box's, which leaves it to the bindings.
+    let frame = keys(&mut ui, &mut controls, typed_key(KeyCode::KeyW, "w").to_vec());
+    assert_eq!(frame.key_routes, [KeyRoute::Unhandled; 2]);
+    assert_eq!(frame.unhandled_keyboard, typed_key(KeyCode::KeyW, "w"));
+    assert_eq!(controls.keys, [box_root; 2]);
+    assert!(!ui.entry_has_text_focus());
+
+    let (x, y) = window_centre(&ui, mail, "edit");
+    run(&mut ui, &mut controls, pressed(x, y));
+    run(&mut ui, &mut controls, released(x, y));
+    assert_eq!(focused(&ui), Some(edit));
+    assert!(ui.messages.focused().is_some(), "the box stays open");
+    assert!(ui.entry_has_text_focus());
+    assert!(!ui.typing_chat_or_command());
+
+    // The characters and the editing keys go to the window's entry, and none is left for the bindings.
+    controls.keys.clear();
+    controls.take_key = true;
+    let mut typing = typed_key(KeyCode::KeyW, "W").to_vec();
+    typing.extend(typed_key(KeyCode::KeyI, "i"));
+    typing.extend(
+        [
+            NamedKey::Backspace,
+            NamedKey::Delete,
+            NamedKey::ArrowLeft,
+            NamedKey::ArrowRight,
+            NamedKey::Home,
+            NamedKey::End,
+        ]
+        .map(key),
+    );
+    let frame = keys(&mut ui, &mut controls, typing.clone());
+    assert_eq!(frame.key_routes, vec![KeyRoute::Ui; typing.len()]);
+    assert!(frame.unhandled_keyboard.is_empty());
+    assert_eq!(controls.keys, vec![mail_root; typing.len()]);
+
+    // Escape is the box's: it answers, and the entry keeps the focus and its typing.
+    assert_eq!(
+        keys(&mut ui, &mut controls, vec![key(NamedKey::Escape)]).events,
+        [answered("reported", BoxAnswer::Ok, None)]
+    );
+    assert_eq!(focused(&ui), Some(edit));
+    controls.keys.clear();
+    keys(&mut ui, &mut controls, vec![typed("n")]);
+    assert_eq!(controls.keys, [mail_root]);
+
+    // A box with an entry takes the focus as it is posted (Q-2529).
+    controls.take_key = false;
+    post(&mut ui, "charge", "Enter a charge", BoxStyle::Ok, true, false);
+    keys(&mut ui, &mut controls, vec![typed("ab")]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("ab"));
+    assert_eq!(focused(&ui), None);
+
+    // A click into the window's entry takes it back from the box's entry: characters go to the window, Enter to
+    // the box.
+    run(&mut ui, &mut controls, pressed(x, y));
+    run(&mut ui, &mut controls, released(x, y));
+    assert_eq!(focused(&ui), Some(edit));
+    assert_eq!(ui.messages.focused().unwrap().tree.focused_entry(), None);
+    controls.keys.clear();
+    controls.take_key = true;
+    let frame = keys(&mut ui, &mut controls, vec![typed("c"), key(NamedKey::Backspace)]);
+    assert_eq!(frame.key_routes, [KeyRoute::Ui; 2]);
+    assert_eq!(controls.keys, [mail_root; 2]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("ab"));
+    assert_eq!(
+        keys(&mut ui, &mut controls, vec![key(NamedKey::Enter)]).events,
+        [answered("charge", BoxAnswer::Ok, Some("ab"))]
+    );
+    assert_eq!(focused(&ui), Some(edit));
 }
 
 #[test] // UIS-010: three independent buttons, release distance per axis and wheel notches.

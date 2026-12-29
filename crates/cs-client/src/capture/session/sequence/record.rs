@@ -13,6 +13,7 @@ use super::events::{Event, WITH_MESSAGE, canonical};
 use crate::{
     front::FrontRuntime,
     hud::OwnBlow,
+    net::SEQUENCE_TRACE,
     world::{controls::ShownMarker, pick::Selection},
 };
 
@@ -460,6 +461,10 @@ impl EventRecorder {
 
     /// TST-050: this frame's traced hotkey lines ([`FrontRuntime::take_hotkey_trace`]).
     pub fn hotkey_lines(&mut self, t: f64, lines: Vec<String>) {
+        // TST-050: when the hotkey handler took each own key, on the sequence's clock.
+        for line in &lines {
+            tracing::debug!(target: SEQUENCE_TRACE, "sequence {t:.4} s: {line}");
+        }
         self.hotkeys.lines.extend(lines.into_iter().map(|line| (t, line)));
     }
 
@@ -551,7 +556,12 @@ impl EventRecorder {
                 }
                 "action_start" => {
                     self.ends.start(t);
-                    self.push(event);
+                    // TST-051A item 3 (Q-2383): a bow's shot by a skill's key begins nearly still for longer.
+                    self.push(if bow_draw(front, figure.serial) {
+                        event.drawn()
+                    } else {
+                        event
+                    });
                 }
                 _ => self.push(event),
             }
@@ -610,6 +620,7 @@ impl EventRecorder {
 
     fn push(&mut self, mut event: Event) {
         event.step = self.step(event.t);
+        trace_event(&event);
         self.events.push(event);
     }
 
@@ -618,6 +629,34 @@ impl EventRecorder {
         let mut events = self.events.clone();
         canonical(&mut events, |event| event.kind.as_str());
         events
+    }
+}
+
+/// TST-051A item 3 (Q-2383): whether the own figure's overlay `serial`, on the frame an action starts, is a bow's shot by
+/// a skill's key: a `skills.auto_attack` row matches the own player (SKS-039: the worn weapon's auto-attack is a chain
+/// of shots, the bow's), and the overlay plays the action of an own cast the player asked for by its request, not one
+/// of that chain's automatic casts.
+fn bow_draw(front: &FrontRuntime, serial: Option<u64>) -> bool {
+    let (Some(serial), Some(world)) = (serial, front.world_entities.as_ref()) else {
+        return false;
+    };
+    crate::world::pick::auto_attack_row_matches(&front.content, &world.store)
+        && world.skills.requested_own_action(world.store.own(), serial)
+}
+
+/// TST-050: the sequence trace's line for `event` as the recorder writes it, on the sequence's clock.
+fn trace_event(event: &Event) {
+    if tracing::enabled!(target: SEQUENCE_TRACE, tracing::Level::DEBUG) {
+        tracing::debug!(
+            target: SEQUENCE_TRACE,
+            "sequence {:.4} s: event {} step {:?} clip {:?} draw {} message {:?}",
+            event.t,
+            event.kind,
+            event.step,
+            event.clip,
+            event.draw,
+            event.message,
+        );
     }
 }
 

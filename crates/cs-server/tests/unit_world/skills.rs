@@ -33,6 +33,8 @@ mod checks;
 mod effects;
 #[path = "skills/extend_totals.rs"]
 mod extend_totals;
+#[path = "skills/fire_due.rs"]
+mod fire_due;
 #[path = "skills/landing.rs"]
 mod landing;
 #[path = "skills/learned.rs"]

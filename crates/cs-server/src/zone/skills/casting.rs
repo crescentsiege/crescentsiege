@@ -1,5 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
+use tokio::time::Instant;
+
 use cs_proto::{
     ClientMessage, Cooldowns, EntityId, ItemDetail, ItemUse, MoveInput, MoveMode, ProjectileHit, Role,
     ServerMessage, SkillCast, SkillCastStart, SkillCode, SkillFailed, SkillFire, SkillInterrupted,
@@ -18,7 +20,7 @@ use crate::{
     },
 };
 
-use super::{checks, distance, flight::Flight, persistence::Clock, seconds, ticks};
+use super::{checks, distance, flight::Flight, persistence::Clock, seconds, ticks_from};
 
 #[derive(Debug)]
 pub(crate) enum Request {
@@ -139,7 +141,13 @@ pub(in crate::zone) struct Cast {
     pub(super) point: Option<[f32; 3]>,
     slot: CastSlot,
     started_at: [f32; 3],
+    /// The first tick at or after the moment the cast is due: it fires in that tick's casts at
+    /// the latest (SKS-034).
     ready: u64,
+    /// A player's main cast: the moment it is due, when it fires between ticks if the zone is
+    /// free then (SKS-034, Q-2534). `None` for an NPC's cast, a background cast and an instant
+    /// one, which fire on `ready`'s boundary (or at once).
+    due: Option<Instant>,
     duration: f64,
     began_silenced: bool,
     /// SKS-039 (Q-2436): an automatic cast that lost its target under
@@ -167,6 +175,12 @@ pub(in crate::zone) struct Casts {
 impl Casts {
     pub(in crate::zone) fn main_active(&self) -> bool {
         self.main.is_some()
+    }
+
+    /// The caster's own main cast (a requested one, not an automatic cast) is casting, before
+    /// its fire (SKS-039, Q-2536).
+    pub(in crate::zone) fn own_main_casting(&self) -> bool {
+        self.main.is_some_and(|cast| !cast.input.automatic)
     }
 
     /// Swings pause while a main cast is casting and, with `skills.busy_through_action`, until its
@@ -266,7 +280,18 @@ impl Zone {
                 };
                 let _ = self.request_cast(caster, input).await;
             }
-            Request::Cancel => self.interrupt_main(caster, Reason::Cancelled),
+            Request::Cancel => {
+                // SKS-039 (Q-2536): a cancel of the own main cast before its fire may be half of a
+                // switch-on that loses the first automatic cast to it.
+                let own = self
+                    .residents
+                    .get(&caster)
+                    .is_some_and(|player| player.casts.own_main_casting());
+                self.interrupt_main(caster, Reason::Cancelled);
+                if own {
+                    combat::own_cast_cancelled(self, caster);
+                }
+            }
             Request::Hit(report) => self.projectile_hit(caster, report).await,
             Request::StatusCancel(input) => self.cancel_status(caster, input.instance),
         }
@@ -397,16 +422,29 @@ impl Zone {
             ..input
         };
         // A requested cast counts from its arrival, not from the tick boundary before it (Q-2367).
-        // A main cast fires `fire_delay` later, the blend of its action (SKS-034, Q-2390); a
-        // background cast has no action and fires when its time has passed.
-        let delay = if duration > 0.0 {
+        // A main cast fires `fire_delay` later, the blend of its action (SKS-034, Q-2390), and at
+        // least 0.05 s after its request (Q-2534); a background cast has no action and fires when
+        // its time has passed.
+        let offset = self.cast_offset(input);
+        let (delay, due) = if duration > 0.0 {
             let fire_time = match slot {
-                CastSlot::Main => duration * timing.fire_at + timing.fire_delay,
+                CastSlot::Main => (duration * timing.fire_at + timing.fire_delay).max(FIRE_MIN),
                 CastSlot::Background => duration,
             };
-            ticks_after(self.cast_offset(input), fire_time, self.hz)
+            // SKS-034 (Q-2534): a player's main cast fires at the moment it is due, between ticks;
+            // an NPC's, and a familiar's, on the boundary.
+            let due = (slot == CastSlot::Main
+                && input.npc_action.is_none()
+                && matches!(source, EntityRef::Player(_)))
+            .then(|| {
+                Duration::try_from_secs_f64(fire_time.clamp(0.0, FIRE_MAX))
+                    .ok()
+                    .and_then(|time| self.tick_due.checked_add(offset)?.checked_add(time))
+            })
+            .flatten();
+            (ticks_after(offset, fire_time, self.hz), due)
         } else {
-            0
+            (0, None)
         };
         let cast = Cast {
             caster,
@@ -417,6 +455,7 @@ impl Zone {
             slot,
             started_at: source.position(),
             ready: self.tick.saturating_add(delay),
+            due,
             duration,
             began_silenced: self.skill_active(caster, StatusState::Silenced),
             lost_target: false,
@@ -467,6 +506,9 @@ impl Zone {
             CastSlot::Background => casts.background.push(cast),
         }
         self.casts_in_use.insert(cast.id, cast.caster);
+        if let Some(due) = cast.due {
+            self.due_casts.insert((due, cast.id));
+        }
         self.skill_presentation(cast.caster, |own| {
             ServerMessage::SkillCastStart(SkillCastStart {
                 caster: cast.caster,
@@ -531,8 +573,57 @@ impl Zone {
             let index = casts.background.iter().position(|cast| cast.ready <= tick)?;
             casts.background.remove(index)
         };
-        self.casts_in_use.remove(&cast.id);
+        self.forget_cast(cast);
         Some(cast)
+    }
+
+    /// The cast left its slot (fired or ended): it is no longer in use or due.
+    fn forget_cast(&mut self, cast: Cast) {
+        self.casts_in_use.remove(&cast.id);
+        if let Some(due) = cast.due {
+            self.due_casts.remove(&(due, cast.id));
+        }
+    }
+
+    /// SKS-034 (Q-2534): fires each player main cast due by now, between ticks, as an instant
+    /// cast fires while its request is handled: at its fire's own moment into the tick, after
+    /// the caster's waiting move reports are applied and SKS-035's checks have run, its targets
+    /// judged where they then stand. Casts due together fire in the order they fell due (a tie
+    /// in cast ID order). One that is not due yet stays. `now` is the zone clock: the wall clock
+    /// when `None`, a test's moment under manual ticks.
+    pub(in crate::zone) async fn fire_due_casts(&mut self, now: Option<Instant>) {
+        loop {
+            let moment = now.unwrap_or_else(Instant::now);
+            let Some(&(due, id)) = self.due_casts.first() else {
+                break;
+            };
+            // Never before its moment.
+            if due > moment {
+                break;
+            }
+            self.due_casts.remove(&(due, id));
+            let Some(&caster) = self.casts_in_use.get(&id) else {
+                continue;
+            };
+            if !self
+                .main_cast(caster)
+                .is_some_and(|cast| cast.id == id && cast.due == Some(due))
+            {
+                continue;
+            }
+            self.request_offset = moment.saturating_duration_since(self.tick_due);
+            self.apply_moves_before_request(caster).await;
+            self.check_main_interruption(caster);
+            let Some(cast) = self
+                .caster_casts_mut(caster)
+                .and_then(|casts| casts.main.take_if(|cast| cast.id == id))
+            else {
+                continue;
+            };
+            self.forget_cast(cast);
+            self.fire_cast(cast).await;
+        }
+        self.request_offset = Duration::ZERO;
     }
 
     async fn fire_cast(&mut self, mut cast: Cast) -> bool {
@@ -644,7 +735,7 @@ impl Zone {
         let cooldown = if matches!(cast.input.extra, Some(ExtraCast::Fortune)) {
             None
         } else {
-            self.start_cast_cooldown(cast, key, cooldown)
+            self.start_cast_cooldown(cast, key, cooldown, offset)
         };
         let mut flight = Flight::new(self, cast, speed, offset, cooldown.map(|_| key));
         flight.ready = self.flights.landing_tick(&flight, self.tick);
@@ -743,17 +834,33 @@ impl Zone {
         Ok(false)
     }
 
-    fn start_cast_cooldown(&mut self, cast: Cast, key: CooldownKey, duration: f64) -> Option<f32> {
+    /// SKS-037: the cast's cooldown and the global cooldown, counted from the fire's own moment,
+    /// `offset` into the current tick: each ends on the first boundary at or after it + its time
+    /// (SKS-034, Q-2534), an instant cast's included.
+    fn start_cast_cooldown(
+        &mut self,
+        cast: Cast,
+        key: CooldownKey,
+        duration: f64,
+        offset: Duration,
+    ) -> Option<f32> {
         if self.skill_active(cast.caster, StatusState::NoCooldown) {
             return None;
         }
-        let delay = ticks(self.simulation.skills.global_cooldown, self.hz);
+        let delay = u32::try_from(ticks_from(
+            offset,
+            self.simulation.skills.global_cooldown,
+            self.hz,
+        ))
+        .unwrap_or(u32::MAX);
         let clock = Clock::sample(self.tick, self.hz);
         let duration = duration as f32;
         if let Some(npc) = self.npcs.entities.get_mut(&cast.caster) {
             npc.skill_timers.advance(self.tick);
-            npc.skill_timers.start_global(cast.input.skill, delay as u32);
-            let kept = npc.skill_timers.start_cooldown(key, duration, cast.id, clock);
+            npc.skill_timers.start_global(cast.input.skill, delay);
+            let kept = npc
+                .skill_timers
+                .start_cooldown(key, duration, cast.id, offset, clock);
             if cast.input.familiar {
                 self.npcs.status_owners.insert(cast.caster);
                 self.send_familiar_cooldowns(cast.caster);
@@ -761,8 +868,10 @@ impl Zone {
             return kept.then_some(duration);
         }
         let player = self.residents.get_mut(&cast.caster)?;
-        player.skill_timers.start_global(cast.input.skill, delay as u32);
-        let kept = player.skill_timers.start_cooldown(key, duration, cast.id, clock);
+        player.skill_timers.start_global(cast.input.skill, delay);
+        let kept = player
+            .skill_timers
+            .start_cooldown(key, duration, cast.id, offset, clock);
         player.publish_skill_timers(
             &self.simulation.data.skills,
             clock,
@@ -948,7 +1057,7 @@ impl Zone {
 
     pub(in crate::zone) fn interrupt_main(&mut self, caster: EntityId, reason: Reason) {
         if let Some(cast) = self.caster_casts_mut(caster).and_then(|casts| casts.main.take()) {
-            self.casts_in_use.remove(&cast.id);
+            self.forget_cast(cast);
             self.send_interrupted(cast, reason);
             self.finish_npc_cast(caster, cast.input, false);
         }
@@ -1099,6 +1208,7 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
             slot: CastSlot::Main,
             started_at: [0.0; 3],
             ready: 1,
+            due: None,
             duration: 0.0,
             began_silenced: false,
             lost_target: false,
@@ -1123,6 +1233,10 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
 /// The longest time from a cast's start to its fire: the 60 s cast time and the 5 s `fire_delay`
 /// (SKS-034, Q-2390).
 const FIRE_MAX: f64 = 65.0;
+
+/// The shortest time from a main cast's request to its fire, when it has a cast time: 0.05 s
+/// (SKS-034, Q-2534), as a strike at the very start (`fire_at` 0) has.
+const FIRE_MIN: f64 = 0.05;
 
 /// The ticks after the current one at which a cast that started `offset` after the current
 /// tick's boundary has run `time` seconds: the first boundary at or after that moment, never
@@ -1159,7 +1273,7 @@ fn landing_seconds(ticks: u64, offset: Duration, hz: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zone::skills::Flights;
+    use crate::zone::skills::{Flights, ticks};
 
     fn flight(caster: EntityId, id: u32) -> Flight {
         Flight {
@@ -1172,6 +1286,7 @@ mod tests {
                 slot: CastSlot::Main,
                 started_at: [0.0; 3],
                 ready: 1,
+                due: None,
                 duration: 0.0,
                 began_silenced: false,
                 lost_target: false,
@@ -1203,6 +1318,7 @@ mod tests {
             slot,
             started_at: [0.0; 3],
             ready: 40,
+            due: None,
             duration: 2.0,
             began_silenced: false,
             lost_target: false,
@@ -1283,6 +1399,42 @@ mod tests {
         assert!((landing - 1.033).abs() < 1e-5 && landing >= 1.0, "{landing}");
         assert_eq!(landing_seconds(u64::MAX, Duration::ZERO, 20), 60.0);
         assert_eq!(landing_seconds(1, ms(120), 20), 0.0);
+    }
+
+    /// SKS-034, SKS-037 (Q-2534): what a fire times (its cooldowns, a status's end) counts from
+    /// the fire's own moment and ends on the first boundary at or after it + its time, never
+    /// shorter. On the boundary it is [`ticks`] as before; no time is no wait.
+    #[test]
+    fn sks_034_q_2534_timers_count_from_the_fire_moment() {
+        let ms = Duration::from_millis;
+        for time in [
+            0.0,
+            0.01,
+            0.05,
+            0.5,
+            1.0,
+            f64::from(0.51_f32),
+            86_400.0,
+            f64::NAN,
+            -1.0,
+        ] {
+            assert_eq!(ticks_from(Duration::ZERO, time, 20), ticks(time, 20), "{time}");
+        }
+        assert_eq!(ticks_from(ms(17), 1.0, 20), 21);
+        assert_eq!(ticks_from(ms(17), 0.5, 20), 11);
+        assert_eq!(ticks_from(ms(17), f64::from(0.51_f32), 20), 11);
+        assert_eq!(ticks_from(ms(40), f64::from(0.51_f32), 20), 11);
+        assert_eq!(ticks_from(ms(45), f64::from(0.51_f32), 20), 12);
+        assert_eq!(ticks_from(ms(1), 0.01, 20), 1);
+        assert_eq!(ticks_from(ms(1), 60.0, 20), 1_201);
+        // A fire a period late (a busy zone) counts the whole wait.
+        assert_eq!(ticks_from(ms(50), 0.5, 20), 11);
+        assert_eq!(ticks_from(ms(120), 0.5, 20), 13);
+        assert_eq!(ticks_from(ms(17), 0.0, 20), 0);
+        assert_eq!(ticks_from(ms(17), f64::NAN, 20), 0);
+        assert_eq!(ticks_from(ms(17), -1.0, 20), 0);
+        // Another rate: 1/30 s ticks; 0.1 s from 1 ms in is 4.
+        assert_eq!(ticks_from(ms(1), 0.1, 30), 4);
     }
 
     /// SKS-038: a `ProjectileHit` is the skill request that reports a flight's landing.

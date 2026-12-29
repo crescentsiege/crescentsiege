@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use self::{
     compare::{
-        DEFAULT_RECORDING_DELAY, Difference, MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome, SERVER_ANSWER,
-        SHORT_REST, START_LATENESS, STEP_LIMIT,
+        DEFAULT_RECORDING_DELAY, DRAW_LATENESS, Difference, MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome,
+        SERVER_ANSWER, SHORT_REST, SPAN_CLOSE_TOLERANCE, START_LATENESS, STEP_LIMIT,
     },
     events::{Event, EventFile, FRAME, Run},
     record::{EventRecorder, STEP_WINDOW},
@@ -249,6 +249,8 @@ struct Limits {
     step_window: f64,
     /// TST-051A: how much later a reference `action_start` may be than CS's, on top of the limit.
     start_lateness: f64,
+    /// TST-051A item 3 (Q-2383): the same for CS's start of a bow's shot by a skill's key (`draw`).
+    draw_lateness: f64,
 }
 
 #[derive(Serialize)]
@@ -459,6 +461,7 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
             same_frame: FRAME,
             step_window: STEP_WINDOW,
             start_lateness: START_LATENESS,
+            draw_lateness: DRAW_LATENESS,
         },
         recording_delay: delay,
         compared_again: match lines {
@@ -726,7 +729,9 @@ fn summary(report: &Report) -> String {
          within {:.3} s of the join's end and its blend, the start within it of the join's start (up to \
          {START_LATENESS:.3} s more later).\n\
          Short rests (TST-051A item 9, Q-2437): on both sides an action_end and the next action_start less than \
-         {SHORT_REST:.3} s apart, as recorded, are taken out and the two actions count as one; a join is item 7's.\n\
+         {SHORT_REST:.3} s apart, as recorded, are taken out and the two actions count as one; a join is item 7's. \
+         In CS an action_start before the last action_end's blend has ended, or within {SPAN_CLOSE_TOLERANCE:.3} s \
+         after, is no rest either (Q-2535).\n\
          Windows: an event that names a step is compared in the row whose window holds its step's key, on both \
          sides and whatever its own time; any other event, or one whose key lies in no row's window, in the row \
          whose window holds its time.\n\
@@ -745,7 +750,8 @@ fn summary(report: &Report) -> String {
          Recording delay (TST-051A): {:.3} s ({}) taken off every reference time, \
          though an event that names a step never counts before its key (Q-2374); CS's action_end matches anywhere \
          from its frame to the end of its blend, and a reference action_start may be up to {START_LATENESS:.3} s \
-         later than CS's, each on top of the limit. The reference times below are less the delay.\n",
+         later than CS's ({DRAW_LATENESS:.3} s after a bow's shot by a skill's key, marked draw, Q-2383), each on \
+         top of the limit. The reference times below are less the delay.\n",
         report.passed,
         report.failed,
         report.not_covered,

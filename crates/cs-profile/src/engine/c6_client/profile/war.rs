@@ -900,6 +900,12 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         80_i64.into(),
         "Catapult y.",
     ))?;
+    schema.register(binding(
+        "wkc.report.reported",
+        optional(ValueType::StringId),
+        ProfileValue::Unset,
+        "The reported player's box ({reporter}, {charge}, {date}); unset shows the bare charge (WKC-080, Q-2533).",
+    ))?;
     for name in [
         "wkc.duel.in_party",
         "wkc.duel.challenged",

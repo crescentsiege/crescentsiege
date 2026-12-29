@@ -98,7 +98,21 @@ struct Landing {
 }
 
 impl Zone {
+    /// Lands the flight: at its fire when `fired_now`, else on the current tick or a hit report.
+    /// A landing at the fire happens at the fire's own moment, `flight.offset` into the tick, and
+    /// what it times (a status's end and periodic ticks, a guard's lifetime) counts from there
+    /// (SKS-034, Q-2534); any other landing counts from the tick's boundary.
     pub(super) async fn apply_effects(&mut self, flight: Flight, fired_now: bool) {
+        self.landing_moment = if fired_now {
+            flight.offset
+        } else {
+            std::time::Duration::ZERO
+        };
+        self.land_flight(flight, fired_now).await;
+        self.landing_moment = std::time::Duration::ZERO;
+    }
+
+    async fn land_flight(&mut self, flight: Flight, fired_now: bool) {
         // SKS-036 (Q-2465): costs held for the landing are checked and taken first.
         let Some(landing_paid) = self.take_landing_cost(&flight).await else {
             return;

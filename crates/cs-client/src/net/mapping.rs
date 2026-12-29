@@ -2057,7 +2057,11 @@ pub(super) fn received(
         p::ServerMessage::ReportResult(value) => world(W::ReportResult {
             code: value.code.into(),
         }),
-        p::ServerMessage::Reported(value) => world(W::Reported { charge: value.charge }),
+        p::ServerMessage::Reported(value) => world(W::Reported {
+            reporter: value.reporter,
+            charge: value.charge,
+            date: value.date,
+        }),
         p::ServerMessage::ReportList(value) => world(W::ReportList {
             page: value.page,
             pages: value.pages,
@@ -3290,6 +3294,23 @@ mod tests {
                 })) if kind == expected
             ));
         }
+    }
+
+    /// WAR-086, WKC-080 (Q-2533): `Reported` reaches the client with the reporter, the charge and the date as sent.
+    #[test]
+    fn q_2533_maps_the_reporter_the_charge_and_the_date_of_reported() {
+        let wire = p::ServerMessage::Reported(p::Reported {
+            reporter: "Witness".into(),
+            charge: "Late".into(),
+            date: u64::MAX,
+        });
+        let body = wire.encode(0).unwrap();
+        let wire = p::ServerMessage::decode(wire.id(), &body, 0).unwrap();
+        assert!(matches!(
+            received(f::SessionRole::World, wire).unwrap(),
+            Some(SessionEvent::WorldMessage(w::ServerMessage::Reported { reporter, charge, date }))
+                if reporter == "Witness" && charge == "Late" && date == u64::MAX
+        ));
     }
 
     /// MSG-001 (Q-1749): `EntitySpawn.npc_type` survives the wire and reaches the client's spawn as sent, present or

@@ -47,6 +47,9 @@ pub struct WorldControls {
     /// INP-093 (Q-2330): the last frame's movement was blocked, so a key still held gives its command again even
     /// while the own main cast holds the keys (SKC-057).
     blocked_step: bool,
+    /// SKC-051, SKC-057 (Q-2537): when the own main cast with a cast time sent its own stop. That cast has stopped the
+    /// player, so on the next frame a movement key still held is a movement command again (see `move_command`).
+    cast_stop: Option<f64>,
     /// INP-093, ANI-002 (Q-2330): the moving state this frame's command set and its blocked start took back to
     /// `stopped`; the own figure starts both base actions (see `passed_moving`).
     passed_moving: Option<Mode>,
@@ -188,6 +191,7 @@ impl WorldControls {
             reports: Reports::new(entry, now),
             previous_keys: [false; 2],
             blocked_step: false,
+            cast_stop: None,
             passed_moving: None,
             blocked_marker: None,
             marker: None,
@@ -465,7 +469,11 @@ impl WorldControls {
         }
     }
 
+    /// SKC-051 (Q-2537): the own main cast with a cast time stops the player (a requested one on the wire before its
+    /// `SkillCast`) and stands a sitting player up. A movement key held since before the trigger is a movement command
+    /// on the next frame.
     pub(crate) fn stop_for_skill(&mut self, now: f64, messages: &mut Vec<ClientMessage>) {
+        self.cast_stop = Some(now);
         if self.mover.sitting {
             self.mover.sitting = false;
             messages.push(ClientMessage::Posture { sitting: false });
@@ -887,10 +895,12 @@ impl WorldControls {
         self.marker
     }
 
-    /// SKC-057 (Q-2289): while the own main cast counts as casting under `skills.busy_through_action` (SKC-050), a
-    /// movement key held since before its trigger changes no state: its held frames give no command, so a cast's
-    /// stop (SKC-051) stands and nothing ends. Its press acted, and ended the cast's action or interrupted it. After a
-    /// blocked step the held key gives its command again (INP-093, Q-2330): see `blocked_step`.
+    /// SKC-057 (Q-2289, Q-2537): while the own main cast counts as casting under `skills.busy_through_action`
+    /// (SKC-050), a movement key held since before its trigger changes no state: its held frames give no command and
+    /// nothing ends, as long as the skill did not stop the player (an instant skill, or after the fire). Its press
+    /// acted, and ended the cast's action or interrupted it. A cast with a cast time stopped the player (SKC-051): on
+    /// the next frame the held key gives its command again, see `cast_stop`. After a blocked step it does too (INP-093,
+    /// Q-2330): see `blocked_step`.
     fn cast_holds_keys(&self, profile: &Profile) -> bool {
         self.mover.locks.casting && profile.bool("skills.busy_through_action") == Some(true)
     }
@@ -995,6 +1005,9 @@ impl WorldControls {
         // no release and its opening with a key still down is no press (Q-1591).
         let [was_forward, was_back] = self.previous_keys;
         self.previous_keys = [actions.forward, actions.back];
+        // SKC-051, SKC-057 (Q-2537): the frame after the own cast's stop, a key still held is a new movement command,
+        // once: it moves the player on and cancels the cast. On the stop's own frame it waits for the next.
+        let renewed = self.cast_stop.take_if(|at| frame.now > *at).is_some();
         let left = input.mouse.left;
         // The routed left button: a hold begun in the world steers (INP-082).
         let left_down = input.world_handlers && (left.held || left.press);
@@ -1020,16 +1033,20 @@ impl WorldControls {
             } else {
                 (Command::Back, !was_back)
             };
-            if !pressed && !self.blocked_step && self.cast_holds_keys(profile) {
+            if !pressed && !renewed && !self.blocked_step && self.cast_holds_keys(profile) {
                 // SKC-057: a key held since before the own main cast's trigger gives no command during it, except
-                // after a blocked step, where it sets the moving state again (INP-093, Q-2330).
+                // after a blocked step, where it sets the moving state again (INP-093, Q-2330), and after the stop
+                // of a cast with a cast time, which stopped the player (SKC-051, Q-2537).
                 return Outcome::default();
             }
             result.movement = Some(MovementCommand {
                 auto_run: false,
                 changed: false,
             });
-            result.movement_press = pressed;
+            // SKC-057 (Q-2399, Q-2537): a held key's command after the cast's stop is a movement command as a press
+            // is, so it fails the cast before its fire (`SkillCancel`) on its frame. The press-frame rule of
+            // INP-076 step 2 in a click-to-move view stays with the key's own press.
+            result.movement_press = pressed || renewed;
             // Retry a held command after a blocked step, while honoring the
             // press-frame rule if a click move or follow was already active.
             let mut start = pressed || self.mover.mode == Mode::Stopped;
@@ -2759,6 +2776,68 @@ mod tests {
         );
         assert_eq!(next(&mut controls, NONE, &["auto_run"]), command(true, true));
         assert!(controls.mover.auto_run);
+    }
+
+    /// SKC-051, SKC-057 (Q-2537): a cast with a cast time stopped the player with its own stop, so a key held since
+    /// before its trigger is a movement command on the next frame, once, and a press for the cast's cancel; on the
+    /// stop's own frame it gives none. Later frames of the held key give none while the cast holds the keys.
+    #[test]
+    fn skc_057_q_2537_a_key_held_through_a_casts_own_stop_is_a_command_on_the_next_frame() {
+        let source = cs_profile::MemorySource::new()
+            .with(
+                cs_profile::MANIFEST_ID,
+                "name = 'busy-test'\nversion = '1.0.0'\nprofile_api = '3.0'\n[parts]\nvalues = ['skills']",
+            )
+            .with("profile/skills.toml", "busy_through_action = true");
+        let profile = Profile::load(
+            &source.with_deferred_references(),
+            &profile_schema().unwrap(),
+            &engine_tables().unwrap(),
+        )
+        .unwrap();
+        let (_, mut controls) = setup();
+        let world = Ground(Some(4.70));
+        let held = |controls: &mut WorldControls, frame| {
+            step(
+                controls,
+                &world,
+                &profile,
+                &movement(W, &[], false),
+                frame_time(frame),
+            )
+        };
+        held(&mut controls, 1);
+        held(&mut controls, 2);
+        assert_ne!(controls.mover.mode, Mode::Stopped, "running");
+
+        controls.mover.locks.casting = true;
+        let mut stop = Vec::new();
+        controls.stop_for_skill(frame_time(3), &mut stop);
+        assert!(matches!(
+            stop.as_slice(),
+            [ClientMessage::MoveInput {
+                mode: MoveMode::Stop,
+                ..
+            }]
+        ));
+        let own_frame = held(&mut controls, 3);
+        assert_eq!(own_frame.movement, None, "the stop's own frame: no command");
+        assert!(!own_frame.movement_press);
+        assert_eq!(controls.mover.mode, Mode::Stopped);
+        let next = held(&mut controls, 4);
+        assert_eq!(
+            next.movement,
+            Some(MovementCommand {
+                auto_run: false,
+                changed: true,
+            }),
+            "the next frame: the held key's command starts the run"
+        );
+        assert!(next.movement_press, "and fails the cast as a press does");
+        assert_ne!(controls.mover.mode, Mode::Stopped);
+        let after = held(&mut controls, 5);
+        assert_eq!(after.movement, None, "once");
+        assert!(!after.movement_press);
     }
 
     #[test]

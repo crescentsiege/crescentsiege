@@ -268,6 +268,18 @@ impl Casts {
             .any(|cast| cast.own_cast_action(own, store, profile))
     }
 
+    /// TST-051A item 3 (Q-2383): whether the overlay `serial` of the own figure `own` plays the action of an own cast
+    /// the player asked for (one sent with its `seq`, by a skill's key), not an automatic cast of auto-attack's
+    /// (SKS-039), which the server announces without one, nor an item's.
+    #[cfg(feature = "dev")]
+    pub(crate) fn requested_own_action(&self, own: Option<EntityId>, serial: u64) -> bool {
+        self.active.values().any(|cast| {
+            Some(cast.caster) == own
+                && cast.seq.is_some()
+                && (cast.overlay == Some(serial) || cast.cast_overlay == Some(serial))
+        })
+    }
+
     /// SKC-035 (Q-2319, Q-2385): auto-attack switching on empties the queue.
     pub(crate) fn empty_queue(&mut self) {
         self.queued = None;
@@ -441,6 +453,12 @@ impl FrontRuntime {
         };
         let Some(caster) = world.store.own() else { return };
         let seq = world.skills.next_sequence();
+        // SKC-051, SKS-035 (Q-2537): a main cast with a cast time sends its movement stop on the wire before its
+        // `SkillCast`, so the server starts the cast where the stop leaves the player and the stop never fails it.
+        let stop_first = main && cast_time > 0.0;
+        if stop_first {
+            self.stop_for_own_cast(caster);
+        }
         let message = ClientMessage::SkillCast {
             seq,
             skill: trigger.skill,
@@ -469,6 +487,7 @@ impl FrontRuntime {
             seq: Some(seq),
             main,
             predicted: predict && main,
+            movement_stopped: stop_first,
             instant: cast_time <= 0.0,
             fire_fraction: timing.map_or(1.0, |timing| timing.fire_at),
             fire_delay: timing.map_or(0.0, |timing| timing.fire_delay),
@@ -781,17 +800,12 @@ impl FrontRuntime {
         let main = active.main;
         let own = world.store.own() == Some(caster);
         let first = !std::mem::replace(&mut active.prepared, true);
+        // SKC-051 (Q-2537): a requested cast with a cast time has sent its stop before its `SkillCast`
+        // (`send_checked_skill`); an item's cast, or one whose cast time only the server's `SkillCastStart` gives,
+        // stops here.
         let stop_moving = own && main && !std::mem::replace(&mut active.movement_stopped, true);
         if stop_moving {
-            world.store.leave_skill_sit(caster);
-            let mut messages = Vec::new();
-            if let Some(controls) = &mut self.world_controls {
-                controls.stop_for_skill(now, &mut messages);
-            }
-            for message in messages {
-                let _ = self.send_world(message);
-            }
-            self.sync_world_placement();
+            self.stop_for_own_cast(caster);
         }
         if first {
             self.start_skill_music(token);
@@ -813,6 +827,23 @@ impl FrontRuntime {
         }
         self.start_caster_effect(token, confirmed);
         self.update_skill_lock();
+    }
+
+    /// SKC-051 (Q-2537): the own main cast's movement stop: sitting is left (the figure's and the controls', with
+    /// `Posture`), the player stops and the stop is reported, and the placement follows.
+    fn stop_for_own_cast(&mut self, caster: EntityId) {
+        let now = self.time.now;
+        if let Some(world) = &mut self.world_entities {
+            world.store.leave_skill_sit(caster);
+        }
+        let mut messages = Vec::new();
+        if let Some(controls) = &mut self.world_controls {
+            controls.stop_for_skill(now, &mut messages);
+        }
+        for message in messages {
+            let _ = self.send_world(message);
+        }
+        self.sync_world_placement();
     }
 
     fn fire_skill(&mut self, token: u32, landing: Option<f32>) {

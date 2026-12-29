@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use cs_proto::{
     EntityId, EntityStatus, EntityStatuses, Role, ServerMessage, SkillCode, SkillInterruptedReason,
@@ -84,6 +85,11 @@ pub(super) struct Schedule {
     pub(super) cast: u32,
     #[serde(default)]
     tail: u64,
+    /// How far into the tick it was put on the status started, in seconds: its periodic ticks and
+    /// its end count from that moment, as everything timed from a fire does (SKS-034, Q-2534).
+    /// Zero for one put on in a tick, and in a payload saved before it was kept.
+    #[serde(default)]
+    lead: f64,
 }
 
 impl Schedule {
@@ -96,6 +102,7 @@ impl Schedule {
             mp: stat == EffectStat::Mp,
             cast,
             tail: 0,
+            lead: 0.0,
         }
     }
 
@@ -103,9 +110,18 @@ impl Schedule {
         (0.05..=600.0).contains(&self.interval)
             && (1..=10_000).contains(&self.count)
             && (1..=self.count + 1).contains(&self.next)
+            && self.lead.is_finite()
+            && self.lead >= 0.0
     }
 
+    /// The ticks from the tick it was put on to its `index`th periodic tick: the first boundary
+    /// at or after its start + `index` intervals (SKS-054; from the fire's own moment, SKS-034,
+    /// Q-2534).
     fn offset(self, index: u16, hz: u16) -> u32 {
+        if self.lead > 0.0 {
+            let ticks = super::super::npc::ticks(self.lead + self.interval * f64::from(index), hz);
+            return u32::try_from(ticks).unwrap_or(u32::MAX);
+        }
         let ticks = self.interval * f64::from(hz) * f64::from(index);
         let nearest = ticks.round();
         if (ticks - nearest).abs() <= ticks * f64::EPSILON * 2.0 {
@@ -211,11 +227,17 @@ impl LiveStatus {
         .unwrap_or_default()
     }
 
-    fn new(id: u32, incoming: PendingStatus, hz: u16) -> Self {
+    /// A new instance put on `moment` into the current tick (zero in a tick): its end and its
+    /// periodic ticks count from that moment, on the first boundary at or after it + their time
+    /// (SKS-034, Q-2534).
+    fn new(id: u32, mut incoming: PendingStatus, moment: Duration, hz: u16) -> Self {
+        if let Some(schedule) = &mut incoming.schedule {
+            schedule.lead = moment.as_secs_f64();
+        }
         let total = (incoming.duration >= 0.0).then_some(incoming.duration);
         let time = total.map(|duration| {
             StatusDuration::from_ticks(incoming.schedule.map_or_else(
-                || super::ticks(duration, hz),
+                || super::ticks_from(moment, duration, hz),
                 |schedule| u64::from(schedule.offset(schedule.count, hz)),
             ))
         });
@@ -671,7 +693,7 @@ impl Zone {
         if let Some(timers) = self.status_timers_mut(target) {
             timers.advance(now);
         }
-        let status = LiveStatus::new(id, incoming, self.hz);
+        let status = LiveStatus::new(id, incoming, self.landing_moment, self.hz);
         let instant = status.saved.time.is_some_and(|time| time.ticks == 0);
         self.change_statuses(target, &remove, Some(status));
         if instant {
@@ -1257,6 +1279,86 @@ mod tests {
         assert_eq!(schedule(0.5, 4, 1).offset(3, 20), 30);
         assert!((schedule(0.5, 4, 1).duration() - 2.0).abs() < 1e-9);
         assert!((schedule(3.0, 5, 1).duration() - 15.0).abs() < 1e-9);
+    }
+
+    /// SKS-034, SKS-054 (Q-2534): a status put on part-way into a tick (at a fire's own moment)
+    /// counts its periodic ticks and its end from that moment: each on the first boundary at or
+    /// after it + its time. On the boundary they keep their ticks; a schedule saved before the
+    /// moment was kept reads as one put on at the boundary.
+    #[test]
+    fn sks_034_q_2534_a_status_counts_from_the_moment_it_is_put_on() {
+        let ms = Duration::from_millis;
+        let pending = |duration, schedule| PendingStatus {
+            status: 1,
+            skill: Some(3),
+            item: None,
+            beneficial: false,
+            duration,
+            modifiers: Vec::new(),
+            source: EffectSource::default(),
+            schedule,
+            form: None,
+            relation: Relation::Enemy,
+        };
+        let ticks = |status: &LiveStatus| status.saved.time.map(|time| time.ticks);
+        let offsets = |status: &LiveStatus| {
+            let schedule = status.schedule.unwrap();
+            (1..=schedule.count)
+                .map(|index| schedule.offset(index, 20))
+                .collect::<Vec<_>>()
+        };
+        // Its end: 0.5 s from the boundary is 10 ticks; from 17 ms in, 11; from 45 ms in, 0.51 s is 12.
+        assert_eq!(
+            ticks(&LiveStatus::new(1, pending(0.5, None), Duration::ZERO, 20)),
+            Some(10)
+        );
+        assert_eq!(
+            ticks(&LiveStatus::new(1, pending(0.5, None), ms(17), 20)),
+            Some(11)
+        );
+        assert_eq!(
+            ticks(&LiveStatus::new(
+                1,
+                pending(f64::from(0.51_f32), None),
+                ms(45),
+                20
+            )),
+            Some(12)
+        );
+        // Untimed stays untimed; no time ends at once.
+        assert_eq!(ticks(&LiveStatus::new(1, pending(-1.0, None), ms(17), 20)), None);
+        assert_eq!(
+            ticks(&LiveStatus::new(1, pending(0.0, None), ms(17), 20)),
+            Some(0)
+        );
+
+        // Its periodic ticks: 0.5 s apart from the boundary on 10, 20; from 17 ms in on 11, 21,
+        // which is also its end; 0.51 s apart from 17 ms in on 11, 21.
+        let periodic = |interval, count, moment| {
+            LiveStatus::new(1, pending(1.0, Some(schedule(interval, count, 1))), moment, 20)
+        };
+        let boundary = periodic(0.5, 2, Duration::ZERO);
+        assert_eq!((offsets(&boundary), ticks(&boundary)), (vec![10, 20], Some(20)));
+        let late = periodic(0.5, 2, ms(17));
+        assert_eq!((offsets(&late), ticks(&late)), (vec![11, 21], Some(21)));
+        assert!(!late.due(20));
+        let fraction = periodic(0.51, 2, ms(17));
+        assert_eq!((offsets(&fraction), ticks(&fraction)), (vec![11, 21], Some(21)));
+        // The 0.125 s steps of SKS-054 from 17 ms in: 0.142, 0.267, 0.392, 0.517 s.
+        assert_eq!(offsets(&periodic(0.125, 4, ms(17))), [3, 6, 8, 11]);
+
+        // A payload saved before the moment was kept: a schedule from the boundary.
+        let saved: Schedule = serde_json::from_str(
+            r#"{"interval":0.5,"count":2,"next":1,"change":-5,"mp":false,"cast":3,"tail":0}"#,
+        )
+        .unwrap();
+        assert_eq!((saved.offset(1, 20), saved.offset(2, 20)), (10, 20));
+        assert!(saved.valid());
+        let mut negative = saved;
+        negative.lead = -0.1;
+        assert!(!negative.valid());
+        negative.lead = f64::INFINITY;
+        assert!(!negative.valid());
     }
 
     /// SKS-054, SKS-091: with real time, the ticks that fell due while logged out are skipped,

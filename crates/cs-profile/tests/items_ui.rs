@@ -1324,3 +1324,86 @@ fn iwn_070a_q2499_storage_search_controls_are_optional() {
         assert!(!bindings.missing.contains(search), "{search} is optional");
     }
 }
+
+// IWN-021A (Q-2538): `iwn.inventory.search_text` and `.search_title` in `profile/ui/items.toml` are optional string
+// IDs, unset (empty) by default.
+#[test]
+fn iwn_021a_q2538_inventory_search_texts_are_optional_string_ids() {
+    let defaults = load(&source("")).unwrap();
+    for key in ["iwn.inventory.search_text", "iwn.inventory.search_title"] {
+        assert_eq!(defaults.get(key), Some(&cs_profile::ProfileValue::Unset), "{key}");
+    }
+    let loaded = load(&source(
+        "[iwn.inventory]\nsearch_text = 'fixture.search.text'\nsearch_title = 'fixture.search.title'",
+    ))
+    .unwrap();
+    assert_eq!(
+        loaded.str("iwn.inventory.search_text"),
+        Some("fixture.search.text")
+    );
+    assert_eq!(
+        loaded.str("iwn.inventory.search_title"),
+        Some("fixture.search.title")
+    );
+    let empty = load(&source("[iwn.inventory]\nsearch_text = ''\nsearch_title = ''")).unwrap();
+    assert_eq!(empty.str("iwn.inventory.search_text"), None);
+    for (key, value) in [
+        ("search_text", "7"),
+        ("search_title", "['fixture.search.title']"),
+        ("search_text", "'Not An Id'"),
+    ] {
+        let error = load(&source(&format!("[iwn.inventory]\n{key} = {value}"))).unwrap_err();
+        assert!(
+            error.problems.iter().any(|problem| problem.file == items_ui::FILE
+                && problem
+                    .key
+                    .as_deref()
+                    .is_some_and(|found| found.starts_with(&format!("iwn.inventory.{key}")))),
+            "{key} = {value}: {error}"
+        );
+    }
+}
+
+// IWN-021A (Q-2538): `inventory` binds `btn_search` (a button) as an optional control; a layout without it misses
+// nothing for it.
+#[test]
+fn iwn_021a_q2538_inventory_search_button_is_optional() {
+    use cs_formats::layout;
+    use cs_profile::engine::items_ui::layouts::Layouts;
+
+    let layout = layout::read(
+        br#"
+        format = 1
+        design_size = [100, 100]
+        [root]
+        id = "root"
+        kind = "window"
+        rect = [0, 0, 100, 100]
+        [[root.children]]
+        id = "btn_search"
+        kind = "button"
+        rect = [50, 0, 70, 20]
+    "#,
+    )
+    .unwrap();
+    let profile = load(&source("")).unwrap();
+    let layouts = Layouts::new(&profile, |_| None);
+    let bindings = layouts.resolve("inventory", &layout.root);
+    assert_eq!(bindings.controls["btn_search"], [vec![0]]);
+    assert!(!bindings.missing.contains("btn_search"));
+    assert!(bindings.missing.contains("btn_close"), "{:?}", bindings.missing);
+    let bare = layout::read(
+        br#"
+        format = 1
+        design_size = [100, 100]
+        [root]
+        id = "root"
+        kind = "window"
+        rect = [0, 0, 100, 100]
+    "#,
+    )
+    .unwrap();
+    let bindings = layouts.resolve("inventory", &bare.root);
+    assert!(!bindings.controls.contains_key("btn_search"));
+    assert!(!bindings.missing.contains("btn_search"), "btn_search is optional");
+}

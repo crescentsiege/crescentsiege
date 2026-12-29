@@ -451,7 +451,7 @@ async fn t_war_10_report_votes_set_durable_standing() {
     report(&mut alice, "Bobby", "  repeated disruption  ", Code::Ok).await;
     assert!(
         matches!(next(&mut bobby, |msg| matches!(msg, S::Reported(_))).await,
-        S::Reported(reported) if reported.charge == "repeated disruption")
+        S::Reported(reported) if reported.charge == "repeated disruption" && reported.reporter == "Alice")
     );
     report(&mut alice, "Bobby", "second filing", Code::Already).await;
     assert!(reports(&mut alice, 1, Code::NotAllowed).await.is_empty());

@@ -2411,5 +2411,110 @@ fn hud_115_q_2483_clan_alliance_and_chief_lines_are_sent_by_button_and_prefix() 
     }
 }
 
+/// CSC-025 (Q-2425): [`layout_source`] with `clans.window` and its window `clan_window`: three member rows
+/// `group_row{N}`, each its button `btn_select` and its texts `text_duty`, `text_character` and `text_level`.
+fn clan_window_source() -> MemorySource {
+    let mut social = String::from(SOCIAL);
+    let mut children = String::new();
+    for row in 0..3 {
+        let top = 30 + row * 20;
+        write!(
+            social,
+            "\n[[clans.window.rows]]\ngroup='group_row{row}'\nselect='group_row{row}/btn_select'\n\
+             duty='group_row{row}/text_duty'\nname='group_row{row}/text_character'\nlevel='group_row{row}/text_level'\n"
+        )
+        .unwrap();
+        write!(
+            children,
+            "[[root.children]]\nkind='window'\nid='group_row{row}'\nrect=[10,{top},300,{bottom}]\n\
+             [[root.children.children]]\nkind='button'\nid='btn_select'\nrect=[0,0,290,20]\n\
+             [[root.children.children]]\nkind='text'\nid='text_duty'\nrect=[0,0,60,20]\nfont={{role='ui',size=12}}\n\
+             [[root.children.children]]\nkind='text'\nid='text_character'\nrect=[60,0,200,20]\nfont={{role='ui',size=12}}\n\
+             [[root.children.children]]\nkind='text'\nid='text_level'\nrect=[200,0,290,20]\nfont={{role='ui',size=12}}\n",
+            bottom = top + 20
+        )
+        .unwrap();
+    }
+    let mut source = layout_source(&social);
+    source.insert(
+        "ui/clans/clan_window.cslayout",
+        format!(
+            "format=1\ndesign_size=[800,600]\n[root]\nid='clan_window'\nkind='window'\nrect=[0,0,320,120]\n{children}"
+        )
+        .into_bytes(),
+    );
+    let mut registry: toml::Table = toml::from_str(
+        std::str::from_utf8(
+            &source
+                .read(registry::ASSET_ID, cs_profile::MAX_FILE_BYTES)
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    registry.insert(
+        "clan_window".into(),
+        toml::from_str::<toml::Table>(
+            "layout='ui/clans/clan_window.cslayout'\nplace={anchor={edge='top-left',offset=[400,100]}}",
+        )
+        .unwrap()
+        .into(),
+    );
+    source.insert(
+        registry::ASSET_ID,
+        toml::to_string(&registry).unwrap().into_bytes(),
+    );
+    source
+}
+
+/// CSC-025 (Q-2425), UIS-035A: with five members in three rows, the wheel over the rows scrolls them by one while
+/// the clan window has the focus.
+#[test]
+fn csc_025_q2425_clan_window_rows_follow_the_wheel_while_the_window_has_the_focus() {
+    let members = ["Aster", "Birch", "Cedar", "Dune", "Elm"]
+        .map(|name| ClanMember {
+            name: name.into(),
+            duty: 1,
+            level: 23,
+            class: 1,
+            online: true,
+            last_online: None,
+            note: String::new(),
+        })
+        .to_vec();
+    let script = WorldScript::new(OWN).at(0, clan(2, 2, 0, false, "")).on_send(
+        Request::ClanMembersRequest {},
+        [(0, Reply::ClanMembers { max: 50, members })],
+    );
+    let (mut front, mut clock, _recording) = movement_session_from(script, &clan_window_source(), tables);
+    clock.run(&mut front);
+    open_page(&mut front, &mut clock);
+    let names = |front: &FrontRuntime| {
+        (0..3)
+            .map(|row| text(front, "clan_window", &format!("group_row{row}/text_character")).to_owned())
+            .collect::<Vec<_>>()
+    };
+    run_until(&mut front, &mut clock, |front| names(front)[0] == "Aster");
+    assert!(visible(&front, "clan_window"));
+    assert_eq!(names(&front), ["Aster", "Birch", "Cedar"]);
+    let id = window(&front, "clan_window");
+    front.ui.windows.focus(id);
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.focused(), Some(id));
+    let [l, t, r, b] = ui_node(&front, "clan_window", "group_row1/text_character").rect;
+    front.queue_input(InputEvent::CursorMoved(CursorPosition {
+        x: f64::from(l + r) / 2.0,
+        y: f64::from(t + b) / 2.0,
+    }));
+    front.queue_input(InputEvent::Wheel(WheelSteps {
+        x: 0.0,
+        y: -1.0,
+        source: cs_platform::input::WheelSource::Lines,
+    }));
+    clock.run(&mut front);
+    assert_eq!(front.ui.windows.focused(), Some(id));
+    assert_eq!(names(&front), ["Birch", "Cedar", "Dune"]);
+}
+
 #[path = "m11_symbols_rankings.rs"]
 mod symbols_rankings;

@@ -568,16 +568,9 @@ impl ClientInput {
             && !trade_blocks
             && !visible(&ui.windows, &self.blocking_windows);
         let typing = ui.typing_chat_or_command();
-        let text_entry_focused = if typing {
-            true
-        } else if let Some(message) = ui.messages.focused() {
-            ui.box_keys_enabled && message.tree.focused_entry().is_some()
-        } else {
-            ui.windows
-                .focused_target()
-                .and_then(|id| ui.windows.window(id))
-                .is_some_and(|window| window.tree.focused_entry().is_some())
-        };
+        // UIS-050A (Q-2532): while any entry has the text focus, a box's or another window's under a box, no
+        // character key reaches the bindings.
+        let text_entry_focused = ui.entry_has_text_focus();
         let context = ActionContext {
             world_handlers: world_handlers && self.focused,
             text_entry_focused,

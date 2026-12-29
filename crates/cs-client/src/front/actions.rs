@@ -274,6 +274,7 @@ impl FrontRuntime {
         let behaviour = posted.behaviour;
         self.close_box(role);
         if self.skill_reset_box_answer(role, answer)
+            || self.item_search_answer(role, answer, text.as_deref())
             || self.item_box_answer(role, answer)
             || self.nqp_service_box(role, answer)
             || self.party_box_answer(role, answer)

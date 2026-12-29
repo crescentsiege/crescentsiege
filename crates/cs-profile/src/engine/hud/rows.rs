@@ -2021,7 +2021,7 @@ mod tests {
 
     // UIS-035A (Q-2408): no window binds a list to rows by default; rows read in order, an empty button, group or
     // `select` is none, and a list binding the window does not have, an empty label, no rows or more than 32 are
-    // refused.
+    // refused. Q-2482: a row's marks read by state, each inside its group, at most 8.
     #[test]
     fn uis_035a_q2408_row_lists_read_with_defaults_and_refuse_bad_rows() {
         use super::super::{ListRow, list_rows};
@@ -2043,11 +2043,13 @@ mod tests {
                     label: "group_0/text_msg".into(),
                     button: Some("group_0/btn".into()),
                     group: Some("group_0".into()),
+                    marks: Default::default(),
                 },
                 ListRow {
                     label: "group_1/text_msg".into(),
                     button: None,
                     group: None,
+                    marks: Default::default(),
                 },
             ]
         );
@@ -2070,6 +2072,20 @@ mod tests {
             list_rows(&friends, "friends", "List_Blocked").unwrap().select,
             None
         );
+        // Q-2482: a row's marks read by state; an empty path is no mark; without marks a row has none.
+        let marked = load_hud(
+            "windows.friends.rows.List_Friends={rows=[{label='row_0/name',group='row_0',\
+             marks={online='row_0/icon_on',party='ROW_0/icon_party',offline=''}},{label='row_1/name'}]}",
+        )
+        .unwrap();
+        let marked = list_rows(&marked, "friends", "List_Friends").unwrap();
+        assert_eq!(
+            marked.rows[0].marks,
+            [("online", "row_0/icon_on"), ("party", "ROW_0/icon_party")]
+                .map(|(state, path)| (state.to_owned(), path.to_owned()))
+                .into()
+        );
+        assert!(marked.rows[1].marks.is_empty());
         let lists = crate::engine::ui_bindings::list_bindings();
         assert!(lists["friends"].contains("List_Friends") && lists["mail_address"].contains("list_address"));
         assert!(!lists.contains_key("hp_bar"), "{lists:?}");
@@ -2109,6 +2125,37 @@ mod tests {
             (
                 &format!("windows.warp_list.rows.list_warps={{rows=[{many}]}}"),
                 "windows.warp_list.rows",
+            ),
+            // Q-2482: a mark lies inside its row's group, so a row with marks has one; at most 8 marks.
+            (
+                "windows.friends.rows.List_Friends={rows=[{label='row_0/name',marks={online='row_0/icon'}}]}",
+                "a mark must be a control inside the row's group",
+            ),
+            (
+                "windows.friends.rows.List_Friends={rows=[{label='row_0/name',group='row_0',marks={online='row_1/icon'}}]}",
+                "a mark must be a control inside the row's group",
+            ),
+            (
+                "windows.friends.rows.List_Friends={rows=[{label='row_0/name',group='row_0',marks={online='row_0'}}]}",
+                "a mark must be a control inside the row's group",
+            ),
+            (
+                "windows.friends.rows.List_Friends={rows=[{label='row_0/name',group='row_0',marks={online='row_0//icon'}}]}",
+                "invalid control path",
+            ),
+            (
+                "windows.friends.rows.List_Friends={rows=[{label='row_0/name',group='row_0',marks={' '='row_0/icon'}}]}",
+                "empty state",
+            ),
+            (
+                &format!(
+                    "windows.friends.rows.List_Friends={{rows=[{{label='row_0/name',group='row_0',marks={{{}}}}}]}}",
+                    (0..9)
+                        .map(|i| format!("s{i}='row_0/m{i}'"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                "windows.friends.rows",
             ),
         ] {
             let error = load_hud(values).unwrap_err();

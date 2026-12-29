@@ -14,7 +14,7 @@ use crate::{
         messages::{ClientMessage, SessionRole},
         session::{SessionError, SessionEvent, SessionPort},
     },
-    net::NetSessionPort,
+    net::{NetSessionPort, SEQUENCE_TRACE},
     session::{
         m10, m11, m13,
         messages::{ClientMessage as WorldRequest, EntityId},
@@ -105,6 +105,11 @@ fn described(event: &SessionEvent) -> Option<String> {
     }
 }
 
+/// TST-050: a time on the sequence's clock as the sequence trace shows it; before the session's start, none.
+fn trace_time(t: Option<f64>) -> String {
+    t.map_or_else(|| "-".to_owned(), |t| format!("{t:.4} s"))
+}
+
 /// How long the link waits for the client to send its requests, or for the server's marker.
 const SYNC_WAIT: Duration = Duration::from_secs(10);
 
@@ -184,6 +189,17 @@ impl Link {
         pump.advance_to(front)?;
         self.follow(pump.as_ref())?;
         let boundary = self.deliver(pump.as_ref())?;
+        // TST-050: the frame's place on the sequence's clock, the server's and the network thread's, which puts the
+        // sequence trace's network lines on the sequence's clock.
+        if tracing::enabled!(target: SEQUENCE_TRACE, tracing::Level::DEBUG) {
+            tracing::debug!(
+                target: SEQUENCE_TRACE,
+                "frame {step}: sequence {}, server {:.4} s, network {:.4} s",
+                trace_time(self.t),
+                pump.now().as_secs_f64(),
+                self.port.trace_clock(),
+            );
+        }
         if tracing::enabled!(target: SYNC_LOG, tracing::Level::DEBUG) {
             let received: Vec<_> = self.synced.iter().skip(before).filter_map(described).collect();
             tracing::debug!(
@@ -323,6 +339,12 @@ impl Link {
     pub fn start(&mut self) {
         self.received.clear();
         self.t = Some(0.0);
+        // TST-050: the sequence clock's offset from the trace's network clock, once at its start.
+        tracing::debug!(
+            target: SEQUENCE_TRACE,
+            "sequence 0.0000 s: network {:.4} s",
+            self.port.trace_clock(),
+        );
     }
 
     pub fn time(&mut self, t: f64) {
@@ -763,6 +785,10 @@ impl SessionPort for Port {
 
     fn send_world(&mut self, message: WorldRequest) -> std::result::Result<(), SessionError> {
         let mut link = self.0.borrow_mut();
+        // TST-050: when the client sends each request (SkillCast, AttackStart, SkillCancel, MoveInput, ...).
+        if tracing::enabled!(target: SEQUENCE_TRACE, tracing::Level::DEBUG) {
+            tracing::debug!(target: SEQUENCE_TRACE, "sequence {}: sends {message:?}", trace_time(link.t));
+        }
         link.observe(Direction::Out, &message);
         let attack = matches!(message, WorldRequest::AttackStart { .. });
         let heading = match &message {
@@ -817,6 +843,15 @@ impl SessionPort for Port {
         let mut link = self.0.borrow_mut();
         loop {
             let event = link.queued.pop_front().or_else(|| link.receive())?;
+            // TST-050: when the frame takes each server message, which it applies as it polls.
+            if tracing::enabled!(target: SEQUENCE_TRACE, tracing::Level::DEBUG) {
+                tracing::debug!(
+                    target: SEQUENCE_TRACE,
+                    "sequence {}: frame takes {}",
+                    trace_time(link.t),
+                    crate::net::traced(&event),
+                );
+            }
             if !link.suppress_item_spawns
                 || !matches!(
                     event,
@@ -1195,6 +1230,80 @@ mod tests {
                 })
             ),
             "the step boundary did not take the event"
+        );
+    }
+
+    /// The [`SEQUENCE_TRACE`] lines logged on this thread while `run` runs, with every other target off.
+    fn sequence_trace(run: impl FnOnce()) -> Vec<String> {
+        struct Lines(std::sync::Mutex<Vec<String>>);
+        struct Message(String);
+
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        impl tracing::Subscriber for Lines {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == SEQUENCE_TRACE
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                if let Ok(mut lines) = self.0.lock() {
+                    lines.push(message.0);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let lines = std::sync::Arc::new(Lines(std::sync::Mutex::new(Vec::new())));
+        tracing::subscriber::with_default(std::sync::Arc::clone(&lines), run);
+        lines.0.lock().map(|lines| lines.clone()).unwrap_or_default()
+    }
+
+    /// TST-050: under the `sequence_trace` target at debug level, the link logs the sequence clock's offset from the
+    /// network clock at its start, each request the client sends and each server message the frame takes with its
+    /// time on the sequence's clock, and at each frame's boundary the frame's place on the sequence's, the server's and
+    /// the network clock.
+    #[test]
+    fn tst_050_the_sequence_trace_gives_the_link_s_times_on_the_sequence_clock() {
+        let link = unconnected_link();
+        link.borrow_mut().pump = Some(Rc::new(Held));
+        let mut port = Port(link.clone());
+        let lines = sequence_trace(|| {
+            link.borrow_mut().start();
+            link.borrow_mut().time(1.5);
+            // Not connected: the send fails, but the request is traced.
+            let _ = port.send_world(WorldRequest::AttackStop);
+            link.borrow_mut()
+                .queued
+                .push_back(SessionEvent::WorldMessage(ServerMessage::Death {
+                    id: 7,
+                    killer: None,
+                }));
+            assert!(port.poll().is_some());
+            link.borrow_mut().sync(3, Duration::ZERO).unwrap();
+        });
+        let has = |start: &str| lines.iter().any(|line| line.starts_with(start));
+        assert!(has("sequence 0.0000 s: network "), "{lines:?}");
+        assert!(has("sequence 1.5000 s: sends AttackStop"), "{lines:?}");
+        assert!(
+            has("sequence 1.5000 s: frame takes Death { id: 7, killer: None }"),
+            "{lines:?}"
+        );
+        assert!(
+            has("frame 3: sequence 1.5000 s, server 0.0000 s, network "),
+            "{lines:?}"
         );
     }
 }

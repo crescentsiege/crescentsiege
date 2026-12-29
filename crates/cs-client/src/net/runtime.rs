@@ -273,7 +273,18 @@ async fn session(
                         test_hold();
                         let bytes = message_bytes(&message, handle.protocol_minor(), &mut scratch);
                         match state.receive(role, handle, message) {
-                            Ok(Some(event)) => held = offer(shared, event, bytes),
+                            Ok(Some(event)) => {
+                                // TST-050: when the network thread received it, on the trace's network clock.
+                                if tracing::enabled!(target: super::SEQUENCE_TRACE, tracing::Level::DEBUG) {
+                                    tracing::debug!(
+                                        target: super::SEQUENCE_TRACE,
+                                        "network {:.4} s: received {}",
+                                        shared.trace_clock(now()),
+                                        super::traced(&event),
+                                    );
+                                }
+                                held = offer(shared, event, bytes);
+                            }
                             Ok(None) => {}
                             Err(reason) => {
                                 handle.close(reason);

@@ -1828,3 +1828,98 @@ fn q2247_iwn_006_an_inventory_move_falls_through_until_the_inventory_opens_again
         "a new opening shows 1 again"
     );
 }
+
+/// IWN-021A (Q-2538): the optional search button, beside the window's own controls.
+const SEARCH_LAYOUT: &str = r"[[root.children]]
+id='btn_search'
+kind='button'
+rect=[120,5,140,25]
+";
+
+impl Fixture {
+    /// One frame with a click on `role`, returning the effects of the inventory's input.
+    fn click_effects(&mut self, role: &str) -> Vec<Effect> {
+        let options = Options::from_profile(&self.profile);
+        let data = Data {
+            profile: &self.profile,
+            item_profile: None,
+            tables: &self.tables,
+            catalog: &self.catalog,
+            language: "en",
+            player: &self.player,
+            rows: &self.rows,
+            options: &options,
+        };
+        let ui = &mut self.ui.windows;
+        self.inventory
+            .before_input(&mut self.core, ui, &self.windows, &data);
+        let frame = UiFrame {
+            events: vec![UiEvent::Click {
+                node: self.windows.control(ui, NAME, role).unwrap(),
+            }],
+            ..UiFrame::default()
+        };
+        let merchants = Merchants::new(&self.profile);
+        let input = Input {
+            frame: &frame,
+            target: None,
+            merchants: &merchants,
+        };
+        self.inventory
+            .input(&mut self.core, ui, &self.windows, &data, input)
+    }
+}
+
+/// IWN-021A (Q-2538): `btn_search` posts an `ok` box with an entry, its text `iwn.inventory.search_text` and title
+/// `iwn.inventory.search_title`, both empty when unset. A layout without the button binds as before.
+#[test]
+fn iwn_021a_q2538_btn_search_posts_the_search_box() {
+    let keys = "[iwn.inventory]\nsearch_text='items.search.text'\nsearch_title='items.search.title'";
+    let mut fixture = Fixture::build([150, 140, 290, 300], "", keys, SEARCH_LAYOUT);
+    let table = cs_formats::strings::parse_source(
+        "en",
+        "items",
+        b"items.search.text = 'Find items'\nitems.search.title = 'Search'",
+    )
+    .unwrap();
+    fixture
+        .catalog
+        .insert(
+            "strings/en/items.csstr",
+            cs_formats::strings::write(&table).unwrap(),
+        )
+        .unwrap();
+    let effects = fixture.click_effects("btn_search");
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::EntryBox { id: SEARCH_BOX, text, title: Some(title) }]
+                if text == "Find items" && title == "Search"
+        ),
+        "{effects:?}"
+    );
+    let mut fixture = Fixture::build([150, 140, 290, 300], "", "[iwn]\n", SEARCH_LAYOUT);
+    let effects = fixture.click_effects("btn_search");
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::EntryBox { id: SEARCH_BOX, text, title: None }] if text.is_empty()
+        ),
+        "{effects:?}"
+    );
+    assert!(
+        !fixture
+            .windows
+            .missing()
+            .any(|(_, control)| control == "btn_search")
+    );
+    let without = Fixture::new([150, 140, 290, 300], "");
+    assert!(
+        without
+            .windows
+            .control(&without.ui.windows, NAME, "btn_search")
+            .is_none()
+    );
+    let missing: Vec<_> = without.windows.missing().collect();
+    assert_eq!(missing, fixture.windows.missing().collect::<Vec<_>>());
+}

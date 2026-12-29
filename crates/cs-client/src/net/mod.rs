@@ -40,6 +40,26 @@ use crate::{
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// TST-050: the `tracing` target of a played sequence's message times, at debug level
+/// (`CS_CAPTURE_LOG=sequence_trace=debug`): the requests the client sends and the frame that takes each server
+/// message, on the sequence's clock, and each server message the network thread receives, on the network clock
+/// ([`NetSessionPort::trace_clock`]), which the replay's lines put beside the sequence's clock at each frame.
+pub const SEQUENCE_TRACE: &str = "sequence_trace";
+
+/// TST-050: an event as the sequence trace shows it: a login-role message by name only (it may carry a ticket), a world
+/// message whole.
+pub(crate) fn traced(event: &SessionEvent) -> String {
+    match event {
+        SessionEvent::Message { message, .. } => format!("{message:?}")
+            .split([' ', '(', '{'])
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+        SessionEvent::WorldMessage(message) => format!("{message:?}"),
+        event => format!("{event:?}"),
+    }
+}
+
 type WireRequest = cs_proto::ClientMessage;
 
 /// The frame-loop end of the network session. The runtime thread owns all sockets.
@@ -66,6 +86,9 @@ pub struct NetSessionPort {
     /// A capture replay's virtual clock, which the network thread keeps in place of the wall clock (Q-2028).
     #[cfg(feature = "dev")]
     clock: Option<VirtualClock>,
+    /// TST-050: the start of the network clock of the sequence trace ([`Self::trace_clock`]): the virtual clock's start
+    /// in a capture replay, so the clock reads the embedded server's time, else the port's start.
+    epoch: Instant,
 }
 
 /// Q-2028 (REF-030, NET-031): the network thread's clock in a capture replay. Its runtime's Tokio clock is paused and
@@ -121,6 +144,8 @@ struct Shared {
     /// Tests of ENG-049: the network thread panics once the connection is up.
     #[cfg(test)]
     panic_when_connected: std::sync::atomic::AtomicBool,
+    /// TST-050: the start of the sequence trace's network clock, the port's ([`NetSessionPort::trace_clock`]).
+    epoch: Instant,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -138,7 +163,13 @@ impl Shared {
             minor: AtomicU16::new(0),
             #[cfg(test)]
             panic_when_connected: std::sync::atomic::AtomicBool::new(false),
+            epoch: Instant::now(),
         }
+    }
+
+    /// TST-050: seconds on the sequence trace's network clock at `now`, a time on the network thread's clock.
+    fn trace_clock(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.epoch).as_secs_f64()
     }
 
     fn recv(&self) -> MutexGuard<'_, RecvQueue<SessionEvent>> {
@@ -230,6 +261,12 @@ impl NetSessionPort {
         } else {
             (None, None)
         };
+        #[cfg(feature = "dev")]
+        let epoch = clock
+            .as_ref()
+            .map_or_else(Instant::now, |clock| clock.origin.into_std());
+        #[cfg(not(feature = "dev"))]
+        let epoch = Instant::now();
         let (start, connections) = mpsc::channel(4);
         let (notify_finished, finished) = thread_channel::channel();
         let wrong_state_requests = Arc::new(AtomicU64::new(0));
@@ -270,7 +307,14 @@ impl NetSessionPort {
             idle,
             #[cfg(feature = "dev")]
             clock,
+            epoch,
         })
+    }
+
+    /// TST-050: the sequence trace's network clock now, in seconds: the network thread's clock from the port's start,
+    /// which in a capture replay is the virtual clock (Q-2028), counted as the embedded server's.
+    pub fn trace_clock(&self) -> f64 {
+        self.now().saturating_duration_since(self.epoch).as_secs_f64()
     }
 
     /// REF-030 (Q-2023): waits until the network thread has run out of work, so that what reached its sockets is read
@@ -540,7 +584,9 @@ impl Drop for NetSessionPort {
 
 impl SessionPort for NetSessionPort {
     fn connect(&mut self, role: SessionRole, host: &str, port: u16) -> Result<(), SessionError> {
-        let shared = Arc::new(Shared::new(&self.config));
+        let mut shared = Shared::new(&self.config);
+        shared.epoch = self.epoch;
+        let shared = Arc::new(shared);
         let (cancel, cancelled) = oneshot::channel();
         self.start
             .as_ref()

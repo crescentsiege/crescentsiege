@@ -481,9 +481,11 @@ fn t_wkc_08_arena_exchange() {
 fn t_wkc_08_reports_and_questions_exchange() {
     exchange(
         vec![(
-            "type='reported',charge='Late to practice'",
+            "type='reported',reporter='Scout',charge='Late to practice',date='18446744073709551615'",
             S::Reported {
+                reporter: "Scout".into(),
                 charge: "Late to practice".into(),
+                date: u64::MAX,
             },
         )],
         vec![

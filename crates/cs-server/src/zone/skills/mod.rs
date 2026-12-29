@@ -49,6 +49,18 @@ pub(super) fn ticks(duration: f64, hz: u16) -> u64 {
     }
 }
 
+/// The ticks after the current one at which `duration` seconds from a moment `offset` into it
+/// have run: the first boundary at or after that moment + the duration, never rounded down
+/// (SKS-034, Q-2534: "the fire tick + ⌈x × 20⌉" counts from the fire's own moment). A moment on
+/// the boundary (offset zero) keeps [`ticks`]; no duration is no wait. Over a boundary by less
+/// than 10 µs, or a millionth of the time, counts as on it, as the cast times do (Q-2435).
+pub(super) fn ticks_from(offset: std::time::Duration, duration: f64, hz: u16) -> u64 {
+    if offset.is_zero() || duration.is_nan() || duration <= 0.0 {
+        return ticks(duration, hz);
+    }
+    super::npc::ticks(offset.as_secs_f64() + duration, hz).max(1)
+}
+
 fn seconds(ticks: u64, hz: u16) -> f32 {
     ticks as f32 / f32::from(hz)
 }

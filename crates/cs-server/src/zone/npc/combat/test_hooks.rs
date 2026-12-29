@@ -46,6 +46,11 @@ pub enum CombatTestCommand {
     /// The requests the zone handles from now until its next tick arrive this long after the
     /// current tick's boundary on the test clock (Q-2367); each tick sets it back to zero.
     RequestOffset(Duration),
+    /// Runs the zone's fire between ticks as its timer would this long after the current tick's
+    /// boundary on the test clock (SKS-034, Q-2534): each player main cast due by then fires at
+    /// that moment, its caster's waiting move reports applied first. Manual ticks only (they
+    /// have no timer of their own, so their casts otherwise fire on the boundary); `Applied`.
+    FireDue(Duration),
     /// Marks the player's inventory as waiting on an item transfer's write (or clears it), as a
     /// pending clan, rename or trade write does; item edits meanwhile answer `busy`.
     ItemTransferPending {
@@ -298,6 +303,13 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
         }
         CombatTestCommand::RequestOffset(offset) => {
             ctx.test_request_offset = offset;
+        }
+        CombatTestCommand::FireDue(offset) => {
+            if !ctx.simulation.manual_ticks() {
+                return None;
+            }
+            let now = ctx.tick_due.checked_add(offset)?;
+            ctx.fire_due_casts(Some(now)).await;
         }
         CombatTestCommand::ItemTransferPending { entity, pending } => {
             ctx.residents.get_mut(&entity)?.inventory.transfer_pending = pending;

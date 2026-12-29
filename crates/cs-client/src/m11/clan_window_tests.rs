@@ -333,9 +333,9 @@ fn csc_025_q2425_member_rows_show_columns_and_follow_the_wheel_and_selection() {
                 x: f64::from(l + r) / 2.0,
                 y: f64::from(t + b) / 2.0,
             }),
+            wheel: [0.0, -1.0],
             ..UiInput::default()
         },
-        camera_wheel: [0.0, -1.0],
         ..UiFrame::default()
     };
     f.front.clan_input(&wheel);

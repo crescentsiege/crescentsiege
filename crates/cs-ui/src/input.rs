@@ -24,6 +24,30 @@ impl KeyboardEvent {
         matches!(self, Self::Key(key)
             if key.state == ButtonState::Pressed && key.logical == LogicalKey::Named(NamedKey::Escape))
     }
+
+    /// UIS-050A (Q-2532): text, a character or dead key, or an editing key (the caret's Left and Right, Backspace,
+    /// Delete, Home, End), pressed or released: what reaches the entry with the text focus while a box is shown.
+    /// Enter and Escape are not among them; the box answers them (UIS-050).
+    pub(crate) fn types_into_entry(&self) -> bool {
+        match self {
+            Self::Text(_) => true,
+            Self::Key(key) => matches!(
+                key.logical,
+                LogicalKey::Character(_)
+                    | LogicalKey::Dead(_)
+                    | LogicalKey::Named(
+                        NamedKey::Space
+                            | NamedKey::Backspace
+                            | NamedKey::Delete
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                            | NamedKey::Home
+                            | NamedKey::End
+                    )
+            ),
+            Self::Modifiers(_) => false,
+        }
+    }
 }
 
 /// Input sampled once for a UI frame (UIS-001, UIS-010, UIS-050, UIS-061).

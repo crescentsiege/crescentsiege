@@ -4,13 +4,19 @@
 use cs_client::front::FrontRuntime;
 use cs_engine::frame::FrameLoop;
 use cs_formats::layout::{self, Entry, LayoutNode, NodeKind};
-use cs_platform::input::{CursorPosition, KeyCode, NamedKey};
+use cs_platform::input::{
+    ButtonState, CursorPosition, InputEvent, KeyCode, KeyEvent, LogicalKey, NamedKey, PhysicalKey,
+};
 use cs_profile::{MemorySource, ProfileSource};
-use cs_ui::{controls::ControlState, tree::ButtonVisual};
+use cs_ui::{
+    controls::ControlState,
+    message_box::{BoxControls, BoxRequest, BoxStyle},
+    tree::ButtonVisual,
+};
 
 use super::social_ui::{
-    SENT, area, button, click, click_at, control, entry, field, key, node, pane, requests, shown, source,
-    write,
+    SENT, area, button, click, click_at, control, entry, field, key, node, pane, point, requests, shown,
+    source, type_enter, type_keys, write,
 };
 use super::{ItemInst, LetterHead, LetterItem, LetterKind, M11, OWN, Reply, WorldScript};
 use crate::{Recording, movement_session_from};
@@ -730,4 +736,162 @@ fn csc_135_q2486_the_letter_hint_draws_while_the_letter_is_empty() {
         hint_glyphs(&mut front) > 0,
         "after Reply the empty letter shows the hint"
     );
+}
+
+const TO: &str = "group_mailsend/edit_receivername";
+
+/// The letters fixture with bindings for keys typed into the send page beside a box: W walks, and Home pitches the
+/// camera, a binding that only an entry with the text focus keeps from running. The shared box layout gets an
+/// entry, for a box that asks for a text.
+fn box_typing_source() -> MemorySource {
+    let mut source = letters_source();
+    let path = cs_profile::engine::controls::BINDINGS_FILE;
+    let bindings = String::from_utf8(source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    source.insert(
+        path,
+        format!(
+            "{bindings}\n[[bind]]\naction='move_forward'\nkeys=['KeyW']\n[[bind]]\naction='pitch_down'\nkeys=['Home']\n"
+        ),
+    );
+    let asset = "ui/message.cslayout";
+    let mut message = layout::read(&source.read(asset, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    message.root.children.push(entry("entry", 22));
+    source.insert(asset, layout::write(&message).unwrap());
+    source
+}
+
+/// A session on [box_typing_source] with the mailbox's send page open.
+fn send_page_session() -> (FrontRuntime, FrameLoop) {
+    let script = WorldScript::new(OWN).on_send(M11::MailListRequest {}, [(0, list(vec![]))]);
+    let (mut front, mut clock, _) = movement_session_from(script, &box_typing_source(), |_| {});
+    front.resize_ui([800, 600], cs_ui::placement::UiScale::default());
+    clock.run(&mut front);
+    (front, clock)
+}
+
+fn post_box(front: &mut FrontRuntime, text: &str, prompt: bool) {
+    front.ui.messages.post(
+        &front.ui.windows,
+        0,
+        BoxRequest {
+            role: "fixture.box".into(),
+            title: None,
+            text: text.into(),
+            style: BoxStyle::Ok,
+            prompt,
+            ignore_keys: false,
+        },
+        BoxControls::default(),
+    );
+}
+
+/// The shown box's entry text.
+fn box_text(front: &FrontRuntime) -> Option<&str> {
+    front
+        .ui
+        .messages
+        .focused()
+        .and_then(|message| message.prompt_text())
+}
+
+/// Asserts that the mail window's control `path` lies outside the shown box, so a click on it is the window's.
+fn clear_of_the_box(front: &FrontRuntime, path: &str) {
+    let tree = &front.ui.messages.focused().unwrap().tree;
+    let [l, t, r, b] = tree.node(tree.root().unwrap()).unwrap().rect;
+    let at = point(control(front, MAIL, path));
+    assert!(
+        !(f64::from(l)..f64::from(r)).contains(&at.x) || !(f64::from(t)..f64::from(b)).contains(&at.y),
+        "{path} lies outside the box"
+    );
+}
+
+/// A named key pressed and released, a frame each, with the actions the key bindings gave.
+fn edit_key(front: &mut FrontRuntime, clock: &mut FrameLoop, code: KeyCode, named: NamedKey) -> Vec<String> {
+    let mut actions = Vec::new();
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        front.queue_input(InputEvent::Key(KeyEvent {
+            physical: PhysicalKey::Code(code),
+            logical: LogicalKey::Named(named),
+            location: Default::default(),
+            state,
+            repeat: false,
+            synthetic: false,
+        }));
+        clock.run(front);
+        actions.extend(front.input.frame.actions.iter().cloned());
+    }
+    actions
+}
+
+// UIS-050, UIS-050A (Q-2532): with a box without an entry shown ("Reported"), a letter and Home, no entry focused,
+// run their bindings (UIS-050). Beside the box, the send page's To takes the typing after a click into it: "Win"
+// and the editing keys go into it and none of them runs a binding (W walks, I and N are window keys, Home pitches
+// the camera). Escape answers the box and leaves To its text.
+#[test]
+fn uis_050a_q2532_typing_reaches_the_letters_to_beside_a_box_without_an_entry() {
+    let (mut front, mut clock) = send_page_session();
+    post_box(&mut front, "Reported", false);
+    let mut actions = type_keys(&mut front, &mut clock, "n");
+    actions.extend(edit_key(&mut front, &mut clock, KeyCode::Home, NamedKey::Home));
+    assert_eq!(
+        actions,
+        ["hud.names", "pitch_down"],
+        "UIS-050: with no entry focused the keys reach the bindings"
+    );
+
+    open(&mut front, &mut clock);
+    press(&mut front, &mut clock, "group_receive_item/btn_mailsend");
+    assert!(front.ui.messages.focused().is_some(), "the box is still shown");
+    clear_of_the_box(&front, TO);
+    click(&mut front, &mut clock, MAIL, TO);
+    let mut actions = type_keys(&mut front, &mut clock, "Win");
+    assert_eq!(text(&front, MAIL, TO), "Win");
+    for (code, named) in [
+        (KeyCode::Backspace, NamedKey::Backspace),
+        (KeyCode::Home, NamedKey::Home),
+        (KeyCode::Delete, NamedKey::Delete),
+    ] {
+        actions.extend(edit_key(&mut front, &mut clock, code, named));
+    }
+    assert_eq!(text(&front, MAIL, TO), "i");
+    actions.extend(type_keys(&mut front, &mut clock, "W"));
+    actions.extend(edit_key(&mut front, &mut clock, KeyCode::End, NamedKey::End));
+    actions.extend(type_keys(&mut front, &mut clock, "n"));
+    assert_eq!(text(&front, MAIL, TO), "Win");
+    assert_eq!(
+        actions,
+        Vec::<String>::new(),
+        "no key binding ran while typing into To"
+    );
+    assert!(front.ui.messages.focused().is_some(), "the box is still shown");
+
+    let actions = edit_key(&mut front, &mut clock, KeyCode::Escape, NamedKey::Escape);
+    assert!(front.ui.messages.focused().is_none(), "Escape answers the box");
+    assert!(shown(&front, MAIL), "the mail window stays open");
+    assert_eq!(text(&front, MAIL, TO), "Win");
+    assert_eq!(actions, Vec::<String>::new());
+}
+
+// UIS-050A (Q-2529, Q-2532): a box with an entry posted over the send page takes the typing; a click into To takes
+// the text focus from the box's entry, so "Win" goes into To, not into the box nor to the bindings, while Enter
+// still goes to the box, which answers.
+#[test]
+fn uis_050a_q2532_a_click_into_the_letters_to_takes_the_typing_from_a_box_entry() {
+    let (mut front, mut clock) = send_page_session();
+    open(&mut front, &mut clock);
+    press(&mut front, &mut clock, "group_receive_item/btn_mailsend");
+    post_box(&mut front, "Enter a charge", true);
+    let mut actions = type_keys(&mut front, &mut clock, "ab");
+    assert_eq!(box_text(&front), Some("ab"), "the box's entry has the typing");
+    assert_eq!(text(&front, MAIL, TO), "");
+
+    clear_of_the_box(&front, TO);
+    click(&mut front, &mut clock, MAIL, TO);
+    actions.extend(type_keys(&mut front, &mut clock, "Win"));
+    assert_eq!(text(&front, MAIL, TO), "Win");
+    assert_eq!(box_text(&front), Some("ab"));
+    actions.extend(type_enter(&mut front, &mut clock));
+    assert!(front.ui.messages.focused().is_none(), "Enter answers the box");
+    assert_eq!(text(&front, MAIL, TO), "Win");
+    assert_eq!(actions, Vec::<String>::new(), "no key binding ran");
 }

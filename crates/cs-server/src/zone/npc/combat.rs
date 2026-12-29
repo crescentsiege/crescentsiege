@@ -1,5 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
+use tokio::time::Instant;
+
 use cs_profile::Profile;
 use cs_proto::{
     AttackKind, AttackOutcome, AttackResult, ClientMessage, EntityId, Role, ServerMessage,
@@ -207,6 +209,9 @@ pub(in crate::zone) struct Targeting {
     /// SKS-039 (Q-2436, Q-2446): auto-attack goes off when the shot kept at a lost target lands;
     /// until then it stays on (the selection does not wait, WLD-035).
     end_after_shot: bool,
+    /// SKS-039 (Q-2536): the first half of a switch-on that ends the own main cast, waiting for
+    /// the other.
+    cast_switch: Option<CastSwitch>,
     last_combat: Option<u64>,
     /// Q-1560: rate limit of the `info` line for a due swing that did not happen.
     pause_log: LogGate,
@@ -225,6 +230,45 @@ struct ShotAnchor {
     offset: Duration,
     interval: f64,
     count: u32,
+}
+
+/// SKS-039 (Q-2536): one half of a switch-on that ends the caster's own main cast with a cast
+/// time before its fire, at the moment the zone handled it. SKC-057 has the client send a
+/// `SkillCancel` with the `AttackStart`, in either order, from the same frame; the zone takes
+/// two halves handled less than one tick period apart for one frame's.
+#[derive(Clone, Copy, Debug)]
+enum CastSwitch {
+    /// A `SkillCancel` ended the own main cast while it was casting.
+    Cancelled(Moment),
+    /// An accepted `AttackStart` switched automatic casts on while the own main cast was casting.
+    Started(Moment),
+}
+
+/// When a request was handled: its arrival on the zone clock, and its tick and offset into it.
+#[derive(Clone, Copy, Debug)]
+struct Moment {
+    at: Instant,
+    tick: u64,
+    offset: Duration,
+}
+
+impl Moment {
+    fn of_request(ctx: &Zone) -> Self {
+        Self {
+            at: ctx
+                .tick_due
+                .checked_add(ctx.request_offset)
+                .unwrap_or(ctx.tick_due),
+            tick: ctx.tick,
+            offset: ctx.request_offset,
+        }
+    }
+
+    /// From the same client frame: handled less than one tick period apart (SKC-057, Q-2536).
+    fn same_frame(self, other: Self, hz: u16) -> bool {
+        let period = Duration::from_secs_f64(1.0 / f64::from(hz.max(1)));
+        self.at.max(other.at).duration_since(self.at.min(other.at)) < period
+    }
 }
 
 impl ShotAnchor {
@@ -288,6 +332,28 @@ impl Targeting {
             None => self
                 .last_swing
                 .is_some_and(|last| tick.saturating_sub(last) < ticks(interval, hz)),
+        }
+    }
+
+    /// SKS-039 (Q-2536): the first automatic cast, of `interval` seconds, is lost to the main cast
+    /// a switch-on at `at` ends: the chain counts as if it had started then, so the first one
+    /// falls due one interval after the `AttackStart`, unless a running interval (a chain, or the
+    /// last swing) makes it later still.
+    fn lose_first_shot(&mut self, at: Moment, interval: f64, hz: u16) {
+        let lost = ShotAnchor {
+            tick: at.tick,
+            offset: at.offset,
+            interval,
+            count: 1,
+        };
+        let running = match self.shot_anchor {
+            Some(anchor) => Some(anchor.due(interval, hz)),
+            None => self
+                .last_swing
+                .map(|last| last.saturating_add(ticks(interval, hz))),
+        };
+        if running.is_none_or(|due| due < lost.due(interval, hz)) {
+            self.shot_anchor = Some(lost);
         }
     }
 
@@ -408,7 +474,58 @@ pub(in crate::zone) async fn request(player: EntityId, request: Request, ctx: &m
             .get(&player)
             .is_some_and(|resident| ctx.automatic_skill(resident).is_some())
     {
+        automatic_switch_on(ctx, player);
         swing(ctx, player, target).await;
+    }
+}
+
+/// SKS-039 (Q-2536): an accepted `AttackStart` that switches automatic casts on. With a
+/// `SkillCancel` of the own main cast from the same frame before it, the first automatic cast is
+/// lost to that cast; while that cast is still casting, it waits for the cancel.
+fn automatic_switch_on(ctx: &mut Zone, player: EntityId) {
+    let now = Moment::of_request(ctx);
+    let hz = ctx.hz;
+    let Some(resident) = ctx.residents.get(&player) else {
+        return;
+    };
+    let interval = ctx.automatic_skill(resident).map(|(_, seconds)| seconds);
+    let casting = resident.casts.own_main_casting();
+    let Some(resident) = ctx.residents.get_mut(&player) else {
+        return;
+    };
+    let targeting = &mut resident.targeting;
+    match (targeting.cast_switch.take(), interval) {
+        (Some(CastSwitch::Cancelled(cancel)), Some(interval)) if cancel.same_frame(now, hz) => {
+            targeting.lose_first_shot(now, interval, hz);
+        }
+        _ if casting => targeting.cast_switch = Some(CastSwitch::Started(now)),
+        _ => {}
+    }
+}
+
+/// SKS-039 (Q-2536): a `SkillCancel` ended the player's own main cast while it was casting. With
+/// an `AttackStart` from the same frame before it that switched automatic casts on, and auto-attack
+/// still on, the first automatic cast is lost to the cast: it falls due one interval after that
+/// `AttackStart`. Otherwise the cancel waits for an `AttackStart` after it.
+pub(in crate::zone) fn own_cast_cancelled(ctx: &mut Zone, player: EntityId) {
+    let now = Moment::of_request(ctx);
+    let hz = ctx.hz;
+    let Some(resident) = ctx.residents.get(&player) else {
+        return;
+    };
+    let interval = ctx
+        .automatic_skill(resident)
+        .map(|(_, seconds)| seconds)
+        .filter(|_| resident.targeting.attacking);
+    let Some(resident) = ctx.residents.get_mut(&player) else {
+        return;
+    };
+    let targeting = &mut resident.targeting;
+    match (targeting.cast_switch.take(), interval) {
+        (Some(CastSwitch::Started(start)), Some(interval)) if start.same_frame(now, hz) => {
+            targeting.lose_first_shot(start, interval, hz);
+        }
+        _ => targeting.cast_switch = Some(CastSwitch::Cancelled(now)),
     }
 }
 
@@ -1689,7 +1806,9 @@ mod regen_clock_tests {
 mod shot_chain_tests {
     use std::time::Duration;
 
-    use super::Targeting;
+    use tokio::time::Instant;
+
+    use super::{Moment, Targeting};
 
     /// SKS-039 (Q-2435, Q-2463): a chain at 0.5 s from tick 100 (17 ms in) falls due on 111 and
     /// 121; after its second cast (on 111) a weapon of 1.5 s is due 30 ticks after that start,
@@ -1717,5 +1836,65 @@ mod shot_chain_tests {
         slow.last_swing = Some(130);
         slow.shot_anchor = None;
         assert!(slow.shot_waiting(139, 0.5, 20) && !slow.shot_waiting(140, 0.5, 20));
+    }
+
+    fn moment(tick: u64, millis: u64) -> Moment {
+        Moment {
+            at: Instant::now(),
+            tick,
+            offset: Duration::from_millis(millis),
+        }
+    }
+
+    /// SKS-039 (Q-2536): a switch-on that ends the own main cast loses the first automatic cast
+    /// to it: the chain counts from the `AttackStart` (17 ms into tick 100), so the first one of
+    /// 0.5 s falls due on 111, the first boundary at or after one interval later, and the next
+    /// on 121. A running chain or a last swing due before that gives way; one due later still
+    /// (on 115, or 114 after a swing on 104) is kept.
+    #[test]
+    fn sks_039_q_2536_a_switch_on_that_ends_a_cast_loses_the_first_shot() {
+        let mut fresh = Targeting::default();
+        fresh.lose_first_shot(moment(100, 17), 0.5, 20);
+        assert!(fresh.shot_waiting(110, 0.5, 20) && !fresh.shot_waiting(111, 0.5, 20));
+        fresh.shot_started(111, Duration::ZERO, 0.5, 20);
+        assert!(fresh.shot_waiting(120, 0.5, 20) && !fresh.shot_waiting(121, 0.5, 20));
+
+        let mut chain = Targeting::default();
+        chain.shot_started(95, Duration::ZERO, 0.5, 20);
+        chain.lose_first_shot(moment(100, 17), 0.5, 20);
+        assert!(chain.shot_waiting(110, 0.5, 20) && !chain.shot_waiting(111, 0.5, 20));
+        let mut swung = Targeting {
+            last_swing: Some(98),
+            ..Targeting::default()
+        };
+        swung.lose_first_shot(moment(100, 17), 0.5, 20);
+        assert!(swung.shot_waiting(110, 0.5, 20) && !swung.shot_waiting(111, 0.5, 20));
+
+        let mut later = Targeting::default();
+        later.shot_started(105, Duration::ZERO, 0.5, 20);
+        later.lose_first_shot(moment(100, 17), 0.5, 20);
+        assert!(later.shot_waiting(114, 0.5, 20) && !later.shot_waiting(115, 0.5, 20));
+        let mut later_swing = Targeting {
+            last_swing: Some(104),
+            ..Targeting::default()
+        };
+        later_swing.lose_first_shot(moment(100, 17), 0.5, 20);
+        assert!(later_swing.shot_waiting(113, 0.5, 20) && !later_swing.shot_waiting(114, 0.5, 20));
+    }
+
+    /// SKS-039, SKC-057 (Q-2536): a `SkillCancel` and an `AttackStart` count as one frame's when
+    /// the zone handles them less than one tick period apart, in either order.
+    #[test]
+    fn sks_039_q_2536_halves_less_than_a_tick_apart_are_one_frame_s() {
+        let base = Instant::now();
+        let at = |millis| Moment {
+            at: base + Duration::from_millis(millis),
+            tick: 0,
+            offset: Duration::ZERO,
+        };
+        assert!(at(0).same_frame(at(0), 20));
+        assert!(at(0).same_frame(at(49), 20) && at(49).same_frame(at(0), 20));
+        assert!(!at(0).same_frame(at(50), 20) && !at(50).same_frame(at(0), 20));
+        assert!(at(0).same_frame(at(33), 30) && !at(0).same_frame(at(34), 30));
     }
 }

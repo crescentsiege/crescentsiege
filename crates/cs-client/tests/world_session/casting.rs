@@ -1140,10 +1140,34 @@ fn moves_back(log: &Recording) -> usize {
         .count()
 }
 
-/// T-SKC-06 (SKC-057, INP-076; Q-2289): forward held since before the trigger of a cast with a cast time changes no
-/// state: the cast's stop stands, the cast stays locked and is not interrupted, and the key is no press after it.
+/// The movement reports, casts and cancels among `messages`, as `(kind, seq)`: `stop`, `walk`, `run` or `back` for a
+/// `MoveInput` by its mode, `cast` with the request's `seq`, `cancel`.
+fn cast_traffic(messages: &[ClientMessage]) -> Vec<(&'static str, u16)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::MoveInput { mode, .. } => Some((
+                match mode {
+                    MoveMode::Stop => "stop",
+                    MoveMode::Walk => "walk",
+                    MoveMode::Run => "run",
+                    MoveMode::Back => "back",
+                },
+                0,
+            )),
+            ClientMessage::SkillCast { seq, .. } => Some(("cast", *seq)),
+            ClientMessage::SkillCancel => Some(("cancel", 0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// T-SKC-06 (SKC-051, SKC-057, INP-076; Q-2537): forward held since before the trigger of a cast with a cast time.
+/// The trigger's frame (its checks run before the frame's movement) stops the player and the held key gives no command
+/// there; on the next frame it is a movement command: the player runs on, `SkillCancel` goes out, the cast no longer
+/// holds the lock and it never fires.
 #[test]
-fn t_skc_06_forward_held_since_before_the_trigger_ends_nothing() {
+fn t_skc_06_q_2537_forward_held_since_before_the_trigger_ends_a_cast_with_a_cast_time() {
     let (mut front, mut clock, log) = cast_time_session();
     key(&mut front, KeyCode::KeyW, true);
     for _ in 0..4 {
@@ -1151,27 +1175,211 @@ fn t_skc_06_forward_held_since_before_the_trigger_ends_nothing() {
     }
     let running = moves(&log);
     assert!(running > 0);
+    let sent = log.messages().len();
     front.request_cast(1, Some(OTHER));
-    let mut visuals = Vec::new();
-    for step in 0..15 {
+    step_player(&mut front, &mut clock);
+    assert!(locked(&front), "the trigger's frame: the cast holds the lock");
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped, "its stop");
+    assert_eq!(moves(&log), running, "no command on the stop's own frame");
+    assert_eq!(cancels_since(&log, sent), 0);
+    step_player(&mut front, &mut clock);
+    assert!(!locked(&front), "the held key ended the cast on the next frame");
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    assert_eq!(moves(&log), running + 1, "the held key's start is reported");
+    assert_eq!(cancels_since(&log, sent), 1);
+    let mut visuals = front.take_skill_visuals();
+    for step in 0..22 {
         step_player(&mut front, &mut clock);
         visuals.extend(front.take_skill_visuals());
-        let controls = front.world_controls().unwrap();
-        assert!(controls.mover.locks.casting, "step {step}");
-        assert_eq!(
-            controls.mover.mode,
-            cs_world::movement::Mode::Stopped,
-            "step {step}"
-        );
+        if step < 3 {
+            // The frames right after the cancel; the monster stands 5 m ahead.
+            assert_eq!(
+                own_mode(&front),
+                cs_world::movement::Mode::Run,
+                "step {step}: it runs on"
+            );
+        }
     }
-    assert_eq!(moves(&log), running, "the held key sent no movement");
-    assert!(!visuals.iter().any(|visual| matches!(
+    assert!(visuals.iter().any(|visual| matches!(
         visual,
         CastVisual::Stop {
             flight_only: false,
             ..
         }
     )));
+    assert!(!visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))));
+    assert_eq!(cancels_since(&log, sent), 1, "one cancel");
+}
+
+/// T-SKC-06 (SKC-051, SKS-035; Q-2537): a cast with a cast time pressed while running sends its own stop before its
+/// `SkillCast`, from where the player stands, predicted or not; no second stop follows.
+#[test]
+fn t_skc_06_q_2537_the_casts_own_stop_goes_out_before_its_skill_cast() {
+    for settings in [
+        "busy_through_action=true",
+        "busy_through_action=true\npredict=false",
+    ] {
+        let script = world().on_send(request(1, 1, Some(OTHER)), [(0, start(OWN, 8, 1, Some(1), 1.0))]);
+        let (mut front, mut clock, log) = movement_session_from(script, &source(settings), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![row(1).with("cast_time", 1.0).with("cast_action", "prepare")],
+                ),
+            );
+        });
+        key(&mut front, KeyCode::KeyW, true);
+        for _ in 0..4 {
+            step_player(&mut front, &mut clock);
+        }
+        assert_eq!(own_mode(&front), cs_world::movement::Mode::Run, "{settings}");
+        let sent = log.messages().len();
+        front.request_cast(1, Some(OTHER));
+        step_player(&mut front, &mut clock);
+        let stopped = own_position(&front);
+        let frame = sent_since(&log, sent);
+        assert_eq!(
+            cast_traffic(&frame),
+            [("stop", 0), ("cast", 1)],
+            "{settings}: the trigger's frame sends the stop, then the cast"
+        );
+        assert!(
+            matches!(frame.first(), Some(ClientMessage::MoveInput { mode: MoveMode::Stop, position, .. })
+                if Vec3::from_array(*position) == stopped),
+            "{settings}: {frame:?}"
+        );
+        for _ in 0..4 {
+            step_player(&mut front, &mut clock);
+        }
+        assert_eq!(move_stops(&log, sent).len(), 1, "{settings}: one stop");
+    }
+}
+
+/// SKC-057, SKC-056, SKC-051 (Q-2537, Q-2378, Q-2399): the player holds `move_back` from 1.0 s to 3.9 s and presses a
+/// main skill with a 1 s cast time at 1.5 s and every 0.4 s up to 3.5 s. Each press's frame stops the player (its stop
+/// before its `SkillCast`), and on the next frame the held key is a movement command: the player walks on backward and
+/// the cast fails, its `SkillCancel` sent and the server's `SkillInterrupted { cancelled }` printing "Casting failed".
+/// Every one of the six presses goes so; nothing fires.
+#[test]
+fn skc_057_q_2537_move_back_held_fails_a_cast_with_a_cast_time_on_every_press() {
+    const PRESSES: u16 = 6;
+    let script = (1..=PRESSES).fold(world(), |script, seq| {
+        let cast = 20 + u32::from(seq);
+        script
+            .on_send(
+                request(seq, 1, Some(OTHER)),
+                [(0, start(OWN, cast, 1, Some(seq), 1.0))],
+            )
+            .on_send(
+                ClientMessage::SkillCancel,
+                [(
+                    0,
+                    ServerMessage::SkillInterrupted {
+                        caster: OWN,
+                        cast,
+                        reason: SkillInterruptedReason::Cancelled,
+                    },
+                )],
+            )
+    });
+    let source = source("busy_through_action=true").with(
+        "strings/en/hud.toml",
+        "'hud.combat.cast_failed' = 'Casting failed'",
+    );
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("cast_time", 1.0)
+                        .with("cast_action", "prepare")
+                        .with("cast_effect", 9u32)
+                        .with("cast_joints", vec![-1i16]),
+                ],
+            ),
+        );
+    });
+    // Steps of 0.05 s from 0: the key from step 20 to 78, the presses at steps 30, 38, ... 70, whose checks run in that
+    // step before its movement.
+    let presses: Vec<u32> = (0..u32::from(PRESSES)).map(|press| 30 + 8 * press).collect();
+    let mut visuals = Vec::new();
+    let mut seq = 0;
+    for step in 0..=90u32 {
+        match step {
+            20 => key(&mut front, KeyCode::KeyS, true),
+            78 => key(&mut front, KeyCode::KeyS, false),
+            _ => {}
+        }
+        let sent = log.messages().len();
+        let pressed = presses.contains(&step);
+        if pressed {
+            seq += 1;
+            assert_eq!(
+                lines_reading(&front, "Casting failed"),
+                usize::from(seq - 1),
+                "step {step}: every earlier press printed its line"
+            );
+            front.request_cast(1, Some(OTHER));
+        }
+        let from = own_position(&front);
+        step_player(&mut front, &mut clock);
+        visuals.extend(front.take_skill_visuals());
+        let traffic = cast_traffic(&sent_since(&log, sent));
+        if pressed {
+            assert_eq!(
+                traffic,
+                [("stop", 0), ("cast", seq)],
+                "step {step}: the press's frame sends the stop, then the cast"
+            );
+            assert!(locked(&front), "step {step}: the cast holds the lock");
+            assert_eq!(
+                own_mode(&front),
+                cs_world::movement::Mode::Stopped,
+                "step {step}: its stop"
+            );
+        } else if step > 30 && presses.contains(&(step - 1)) {
+            assert_eq!(
+                traffic,
+                [("back", 0), ("cancel", 0)],
+                "step {step}: the next frame, the held key's start and the cancel"
+            );
+            assert!(!locked(&front), "step {step}: the cast failed");
+        }
+        if (21..78).contains(&step) && !pressed {
+            assert_eq!(
+                own_mode(&front),
+                cs_world::movement::Mode::Back,
+                "step {step}: the player walks on"
+            );
+            assert!(own_position(&front).distance(from) > 0.0, "step {step}: it moved");
+        }
+    }
+    assert_eq!(seq, PRESSES);
+    assert_eq!(
+        casts(&log).len(),
+        usize::from(PRESSES),
+        "every press was accepted"
+    );
+    assert_eq!(cancels_since(&log, 0), usize::from(PRESSES));
+    assert_eq!(
+        lines_reading(&front, "Casting failed"),
+        usize::from(PRESSES),
+        "a line for every press"
+    );
+    assert!(!visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))));
+    assert!(
+        !front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .any(|line| line.text == "Fire Fixture"),
+        "nothing fired"
+    );
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
 }
 
 #[test]
@@ -2846,9 +3054,9 @@ fn own_overlay(front: &FrontRuntime) -> Option<String> {
         .map(|(name, _)| name.to_owned())
 }
 
-/// T-SKC-06 (SKC-057, INP-076 step 5, INP-079; Q-2289): under `busy_through_action`, `move_forward` held since
-/// before an instant skill's trigger ends nothing: its upper-body cast action plays on and keeps the cast lock while
-/// the player runs. Releasing it is a stop command that changes the movement state: on that frame the run stops,
+/// T-SKC-06 (SKC-057, INP-076 step 5, INP-079; Q-2289, Q-2537): under `busy_through_action`, `move_forward` held
+/// since before an instant skill's trigger ends nothing, the skill not having stopped the player: its upper-body cast
+/// action plays on and keeps the cast lock while the player runs. Releasing it is a stop command that changes the movement state: on that frame the run stops,
 /// the action ends and the lock with it, and a second main trigger is accepted.
 #[test]
 fn t_skc_06_forward_held_from_before_the_trigger_ends_nothing_and_its_release_ends_the_action() {
@@ -5212,6 +5420,85 @@ fn tst_050_a_skill_records_its_used_and_mp_lines() {
                 .is_some_and(|line| !line.trim().is_empty())),
         "{events:?}"
     );
+}
+
+/// The bow's `skills.auto_attack` row of [`q2319_bow_session`], worn from the start; `Emote { action: 2 }` is answered
+/// with skill 1's fire announced for the own player without a `seq`, as an automatic cast of the row's chain is.
+#[cfg(feature = "dev")]
+fn q2383_bow_session() -> (FrontRuntime, FrameLoop, Recording) {
+    let automatic = ServerMessage::SkillFire {
+        caster: OWN,
+        cast: 41,
+        skill: 1,
+        target: Some(OWN),
+        point: None,
+        item: None,
+        landing: 0.0,
+        seq: None,
+        cooldown: None,
+    };
+    q2319_session_from(
+        source(
+            "busy_through_action=true\nqueue_classes=[1]\n\
+             auto_attack=[{classes=[1], weapon_kinds=[7], hand='left', skill=17}]",
+        ),
+        "behind",
+        false,
+        None,
+        |script| {
+            script
+                .at(0, target_equipment(&[(9, 500)]))
+                .on_send(ClientMessage::Emote { action: 2 }, [(0, automatic)])
+        },
+    )
+}
+
+/// TST-051A item 3 (Q-2383): the action a skill's key starts while the bow's `skills.auto_attack` row matches is
+/// recorded as a bow's draw (`draw`), whose reference start may come 0.23 s later. The same skill with no matching row
+/// (another line's skill), and the bow's automatic cast, which the server announces without a request, are not.
+#[cfg(feature = "dev")]
+#[test]
+fn tst_051a_q_2383_a_bow_skill_s_start_is_recorded_as_a_draw() {
+    use cs_client::capture::EventRecorder;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        BowKey,
+        OtherLineKey,
+        BowAutomatic,
+    }
+    for case in [Case::BowKey, Case::OtherLineKey, Case::BowAutomatic] {
+        let (mut front, mut clock, _) = match case {
+            Case::BowKey => q2319_bow_session(false),
+            Case::OtherLineKey => q2319_session("behind", false, |script| script),
+            Case::BowAutomatic => q2383_bow_session(),
+        };
+        let rig = fixture_rig();
+        let clips = q2319_clips();
+        let layers = upper_layers();
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        animate_step(&mut front, &mut clock, &mut actor);
+        let mut recorder = EventRecorder::new(&front, [(0, sequence_time(1))]);
+        for frame in 1..=10 {
+            if frame == 1 {
+                match case {
+                    Case::BowKey | Case::OtherLineKey => front.request_cast(1, None),
+                    Case::BowAutomatic => front.send_world(ClientMessage::Emote { action: 2 }).unwrap(),
+                }
+            }
+            animate_step(&mut front, &mut clock, &mut actor);
+            recorder.observe(&front, sequence_time(frame), drawn(&actor));
+        }
+        assert_eq!(own_overlay(&front).as_deref(), Some("strike_fixture"), "{case:?}");
+        let events = recorder.events();
+        let starts: Vec<bool> = events
+            .iter()
+            .filter(|event| event.kind == "action_start")
+            .map(|event| event.draw)
+            .collect();
+        assert_eq!(starts, [matches!(case, Case::BowKey)], "{case:?}: {events:?}");
+    }
 }
 
 /// How the player moves when an SKC-057 moving test triggers its skill (crescentsiege#155).

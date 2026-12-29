@@ -237,16 +237,19 @@ impl FrontRuntime {
                     _ => None,
                 })
             }
-            // UIS-035A (Q-2408): the rows take the presses and the wheel as the list does.
+            // UIS-035A (Q-2408): the rows take the presses and the wheel as the list does. The window's own wheel,
+            // not what the camera keeps: while the window has the focus the windows take the wheel from the camera,
+            // and the rows must still scroll under it.
             Some(ScrollList::Rows(controls)) => {
                 let window = hud.windows.id(role);
                 let wheel = frame
                     .input
                     .cursor
                     .filter(|&point| {
-                        crate::items::core::window_at(&self.ui.windows, point, |_| true) == window
+                        self.ui.messages.focused().is_none()
+                            && crate::items::core::window_at(&self.ui.windows, point, |_| true) == window
                     })
-                    .map_or(0.0, |_| frame.camera_wheel[1]);
+                    .map_or(0.0, |_| frame.input.wheel[1]);
                 let events = hud.death.rows.input(tree, &controls, frame, wheel);
                 if let Some(tree) = hud.windows.tree_mut(&mut self.ui.windows, role) {
                     hud.death.rows.sync(tree, &controls);

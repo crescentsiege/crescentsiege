@@ -373,9 +373,14 @@ impl Zone {
             [hp, r.mp.min(stats.mp)]
         });
         let position = self.companion_position(owner);
+        // SKS-034 (Q-2534): a guard a landing at its fire summons counts its time from the fire's
+        // own moment.
         let expires = duration.map(|seconds| {
-            self.tick
-                .saturating_add(super::skills::ticks(seconds.into(), self.hz))
+            self.tick.saturating_add(super::skills::ticks_from(
+                self.landing_moment,
+                seconds.into(),
+                self.hz,
+            ))
         });
         let companion = Companion {
             kind: kind_id,

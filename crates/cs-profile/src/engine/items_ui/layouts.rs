@@ -39,6 +39,7 @@ const INVENTORY: &[&str] = &[
     "btn_bag_ok",
     "btn_bag_cancel",
     "img_hide",
+    "btn_search",
 ];
 const SERVICE: &[&str] = &[
     "text_gold",
@@ -519,6 +520,8 @@ impl Layouts {
             ("trade", "btn_gold2") => return Requirement::Optional { rule: "IWN-083" },
             // IWN-070A (Q-2499): the search entry and its button.
             ("storage", "edit_search" | "btn_search") => return Requirement::Optional { rule: "IWN-070A" },
+            // IWN-021A (Q-2538): the inventory's search button.
+            ("inventory", "btn_search") => return Requirement::Optional { rule: "IWN-021A" },
             // A layout can put the count controls directly under the root.
             ("count_dialog", "base_tradeedit") => return Requirement::Optional { rule: "IWN-001" },
             _ => {}

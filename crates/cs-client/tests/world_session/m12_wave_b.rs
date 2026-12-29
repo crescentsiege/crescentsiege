@@ -1395,7 +1395,9 @@ fn wkc_080_uis_050a_a_click_on_the_question_box_entry_takes_the_keys_back_from_t
         script,
         1,
         [S::Reported {
+            reporter: "Witness".into(),
             charge: "Filed against you".into(),
+            date: 1_700_000_000,
         }],
     );
     let mut walk = Walk::start(script, &command_prompt_fixture());
@@ -1444,6 +1446,38 @@ fn wkc_080_uis_050a_a_click_on_the_question_box_entry_takes_the_keys_back_from_t
     assert!(walk.prompt_focused());
     walk.type_text("s");
     assert_eq!(walk.layout_text("command_prompt", "edit_arg"), "pqrs");
+}
+
+/// WKC-080 (Q-2533): a `Reported` with the reporter, the charge and the date reaches the client, and its `ok` box
+/// shows `wkc.report.reported` with all three: the charge literally and the date as WKC-081 writes a report's date
+/// (the UTC calendar date in the player's language). Without the key the box shows the bare charge.
+#[test]
+fn wkc_080_q_2533_the_reported_box_names_the_reporter_the_charge_and_the_date() {
+    let reported = S::Reported {
+        reporter: "Witness".into(),
+        charge: "{a literal charge}".into(),
+        // 2023-11-14 22:13:20 UTC.
+        date: 1_700_000_000,
+    };
+    let date = cs_formats::strings::format::calendar_date("", 2023, 11, 14).unwrap();
+    let keyed = PROFILE.replace(
+        "[wkc.report]\n",
+        "[wkc.report]\nreported = \"war_test.reported_box\"\n",
+    );
+    assert_ne!(keyed, PROFILE);
+    for (profile, expected) in [
+        (PROFILE.to_owned(), "{a literal charge}".to_owned()),
+        (keyed, format!("Witness filed on {date}: {{a literal charge}}")),
+    ] {
+        let script = push(WorldScript::new(OWN), 1, [reported.clone()]);
+        let source = fixture(false).with("profile/wkc.toml", profile.as_str()).with(
+            "strings/en/war_test.toml",
+            "\"war_test.reported_box\"=\"{reporter} filed on {date}: {charge}\"\n",
+        );
+        let mut walk = Walk::start(script, &source);
+        walk.inject(1);
+        assert_eq!(walk.box_(), expected);
+    }
 }
 
 fn room(id: u16, locked: bool) -> super::ArenaRoom {
@@ -2092,7 +2126,9 @@ fn t_wkc_08_report_entry_checks_pages_selection_and_all_votes() {
                 (
                     0,
                     S::Reported {
+                        reporter: "Witness".into(),
                         charge: "{literal}".into(),
+                        date: 1_700_000_000,
                     },
                 ),
             ],

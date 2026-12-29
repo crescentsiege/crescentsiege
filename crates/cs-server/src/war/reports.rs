@@ -73,6 +73,12 @@ pub(super) fn clean(raw: &str) -> String {
     .to_owned()
 }
 
+/// A stored report date (seconds since 1970, signed in storage) as the wire's `UtcTime`; a date
+/// before 1970 cannot be stored by the war clock and reads as 0.
+fn wire_date(filed: i64) -> u64 {
+    filed.try_into().unwrap_or_default()
+}
+
 pub(super) async fn store(ctx: &Context<'_>, action: Action) -> Result<Response, Error> {
     let request = moderation::Request {
         world: ctx.world,
@@ -140,7 +146,13 @@ impl Wars {
             "report filed"
         );
         if code == WkcCode::Ok {
-            target.send_war(ServerMessage::Reported(proto::Reported { charge }));
+            // Q-2533: the reporter's name and the stored report's date (`now` is what `file` stores
+            // as `filed`), sent as `ReportList` sends that date.
+            target.send_war(ServerMessage::Reported(proto::Reported {
+                reporter: player.name(),
+                charge,
+                date: wire_date(now),
+            }));
             self.notify_report(ctx, &target.name(), &player.name()).await;
         }
         code
@@ -195,7 +207,7 @@ impl Wars {
                                 reporter: row.reporter,
                                 consents: row.consents,
                                 objections: row.objections,
-                                date: row.filed.try_into().unwrap_or_default(),
+                                date: wire_date(row.filed),
                                 charge: row.charge,
                                 mine: row.reporter_id == player.char_id,
                             })

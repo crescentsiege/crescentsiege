@@ -367,7 +367,9 @@ fn t_msg_30_war_messages_round_trip_at_their_bounds() {
                 code: bound!(full, WkcCode::Ok, WkcCode::Failed),
             }),
             S::Reported(Reported {
+                reporter: bound!(full, String::new(), "x".repeat(32)),
                 charge: bound!(full, String::new(), "x".repeat(64)),
+                date: bound!(full, 0, u64::MAX),
             }),
             S::ReportList(ReportList {
                 page: bound!(full, 0, u16::MAX),
@@ -743,4 +745,49 @@ fn msg_030_application_bounds_are_decodable_for_typed_refusal() {
             request
         );
     }
+}
+
+/// WAR-086 (Q-2533): `Reported` carries the reporter's name, the charge and the report's date, in
+/// that order on the wire; the name keeps the 32-byte bound of character names and the charge 64.
+#[test]
+fn war_086_reported_carries_reporter_charge_and_date_at_their_bounds() {
+    let message = ServerMessage::Reported(Reported {
+        reporter: "Ann".into(),
+        charge: "spam".into(),
+        date: 0x0102_0304_0506_0708,
+    });
+    let body = message.encode(0).unwrap();
+    assert_eq!(
+        body,
+        [&[3, 0][..], b"Ann", &[4, 0], b"spam", &[8, 7, 6, 5, 4, 3, 2, 1]].concat()
+    );
+    assert_eq!(ServerMessage::decode(0x0d42, &body, 0).unwrap(), message);
+    for (reporter, charge, date) in [
+        (String::new(), String::new(), 0),
+        ("x".repeat(32), "x".repeat(64), u64::MAX),
+    ] {
+        let message = ServerMessage::Reported(Reported {
+            reporter,
+            charge,
+            date,
+        });
+        let body = message.encode(0).unwrap();
+        assert!(body.len() <= message.max_body_len());
+        assert_eq!(ServerMessage::decode(0x0d42, &body, 0).unwrap(), message);
+    }
+    for (body, actual, max) in [
+        ([&[33, 0][..], &[b'x'; 33]].concat(), 33, 32),
+        ([&[0, 0][..], &[65, 0], &[b'x'; 65]].concat(), 65, 64),
+    ] {
+        assert_eq!(
+            ServerMessage::decode(0x0d42, &body, 0).unwrap_err().reason,
+            WireError::Bound { actual, max },
+        );
+    }
+    let too_long = ServerMessage::Reported(Reported {
+        reporter: "x".repeat(33),
+        charge: String::new(),
+        date: 0,
+    });
+    assert!(too_long.encode(0).is_err());
 }

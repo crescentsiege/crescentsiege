@@ -2970,3 +2970,89 @@ rules.damage = function() return { hp = 1, mp = 0, attacker_hp = 0, attacker_mp 
         a.server.shutdown().await.unwrap();
     }
 }
+
+/// Starts the caster's own 2 s cast of skill 33 and runs `ticks` ticks of it; its cast.
+async fn own_timed_cast(a: &mut Arena, ticks: u64) -> u32 {
+    a.caster.skill_cast(request(33, None, None)).unwrap();
+    let own = start(&mut a.caster, 33).await;
+    a.tick(ticks).await;
+    a.quiet_cast().await;
+    own.cast
+}
+
+/// SKS-039 (Q-2536): a switch-on that ends the caster's own main cast before its fire (a
+/// `SkillCancel` with the `AttackStart`, either first, both 17 ms into tick 3) loses the first
+/// automatic cast to it: none starts with the `AttackStart`, and the first starts one interval
+/// (1 s: 0.5 s cast time + 0.5 s gap) after it, on boundary 24, the first at or after it, and
+/// the chain goes on from there (the next on 44). Old code started one with the `AttackStart`
+/// (cancel first) or on boundary 4 (`AttackStart` first).
+#[tokio::test]
+async fn sks_039_q_2536_a_switch_on_that_cancels_a_cast_loses_the_first_shot_in_either_order() {
+    let _timed = Timed::start("sks_039_q_2536_orders");
+    for cancel_first in [true, false] {
+        let mut a = timed_automatic_arena("", "").await;
+        let npc = a.npc;
+        let own = own_timed_cast(&mut a, 3).await;
+        a.command(Command::RequestOffset(std::time::Duration::from_millis(17)))
+            .await;
+        if cancel_first {
+            a.caster.skill_cancel().unwrap();
+            a.caster.attack_start(npc).unwrap();
+        } else {
+            a.caster.attack_start(npc).unwrap();
+            a.caster.skill_cancel().unwrap();
+        }
+        interrupted(&mut a.caster, own, SkillInterruptedReason::Cancelled).await;
+        zone_barrier(&mut a.caster, npc, automatic_cast).await;
+        a.tick(20).await;
+        zone_barrier(&mut a.caster, npc, automatic_cast).await;
+        a.tick(1).await;
+        automatic_start(&mut a).await;
+        a.tick(10).await;
+        automatic_fire(&mut a).await;
+        a.tick(9).await;
+        zone_barrier(&mut a.caster, npc, automatic_cast).await;
+        a.tick(1).await;
+        automatic_start(&mut a).await;
+        a.server.shutdown().await.unwrap();
+    }
+}
+
+/// SKS-039 (Q-2536): after the own cast's fire, and for basic strikes, nothing changes. A cancel
+/// with the `AttackStart` after the fire leaves the first automatic cast to start with the
+/// `AttackStart` (Q-2435); without an automatic row the first basic swing comes on the next tick
+/// (Q-2289), as before. (That a running interval due later still is kept is
+/// `sks_039_q_2536_a_switch_on_that_ends_a_cast_loses_the_first_shot`: with one interval in force
+/// the running one always ends before the `AttackStart` + it, and the `AttackStart` ends the
+/// pause after a fire, so a zone cannot reach it.)
+#[tokio::test]
+async fn sks_039_q_2536_a_cancel_after_the_fire_and_basic_strikes_are_unchanged() {
+    let _timed = Timed::start("sks_039_q_2536_unchanged");
+    let offset = std::time::Duration::from_millis(17);
+    // After the fire: the `AttackStart` starts the first automatic cast at once.
+    let mut a = timed_automatic_arena("", "").await;
+    let npc = a.npc;
+    let own = own_timed_cast(&mut a, 39).await;
+    a.tick(1).await;
+    assert_eq!(fire(&mut a.caster, 33).await.cast, own);
+    effect(&mut a.caster, own).await;
+    a.command(Command::RequestOffset(offset)).await;
+    a.caster.skill_cancel().unwrap();
+    a.caster.attack_start(npc).unwrap();
+    automatic_start(&mut a).await;
+    a.server.shutdown().await.unwrap();
+
+    // Basic strikes: the first swing on the next tick.
+    let mut a = Arena::start(1, false, false).await;
+    let npc = a.npc;
+    a.command(Command::MoveNpc(npc, [7.0, 0.0, 4.0])).await;
+    let own = own_timed_cast(&mut a, 3).await;
+    a.command(Command::RequestOffset(offset)).await;
+    a.caster.skill_cancel().unwrap();
+    a.caster.attack_start(npc).unwrap();
+    interrupted(&mut a.caster, own, SkillInterruptedReason::Cancelled).await;
+    no_own_attack(&mut a).await;
+    a.tick(1).await;
+    own_attack(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}

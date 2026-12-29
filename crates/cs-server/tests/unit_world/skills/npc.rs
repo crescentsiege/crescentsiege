@@ -804,6 +804,66 @@ amount = -1
     arena.stop().await;
 }
 
+/// SKS-034 (Q-2534): an NPC's cast fires on the first tick boundary at or after its due moment,
+/// never between ticks: the zone's fire between ticks, run 49 ms into each tick while the NPC's
+/// 1 s cast runs, fires nothing, and the cast fires in the tick 20 boundaries after it started.
+#[tokio::test]
+async fn sks_034_q_2534_an_npc_cast_fires_on_the_boundary_not_between_ticks() {
+    let _timed = Timed::start("sks_034_q_2534_npc");
+    let (templates, spawns) = placements(&[(1, 9.0, 10.0)]);
+    let skills = format!(
+        "{SKILLS}\n[[row]]\nid = 110\nname = 'test.slow_npc_bolt'\naim = 'target'\naffects = 'enemies'\nrange = 9.0\ncast_time = 1.0\n"
+    );
+    let effects = format!("{EFFECTS}\n[[row]]\nskill = 110\norder = 0\nkind = 'spell'\namount = -1\n");
+    let fixture = fixture_with_skills(
+        "",
+        &templates,
+        "[[row]]\nid = 1\nattack_style = 'ranged'\ncast_skill = 110",
+        &spawns,
+        RULES,
+    )
+    .file("tables/skills.toml", &skills)
+    .file("tables/skill_effects.toml", &effects);
+    let mut arena = Arena::start(fixture, &[player("Target", 12.0, 10.0)]).await;
+    let npc = arena.npcs[&1];
+    order(&arena, 1).await;
+    let fired = |events: &[ServerMessage]| {
+        events
+            .iter()
+            .any(|event| matches!(event, ServerMessage::SkillFire(fire) if fire.caster == npc && fire.skill == 110))
+    };
+    let mut started = None;
+    for _ in 0..200 {
+        arena.tick(1).await;
+        let events = arena.messages(0).await;
+        assert!(
+            !fired(&events),
+            "the NPC fired before its cast started: {events:?}"
+        );
+        if let Some(start) = events.iter().find_map(|event| match event {
+            ServerMessage::SkillCastStart(start) if start.caster == npc && start.skill == 110 => {
+                Some(start.cast)
+            }
+            _ => None,
+        }) {
+            started = Some(start);
+            break;
+        }
+    }
+    started.expect("the NPC started no cast");
+    for tick in 1..=20 {
+        arena
+            .apply(Command::FireDue(std::time::Duration::from_millis(49)))
+            .await;
+        let between = arena.messages(0).await;
+        assert!(!fired(&between), "the NPC fired between ticks: {between:?}");
+        arena.tick(1).await;
+        let events = arena.messages(0).await;
+        assert_eq!(fired(&events), tick == 20, "tick {tick}: {events:?}");
+    }
+    arena.stop().await;
+}
+
 /// SKS-081 (WLD-060): an NPC that acts by casting tests its cast's range for its reach: with its
 /// target 8 m away and a 3 m skill it closes in first, and fires once within range.
 #[tokio::test]

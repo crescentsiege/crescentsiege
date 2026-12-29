@@ -513,11 +513,16 @@ impl FrontRuntime {
         let Some(WarpList::Rows(controls)) = self.nqp_warp_list() else {
             return (RowEvents::default(), false);
         };
+        // The window's own wheel, not what the camera keeps: while the window has the focus the windows take the
+        // wheel from the camera, and the rows must still scroll under it.
         let wheel = frame
             .input
             .cursor
-            .filter(|&point| crate::items::core::window_at(&self.ui.windows, point, |_| true) == Some(window))
-            .map_or(0.0, |_| frame.camera_wheel[1]);
+            .filter(|&point| {
+                self.ui.messages.focused().is_none()
+                    && crate::items::core::window_at(&self.ui.windows, point, |_| true) == Some(window)
+            })
+            .map_or(0.0, |_| frame.input.wheel[1]);
         let Some(view) = self.ui.windows.window_mut(window) else {
             return (RowEvents::default(), false);
         };

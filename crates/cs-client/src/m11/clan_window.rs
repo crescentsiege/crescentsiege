@@ -231,6 +231,7 @@ impl FrontRuntime {
                     label: row.name.clone(),
                     button: Some(row.select.clone()),
                     group: Some(row.group.clone()),
+                    marks: Default::default(),
                 })
                 .collect(),
             select: None,
@@ -375,6 +376,7 @@ impl FrontRuntime {
         let over = frame.input.cursor.is_some_and(|point| {
             crate::items::core::window_at(&self.ui.windows, point, |_| true) == Some(id)
         });
+        let messages_free = self.ui.messages.focused().is_none();
         let Some(tree) = self.ui.windows.window(id).map(|window| &window.tree) else {
             return;
         };
@@ -391,8 +393,10 @@ impl FrontRuntime {
         }) {
             list.set_first(first.min(max));
         }
-        let wheel = if over && max > 0 {
-            frame.camera_wheel[1]
+        // The window's own wheel, not what the camera keeps: while the window has the focus the windows take the
+        // wheel from the camera, and the rows must still scroll under it.
+        let wheel = if over && max > 0 && messages_free {
+            frame.input.wheel[1]
         } else {
             0.0
         };

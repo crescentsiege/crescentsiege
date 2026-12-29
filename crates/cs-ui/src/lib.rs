@@ -254,6 +254,9 @@ pub struct UiRuntime {
     pub box_keys_enabled: bool,
     /// Hide-all suppresses box drawing while boxes continue to receive input.
     pub boxes_hidden: bool,
+    /// UIS-050A (Q-2532): the window entry that had the text focus when [Self::settle_entry_focus] last ran, so an
+    /// entry newly focused since (a click into it) takes the focus from a box's entry.
+    window_entry: Option<(WindowId, NodeId)>,
 }
 
 impl UiRuntime {
@@ -269,19 +272,47 @@ impl UiRuntime {
             chat_entry_focused: false,
             box_keys_enabled: true,
             boxes_hidden: false,
+            window_entry: None,
         }
     }
 
     /// UIS-050, UIS-050A (Q-2529): a message box whose entry took the text focus (posted or given a prompt with it
     /// focused, or clicked) takes it from every other focused entry, a chat or command entry included, so keys go to
     /// the box. When the box closes no entry has the focus until one is clicked or opened. While boxes take no keys
-    /// ([Self::box_keys_enabled]) a box's entry takes nothing. The frame runs this at its start and end; a host that
-    /// reads [Self::typing_chat_or_command] before the frame calls it first.
+    /// ([Self::box_keys_enabled]) a box's entry takes nothing. UIS-050A (Q-2532): one entry has the keyboard, so a
+    /// window's entry newly focused since the last call (a click into it) takes the focus from the boxes' entries in
+    /// turn. The frame runs this at its start and end; a host that reads [Self::typing_chat_or_command] before the
+    /// frame calls it first.
     pub fn settle_entry_focus(&mut self) {
         if self.messages.take_entry_focus() && self.box_keys_enabled {
             self.windows.yield_entries();
             self.chat_entry_focused = false;
         }
+        let window_entry = self.window_entry();
+        if window_entry.is_some() && window_entry != self.window_entry {
+            self.messages.yield_entries();
+        }
+        self.window_entry = window_entry;
+    }
+
+    /// The window entry with the text focus: the keyboard target's focused entry, a chat or command entry included.
+    fn window_entry(&self) -> Option<(WindowId, NodeId)> {
+        let id = self.windows.keyboard_target()?;
+        Some((id, self.windows.window(id)?.tree.focused_entry()?))
+    }
+
+    /// UIS-050A (Q-2532): whether an entry has the text focus, so no character key reaches the game's key bindings:
+    /// a chat or command entry, another window's entry (box or no box), or the focused box's entry while boxes take
+    /// keys.
+    #[must_use]
+    pub fn entry_has_text_focus(&self) -> bool {
+        self.typing_chat_or_command()
+            || self.window_entry().is_some()
+            || self.box_keys_enabled
+                && self
+                    .messages
+                    .focused()
+                    .is_some_and(|message| message.tree.focused_entry().is_some())
     }
 
     pub fn resize(&mut self, viewport: [u32; 2], scale: UiScale) {
@@ -334,12 +365,24 @@ impl UiRuntime {
         self.settle_entry_focus();
         self.sync_platform(platform, behaviour);
         let box_only = !self.typing_chat_or_command() && self.messages.focused().is_some();
+        // UIS-050A (Q-2532): under a box, a window entry with the text focus still gets the characters and the
+        // editing keys; Enter, Escape and the other keys go where UIS-050 sends them.
+        let entry_under_box = box_only && self.window_entry().is_some();
         for event in &frame.input.keyboard {
             let escape = event.is_escape_press();
-            let used_by_box = self.box_keys_enabled
+            let typed = entry_under_box && event.types_into_entry();
+            let used_by_box = !typed
+                && self.box_keys_enabled
                 && (box_only || escape)
                 && self.messages.key(event, platform, behaviour, &mut frame.events);
-            let route = if used_by_box {
+            let route = if typed {
+                if self.windows.key(event, platform, behaviour, &mut frame.events) {
+                    KeyRoute::Ui
+                } else {
+                    frame.unhandled_keyboard.push(event.clone());
+                    KeyRoute::Unhandled
+                }
+            } else if used_by_box {
                 KeyRoute::Ui
             } else if key_hook(event, &mut self.windows, KeyStage::BeforeWindow) {
                 self.sync_platform(platform, behaviour);
@@ -397,7 +440,8 @@ impl UiRuntime {
     }
 
     fn sync_platform(&mut self, platform: &mut dyn UiPlatform, behaviour: &mut impl UiBehaviour) {
-        let typing = self.typing_chat_or_command();
+        // UIS-050A (Q-2532): a window entry with the text focus keeps the caret and the input method under a box.
+        let typing = self.typing_chat_or_command() || self.window_entry().is_some();
         let tree = if !typing && self.messages.focused().is_some() {
             self.box_keys_enabled
                 .then(|| self.messages.focused_mut())

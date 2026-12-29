@@ -197,15 +197,21 @@ pub const ROW_LISTS: &[(&str, &[&str])] = &[
 /// UIS-035A (Q-2408): the most rows a list of controls has.
 pub const MAX_LIST_ROWS: u32 = 32;
 
+/// UIS-035A (Q-2482): the most state marks a row names.
+pub const MAX_ROW_MARKS: u32 = 8;
+
 /// UIS-035A (Q-2408): one row of a list made of controls. Entry f + i is written into row i's `label`; a press in
 /// `button`, or without one in the label, selects it; `group`, when given, is hidden with the row. Control paths.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+/// `marks` (Q-2482), by state, the controls inside `group` of which the row shows only its entry's state's.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct ListRow {
     pub label: String,
     #[serde(default)]
     pub button: Option<String>,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub marks: BTreeMap<String, String>,
 }
 
 /// UIS-035A (Q-2408): a list binding bound to rows of ready controls instead of a list node, with `select`, an
@@ -222,7 +228,7 @@ fn row_lists_key(window: &str) -> String {
 }
 
 /// UIS-035A (Q-2408): `hud.windows.<window>.rows.<list>`, when the window binds that list to rows. An empty `button`,
-/// `group` or `select` is none.
+/// `group` or `select` is none, and a mark with an empty path is no mark (Q-2482).
 pub fn list_rows(profile: &Profile, window: &str, list: &str) -> Option<ListRows> {
     let mut rows: BTreeMap<String, ListRows> = read(profile, &row_lists_key(window))?;
     let mut binding = rows.remove(list)?;
@@ -234,6 +240,7 @@ pub fn list_rows(profile: &Profile, window: &str, list: &str) -> Option<ListRows
     for row in &mut binding.rows {
         none_if_empty(&mut row.button);
         none_if_empty(&mut row.group);
+        row.marks.retain(|_, path| !path.is_empty());
     }
     none_if_empty(&mut binding.select);
     Some(binding)
@@ -242,7 +249,11 @@ pub fn list_rows(profile: &Profile, window: &str, list: &str) -> Option<ListRows
 fn row_lists_type(lists: usize) -> V {
     let row = record(
         &[("label", V::string(255))],
-        &[("button", V::string(255)), ("group", V::string(255))],
+        &[
+            ("button", V::string(255)),
+            ("group", V::string(255)),
+            ("marks", map(V::string(64), V::string(255), MAX_ROW_MARKS)),
+        ],
     );
     map(
         V::string(255),
@@ -338,7 +349,8 @@ pub(super) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Pro
 }
 
 /// UIS-035A (Q-2408): a window's rows bind only its own list bindings, by control paths; every row has a label. A
-/// list binding not yet shown in rows ([`ROW_LISTS`]) is refused by name.
+/// list binding not yet shown in rows ([`ROW_LISTS`]) is refused by name. A row's marks (Q-2482) are named states
+/// with paths inside the row's `group`, so a row with marks needs one.
 fn validate_row_lists(profile: &Profile, problems: &mut Vec<Problem>) {
     for (window, lists) in crate::engine::ui_bindings::list_bindings() {
         let Some(ProfileValue::Record(bindings)) = profile.get(&row_lists_key(window)) else {
@@ -379,6 +391,16 @@ fn validate_row_lists(profile: &Profile, problems: &mut Vec<Problem>) {
                         problems.push(invalid(&format!(".rows[{i}].{field}"), "invalid control path"));
                     }
                 }
+                for (state, path) in &row.marks {
+                    let field = format!(".rows[{i}].marks.{state}");
+                    if state.trim().is_empty() {
+                        problems.push(invalid(&field, "empty state"));
+                    } else if !valid_control_path(path) {
+                        problems.push(invalid(&field, "invalid control path"));
+                    } else if !row.group.as_deref().is_some_and(|group| inside(group, path)) {
+                        problems.push(invalid(&field, "a mark must be a control inside the row's group"));
+                    }
+                }
             }
             if binding
                 .select
@@ -389,4 +411,16 @@ fn validate_row_lists(profile: &Profile, problems: &mut Vec<Problem>) {
             }
         }
     }
+}
+
+/// Whether the control path `path` names a control inside `group`: the group's path, compared as control IDs are
+/// (ASCII case ignored), followed by more.
+fn inside(group: &str, path: &str) -> bool {
+    let group: Vec<_> = group.split('/').collect();
+    let path: Vec<_> = path.split('/').collect();
+    path.len() > group.len()
+        && group
+            .iter()
+            .zip(&path)
+            .all(|(group, path)| group.to_lowercase() == path.to_lowercase())
 }
