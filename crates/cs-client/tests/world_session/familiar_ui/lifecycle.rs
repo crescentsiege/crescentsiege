@@ -1462,6 +1462,39 @@ fn model_tables(content: &mut cs_client::front::roles::FrontContent) {
     );
 }
 
+/// As [`model_tables`], the templates with hands: template 7 holds item 120 in its right hand, template 9 (the spawned
+/// entity's) 130 in its right and 140 in its left, template 8 nothing.
+fn armed_model_tables(content: &mut cs_client::front::roles::FrontContent) {
+    use cs_formats::table::RowInput;
+    model_tables(content);
+    content.tables.insert(
+        "npc_templates".into(),
+        super::super::fixture_entity_table(
+            "column=[{name='id',type='u32',key=true},{name='look',type='u32'},{name='scale',type='f32'},\
+             {name='weapon_right',type='u32',nullable=true},{name='weapon_left',type='u32',nullable=true}]",
+            [
+                (7_u32, 31_u32, 1.0_f32, Some(120_u32), None),
+                (8, 32, 1.5, None, None),
+                (9, 33, 2.0, Some(130), Some(140)),
+            ]
+            .into_iter()
+            .map(|(id, look, scale, right, left)| {
+                let mut row = RowInput::new(())
+                    .with("id", id)
+                    .with("look", look)
+                    .with("scale", scale);
+                for (column, item) in [("weapon_right", right), ("weapon_left", left)] {
+                    if let Some(item) = item {
+                        row = row.with(column, item);
+                    }
+                }
+                row
+            })
+            .collect(),
+        ),
+    );
+}
+
 fn familiar_look(front: &FrontRuntime) -> Option<cs_world::looks::LookSource> {
     front
         .familiar_character_preview()
@@ -1557,6 +1590,47 @@ fn fam_032a_q2416_model_stands_for_the_familiar_out_and_follows_it() {
     deliver(&mut front, &mut clock, 92);
     assert_eq!(familiar_look(&front), None, "gone");
     assert!(!model_drawn(&mut front));
+}
+
+// FAM-032A (Q-2416): the familiar's model is the one it has in the world, dressed as the world dresses an NPC: its
+// template's `weapon_right` and `weapon_left` in the hand slots, its companion kind's template's before its entity is
+// known and its entity's template's after, never the entity's own equipment.
+#[test]
+fn fam_032a_the_model_holds_its_template_s_weapons_as_in_the_world() {
+    use cs_profile::engine::items::{DEFAULT_LEFT_HAND, DEFAULT_RIGHT_HAND};
+    let source = model_source(true);
+    let script = WorldScript::new(OWN).at(0, inventory([(BAG, item(42, 612, 1)), (WORN, item(44, 614, 1))]));
+    let script = replies(script, 90, [worn_info(PET, Some(44), Some(5678))]);
+    let mut entity = spawn_companion(PET, OWN, CompanionRole::Familiar, 1, "Wren", [0.0, 0.0, 2.0]);
+    if let ServerMessage::EntitySpawn { template, .. } = &mut entity {
+        *template = 9;
+    }
+    let script = replies(script, 93, [entity]);
+    let (mut front, mut clock, _log) = movement_session_from(script, &source, armed_model_tables);
+    let equipment = |front: &FrontRuntime| {
+        front
+            .familiar_character_preview()
+            .expect("the familiar is out")
+            .dressing
+            .equipment
+    };
+
+    deliver(&mut front, &mut clock, 90);
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(window(&front, STATE).visible());
+    assert_eq!(familiar_look(&front), npc(31, 1.0), "its kind's template");
+    assert_eq!(
+        equipment(&front),
+        [(DEFAULT_RIGHT_HAND, 120)],
+        "its kind's template's right hand"
+    );
+    deliver(&mut front, &mut clock, 93);
+    assert_eq!(familiar_look(&front), npc(33, 2.0), "its entity in the world");
+    assert_eq!(
+        equipment(&front),
+        [(DEFAULT_RIGHT_HAND, 130), (DEFAULT_LEFT_HAND, 140)],
+        "its entity's template's hands, not the entity's own equipment"
+    );
 }
 
 // FAM-032A (Q-2416): without a matching worn familiar item the area is empty, and without `fam.model_area` no page shows

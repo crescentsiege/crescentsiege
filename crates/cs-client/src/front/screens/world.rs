@@ -1622,6 +1622,11 @@ impl PlaceholderWorld {
         self.scene.global_ambient()
     }
 
+    /// ENV-051: the world's support light as it is now (FAM-032A, Q-2567).
+    pub(crate) fn support_light(&self) -> cs_world::environment::Light {
+        self.scene.support_light()
+    }
+
     pub fn prepare(
         &mut self,
         size: cs_platform::window::PixelSize,

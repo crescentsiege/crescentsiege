@@ -5113,23 +5113,24 @@ fn q2319_a_queued_skill_cooling_down_at_its_turn_is_dropped_without_a_message() 
     );
 }
 
-/// T-SKC-04 (SKC-035, SKS-039; Q-2319): the bow case. With a bow (kind 7) in the left hand, auto-attack is a cast of
-/// the `skills.auto_attack` row's skill 17, which the server starts and fires; a main skill pressed during that cast
-/// is busy, so it is queued without a message, and triggered when the cast ends.
-#[test]
-fn q2319_a_skill_pressed_during_the_bow_cast_is_queued_and_fires_when_it_ends() {
-    let start = ServerMessage::SkillCastStart {
+/// The bow's automatic shot `cast` of the `skills.auto_attack` row's skill 17, drawing for `cast_time` (SKS-039).
+fn bow_shot(cast: u32, cast_time: f32) -> ServerMessage {
+    ServerMessage::SkillCastStart {
         caster: OWN,
-        cast: 50,
+        cast,
         skill: 17,
         target: Some(OTHER),
         point: None,
-        cast_time: 0.5,
+        cast_time,
         seq: None,
-    };
-    let fire = ServerMessage::SkillFire {
+    }
+}
+
+/// The fire of the bow's automatic shot `cast`.
+fn bow_fire(cast: u32) -> ServerMessage {
+    ServerMessage::SkillFire {
         caster: OWN,
-        cast: 50,
+        cast,
         skill: 17,
         target: Some(OTHER),
         point: None,
@@ -5137,59 +5138,312 @@ fn q2319_a_skill_pressed_during_the_bow_cast_is_queued_and_fires_when_it_ends() 
         landing: 0.0,
         seq: None,
         cooldown: None,
+    }
+}
+
+/// SKC-035, SKS-039 (Q-2565): a session with the bow worn (kind 7 in the left hand, slot 9) under the
+/// `skills.auto_attack` row of skill 17 and `settings`, in `view`, the monster 5 m ahead; `extend` adds the server's
+/// answers (the automatic shots answer `AttackStart`). `SkillCancel` is answered with `cancelled` for shot 50.
+/// Skills 3 and 4 aim at the player and have `cast_time` seconds; skill 17's cast time is `shot_time`.
+fn bow_session(
+    settings: &str,
+    view: &str,
+    extend: impl FnOnce(WorldScript) -> WorldScript,
+    (shot_time, cast_time): (f32, f32),
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let interrupted = ServerMessage::SkillInterrupted {
+        caster: OWN,
+        cast: 50,
+        reason: SkillInterruptedReason::Cancelled,
     };
     let script = WorldScript::new(OWN)
         .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 5.0, 2, 0))
         .at(0, target_equipment(&[(9, 500)]))
-        .on_send(
-            ClientMessage::AttackStart { target: OTHER },
-            [(0, start), (15, fire)],
-        );
-    let source =
-        source("queue_classes=[1]\nauto_attack=[{classes=[1], weapon_kinds=[7], hand='left', skill=17}]");
-    let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+        .on_send(ClientMessage::SkillCancel, [(1, interrupted)]);
+    let script = extend(script);
+    let source = source(&format!(
+        "{settings}\nqueue_classes=[1]\nauto_attack=[{{classes=[1], weapon_kinds=[7], hand='left', skill=17}}]"
+    ))
+    .with(
+        cs_profile::engine::controls::CONTROLS_FILE,
+        format!("[camera]\nstart_view='{view}'"),
+    )
+    .with(
+        "strings/en/hud.toml",
+        "\"hud.combat.cast_failed\" = \"Casting failed\"",
+    );
+    let own = |id: u32| {
+        row(id)
+            .with("aim", "self")
+            .with("affects", "self")
+            .with("cast_time", cast_time)
+    };
+    movement_session_from(script, &source, |content| {
         npc_templates(content);
         targeting_items(content);
         content.tables.insert(
             "skills".into(),
             table(
                 "skills",
-                vec![
-                    row(17).with("cast_time", 0.5),
-                    row(3).with("aim", "self").with("affects", "self"),
-                ],
+                vec![row(17).with("cast_time", shot_time), own(3), own(4)],
             ),
         );
-    });
-    step_player(&mut front, &mut clock);
-    let mut picks = PickFixture::default();
-    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
-    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    })
+}
+
+/// Selects the monster, switches auto-attack on and steps until the server's first bow shot holds the lock.
+fn bow_shot_drawing(front: &mut FrontRuntime, clock: &mut FrameLoop, picks: &mut PickFixture) {
+    step_player(front, clock);
+    press_target(front, clock, picks, KeyCode::KeyZ);
+    press_target(front, clock, picks, KeyCode::KeyR);
     assert!(front.world_auto_attack());
     let mut frames = 0;
-    while !locked(&front) {
-        target_step(&mut front, &mut clock, &mut picks);
+    while !locked(front) {
+        target_step(front, clock, picks);
         frames += 1;
         assert!(frames < 10, "the server's bow cast never started");
     }
-    let lines = front.hud().unwrap().lines().len();
+}
+
+/// T-SKC-04 (SKC-035, SKS-039; Q-2319, Q-2385, Q-2565): the bow case, with and without `busy_through_action`, in a
+/// click-to-move view. With a bow (kind 7) in the left hand, auto-attack is a cast of the `skills.auto_attack` row's
+/// skill 17, which the server starts and fires (0.5 s). A main skill pressed during that cast is busy behind the
+/// automatic shot, so its `SkillCast` goes to the server at once, without a message, for the server to hold and start
+/// in place of the next shot. The client predicts nothing for it (skill 3 casts 2 s, 40 frames, had it been): the lock
+/// ends after the shot's fire, within 30 frames of the press, stays off while the server holds the skill, and comes
+/// back when the server's `SkillCastStart` with the request's `seq` arrives (2.5 s after the request), which starts
+/// the cast. Nothing else is sent: no second request, no `SkillCancel`, and no line is printed.
+#[test]
+fn q2565_a_skill_pressed_during_the_bow_shot_is_sent_at_once_and_starts_on_its_cast_start() {
+    for settings in ["", "busy_through_action=true"] {
+        let held = ServerMessage::SkillCastStart {
+            caster: OWN,
+            cast: 60,
+            skill: 3,
+            target: None,
+            point: None,
+            cast_time: 2.0,
+            seq: Some(1),
+        };
+        let (mut front, mut clock, log) = bow_session(
+            settings,
+            "orbit",
+            |script| {
+                script
+                    .on_send(
+                        ClientMessage::AttackStart { target: OTHER },
+                        [(0, bow_shot(50, 0.5)), (15, bow_fire(50))],
+                    )
+                    .on_send(request(1, 3, None), [(75, held)])
+            },
+            (0.5, 2.0),
+        );
+        let mut picks = PickFixture::default();
+        bow_shot_drawing(&mut front, &mut clock, &mut picks);
+        let lines = front.hud().unwrap().lines().len();
+        front.request_cast(3, None);
+        target_step(&mut front, &mut clock, &mut picks);
+        assert_eq!(casts(&log), [request(1, 3, None)], "{settings:?}: sent at once");
+        assert_eq!(
+            front.hud().unwrap().lines().len(),
+            lines,
+            "{settings:?}: without a message"
+        );
+        let mut frames = 1;
+        while locked(&front) {
+            target_step(&mut front, &mut clock, &mut picks);
+            frames += 1;
+            assert!(
+                frames <= 30,
+                "{settings:?}: the lock outlasts the shot: a cast was predicted"
+            );
+        }
+        while frames < 45 {
+            target_step(&mut front, &mut clock, &mut picks);
+            frames += 1;
+            assert!(
+                !locked(&front),
+                "{settings:?}: frame {frames}: held by the server, nothing cast here"
+            );
+        }
+        while !locked(&front) {
+            target_step(&mut front, &mut clock, &mut picks);
+            frames += 1;
+            assert!(
+                frames < 60,
+                "{settings:?}: the server's SkillCastStart started nothing"
+            );
+        }
+        for _ in 0..5 {
+            target_step(&mut front, &mut clock, &mut picks);
+        }
+        assert_eq!(casts(&log), [request(1, 3, None)], "{settings:?}");
+        assert_eq!(cancels_since(&log, 0), 0, "{settings:?}");
+        assert_eq!(lines_reading(&front, "Casting failed"), 0, "{settings:?}");
+        assert!(front.world_auto_attack(), "{settings:?}");
+    }
+}
+
+/// T-SKC-04 (SKC-035, SKS-039; Q-2565): a `SkillFailed` for a use that is no longer queued prints nothing. During the
+/// bow's shot (1 s) skill 3 is pressed, then skill 4, which replaces it: both go to the server at once, and the
+/// server's `busy` for skill 3 prints no line. R then switches auto-attack off, which empties the queue: the server's
+/// `busy` for skill 4, dropped with it, prints none either. Skill 3 pressed again during the same shot, now with
+/// auto-attack off, is refused by the client itself with its line.
+#[test]
+fn q2565_a_skillfailed_for_a_replaced_or_dropped_held_skill_prints_nothing() {
+    let busy = |seq: u16, skill: u32| ServerMessage::SkillFailed {
+        seq: Some(seq),
+        cast: None,
+        skill,
+        code: SkillCode::Busy,
+        detail: None,
+        caster: None,
+    };
+    let (mut front, mut clock, log) = bow_session(
+        "",
+        "orbit",
+        |script| {
+            script
+                .on_send(
+                    ClientMessage::AttackStart { target: OTHER },
+                    [(0, bow_shot(50, 1.0))],
+                )
+                .on_send(request(1, 3, None), [(6, busy(1, 3))])
+                .on_send(ClientMessage::AttackStop, [(6, busy(2, 4))])
+        },
+        (1.0, 0.0),
+    );
+    let mut picks = PickFixture::default();
+    bow_shot_drawing(&mut front, &mut clock, &mut picks);
     front.request_cast(3, None);
     target_step(&mut front, &mut clock, &mut picks);
-    assert!(casts(&log).is_empty(), "busy during the bow cast");
-    assert_eq!(
-        front.hud().unwrap().lines().len(),
-        lines,
-        "queued without a message"
-    );
-    let mut frames = 0;
-    while locked(&front) {
-        assert!(casts(&log).is_empty());
-        target_step(&mut front, &mut clock, &mut picks);
-        frames += 1;
-        assert!(frames < 40, "the bow cast never ended");
-    }
+    front.request_cast(4, None);
     target_step(&mut front, &mut clock, &mut picks);
-    assert_eq!(casts(&log), [request(1, 3, None)]);
+    assert_eq!(casts(&log), [request(1, 3, None), request(2, 4, None)]);
+    for _ in 0..6 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    assert_eq!(lines_reading(&front, "Busy Fixture"), 0, "replaced: no line");
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    assert!(!front.world_auto_attack());
+    for _ in 0..6 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    assert!(
+        sent_since(&log, 0).contains(&ClientMessage::AttackStop),
+        "the switch-off went out"
+    );
+    assert_eq!(lines_reading(&front, "Busy Fixture"), 0, "dropped: no line");
+    assert!(locked(&front), "the shot still draws");
+    front.request_cast(3, None);
+    target_step(&mut front, &mut clock, &mut picks);
+    assert_eq!(lines_reading(&front, "Busy Fixture"), 1, "refused by the client");
+    assert_eq!(casts(&log).len(), 2);
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, INP-060, SKS-041; Q-2384, Q-2404, Q-2328): under `busy_through_action`, a left click on
+/// open ground during the draw of the bow's automatic shot (1.35 s) switches auto-attack off and so fails the shot on
+/// that frame, as R does, in the `behind` view, where the click is no movement command, as in a click-to-move view,
+/// where it is one: `AttackStop` and one `SkillCancel` go out, the lock is released and the monster stays selected.
+/// The server's `SkillInterrupted { cancelled }` prints "Casting failed" once.
+#[test]
+fn skc_057_q_2404_a_ground_click_during_the_bow_shots_draw_switches_the_attack_off() {
+    for view in ["behind", "orbit"] {
+        let (mut front, mut clock, log) = bow_session(
+            "busy_through_action=true",
+            view,
+            |script| {
+                script.on_send(
+                    ClientMessage::AttackStart { target: OTHER },
+                    [(0, bow_shot(50, 1.35))],
+                )
+            },
+            (1.35, 0.0),
+        );
+        let mut picks = PickFixture::default();
+        bow_shot_drawing(&mut front, &mut clock, &mut picks);
+        for _ in 0..10 {
+            target_step(&mut front, &mut clock, &mut picks);
+        }
+        assert!(locked(&front), "{view}: the draw holds the lock");
+        let from = log.messages().len();
+        mouse_target(
+            &mut front,
+            &mut clock,
+            &mut picks,
+            MouseButton::Left,
+            ButtonState::Pressed,
+            640.0,
+        );
+        let sent = sent_since(&log, from);
+        assert!(!front.world_auto_attack(), "{view}: the attack goes off");
+        assert!(!locked(&front), "{view}: the shot fails on that frame");
+        assert!(sent.contains(&ClientMessage::AttackStop), "{view}: {sent:?}");
+        assert_eq!(cancels_since(&log, from), 1, "{view}: {sent:?}");
+        assert_eq!(
+            front.world_target(),
+            Some(cs_client::front::pick::Selection::Entity(OTHER)),
+            "{view}: the target stays"
+        );
+        mouse_target(
+            &mut front,
+            &mut clock,
+            &mut picks,
+            MouseButton::Left,
+            ButtonState::Released,
+            640.0,
+        );
+        for _ in 0..5 {
+            target_step(&mut front, &mut clock, &mut picks);
+        }
+        assert_eq!(lines_reading(&front, "Casting failed"), 1, "{view}");
+        assert_eq!(cancels_since(&log, 0), 1, "{view}");
+    }
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, INP-060; Q-2404, Q-2384, Q-2328): under `busy_through_action`, in the `behind` view,
+/// where a ground click is no movement command, a click on open ground 0.5 s into a pressed cast with a 1 s cast time
+/// stops auto-attack when it is on (INP-060 step 3), and going off fails the cast on that frame as R does: `AttackStop`
+/// and one `SkillCancel` go out, the lock is released and the target stays selected; the cast never fires and the
+/// failure line prints once. With auto-attack off the click cancels nothing by itself: the cast holds the lock and no
+/// `SkillCancel` goes out.
+#[test]
+fn skc_057_q_2404_a_ground_click_in_the_follow_view_stops_auto_attack_and_so_fails_the_cast() {
+    for attack in [true, false] {
+        let case = format!("auto-attack {attack}");
+        let (front, log, visuals) =
+            q2399_blocked_before_fire("behind", attack, MoveCause::GroundClick, |front, sent| {
+                let cancels = sent
+                    .iter()
+                    .filter(|message| **message == ClientMessage::SkillCancel)
+                    .count();
+                assert_eq!(cancels, usize::from(attack), "{case}: {sent:?}");
+                assert_eq!(
+                    sent.contains(&ClientMessage::AttackStop),
+                    attack,
+                    "{case}: {sent:?}"
+                );
+                assert!(!front.world_auto_attack(), "{case}");
+                assert_eq!(locked(front), !attack, "{case}");
+                assert_eq!(
+                    front.world_target(),
+                    Some(cs_client::front::pick::Selection::Entity(OTHER)),
+                    "{case}: the target stays"
+                );
+            });
+        if attack {
+            assert!(
+                !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+                "{case}: the cast never fires"
+            );
+        }
+        assert_eq!(
+            lines_reading(&front, "Casting failed"),
+            usize::from(attack),
+            "{case}"
+        );
+        assert_eq!(cancels_since(&log, 0), usize::from(attack), "{case}");
+    }
 }
 
 /// SKC-051, SKS-039 (Q-2435): the bow's first shot. R sends `AttackStart` on the frame that takes the key, and the

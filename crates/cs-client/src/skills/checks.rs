@@ -356,6 +356,24 @@ impl FrontRuntime {
                 .is_some_and(|world| auto_attack_row_matches(&self.content, &world.store))
     }
 
+    /// SKC-035 (Q-2565): for a use queued behind the own automatic cast (SKS-039), which goes to the server at once,
+    /// the target its request names, resolved as SKC-041 resolves it at the end of the checks; `None` when the cast it
+    /// waits behind is a pressed one, or when the skill still needs a ground point or a status picked, which the
+    /// request cannot hold: those wait here and are triggered when the cast ends.
+    fn held_skill_aim(&self, trigger: &Trigger) -> Option<Option<EntityId>> {
+        let world = self.world_entities.as_ref()?;
+        if !world.skills.automatic_busy(&world.store, &self.content.profile) {
+            return None;
+        }
+        let skill = self.skill(trigger.skill)?;
+        match skill.name("aim") {
+            Some("ground") if trigger.point.is_none() => None,
+            Some("own_status") if trigger.status.is_none() => None,
+            Some("self" | "around_self" | "ground" | "own_status") => Some(None),
+            _ => Some(Context::new(self, skill)?.target(trigger.target).ok().flatten()),
+        }
+    }
+
     /// SKC-035 (Q-2385): whether `skill` is the own main cast's (SKC-050), so a press of it is not queued again.
     fn casting_own_skill(&self, skill: u32) -> bool {
         let profile = &self.content.profile;
@@ -465,10 +483,19 @@ impl FrontRuntime {
                     })
                 {
                     trigger.next_check = 0;
-                    #[cfg(feature = "dev")]
-                    self.note_hotkey_skill("refused as busy; queued behind the swing".into());
-                    if let Some(world) = &mut self.world_entities {
-                        world.skills.queued = Some(trigger);
+                    if let Some(target) = self.held_skill_aim(&trigger) {
+                        // SKC-035, SKS-039 (Q-2565): behind the own automatic cast the use goes to the server at
+                        // once, which holds it for the chain's next shot.
+                        trigger.target = target;
+                        #[cfg(feature = "dev")]
+                        self.note_hotkey_skill("busy behind the shot; sent for the server to hold".into());
+                        self.send_held_skill(trigger);
+                    } else {
+                        #[cfg(feature = "dev")]
+                        self.note_hotkey_skill("refused as busy; queued behind the swing".into());
+                        if let Some(world) = &mut self.world_entities {
+                            world.skills.queue(trigger);
+                        }
                     }
                 } else {
                     self.skill_refusal(trigger.skill, refusal);

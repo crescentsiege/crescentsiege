@@ -1119,7 +1119,7 @@ impl Scene {
                 assets,
                 self.options,
                 front.inventory_character_preview(),
-                ambient,
+                (ambient, None),
             ),
             _ => Ok(None),
         }
@@ -1131,6 +1131,15 @@ impl Scene {
             .map(PlaceholderWorld::global_ambient)
             .or_else(|| self.world.as_ref().map(WorldScene::global_ambient))
             .unwrap_or_default()
+    }
+
+    /// ENV-051: the shown world's support light as it is now, which lights the familiar pages' model too where
+    /// `fam.preview.light.support` says so (FAM-032A, Q-2567); none without a world.
+    fn preview_support(&self) -> Option<cs_world::environment::Light> {
+        self.zones
+            .entered()
+            .map(PlaceholderWorld::support_light)
+            .or_else(|| self.world.as_ref().map(WorldScene::support_light))
     }
 
     pub fn is_dynamic_ui_texture(id: &str) -> bool {
@@ -1155,7 +1164,7 @@ impl Scene {
                 assets,
                 self.options,
                 front.symbol_character_preview(),
-                ambient,
+                (ambient, None),
             )?
         } else {
             None
@@ -1166,25 +1175,32 @@ impl Scene {
                 assets,
                 self.options,
                 front.cloak_character_preview(),
-                ambient,
+                (ambient, None),
             )?
         } else {
             None
         };
         self.item_character = if let Some(assets) = &mut self.assets {
-            self.item_preview
-                .prepare_preview(front, assets, self.options, front.item_preview(), ambient)?
+            self.item_preview.prepare_preview(
+                front,
+                assets,
+                self.options,
+                front.item_preview(),
+                (ambient, None),
+            )?
         } else {
             None
         };
-        // FAM-032A (Q-2416): the own familiar's model, framed and drawn as the other area models (IWN-023).
+        // FAM-032A (Q-2416): the own familiar's model, framed and drawn as the other area models (IWN-023), by
+        // `fam.preview` where it is set (Q-2567).
+        let support = self.preview_support();
         self.familiar_character = if let Some(assets) = &mut self.assets {
             self.familiar_preview.prepare_preview(
                 front,
                 assets,
                 self.options,
                 front.familiar_character_preview(),
-                ambient,
+                (ambient, support),
             )?
         } else {
             None

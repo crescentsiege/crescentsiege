@@ -1656,6 +1656,20 @@ impl WorldEntities {
         effects: &mut Effects,
     ) {
         if controls.mover.locks.casting {
+            // INP-060 step 3, SKC-057 (Q-2384, Q-2404): in a view where the press is no movement command, a press on
+            // nothing before the fire of the own main cast with a cast time (a pressed skill's, or the bow's automatic
+            // shot) still stops auto-attack, and going off fails that cast on this frame with its line, as R does
+            // (`end_cut_skill_action` after the input); the selection stays (Q-2328). In a click-to-move view the
+            // press is a movement command, whose step does both (Q-2391, Q-2399). After the fire, while the skill's
+            // action plays, auto-attack stays on (Q-2328).
+            if !controls.camera.click_to_move(&rules.content.profile)
+                && self
+                    .skills
+                    .own_timed_before_fire(&self.store, &rules.content.profile)
+                    .is_some()
+            {
+                self.targeting.stop(effects);
+            }
             // No object target while casting, and the selection is not cleared either (SKC-057, Q-2328); a corpse
             // still opens (Q-1595), and open ground takes the press to the movement it asks for (INP-080; no lock,
             // Q-2289).

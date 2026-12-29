@@ -280,6 +280,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             fields([]),
             "Area of the familiar state or items page in which the own familiar's model stands (FAM-032A).",
         ),
+        Entry::constant(
+            super::items_ui::FAMILIAR_PREVIEW,
+            super::items_ui::familiar_preview_type(),
+            ProfileValue::Unset,
+            "Orthographic framing and point light for the familiar pages' model, in place of iwn.preview (FAM-032A).",
+        ),
         Entry::binding(
             "fam.bar.count_effect",
             TextEffect::value_type(),

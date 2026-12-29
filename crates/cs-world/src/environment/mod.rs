@@ -540,6 +540,14 @@ impl Environment {
         self.asset.lights.ambient
     }
 
+    /// ENV-051: the support light as it is now, its colours those of this moment, a lightning flash's included
+    /// (ENV-052): the frame's second sky light.
+    pub fn support_light(&self) -> Light {
+        let [sun, _] = sky::angles(self.sky_time(), self.settings.clock.day_length, &self.asset.sky);
+        let [_, support, _] = self.lights(sun);
+        support
+    }
+
     /// Produces renderer inputs for the supplied far plane before the visibility multiplier.
     pub fn frame(&self, unscaled_far_plane: f64) -> Frame<'_> {
         let [sun, moon] = sky::angles(self.sky_time(), self.settings.clock.day_length, &self.asset.sky);

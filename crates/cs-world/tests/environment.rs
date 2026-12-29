@@ -558,6 +558,37 @@ fn t_env_05_weather_schedule_compares_running_due_times_with_the_held_hour() {
     }
 }
 
+// ENV-051, FAM-032A (Q-2567): the support light as it is now is the frame's second sky light, its direction and its
+// colours of the moment, a lightning flash's included.
+#[test]
+fn env_051_fam_032a_the_support_light_now_is_the_frame_s() {
+    let mut rng = PresentationRandom::new(42);
+    let settings = Settings {
+        clock: ClockSettings {
+            initial: 21_600,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut env = load(FIXTURE, settings, &mut rng);
+    let steady = env.support_light();
+    assert_eq!(steady, env.frame(10.0).lights[1]);
+    let LightSource::Directional { direction } = steady.source else {
+        panic!("support is directional")
+    };
+    vector(direction, [0.0, -0.6, 0.8]);
+    env.flash_lightning();
+    env.advance(0.25, CAMERA, &mut rng).unwrap();
+    let flashed = env.support_light();
+    assert_eq!(flashed, env.frame(10.0).lights[1]);
+    assert!(
+        flashed.diffuse[2] > steady.diffuse[2],
+        "the flash brightens it: {:?} then {:?}",
+        steady.diffuse,
+        flashed.diffuse
+    );
+}
+
 #[test]
 fn t_env_06_directions_point_light_for_four_views_and_lightning_curve() {
     let mut rng = PresentationRandom::new(42);

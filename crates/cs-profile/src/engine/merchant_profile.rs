@@ -29,6 +29,11 @@ pub struct PreviewLight {
 }
 
 pub(super) fn preview_light_type() -> V {
+    preview_light_with(&[])
+}
+
+/// A preview light's record, with the `extra` optional fields after its own.
+pub(super) fn preview_light_with(extra: &[(&str, V)]) -> V {
     let positive = V::float(f64::from(f32::from_bits(1)), f32::MAX.into());
     record(
         &[
@@ -38,7 +43,7 @@ pub(super) fn preview_light_type() -> V {
             ("attenuation", positive.clone()),
             ("range", positive),
         ],
-        &[],
+        extra,
     )
 }
 

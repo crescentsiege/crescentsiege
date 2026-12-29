@@ -17,7 +17,7 @@ use crate::{
     engine::profile_fields::{self, array, map, optional, read, record, scalar_settings, symbol},
 };
 
-use super::merchant_profile::{PreviewLight, preview_light_type};
+use super::merchant_profile::{PreviewLight, preview_light_type, preview_light_with};
 
 pub use conditions::Conditions;
 pub(crate) use conditions::defaults;
@@ -175,6 +175,100 @@ impl InventoryPreview {
     }
 }
 
+/// FAM-032A (Q-2567): the familiar pages' model framing and light, in place of `iwn.preview`; unset by default.
+pub const FAMILIAR_PREVIEW: &str = "fam.preview";
+
+/// FAM-032A (Q-2567): `fam.preview`, `iwn.preview`'s keys for the familiar pages' model areas, with two more in
+/// `light`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct FamiliarPreview {
+    pub fit: f32,
+    pub fit_form: f32,
+    pub pitch: f32,
+    pub turn: f32,
+    #[serde(default)]
+    pub filter: PreviewFilter,
+    pub light: FamiliarLight,
+}
+
+/// FAM-032A (Q-2567): `fam.preview.light`, `iwn.preview.light`'s keys and two more.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct FamiliarLight {
+    pub position: [f32; 3],
+    /// This many times the model's drawn height (CHR-004 × its scale) is added to `position`'s y; default 0.
+    #[serde(default)]
+    pub by_height: f32,
+    pub colour: u32,
+    pub attenuation: f32,
+    pub range: f32,
+    /// The world's support light (ENV-051) lights the model too; default false.
+    #[serde(default)]
+    pub support: bool,
+}
+
+impl FamiliarPreview {
+    /// `fam.preview` as written; none when unset.
+    pub fn from_profile(profile: &Profile) -> Option<Self> {
+        read(profile, FAMILIAR_PREVIEW)
+    }
+
+    /// The familiar pages' model framing and light: `fam.preview`, or without it `iwn.preview` as it is.
+    pub fn for_familiar(profile: &Profile) -> Option<Self> {
+        Self::from_profile(profile).or_else(|| InventoryPreview::from_profile(profile).map(Self::from))
+    }
+
+    /// The framing, sampling and light as `iwn.preview` holds them, the light at `position` as written.
+    pub fn inventory(self) -> InventoryPreview {
+        let FamiliarLight {
+            position,
+            colour,
+            attenuation,
+            range,
+            ..
+        } = self.light;
+        InventoryPreview {
+            fit: self.fit,
+            fit_form: self.fit_form,
+            pitch: self.pitch,
+            turn: self.turn,
+            filter: self.filter,
+            light: PreviewLight {
+                position,
+                colour,
+                attenuation,
+                range,
+            },
+        }
+    }
+}
+
+impl From<InventoryPreview> for FamiliarPreview {
+    /// `iwn.preview` as it is: its light rises with no height and brings no support light.
+    fn from(preview: InventoryPreview) -> Self {
+        let PreviewLight {
+            position,
+            colour,
+            attenuation,
+            range,
+        } = preview.light;
+        Self {
+            fit: preview.fit,
+            fit_form: preview.fit_form,
+            pitch: preview.pitch,
+            turn: preview.turn,
+            filter: preview.filter,
+            light: FamiliarLight {
+                position,
+                by_height: 0.0,
+                colour,
+                attenuation,
+                range,
+                support: false,
+            },
+        }
+    }
+}
+
 /// IWN-062 (Q-2284): the shop window's title pictures, `[{ control, shops }]`; `shops` lists `[first, last]` shop ID
 /// ranges, ends included, absent = every shop.
 pub const SHOP_TITLES: &str = "iwn.shop.titles";
@@ -279,23 +373,38 @@ impl ShopBasket {
     }
 }
 
-pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
-    register_scalars(schema)?;
+/// `iwn.preview`'s record with `light` as its light: positive `fit` and `fit_form`, any `pitch` and `turn`, and the
+/// optional `filter`.
+fn preview_type(light: V) -> V {
     let positive = V::float(f64::from(f32::from_bits(1)), f32::MAX.into());
     let degrees = V::float(f32::MIN.into(), f32::MAX.into());
+    record(
+        &[
+            ("fit", positive.clone()),
+            ("fit_form", positive),
+            ("pitch", degrees.clone()),
+            ("turn", degrees),
+            ("light", light),
+        ],
+        // Q-2030: profiles written before the key keep the default.
+        &[("filter", V::enumeration(&PreviewFilter::NAMES))],
+    )
+}
+
+/// FAM-032A (Q-2567): `fam.preview`'s type, declared in the familiar pages' file: `iwn.preview`'s keys and checks, the
+/// light with two more optional keys, `by_height` and `support`; unset by default.
+pub(super) fn familiar_preview_type() -> V {
+    optional(preview_type(preview_light_with(&[
+        ("by_height", V::float(f32::MIN.into(), f32::MAX.into())),
+        ("support", V::Bool),
+    ])))
+}
+
+pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
+    register_scalars(schema)?;
     schema.register(Entry::constant(
         "iwn.preview",
-        record(
-            &[
-                ("fit", positive.clone()),
-                ("fit_form", positive),
-                ("pitch", degrees.clone()),
-                ("turn", degrees),
-                ("light", preview_light_type()),
-            ],
-            // Q-2030: profiles written before the key keep the default.
-            &[("filter", V::enumeration(&PreviewFilter::NAMES))],
-        ),
+        preview_type(preview_light_type()),
         ProfileValue::Record(BTreeMap::from([
             ("fit".into(), 1.15.into()),
             ("fit_form".into(), 1.5.into()),

@@ -38,6 +38,12 @@ pub(crate) struct Casts {
     pub(super) triggers: VecDeque<Trigger>,
     pub(super) picking: Option<Picking>,
     pub(super) queued: Option<Trigger>,
+    /// SKC-035 (Q-2565): the `seq` of the use queued behind the own automatic cast, which went to the server at once
+    /// for it to hold (SKS-039), until the server answers it.
+    held: Option<u16>,
+    /// SKC-035 (Q-2565): the `seq`s of held uses that are no longer queued (replaced, or the queue emptied), whose
+    /// `SkillFailed` (`busy`, the server dropping them) prints nothing; the latest few.
+    dropped: VecDeque<u16>,
     pub(super) selected_buddy: Option<EntityId>,
     pub(super) party_target: Option<EntityId>,
     pub(super) pages: BTreeMap<u8, u16>,
@@ -79,6 +85,9 @@ struct Cast {
     /// SKC-057 (Q-2384): an own item's cast whose skill has a cast time above 0 by the client's timing, so auto-attack
     /// going off or on cancels it also while its request is unanswered.
     item_timed: bool,
+    /// SKS-039, SKC-035 (Q-2385): an own automatic cast of the matching `skills.auto_attack` row's skill, which the
+    /// server announced without a `seq`.
+    automatic: bool,
     overlay: Option<u64>,
     cast_overlay: Option<u64>,
     /// SKC-051, SKC-057 (Q-2442): for a cast with a cast time, the moment its stretched `cast_action` shows its last
@@ -233,18 +242,31 @@ impl Casts {
         store: &mut EntityStore,
         profile: &Profile,
     ) -> Option<u32> {
+        let token = self.own_timed_before_fire(store, profile)?;
+        self.cancel_before_fire(token, store)
+    }
+
+    /// SKC-057 (Q-2384): the token of the own main cast with a cast time that auto-attack going off would fail now
+    /// ([`Self::cancel_own_before_fire`]): before its fire, also while its request is unanswered; `None` without
+    /// `skills.busy_through_action`.
+    pub(crate) fn own_timed_before_fire(&self, store: &EntityStore, profile: &Profile) -> Option<u32> {
         if profile.bool("skills.busy_through_action") != Some(true) {
             return None;
         }
         let own = store.own();
-        let token = self.active.iter().find_map(|(&token, cast)| {
+        self.active.iter().find_map(|(&token, cast)| {
             (Some(cast.caster) == own
                 && cast.main
                 && !cast.instant
                 && (cast.phase == Phase::Prepare
                     || cast.phase == Phase::Request && (!cast.local_item || cast.item_timed)))
                 .then_some(token)
-        })?;
+        })
+    }
+
+    /// The failure of [`Self::cancel_own_before_fire`] for the cast `token`: its presentation stops and it stays as a
+    /// tombstone. Returns the token.
+    fn cancel_before_fire(&mut self, token: u32, store: &mut EntityStore) -> Option<u32> {
         let cast = self.active.get_mut(&token)?;
         if let Some(serial) = cast.overlay.take() {
             store.end_skill_action(cast.caster, serial);
@@ -288,6 +310,65 @@ impl Casts {
     /// SKC-035 (Q-2319, Q-2385): auto-attack switching on empties the queue.
     pub(crate) fn empty_queue(&mut self) {
         self.queued = None;
+        if let Some(seq) = self.held.take() {
+            self.drop_held(seq);
+        }
+    }
+
+    /// SKC-035 (Q-2565): the use `seq` was sent behind the own automatic cast for the server to hold; one queued
+    /// before it, here or held, is replaced.
+    pub(super) fn hold(&mut self, seq: u16) {
+        self.queued = None;
+        if let Some(old) = self.held.replace(seq) {
+            self.drop_held(old);
+        }
+    }
+
+    /// SKC-035 (Q-2319, Q-2385): `trigger` waits here for the end of the pressed cast it was refused behind, replacing
+    /// one queued before it, here or held by the server.
+    pub(super) fn queue(&mut self, trigger: Trigger) {
+        self.queued = Some(trigger);
+        if let Some(seq) = self.held.take() {
+            self.drop_held(seq);
+        }
+    }
+
+    fn drop_held(&mut self, seq: u16) {
+        const KEPT: usize = 8;
+        if self.dropped.len() >= KEPT {
+            self.dropped.pop_front();
+        }
+        self.dropped.push_back(seq);
+    }
+
+    /// SKC-035 (Q-2565): the server answered the held use `seq` (its `SkillCastStart`, `SkillFire` or `SkillFailed`
+    /// at its turn): it is no longer held.
+    pub(super) fn answered(&mut self, seq: u16) {
+        if self.held == Some(seq) {
+            self.held = None;
+        }
+    }
+
+    /// SKC-035 (Q-2565): whether `seq` was a held use no longer queued, whose `SkillFailed` prints nothing; once.
+    pub(crate) fn take_dropped(&mut self, seq: u16) -> bool {
+        let found = self.dropped.iter().position(|&dropped| dropped == seq);
+        if let Some(index) = found {
+            self.dropped.remove(index);
+        }
+        found.is_some()
+    }
+
+    /// SKC-035 (Q-2565): whether the own main cast that makes a main skill `busy` now is an automatic one (SKS-039):
+    /// it holds the main slot or the cast lock.
+    pub(super) fn automatic_busy(&self, store: &EntityStore, profile: &Profile) -> bool {
+        let own = store.own();
+        self.active.values().any(|cast| {
+            Some(cast.caster) == own
+                && cast.automatic
+                && (cast.holds_main()
+                    || cast.locks_input()
+                    || (cast.action_locked(store, profile) && !cast.action_over))
+        })
     }
 
     /// SKC-035 (Q-2385): whether `skill` is the own main cast's skill while that cast keeps the main slot busy or holds
@@ -385,6 +466,32 @@ pub(crate) fn takes_hp(effects: Option<&Table>, skill: u32) -> bool {
 }
 
 impl FrontRuntime {
+    /// SKC-035, SKS-039 (Q-2565): a main skill refused only as `busy` behind the own automatic cast goes to the server
+    /// at once, for it to hold and start in place of the chain's next shot. Nothing is predicted: no cast, lock, stop
+    /// or cooldown starts here, and the cast presents from the server's `SkillCastStart` with this `seq`. A use queued
+    /// before it is replaced, and its `SkillFailed` prints nothing.
+    pub(super) fn send_held_skill(&mut self, trigger: Trigger) {
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let seq = world.skills.next_sequence();
+        let message = ClientMessage::SkillCast {
+            seq,
+            skill: trigger.skill,
+            target: trigger.target,
+            point: trigger.point.map(|point| point.to_array()),
+            power: trigger.power.or_else(|| self.catapult_power(trigger.skill)),
+            status: trigger.status,
+            familiar: None,
+        };
+        if self.send_world(message).is_err() {
+            return;
+        }
+        if let Some(world) = &mut self.world_entities {
+            world.skills.hold(seq);
+        }
+    }
+
     pub(super) fn send_checked_skill(&mut self, mut trigger: Trigger) {
         let Some(main) = self.skill(trigger.skill).map(Skill::main) else {
             return;
@@ -653,6 +760,12 @@ impl FrontRuntime {
                 // A familiar's failure carries its owner's request seq (SKS-089), so it must only ever
                 // stop the familiar's own cast, never the player's (Q-1007).
                 let failed = caster.or(own);
+                // SKC-035 (Q-2565): the held use refused at its turn is no longer held.
+                if let Some(seq) = seq
+                    && failed == own
+                {
+                    world.skills.answered(*seq);
+                }
                 let token = world.skills.active.iter().find_map(|(&token, active)| {
                     (Some(active.caster) == failed
                         && active.skill == *skill
@@ -681,7 +794,7 @@ impl FrontRuntime {
                 }
             }
             ServerMessage::Death { id, .. } if Some(*id) == own => {
-                world.skills.queued = None;
+                world.skills.empty_queue();
                 world.skills.triggers.clear();
                 let tokens: Vec<_> = world
                     .skills
@@ -734,6 +847,11 @@ impl FrontRuntime {
         let npc = caster.kind != Kind::Player;
         let own = world.store.own() == Some(caster.id);
         let seq = announced.seq.filter(|_| own);
+        // SKC-035 (Q-2565): a held use the server starts is no longer held; it presents from this answer, as a cast
+        // the client did not predict.
+        if let Some(seq) = seq {
+            world.skills.answered(seq);
+        }
         let existing = world.skills.find(caster.id, announced.cast, announced.skill, seq);
         let token = existing.unwrap_or_else(|| {
             world.skills.insert(Cast {
@@ -747,6 +865,9 @@ impl FrontRuntime {
         });
         if existing.is_none() && own && seq.is_none() && automatic {
             world.skills.automatic_started = Some(now);
+            if let Some(cast) = world.skills.active.get_mut(&token) {
+                cast.automatic = true;
+            }
         }
         if let Some(target) = announced.target
             && world
@@ -1439,6 +1560,7 @@ impl Cast {
             movement_stopped: false,
             instant: false,
             item_timed: false,
+            automatic: false,
             overlay: None,
             cast_overlay: None,
             action_end: None,
@@ -1730,5 +1852,130 @@ mod feedback_tests {
                 "after a zone change"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod queue_tests {
+    use cs_profile::engine::{engine_tables, profile_schema};
+
+    use super::*;
+    use crate::{front::roles::FrontContent, session::messages::CharState, world::entities::WorldEntities};
+
+    const OWN: EntityId = 1;
+
+    fn profile() -> Profile {
+        Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap())
+    }
+
+    /// The own player entered, with no casts.
+    fn world() -> WorldEntities {
+        let content = FrontContent::empty(profile()).unwrap();
+        let mut world = WorldEntities::new(&content.profile, 1);
+        assert!(world.observe(
+            &ServerMessage::EnterWorld {
+                zone: 1,
+                position: [0.0; 3],
+                heading: 0.0,
+                character: Box::new(CharState {
+                    id: u64::from(OWN),
+                    name: "Tester".into(),
+                    nation: 1,
+                    race: 1,
+                    class: 1,
+                    level: 1,
+                    zone: 1,
+                    appearance: vec![],
+                    equipment: vec![],
+                    hp: 100,
+                    hp_max: 100,
+                    mp: 0,
+                    mp_max: 0,
+                    stats: vec![],
+                    experience: 0,
+                    experience_next: 0,
+                    flags: 0,
+                    social: None,
+                }),
+                tick: 0,
+                tick_rate: 20,
+                time_of_day: 12.0,
+                entity: OWN,
+            },
+            &content,
+            0.0
+        ));
+        assert_eq!(world.store.own(), Some(OWN));
+        world
+    }
+
+    /// An own main cast drawing (its prepare stage): the server's automatic cast `id` (no `seq`), or a pressed one.
+    fn drawing(id: u32, automatic: bool) -> Cast {
+        Cast {
+            skill: if automatic { 17 } else { 2 },
+            caster: OWN,
+            seq: (!automatic).then_some(1),
+            id: Some(id),
+            main: true,
+            phase: Phase::Prepare,
+            prepared: true,
+            local_item: automatic,
+            automatic,
+            ..Cast::new()
+        }
+    }
+
+    /// SKC-035 (Q-2565): a held use replaced by a later one, or dropped with the queue (auto-attack going off or on, a
+    /// weapon change, death), is no longer queued, and its `SkillFailed` prints nothing, once. The use still held, or
+    /// one the server has answered (started, or refused at its turn), is not among them. A use queued behind a pressed
+    /// cast replaces the held one too, and a held one replaces the one queued here.
+    #[test]
+    fn skc_035_q_2565_only_a_replaced_or_dropped_held_use_fails_quietly() {
+        let mut casts = Casts::default();
+        casts.hold(1);
+        casts.hold(2);
+        assert!(casts.take_dropped(1), "replaced by 2");
+        assert!(!casts.take_dropped(1), "once");
+        assert!(!casts.take_dropped(2), "still held: its turn's failure prints");
+        casts.answered(2);
+        casts.empty_queue();
+        assert!(!casts.take_dropped(2), "answered before the queue was emptied");
+        casts.hold(3);
+        casts.empty_queue();
+        assert!(casts.take_dropped(3), "dropped with the queue");
+        casts.hold(4);
+        casts.queue(Trigger::new(5, None));
+        assert!(
+            casts.take_dropped(4),
+            "replaced by a use queued behind a pressed cast"
+        );
+        casts.hold(6);
+        assert!(
+            casts.queued.is_none(),
+            "the held use replaces the one queued here"
+        );
+    }
+
+    /// SKC-035 (Q-2565): only the own automatic cast makes a busy use one for the server to hold: while it draws, not
+    /// after its fire, and never a pressed cast, behind which a use waits for the cast's end as before.
+    #[test]
+    fn skc_035_q_2565_a_use_is_held_only_behind_the_own_automatic_cast() {
+        let profile = profile();
+        let mut world = world();
+        let shot = world.skills.insert(drawing(50, true));
+        assert!(world.skills.automatic_busy(&world.store, &profile));
+        let cast = world.skills.active.get_mut(&shot).unwrap();
+        cast.phase = Phase::Fire;
+        cast.confirmed_fire = true;
+        assert!(
+            !world.skills.automatic_busy(&world.store, &profile),
+            "after its fire"
+        );
+        world.skills.insert(drawing(40, false));
+        assert!(
+            !world.skills.automatic_busy(&world.store, &profile),
+            "a pressed cast"
+        );
     }
 }

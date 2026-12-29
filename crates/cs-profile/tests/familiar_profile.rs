@@ -240,3 +240,96 @@ fn fam_032a_q2416_model_area_defaults_parse_and_validate() {
         assert!(load("companions_ui", FILE, contents).is_err(), "{contents}");
     }
 }
+
+// FAM-032A (Q-2567): `fam.preview` is unset by default, and the familiar pages then take `iwn.preview` as it is; set,
+// it takes `iwn.preview`'s keys and checks, with `by_height` (default 0) and `support` (default false) in `light`.
+#[test]
+fn fam_032a_q2567_preview_defaults_to_iwn_preview_and_loads_its_light_keys() {
+    use cs_profile::engine::items_ui::{FamiliarLight, FamiliarPreview, InventoryPreview, PreviewFilter};
+
+    let defaults = load("companions_ui", FILE, "").unwrap();
+    assert_eq!(FamiliarPreview::from_profile(&defaults), None);
+    let inventory = InventoryPreview::from_profile(&defaults).unwrap();
+    let as_inventory = FamiliarPreview::for_familiar(&defaults).unwrap();
+    assert_eq!(as_inventory.inventory(), inventory);
+    assert_eq!(
+        (as_inventory.light.by_height, as_inventory.light.support),
+        (0.0, false)
+    );
+
+    let complete = load(
+        "companions_ui",
+        FILE,
+        include_str!("fixtures/complete-profile/profile/ui/companions.toml"),
+    )
+    .unwrap();
+    let written = FamiliarPreview {
+        fit: 1.25,
+        fit_form: 1.25,
+        pitch: 11.31,
+        turn: 0.0,
+        filter: PreviewFilter::Point,
+        light: FamiliarLight {
+            position: [-2.0, 0.0, 5.0],
+            by_height: 2.0,
+            colour: 0xFFFF_FFFF,
+            attenuation: 0.3,
+            range: 100.0,
+            support: true,
+        },
+    };
+    assert_eq!(FamiliarPreview::from_profile(&complete), Some(written));
+    assert_eq!(FamiliarPreview::for_familiar(&complete), Some(written));
+    assert_eq!(
+        FamiliarPreview::for_familiar(&complete)
+            .unwrap()
+            .inventory()
+            .light
+            .position,
+        [-2.0, 0.0, 5.0]
+    );
+
+    let table = |light: &str| {
+        format!(
+            "[fam.preview]\nfit = 1.5\nfit_form = 2\npitch = 8\nturn = 5\n[fam.preview.light]\n\
+             position = [1, 2, 3]\ncolour = 0xff112233\nattenuation = 0.25\nrange = 50\n{light}"
+        )
+    };
+    let bare = FamiliarPreview::from_profile(&load("companions_ui", FILE, &table("")).unwrap()).unwrap();
+    assert_eq!(
+        (bare.filter, bare.light.by_height, bare.light.support),
+        (PreviewFilter::Point, 0.0, false)
+    );
+    assert_eq!(
+        [bare.fit, bare.fit_form, bare.pitch, bare.turn],
+        [1.5, 2.0, 8.0, 5.0]
+    );
+    let set = FamiliarPreview::from_profile(
+        &load("companions_ui", FILE, &table("by_height = -0.5\nsupport = true")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((set.light.by_height, set.light.support), (-0.5, true));
+
+    for contents in [
+        table("support = 1"),
+        table("by_height = 'high'"),
+        table("strength = 2"),
+        table("").replace("fit = 1.5", "fit = 0"),
+        table("").replace("attenuation = 0.25", "attenuation = 0"),
+        table("").replace("range = 50\n", "range = -1\n"),
+        table("").replace(
+            "[fam.preview.light]",
+            "filter = 'anisotropic'\n[fam.preview.light]",
+        ),
+        "[fam.preview]\nfit = 1.5\nfit_form = 2\npitch = 8\nturn = 5".to_owned(),
+    ] {
+        let error = load("companions_ui", FILE, &contents).unwrap_err();
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|problem| problem.file == FILE && problem.key.as_deref() == Some("fam.preview")),
+            "{contents}: {error}"
+        );
+    }
+}

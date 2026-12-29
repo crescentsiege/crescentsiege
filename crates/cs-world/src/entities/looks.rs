@@ -5,7 +5,7 @@ use cs_profile::engine::entities::WeaponKind;
 use super::{Entity, EntityStore, InvalidEntity, Outfit, Speeds, validate_wear};
 use crate::{
     items::{
-        ItemCatalog, SlotRole,
+        EquipmentSlots, ItemCatalog, SlotRole,
         outfit::{WearBands, WornWear},
     },
     looks::{Appearance, FormLook, LookSource},
@@ -45,8 +45,12 @@ impl Entity {
 }
 
 pub fn template_equipment(items: &ItemCatalog, right: Option<u32>, left: Option<u32>) -> Vec<(u8, u32)> {
-    items
-        .slots()
+    template_hands(items.slots(), right, left)
+}
+
+/// As [`template_equipment`], by the equipment slots `slots` alone.
+pub fn template_hands(slots: &EquipmentSlots, right: Option<u32>, left: Option<u32>) -> Vec<(u8, u32)> {
+    slots
         .iter()
         .filter_map(|slot| {
             let item = match slot.role {

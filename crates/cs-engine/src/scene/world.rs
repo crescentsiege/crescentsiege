@@ -665,6 +665,11 @@ impl WorldScene {
         [r, g, b].map(|channel| f32::from(channel) / 255.0)
     }
 
+    /// ENV-051: the world's support light as it is now (FAM-032A, Q-2567: it lights the familiar pages' model too).
+    pub fn support_light(&self) -> cs_world::environment::Light {
+        self.environment.runtime.support_light()
+    }
+
     pub fn view_far_after(&self, dt: Duration) -> f32 {
         (self.controls.unscaled_far(self.view_factor)
             * self.environment.runtime.visibility_after(dt.as_secs_f64())) as f32

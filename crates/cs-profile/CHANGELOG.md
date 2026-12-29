@@ -4,6 +4,11 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `fam.preview` (optional, unset by default) in `profile/ui/companions.toml`: `iwn.preview`'s keys and checks for the
+  familiar pages' model areas, in place of `iwn.preview`, with two more optional keys in `light`: `by_height` (float,
+  default 0: this many times the model's drawn height is added to `position`'s y) and `support` (bool, default false:
+  the world's support light lights the model too) (FAM-032A, Q-2567). Unset, the familiar pages take `iwn.preview` as
+  it is. New `items_ui::FAMILIAR_PREVIEW`, `items_ui::FamiliarPreview` and `items_ui::FamiliarLight`.
 - `skills.sight_ground` (bool, default true) and `aim.cast_clears_target` (bool, default false) in
   `profile/skills.toml`: with the first false a ground cast has no SKC-043 sight test, only its range test (SKC-043,
   Q-2563); with the second true the start of a ground skill's cast with a cast time clears the target and stops

@@ -455,16 +455,21 @@ impl FrontRuntime {
     }
 
     /// FAM-032A (Q-2416): the model inputs for the own familiar's model in the area `fam.model_area` names on the
-    /// familiar page that shows: the model the world gives the familiar (its entity's look, scale and equipment), or,
-    /// before its entity is known, its companion kind's template's look and scale. It stands facing the camera turned
-    /// by `iwn.preview.turn`, with no control to turn it, framed and lit as IWN-023's other area models. None without a
-    /// familiar out, a matching worn familiar item or a shown model area.
+    /// familiar page that shows: the model the world gives the familiar (its entity's look and scale), or, before its
+    /// entity is known, its companion kind's template's look and scale; dressed, as the world dresses an NPC, with its
+    /// template's `weapon_right` and `weapon_left` in the hand slots (ITM-084). It stands facing the camera turned by
+    /// `fam.preview.turn` (Q-2567), or without it `iwn.preview.turn`, with no control to turn it, framed and lit as
+    /// IWN-023's other area models. None without a familiar out, a matching worn familiar item or a shown model area.
     pub fn familiar_character_preview(&self) -> Option<crate::items::preview::PreviewRequest> {
         use cs_profile::engine::{
-            companion_tables::COMPANION_KINDS, familiar_profile::MODEL_PAGES, items_ui::InventoryPreview,
-            npcs::NPC_TEMPLATES,
+            companion_tables::COMPANION_KINDS, familiar_profile::MODEL_PAGES, items::EQUIPMENT_SLOTS,
+            items_ui::FamiliarPreview, npcs::NPC_TEMPLATES,
         };
-        use cs_world::{items::outfit::WornWear, looks::LookSource};
+        use cs_world::{
+            entities::looks::template_hands,
+            items::{EquipmentSlots, outfit::WornWear},
+            looks::LookSource,
+        };
 
         if self.screen() != Screen::World {
             return None;
@@ -489,10 +494,14 @@ impl FrontRuntime {
             let area = views::model_area(&hud.items.core, &data, pet, (&window.tree, bindings), page)?;
             Some(window.tree.node(area)?.rect)
         })?;
-        let settings = InventoryPreview::from_profile(&self.content.profile)?;
+        let settings = FamiliarPreview::for_familiar(&self.content.profile)?;
         let entity = familiars.own.and_then(|id| self.world_entities()?.get(id));
-        let (source, equipment) = if let Some(entity) = entity {
-            (entity.look_source(None), entity.outfit.equipment.clone())
+        let templates = self.content.tables.get(NPC_TEMPLATES);
+        let (source, template) = if let Some(entity) = entity {
+            (
+                entity.look_source(None),
+                templates.and_then(|table| table.get(entity.template)),
+            )
         } else {
             let template = self
                 .content
@@ -500,7 +509,7 @@ impl FrontRuntime {
                 .get(COMPANION_KINDS)?
                 .get(u32::from(pet.kind))
                 .and_then(|row| views::number(row, "template"))?;
-            let row = self.content.tables.get(NPC_TEMPLATES)?.get(template)?;
+            let row = templates?.get(template)?;
             let scale = match row.get("scale") {
                 Some(cs_formats::table::Value::F32(scale)) => scale,
                 _ => 1.0,
@@ -510,9 +519,16 @@ impl FrontRuntime {
                     template_look: views::number(row, "look"),
                     scale,
                 },
-                Vec::new(),
+                Some(row),
             )
         };
+        // As the world dresses an NPC: its template's hands, not the entity's equipment.
+        let hand = |key| template.and_then(|row| views::number(row, key));
+        let equipment = template_hands(
+            &EquipmentSlots::from_table(self.content.tables.get(EQUIPMENT_SLOTS)),
+            hand("weapon_right"),
+            hand("weapon_left"),
+        );
         Some(crate::items::preview::PreviewRequest {
             rect,
             angle: settings.turn.to_radians(),

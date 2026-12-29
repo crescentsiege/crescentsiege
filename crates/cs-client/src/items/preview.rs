@@ -25,11 +25,16 @@ use cs_pack_core::{AssetId, AssetKind};
 use cs_platform::window::PixelSize;
 use cs_profile::{
     Profile, ProfileSource,
-    engine::{entities::AnimationKind, items_ui::InventoryPreview, merchant_profile::PreviewLight},
+    engine::{
+        entities::AnimationKind,
+        items_ui::{FamiliarPreview, InventoryPreview},
+        merchant_profile::PreviewLight,
+    },
 };
 use cs_render::{RenderOptions, ui::UiTextureView, wgpu};
 use cs_world::{
     entities::anim::{Bindings, Model},
+    environment::Light as WorldLight,
     items::{
         ItemAudience, ItemCatalog,
         outfit::{BackOverride, Outfit, WornWear},
@@ -122,16 +127,20 @@ impl Dressing {
         Some(outfit)
     }
 
-    fn form_scale(&self) -> f32 {
+    /// The look's own scale on its model, as the world draws it and as the outfit's dimensions (which frame it) hold
+    /// it: a form's (ITM-053), or an NPC look's template or entity scale (FAM-032A: the familiar's model is the one its
+    /// look and scale give it in the world).
+    fn look_scale(&self) -> f32 {
         match self.source {
             LookSource::Player { form: Some(form), .. } => form.scale,
-            _ => 1.0,
+            LookSource::Player { form: None, .. } => 1.0,
+            LookSource::Npc { scale, .. } => scale,
         }
     }
 
     /// Model-space placement multiplier. The renderer applies the descriptor's own scale.
     pub fn portrait_scale(&self, portrait: Portrait, base_height: f32) -> f32 {
-        portrait.normalization(base_height) * self.form_scale()
+        portrait.normalization(base_height) * self.look_scale()
     }
 }
 
@@ -543,13 +552,16 @@ impl Renderer {
         })
     }
 
+    /// IWN-023: one frame of the area model `preview` asks for, lit by its light and the world's global `ambient`; the
+    /// familiar pages' model (FAM-032A, Q-2567) by `fam.preview`'s light, and by the world's `support` light (ENV-051,
+    /// as it is now; none without a world) too where `fam.preview.light.support` says so.
     pub(crate) fn prepare_preview(
         &mut self,
         front: &FrontRuntime,
         assets: &mut Assets,
         options: RenderOptions,
         preview: Option<PreviewRequest>,
-        ambient: [f32; 3],
+        (ambient, support): ([f32; 3], Option<WorldLight>),
     ) -> Result<Option<wgpu::TextureView>> {
         let Some(PreviewRequest {
             rect: [l, t, r, b],
@@ -575,7 +587,7 @@ impl Renderer {
         ) {
             return Ok(None);
         }
-        let settings = InventoryPreview::from_profile(&front.content.profile).ok_or("missing iwn.preview")?;
+        let framing = area_framing(&front.content.profile, self.companion).ok_or("missing iwn.preview")?;
         // IXC-025 uses the live player's form for fit_form even when the portrait shows another look; a companion's
         // model (FAM-032A) is not the player's.
         let non_siege_form = !self.companion
@@ -586,25 +598,42 @@ impl Renderer {
         if !self.update_model(&front.content.profile, catalog, assets, dressing, portrait)? {
             return Ok(None);
         }
+        self.draw_model(
+            assets,
+            options,
+            AreaDraw {
+                size,
+                angle,
+                framing,
+                non_siege_form,
+                // IXC-025 lights its model with its own light.
+                portrait_light: portrait.map(|portrait| portrait.light),
+                ambient,
+                support,
+                elapsed: Duration::from_secs_f32(front.front_time().dt),
+            },
+        )
+    }
+
+    /// IWN-023: draws the model loaded for the newest dressing, if any, into its area's own target, framed and lit as
+    /// [`AreaDraw::view`] says, whatever look it shows: a player's figure or an NPC's (FAM-032A) take the same light in
+    /// the camera's frame.
+    fn draw_model(
+        &mut self,
+        assets: &Assets,
+        options: RenderOptions,
+        draw: AreaDraw,
+    ) -> Result<Option<wgpu::TextureView>> {
         let Some(actor) = &mut self.actor else {
             return Ok(None);
         };
-        actor.object.placement.heading = angle;
+        actor.object.placement.heading = draw.angle;
         // IWN-023 (Q-2040): the inventory preview shows its clock's time.
         if let Some(clock) = &self.clock {
             follow_clock(clock, &mut actor.object, actor.idle, &mut actor.shown)?;
         }
-        let camera = preview_camera(actor.dimensions, settings, non_siege_form);
-        let elapsed = Duration::from_secs_f32(front.front_time().dt);
-        // IXC-025 lights its model with its own light; every area model samples by `iwn.preview.filter` (Q-2030).
-        let view = View::area_model(
-            &camera,
-            size,
-            elapsed,
-            ambient,
-            portrait.map_or(settings.light, |portrait| portrait.light),
-            settings.filter,
-        );
+        let camera = preview_camera(actor.dimensions, draw.framing.inventory(), draw.non_siege_form);
+        let view = draw.view(&camera, actor.dimensions.height);
         if self.scene.is_none() {
             self.scene = Some(SceneRenderer::new(&assets.gpu, options)?);
         }
@@ -613,9 +642,64 @@ impl Renderer {
         };
         Ok(Some(
             scene
-                .prepare_lit(size, assets, std::slice::from_mut(&mut actor.object), &view)?
+                .prepare_lit(draw.size, assets, std::slice::from_mut(&mut actor.object), &view)?
                 .into_texture(),
         ))
+    }
+}
+
+/// IWN-023: an area model's framing and light: `iwn.preview`'s; for the familiar pages' model (`companion`)
+/// `fam.preview`'s, or without it `iwn.preview`'s as it is (FAM-032A, Q-2567).
+fn area_framing(profile: &Profile, companion: bool) -> Option<FamiliarPreview> {
+    if companion {
+        FamiliarPreview::for_familiar(profile)
+    } else {
+        InventoryPreview::from_profile(profile).map(FamiliarPreview::from)
+    }
+}
+
+/// How an area model is drawn, past the model itself (IWN-023): its area's size, the angle it stands at, its framing
+/// and light ([`area_framing`]) and whether the player's own non-siege form frames it (`fit_form`), a portrait's own
+/// light in place of the framing's (IXC-025), the world's global ambient and its support light as it is now (none
+/// without a world), and the frame time its clip advances by.
+#[derive(Debug, Clone, Copy)]
+struct AreaDraw {
+    size: PixelSize,
+    angle: f32,
+    framing: FamiliarPreview,
+    non_siege_form: bool,
+    portrait_light: Option<PreviewLight>,
+    ambient: [f32; 3],
+    support: Option<WorldLight>,
+    elapsed: Duration,
+}
+
+impl AreaDraw {
+    /// The view of a model drawn `height` high (CHR-004 × its scale) through `camera`, sampling by the framing's
+    /// `filter` (Q-2030): lit by the world's global ambient and by its one point light, a portrait's or the framing's,
+    /// the latter raised by `by_height` × `height`; and by the world's support light too where the framing's light says
+    /// `support` (FAM-032A, Q-2567).
+    fn view(&self, camera: &Camera, height: f32) -> View {
+        let own = self.framing.light;
+        let light = self.portrait_light.unwrap_or_else(|| {
+            let [x, y, z] = own.position;
+            PreviewLight {
+                position: [x, y + own.by_height * height, z],
+                ..self.framing.inventory().light
+            }
+        });
+        let view = View::area_model(
+            camera,
+            self.size,
+            self.elapsed,
+            self.ambient,
+            light,
+            self.framing.filter,
+        );
+        match self.support.filter(|_| own.support) {
+            Some(support) => view.with_world_light(camera, &support),
+            None => view,
+        }
     }
 }
 
@@ -918,7 +1002,7 @@ fn dress_model(
         dimensions.radius *= normalization;
         dressing.portrait_scale(portrait, height)
     } else {
-        dressing.form_scale()
+        dressing.look_scale()
     };
     // IWN-023, IXC-025, WKC-110 (Q-2040): the model's `idle` clip is the world's binding lookup's.
     let binding = IdleBinding::of(bindings, &catalog.looks, dressing.source, &outfit);
@@ -1292,6 +1376,186 @@ mod tests {
         assert_eq!(light.ambient, [0.0; 3]);
     }
 
+    /// `fam.preview` as the familiar pages' layout sets it (Q-2567).
+    const FAM_PREVIEW: &str = "[fam.preview]\nfit = 1.25\nfit_form = 1.25\npitch = 11.31\nturn = 0\n\
+                               filter = 'point'\n[fam.preview.light]\nposition = [-2, 0, 5]\nby_height = 2\n\
+                               colour = 0xFFFFFFFF\nattenuation = 0.3\nrange = 100\nsupport = true";
+
+    /// The profile's defaults with `companions` as its familiar pages' file.
+    fn companions_profile(companions: &str) -> Profile {
+        use cs_profile::{
+            MANIFEST_ID, MemorySource,
+            engine::{engine_tables, familiar_profile, profile_schema},
+        };
+        let source = MemorySource::new()
+            .with_deferred_references()
+            .with(
+                MANIFEST_ID,
+                "name='preview-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['companions_ui']",
+            )
+            .with(familiar_profile::FILE, companions);
+        Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap()
+    }
+
+    /// A world's support light (ENV-051) at some moment.
+    fn support_light() -> WorldLight {
+        WorldLight {
+            source: cs_world::environment::LightSource::Directional {
+                direction: [0.0, -0.6, 0.8],
+            },
+            diffuse: [0.25, 0.5, 0.75],
+            ambient: [0.1, 0.2, 0.3],
+            specular: [0.0; 3],
+        }
+    }
+
+    /// A model `height` high, as tall as it is wide.
+    fn dimensions(height: f32) -> LookDimensions {
+        LookDimensions {
+            height,
+            radius: height * 0.5,
+            scale: [1.0; 3],
+        }
+    }
+
+    /// The view an area model of `height` is drawn by with `framing`, the world's global ambient 0.1 and its support
+    /// light `support`, through the camera that frames it.
+    fn area_view(framing: FamiliarPreview, support: Option<WorldLight>, height: f32) -> (Camera, View) {
+        let camera = preview_camera(dimensions(height), framing.inventory(), false);
+        let draw = AreaDraw {
+            size: PixelSize::new(155, 270),
+            angle: framing.turn.to_radians(),
+            framing,
+            non_siege_form: false,
+            portrait_light: None,
+            ambient: [0.1; 3],
+            support,
+            elapsed: Duration::ZERO,
+        };
+        let view = draw.view(&camera, height);
+        (camera, view)
+    }
+
+    /// A light's point placement: its position, attenuation and range.
+    fn point(light: &cs_render::shading::Light) -> (Vec3, [f32; 3], f32) {
+        let LightKind::Point {
+            position,
+            attenuation,
+            range,
+        } = light.kind
+        else {
+            panic!("expected a point light: {light:?}");
+        };
+        (position, attenuation, range)
+    }
+
+    /// FAM-032A (Q-2567): without `fam.preview` the familiar pages' model is framed and lit as by `iwn.preview`, as
+    /// every other area model is: its one point light, unraised, and no support light though a world offers one. Set,
+    /// `fam.preview` changes nothing for the other area models.
+    #[test]
+    fn fam_032a_q2567_without_fam_preview_the_familiar_area_is_drawn_as_by_iwn_preview() {
+        let profile = companions_profile("");
+        assert_eq!(FamiliarPreview::from_profile(&profile), None);
+        let inventory = InventoryPreview::from_profile(&profile).unwrap();
+        for companion in [false, true] {
+            let framing = area_framing(&profile, companion).unwrap();
+            assert_eq!(framing.inventory(), inventory, "companion: {companion}");
+            for height in [1.8, 3.6] {
+                let (camera, view) = area_view(framing, Some(support_light()), height);
+                let expected = View::area_model(
+                    &camera,
+                    PixelSize::new(155, 270),
+                    Duration::ZERO,
+                    [0.1; 3],
+                    inventory.light,
+                    inventory.filter,
+                );
+                let [light] = view.lights.as_slice() else {
+                    panic!("companion {companion}: one light, not {}", view.lights.len());
+                };
+                assert_eq!(point(light), point(&expected.lights[0]), "companion {companion}");
+                assert_eq!(light.diffuse, expected.lights[0].diffuse);
+                assert_eq!((light.ambient, light.specular), ([0.0; 3], [0.0; 3]));
+                assert_eq!(view.ambient, [0.1; 3]);
+                assert_eq!(view.fixed_sampling, expected.fixed_sampling);
+            }
+        }
+        let set = companions_profile(FAM_PREVIEW);
+        assert_eq!(
+            area_framing(&set, false).unwrap().inventory(),
+            InventoryPreview::from_profile(&set).unwrap()
+        );
+        assert_ne!(area_framing(&set, true), area_framing(&set, false));
+    }
+
+    /// FAM-032A (Q-2567): with `fam.preview` the familiar pages' model is framed by it and lit from its light's
+    /// position, raised by `by_height` × the model's drawn height, in the camera's horizontal frame.
+    #[test]
+    fn fam_032a_q2567_fam_preview_lights_from_its_position_raised_by_the_model_s_height() {
+        let profile = companions_profile(FAM_PREVIEW);
+        let framing = area_framing(&profile, true).unwrap();
+        assert_eq!(Some(framing), FamiliarPreview::from_profile(&profile));
+        assert_eq!(
+            [framing.fit, framing.fit_form, framing.pitch, framing.turn],
+            [1.25, 1.25, 11.31, 0.0]
+        );
+        for height in [1.8, 3.6] {
+            let (camera, view) = area_view(framing, None, height);
+            assert_eq!(camera.orthographic_height, Some(height * 1.25));
+            let [light] = view.lights.as_slice() else {
+                panic!("one light, not {}", view.lights.len());
+            };
+            let (position, attenuation, range) = point(light);
+            // The camera looks along the world's −z, so its frame is the world's.
+            assert!((camera.right() - Vec3::X).length() < 1e-5);
+            let expected = Vec3::new(-2.0, 2.0 * height, 5.0);
+            assert!(
+                (position - expected).length() < 1e-4,
+                "height {height}: {position:?}, not {expected:?}"
+            );
+            assert_eq!((attenuation, range), ([0.3, 0.0, 0.0], 100.0));
+            assert_eq!(light.diffuse, [1.0; 3]);
+        }
+    }
+
+    /// FAM-032A (Q-2567): `fam.preview.light.support` adds the world's support light as it is at that moment, its
+    /// colours (diffuse and ambient) as they are and its direction read with the camera looking along the world's −z;
+    /// without a world, nothing.
+    #[test]
+    fn fam_032a_q2567_support_adds_the_world_s_support_light_as_it_is_now() {
+        let framing = area_framing(&companions_profile(FAM_PREVIEW), true).unwrap();
+        assert!(framing.light.support);
+        let support = support_light();
+        for moment in [
+            support,
+            WorldLight {
+                diffuse: [1.0, 0.9, 0.8],
+                ..support
+            },
+        ] {
+            let (camera, view) = area_view(framing, Some(moment), 1.8);
+            // The view is pitched; the light's frame is not (Q-2017).
+            assert!(camera.pitch.abs() > 0.1);
+            let [own, light] = view.lights.as_slice() else {
+                panic!("its own light and the support light, not {}", view.lights.len());
+            };
+            point(own);
+            assert_eq!(
+                (light.diffuse, light.ambient, light.specular),
+                (moment.diffuse, moment.ambient, moment.specular)
+            );
+            let LightKind::Directional { direction } = light.kind else {
+                panic!("the support light is directional: {light:?}");
+            };
+            assert!(
+                (direction - Vec3::new(0.0, -0.6, 0.8)).length() < 1e-5,
+                "{direction:?}"
+            );
+        }
+        let (_, view) = area_view(framing, None, 1.8);
+        assert_eq!(view.lights.len(), 1, "no world, no support light");
+    }
+
     #[test]
     fn itm_077_the_inventory_preview_shows_the_own_wear_the_world_uses() {
         use cs_proto as wire;
@@ -1624,7 +1888,7 @@ mod tests {
         };
         use cs_formats::mesh::{Blend, BlendFactor, Material};
         use cs_platform::config::{Player, Registry};
-        use cs_profile::engine::items_ui::PreviewFilter;
+        use cs_profile::engine::items_ui::{FamiliarLight, PreviewFilter};
         use cs_render::settings::{RenderSettings, config_keys};
         use cs_render::{ColourPipeline, GpuDevice, OffscreenTarget, ui::UiRenderer};
         use cs_ui::draw::{UiDrawList, UiFilter, UiQuad, UiTexture};
@@ -2161,6 +2425,387 @@ mod tests {
             );
             assert_eq!(shown(&renderer), parts("face00", "hair07"));
             worker_threads(&renderer);
+        }
+
+        /// The synthetic area an area model is drawn into: 48 × 96 pixels.
+        const AREA: PixelSize = PixelSize::new(48, 96);
+        /// The window an area model is composited over to find the pixels it covers: magenta, which no part of the
+        /// synthetic model shows.
+        const MASK: u32 = 0xFFFF_00FF;
+        /// The mean brightness (0 to 1) of its covered pixels above which an area model is lit rather than dark.
+        const LIT: f32 = 0.2;
+        /// The parts the synthetic figure (look 1, face 0 and hair 0) and the synthetic NPC look (look 2) draw: the same
+        /// meshes.
+        const LOOK_PARTS: [&str; 5] = [
+            "characters/hero/upper.part.glb",
+            "characters/hero/lower.part.glb",
+            "characters/hero/head.part.glb",
+            "looks/parts/face00.part.glb",
+            "looks/parts/hair00.part.glb",
+        ];
+
+        /// The looks fixture's assets with `edit` applied to its folder first, and no worker pool (a dressing loads in
+        /// place); its render options, and its looks and item tables.
+        fn looks_assets(
+            edit: impl FnOnce(&std::path::Path),
+        ) -> (tempfile::TempDir, Assets, RenderOptions, Catalog) {
+            let folder = tempfile::tempdir().unwrap();
+            cs_testdata::generate_with_looks(folder.path()).unwrap();
+            edit(folder.path());
+            let resolver = Content::open(folder.path()).unwrap().resolver().unwrap();
+            let profile = RuntimeProfile::load(&resolver, &[]).unwrap();
+            let config = Registry::<Player>::new(config_keys())
+                .unwrap()
+                .load_with_env(Default::default(), &Default::default(), &[])
+                .unwrap();
+            let render = RenderSettings::from_config(&config).unwrap();
+            let options = render.render_options(profile.render);
+            let assets = Assets::new(GpuDevice::headless().unwrap(), resolver, profile, &render).unwrap();
+            assert!(assets.tasks.is_none(), "a dressing loads in place");
+            let catalog = Catalog::load(
+                &assets.profile.profile,
+                (*assets.profile.items).clone(),
+                &ReleaseProfile(&assets.resolver),
+                None,
+            )
+            .unwrap();
+            (folder, assets, options, catalog)
+        }
+
+        /// Makes the part at `path` two-sided and turns each of its faces round: its corners in the reverse order and
+        /// its normals reversed, so that the front of each face (and its normal) points the other way, and the camera
+        /// that saw a face's front sees its back.
+        fn turn_faces_round(path: &std::path::Path) {
+            use cs_formats::{character::part, mesh::Indices};
+
+            let mut data = part::read(&std::fs::read(path).unwrap()).unwrap();
+            for material in &mut data.materials {
+                material.two_sided = true;
+            }
+            for primitive in data.lods.iter_mut().flatten().flatten() {
+                match &mut primitive.indices {
+                    Indices::U16(indices) => {
+                        for corners in indices.as_chunks_mut::<3>().0 {
+                            corners.swap(1, 2);
+                        }
+                    }
+                    Indices::U32(indices) => {
+                        for corners in indices.as_chunks_mut::<3>().0 {
+                            corners.swap(1, 2);
+                        }
+                    }
+                    Indices::None => panic!("{}: the synthetic parts are indexed", path.display()),
+                }
+                for normal in primitive.normals.iter_mut().flatten() {
+                    *normal = normal.map(|axis| -axis);
+                }
+            }
+            std::fs::write(path, data.to_glb().unwrap()).unwrap();
+        }
+
+        /// The synthetic NPC look (look 2) at `scale`, its template's or entity's (FAM-032A), wearing nothing.
+        fn npc_look(scale: f32) -> Dressing {
+            Dressing {
+                source: LookSource::Npc {
+                    template_look: Some(2),
+                    scale,
+                },
+                equipment: Vec::new(),
+                cloak: None,
+                wear: WornWear::Unknown,
+            }
+        }
+
+        /// `iwn.preview`'s defaults lit by `light`, as the familiar pages take them without `fam.preview`.
+        fn lit_by(light: PreviewLight) -> FamiliarPreview {
+            FamiliarPreview::from(InventoryPreview {
+                light,
+                ..preview_settings()
+            })
+        }
+
+        /// `renderer`'s area model of `dressing`, loaded in place and drawn into [`AREA`] as IWN-023 frames it by
+        /// `framing`, turned by its `turn` and lit by its light and the world's `support` light where it takes it (no
+        /// global ambient), at the first frame of its `idle` clip.
+        fn draw_area(
+            renderer: &mut Renderer,
+            assets: &mut Assets,
+            (options, catalog): (RenderOptions, &Catalog),
+            dressing: Dressing,
+            (framing, support): (FamiliarPreview, Option<WorldLight>),
+        ) -> wgpu::TextureView {
+            let profile = assets.profile.profile.clone();
+            assert!(
+                renderer
+                    .update_model(&profile, Some(catalog), assets, dressing, None)
+                    .unwrap()
+            );
+            assert!(
+                renderer.loading.is_none() && renderer.actor.is_some(),
+                "the model loads in place"
+            );
+            renderer
+                .draw_model(
+                    assets,
+                    options,
+                    AreaDraw {
+                        size: AREA,
+                        angle: framing.turn.to_radians(),
+                        framing,
+                        non_siege_form: false,
+                        portrait_light: None,
+                        ambient: [0.0; 3],
+                        support,
+                        elapsed: Duration::ZERO,
+                    },
+                )
+                .unwrap()
+                .expect("the model is drawn")
+        }
+
+        /// What an area model shows composited over a window as the UI shows it (Q-2033): the pixels it covers and its
+        /// colours over a black window.
+        struct Picture {
+            covered: Vec<bool>,
+            rgb: Vec<[u8; 3]>,
+        }
+
+        impl Picture {
+            fn of(assets: &Assets, options: RenderOptions, target: &wgpu::TextureView) -> Self {
+                let over = |window| {
+                    let rect = [0.0, 0.0, AREA.width as f32, AREA.height as f32];
+                    let quad = |texture, colour| UiQuad {
+                        texture,
+                        rect,
+                        uv: rect,
+                        colour,
+                        filter: UiFilter::Point,
+                    };
+                    let list = UiDrawList {
+                        quads: vec![
+                            quad(UiTexture::Solid, window),
+                            quad(UiTexture::Asset(TEXTURE.into()), 0xFFFF_FFFF),
+                        ],
+                        ..UiDrawList::default()
+                    };
+                    let mut ui = UiRenderer::new(&assets.gpu, options).unwrap();
+                    let prepared = ui
+                        .prepare_with_textures(AREA, &list, |_| {
+                            area_model_ui_view(Some(target.clone())).unwrap()
+                        })
+                        .unwrap();
+                    let mut output = OffscreenTarget::with_device(&assets.gpu, AREA, options).unwrap();
+                    output
+                        .render_with_ui(wgpu::Color::BLACK, |_| {}, &prepared)
+                        .unwrap();
+                    output.read_back().unwrap().rgba
+                };
+                let covered = over(MASK)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|pixel| pixel[0] < 253 || pixel[1] > 2 || pixel[2] < 253)
+                    .collect();
+                let rgb = over(0xFF00_0000)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                    .collect();
+                Self { covered, rgb }
+            }
+
+            fn coverage(&self) -> usize {
+                self.covered.iter().filter(|&&covered| covered).count()
+            }
+
+            /// The mean brightness (0 to 1) of the covered pixels over the black window.
+            fn brightness(&self) -> f32 {
+                let sum: f32 = self
+                    .covered
+                    .iter()
+                    .zip(&self.rgb)
+                    .filter(|(covered, _)| **covered)
+                    .map(|(_, rgb)| {
+                        rgb.iter().map(|&channel| f32::from(channel)).sum::<f32>() / (3.0 * 255.0)
+                    })
+                    .sum();
+                sum / self.coverage().max(1) as f32
+            }
+
+            /// The share of the area's pixels where `self` and `other` differ: one covers it and the other not, or a
+            /// colour channel differs by more than 6 levels.
+            fn difference(&self, other: &Self) -> f32 {
+                let differing = (0..self.covered.len())
+                    .filter(|&at| {
+                        self.covered[at] != other.covered[at]
+                            || self.rgb[at]
+                                .iter()
+                                .zip(&other.rgb[at])
+                                .any(|(a, b)| a.abs_diff(*b) > 6)
+                    })
+                    .count();
+                differing as f32 / self.covered.len() as f32
+            }
+        }
+
+        /// FAM-032A, IWN-023: an NPC look drawn by the familiar pages' renderer takes the inventory figure's light, in
+        /// the camera's frame. The synthetic NPC look and the synthetic player look of the same parts show the same
+        /// picture, lit: their mean brightness is above what the figure lit from behind shows. An NPC look at its
+        /// template's scale 2 is drawn at that scale, so that it is framed and lit as the figure too.
+        #[test]
+        fn fam_032a_iwn_023_an_npc_look_is_drawn_and_lit_as_the_inventory_figure() {
+            let (_folder, mut assets, options, catalog) = looks_assets(|_| {});
+            let light = preview_settings().light;
+            let target = draw_area(
+                &mut Renderer::inventory(),
+                &mut assets,
+                (options, &catalog),
+                dressed(0, 0),
+                (lit_by(light), None),
+            );
+            let figure = Picture::of(&assets, options, &target);
+            assert!(
+                figure.coverage() * 20 > figure.covered.len(),
+                "the figure covers {} pixels",
+                figure.coverage()
+            );
+            assert!(
+                figure.brightness() > LIT,
+                "the figure is dark: {}",
+                figure.brightness()
+            );
+            // The control: lit from behind (the light's z away from the camera), the figure shows no light.
+            let behind = PreviewLight {
+                position: [0.0, 2.0, -10.0],
+                ..light
+            };
+            let target = draw_area(
+                &mut Renderer::inventory(),
+                &mut assets,
+                (options, &catalog),
+                dressed(0, 0),
+                (lit_by(behind), None),
+            );
+            let back_lit = Picture::of(&assets, options, &target);
+            assert!(
+                back_lit.brightness() < LIT,
+                "lit from behind, the figure shows {}",
+                back_lit.brightness()
+            );
+
+            for scale in [1.0, 2.0] {
+                let mut renderer = Renderer::companion();
+                let target = draw_area(
+                    &mut renderer,
+                    &mut assets,
+                    (options, &catalog),
+                    npc_look(scale),
+                    (lit_by(light), None),
+                );
+                let npc = Picture::of(&assets, options, &target);
+                assert!(
+                    npc.brightness() > LIT,
+                    "the NPC look at scale {scale} is dark: {}",
+                    npc.brightness()
+                );
+                let difference = npc.difference(&figure);
+                assert!(
+                    difference <= 0.01,
+                    "the NPC look at scale {scale} differs from the figure in {:.1}% of the area \
+                     (covering {} pixels, the figure {})",
+                    difference * 100.0,
+                    npc.coverage(),
+                    figure.coverage()
+                );
+            }
+        }
+
+        /// The least rise in an area model's mean brightness (0 to 1) over the same model, framed alike, with no light
+        /// reaching it, by which a light lights it.
+        const REACHES: f32 = 0.05;
+
+        /// FAM-032A (Q-2567): a two-sided part seen from inside, its faces turned away from the camera and lit by their
+        /// authored normals, takes no light from `iwn.preview`'s light, which is in front of it, nor from
+        /// `fam.preview`'s at the viewer's left; the world's support light from behind it, which `fam.preview` brings,
+        /// lights it. No normal is reversed: the faces the camera sees take the light that reaches their normals. Each
+        /// picture is measured against the same model and framing with its own light black and no support light.
+        #[test]
+        fn fam_032a_q2567_an_inside_out_two_sided_familiar_is_lit_by_fam_preview_and_the_support_light() {
+            let (_folder, mut assets, options, catalog) = looks_assets(|folder| {
+                for id in LOOK_PARTS {
+                    turn_faces_round(&folder.join(id));
+                }
+            });
+            // The world's support light as ENV-051 gives it, white, its direction away from the camera's side.
+            let support = WorldLight {
+                source: cs_world::environment::LightSource::Directional {
+                    direction: [0.0, -0.6, 0.8],
+                },
+                diffuse: [1.0; 3],
+                ambient: [0.0; 3],
+                specular: [0.0; 3],
+            };
+            let draw = |assets: &mut Assets, lit: (FamiliarPreview, Option<WorldLight>)| {
+                let target = draw_area(
+                    &mut Renderer::companion(),
+                    assets,
+                    (options, &catalog),
+                    npc_look(1.0),
+                    lit,
+                );
+                Picture::of(assets, options, &target)
+            };
+            // The same framing with its own light black and no support light: what the model shows unlit.
+            let unlit = |framing: FamiliarPreview| FamiliarPreview {
+                light: FamiliarLight {
+                    colour: 0xFF00_0000,
+                    ..framing.light
+                },
+                ..framing
+            };
+            let rise = |assets: &mut Assets, lit: (FamiliarPreview, Option<WorldLight>)| {
+                let picture = draw(assets, lit);
+                assert!(
+                    picture.coverage() * 20 > picture.covered.len(),
+                    "the model covers {} pixels",
+                    picture.coverage()
+                );
+                let floor = draw(assets, (unlit(lit.0), None));
+                (picture.brightness() - floor.brightness(), picture.brightness())
+            };
+            // Without `fam.preview` the familiar pages take `iwn.preview` as it is, which takes no support light.
+            let (alone, shown) = rise(&mut assets, (lit_by(preview_settings().light), Some(support)));
+            assert!(
+                alone < REACHES,
+                "iwn.preview's light lights the inside-out model by {alone} (it shows {shown})"
+            );
+            let fam_preview = FamiliarPreview {
+                fit: 1.25,
+                fit_form: 1.25,
+                pitch: 11.31,
+                turn: 0.0,
+                filter: PreviewFilter::Point,
+                light: FamiliarLight {
+                    position: [-2.0, 0.0, 5.0],
+                    by_height: 2.0,
+                    colour: 0xFFFF_FFFF,
+                    attenuation: 0.3,
+                    range: 100.0,
+                    support: true,
+                },
+            };
+            let (own, shown) = rise(&mut assets, (fam_preview, None));
+            assert!(
+                own < REACHES,
+                "fam.preview's own light lights the inside-out model by {own} (it shows {shown})"
+            );
+            let (lit, shown) = rise(&mut assets, (fam_preview, Some(support)));
+            assert!(
+                lit > REACHES,
+                "by fam.preview's light and the support light the inside-out model rises by {lit} only (it shows \
+                 {shown}; iwn.preview's light {alone}, fam.preview's own {own})"
+            );
         }
     }
 }

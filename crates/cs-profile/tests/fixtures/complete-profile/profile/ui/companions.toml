@@ -6,6 +6,7 @@ stance_colour = 0xffff00ff
 quiet_reasons = ["rule"]
 box_codes = ["too_far"]
 model_area = { familiar_state = "area_pet" }
+preview = { fit = 1.25, fit_form = 1.25, pitch = 11.31, turn = 0, filter = "point", light = { position = [-2, 0, 5], by_height = 2, colour = 0xFFFFFFFF, attenuation = 0.3, range = 100, support = true } }
 
 [fam.windows.familiar_bar]
 search = ["root", "panel"]

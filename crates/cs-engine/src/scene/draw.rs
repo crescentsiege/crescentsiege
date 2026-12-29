@@ -143,23 +143,47 @@ impl View {
         }
     }
 
+    /// FAM-032A (Q-2567): this area model lit by the world's directional `light` too (the familiar pages' support
+    /// light, ENV-051), with its colours as they are and its direction read with the camera looking along the world's
+    /// −z: placed in the camera's horizontal frame as the area model's own light is. A point light adds nothing.
+    #[must_use]
+    pub fn with_world_light(mut self, camera: &Camera, light: &cs_world::environment::Light) -> Self {
+        if let cs_world::environment::LightSource::Directional { direction } = light.source {
+            self.lights.push(Light {
+                kind: LightKind::Directional {
+                    direction: in_camera_frame(camera, direction),
+                },
+                diffuse: light.diffuse,
+                ambient: light.ambient,
+                specular: light.specular,
+            });
+        }
+        self
+    }
+
     pub fn clip(&self) -> Mat4 {
         self.camera.projection * self.camera.view
     }
+}
+
+/// `[x, y, z]` in the camera's horizontal frame (IWN-023): x right, y the world's up, z towards the camera along the
+/// ground. Only the view is pitched; the frame is not (Q-2017). For a camera looking along the world's −z it is the
+/// world's own.
+fn in_camera_frame(camera: &Camera, [x, y, z]: [f32; 3]) -> Vec3 {
+    let forward = camera.forward();
+    let ground = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
+    let right = Vec3::new(-ground.z, 0.0, ground.x);
+    right * x + Vec3::Y * y - ground * z
 }
 
 /// An area model's point light (IWN-023), placed from the model's origin in the camera's horizontal frame: x right,
 /// y the world's up, z towards the camera along the ground. Only the view is pitched; the light is not (Q-2017). Its
 /// colour is its diffuse only, with no specular or ambient term of its own (Q-2030).
 fn area_model_light(camera: &Camera, settings: PreviewLight) -> Light {
-    let [x, y, z] = settings.position;
     let [_, r, g, b] = settings.colour.to_be_bytes();
-    let forward = camera.forward();
-    let ground = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
-    let right = Vec3::new(-ground.z, 0.0, ground.x);
     Light {
         kind: LightKind::Point {
-            position: right * x + Vec3::Y * y - ground * z,
+            position: in_camera_frame(camera, settings.position),
             attenuation: [settings.attenuation, 0.0, 0.0],
             range: settings.range,
         },
@@ -644,6 +668,85 @@ mod tests {
         assert_eq!(light.diffuse, [220.0 / 255.0, 1.0, 220.0 / 255.0]);
         assert_eq!(light.specular, [0.0; 3]);
         assert_eq!(light.ambient, [0.0; 3]);
+    }
+
+    /// FAM-032A (Q-2567): a world directional light added to an area model keeps its colours, and its direction is
+    /// read in the camera's horizontal frame: as it is for a camera looking along the world's −z, turned with a camera
+    /// looking along +x, and not pitched with the view. A point light adds nothing.
+    #[test]
+    fn fam_032a_a_world_light_lights_an_area_model_in_the_camera_s_frame() {
+        use cs_world::environment::{Light as WorldLight, LightSource};
+
+        let support = WorldLight {
+            source: LightSource::Directional {
+                direction: [0.0, -0.6, 0.8],
+            },
+            diffuse: [0.25, 0.5, 0.75],
+            ambient: [0.1, 0.2, 0.3],
+            specular: [0.0; 3],
+        };
+        let size = PixelSize::new(16, 16);
+        let lit = |camera: &Camera| {
+            View::area_model(
+                camera,
+                size,
+                Duration::ZERO,
+                [0.0; 3],
+                lamp(),
+                PreviewFilter::Point,
+            )
+            .with_world_light(camera, &support)
+        };
+        let direction = |view: &View| {
+            let [_, light] = view.lights.as_slice() else {
+                panic!("the area model's light and the world's");
+            };
+            assert_eq!(
+                (light.diffuse, light.ambient, light.specular),
+                (support.diffuse, support.ambient, support.specular)
+            );
+            let LightKind::Directional { direction } = light.kind else {
+                panic!("a directional light");
+            };
+            direction
+        };
+        let along_minus_z = direction(&lit(&front_camera(2.0)));
+        assert!(
+            (along_minus_z - Vec3::new(0.0, -0.6, 0.8)).length() < 1e-5,
+            "{along_minus_z:?}"
+        );
+        let pitched = direction(&lit(&Camera {
+            pitch: -0.4,
+            ..front_camera(2.0)
+        }));
+        assert!((pitched - along_minus_z).length() < 1e-5, "{pitched:?}");
+        let along_x = direction(&lit(&Camera {
+            yaw: std::f32::consts::FRAC_PI_2,
+            ..front_camera(2.0)
+        }));
+        assert!(
+            (along_x - Vec3::new(-0.8, -0.6, 0.0)).length() < 1e-5,
+            "{along_x:?}"
+        );
+        let point = WorldLight {
+            source: LightSource::Point {
+                position: [0.0; 3],
+                range: 10.0,
+                attenuation: [1.0, 0.0, 0.0],
+            },
+            ..support
+        };
+        let camera = front_camera(2.0);
+        let view = View::area_model(
+            &camera,
+            size,
+            Duration::ZERO,
+            [0.0; 3],
+            lamp(),
+            PreviewFilter::Point,
+        )
+        .with_world_light(&camera, &point);
+        assert_eq!(view.lights.len(), 1);
     }
 
     #[cfg(feature = "gpu")]

@@ -275,6 +275,15 @@ impl FrontRuntime {
     }
 
     pub(crate) fn observe_skill_window(&mut self, message: &ServerMessage) {
+        // SKC-035 (Q-2565): a `SkillFailed` for a use that is no longer queued (replaced by a later one, or dropped
+        // with the queue) prints nothing; the server answers those `busy` (SKS-039).
+        let dropped = match message {
+            ServerMessage::SkillFailed { seq: Some(seq), .. } => self
+                .world_entities
+                .as_mut()
+                .is_some_and(|world| world.skills.take_dropped(*seq)),
+            _ => false,
+        };
         let Some(hud) = &mut self.hud else { return };
         let own = self.world_entities.as_ref().and_then(|world| world.store.own());
         hud.skill_window.observe(message, own);
@@ -284,10 +293,11 @@ impl FrontRuntime {
             language: &self.options.language,
         };
         let skills = self.content.tables.get("skills");
-        if let Some(line) =
-            hud.skill_window
-                .feedback
-                .observe(text, skills, own, hud.items.player.class, message)
+        if let Some(line) = hud
+            .skill_window
+            .feedback
+            .observe(text, skills, own, hud.items.player.class, message)
+            .filter(|_| !dropped)
         {
             hud.information(&mut self.ui.windows, text, line);
         }

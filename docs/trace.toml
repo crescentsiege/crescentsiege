@@ -9349,8 +9349,11 @@ file = "27-input-camera.md"
 implemented = [
     "crates/cs-client/src/world/pick.rs::left_press",
     "crates/cs-client/src/world/pick.rs::loot",
+    "crates/cs-client/src/world/pick.rs::press_nothing", # step 3: auto-attack stops also under the cast lock before the fire, Q-2404
 ]
 tested = [
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2404_a_ground_click_in_the_follow_view_stops_auto_attack_and_so_fails_the_cast", # Q-2404
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2404_a_ground_click_during_the_bow_shots_draw_switches_the_attack_off", # Q-2404
     "cs-client/tests/world_session.rs::t_inp_06_activation_in_each_view_aiming_and_lifecycle",
     "cs-client::front::pick::audit_tests::q_1608_a_corpse_beyond_the_client_range_is_walked_to",
     "cs-client::front::pick::audit_tests::q_1595_a_stunned_left_press_selects_and_a_ctrl_press_does_not_attack",
@@ -14195,6 +14198,7 @@ implemented = [
     "crates/cs-world/src/entities/anim.rs::variant_clip", # Q-2040: the world's lookup, steps 1 to 7, for one variant
     "crates/cs-client/src/front/screens/world.rs::preview_restarts", # Q-2040: EnterWorld and each accepted ZoneChange
     "crates/cs-client/src/capture/scene.rs::tick_frame", # Q-2040: the clock ticks once a frame, drawn or not
+    "crates/cs-client/src/items/preview.rs::draw_model", # every look, a player's or an NPC's, framed and lit alike in the camera's frame
 ]
 tested = [
     "cs-client/tests/hud_core/fidelity.rs::t_iwn_04_f06_inventory_preview_draws_without_a_backing",
@@ -14223,6 +14227,7 @@ tested = [
     "cs-client::items::preview::tests::gpu::eng_041_iwn_023_a_dressing_change_is_read_on_the_pool_and_never_waited_for",
     "cs-client::items::preview::tests::gpu::eng_041_iwn_023_a_newer_dressing_supersedes_an_older_ones_load",
     "cs-engine::scene::character::tests::gst_114a_iwn_023_weapons_switched_in_the_open_preview_draw_once_their_meshes_load", # GPU; equipment changes while plug meshes load (Q-2278)
+    "cs-client::items::preview::tests::gpu::fam_032a_iwn_023_an_npc_look_is_drawn_and_lit_as_the_inventory_figure", # GPU; an NPC look at its scale framed and lit as the figure
 ]
 
 [id."IWN-024"]
@@ -15013,6 +15018,13 @@ implemented = [
     "crates/cs-client/src/skills/checks.rs::skill_queue_open", # only while a skills.auto_attack row matches, Q-2385
     "crates/cs-client/src/skills/cast.rs::casting_own", # the skill being cast is not queued again, Q-2385
     "crates/cs-client/src/world/pick.rs::auto_attack_row_matches", # Q-2385
+    "crates/cs-client/src/skills/checks.rs::held_skill_aim", # behind an automatic cast the use goes to the server at once, Q-2565
+    "crates/cs-client/src/skills/cast.rs::send_held_skill", # sent with nothing predicted; the cast starts on its SkillCastStart, Q-2565
+    "crates/cs-client/src/skills/cast.rs::automatic_busy", # Q-2565
+    "crates/cs-client/src/skills/cast.rs::hold", # one at a time: a new one replaces it, Q-2565
+    "crates/cs-client/src/skills/cast.rs::queue", # behind a pressed cast it waits for the cast's end, Q-2319, Q-2385
+    "crates/cs-client/src/skills/cast.rs::take_dropped", # a SkillFailed for a use no longer queued prints nothing, Q-2565
+    "crates/cs-client/src/skills/window/runtime.rs::observe_skill_window", # Q-2565
 ]
 tested = [
     "cs-client/tests/world_session/item_windows/skill_hotbar.rs::t_skc_04_keeps_only_the_latest_eligible_queued_main_skill", # Q-2385
@@ -15023,7 +15035,10 @@ tested = [
     "cs-client/tests/world_session/casting.rs::q2385_with_a_melee_weapon_a_skill_pressed_while_busy_is_refused_and_not_queued", # Q-2385
     "cs-client/tests/world_session/casting.rs::q2385_the_skill_being_cast_is_not_queued_again", # Q-2385
     "cs-client/tests/world_session/casting.rs::q2319_a_queued_skill_cooling_down_at_its_turn_is_dropped_without_a_message", # Q-2319
-    "cs-client/tests/world_session/casting.rs::q2319_a_skill_pressed_during_the_bow_cast_is_queued_and_fires_when_it_ends", # Q-2319
+    "cs-client/tests/world_session/casting.rs::q2565_a_skill_pressed_during_the_bow_shot_is_sent_at_once_and_starts_on_its_cast_start", # Q-2319, Q-2385, Q-2565
+    "cs-client/tests/world_session/casting.rs::q2565_a_skillfailed_for_a_replaced_or_dropped_held_skill_prints_nothing", # Q-2565
+    "cs-client::skills::cast::queue_tests::skc_035_q_2565_only_a_replaced_or_dropped_held_use_fails_quietly", # Q-2565
+    "cs-client::skills::cast::queue_tests::skc_035_q_2565_a_use_is_held_only_behind_the_own_automatic_cast", # Q-2565
 ]
 
 [id."SKC-036"]
@@ -15310,6 +15325,8 @@ implemented = [
     "crates/cs-client/src/skills/cast.rs::instant_main_lock", # Q-2337
     "crates/cs-client/src/world/pick.rs::update_approach", # Q-2337; Q-2399: a run-up cannot start before the fire, locks.casting (Q-2337)
     "crates/cs-client/src/skills/cast.rs::cancel_own_before_fire", # Q-2289, Q-2384: R off or on before a timed cast's fire, an item's in its request too
+    "crates/cs-client/src/skills/cast.rs::own_timed_before_fire", # Q-2384
+    "crates/cs-client/src/world/pick.rs::press_nothing", # Q-2404: a ground click that is no movement command stops auto-attack, which fails the cast
     "crates/cs-client/src/world/entities.rs::cancel_own_cast_before_fire", # Q-2289
     "crates/cs-client/src/world/pick.rs::target_input", # Q-2289
     "crates/cs-client/src/skills/cast.rs::skill_action", # Q-2289: a release action continues the cast action
@@ -15333,6 +15350,8 @@ tested = [
     "cs-client::skills::cast::feedback_tests::skc_057_q_2391_a_cast_interrupted_twice_prints_its_line_once", # Q-2391
     "cs-client/tests/world_session/item_windows/skill_hotbar.rs::skc_057_q_2384_r_off_cancels_an_item_cast_still_in_its_request", # Q-2384
     "cs-client/tests/world_session/casting.rs::skc_057_q_2384_r_off_before_the_bow_shots_fire_cancels_it", # Q-2384
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2404_a_ground_click_during_the_bow_shots_draw_switches_the_attack_off", # Q-2384, Q-2404
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2404_a_ground_click_in_the_follow_view_stops_auto_attack_and_so_fails_the_cast", # Q-2404, Q-2328
     "cs-client/tests/world_session/casting.rs::q2385_auto_attack_going_off_before_the_fire_fails_the_cast_and_empties_the_queue", # Q-2384
     "cs-client/tests/world_session/casting.rs::skc_057_r_after_the_fire_of_a_cast_with_a_cast_time_cuts_its_action", # Q-2289
     "cs-client/tests/world_session/casting.rs::t_skc_06_forward_or_auto_run_before_fire_interrupts_a_cast_with_a_cast_time",
@@ -18340,12 +18359,37 @@ implemented = [
     "crates/cs-client/src/m13/familiars/runtime.rs::familiar_character_preview",
     "crates/cs-client/src/items/preview.rs::companion",
     "crates/cs-client/src/capture/scene.rs::prepare_dynamic_ui",
+    "crates/cs-client/src/items/preview.rs::look_scale", # the template's or entity's scale places the model as in the world
+    "crates/cs-world/src/entities/looks.rs::template_hands", # the model holds its template's weapon_right and weapon_left, as the world's NPC
+    # Q-2567: `fam.preview` in place of `iwn.preview`, its light raised by `by_height` × the drawn height, and the
+    # world's support light as it is now, its direction read with the camera looking along the world's −z.
+    "crates/cs-profile/src/engine/items_ui/mod.rs::FamiliarPreview", # Q-2567
+    "crates/cs-profile/src/engine/items_ui/mod.rs::familiar_preview_type", # Q-2567: iwn.preview's checks, by_height and support
+    "crates/cs-profile/src/engine/familiar_profile.rs::FAMILIAR_PREVIEW", # Q-2567: declared in the familiar pages' file
+    "crates/cs-profile/src/engine/merchant_profile.rs::preview_light_with", # Q-2567
+    "crates/cs-client/src/items/preview.rs::area_framing", # Q-2567: fam.preview, or iwn.preview as it is
+    "crates/cs-client/src/items/preview.rs::AreaDraw", # Q-2567: by_height × the drawn height; support only where it says so
+    "crates/cs-engine/src/scene/draw.rs::with_world_light", # Q-2567: no normal reversed; the light reaches the faces it faces
+    "crates/cs-engine/src/scene/draw.rs::in_camera_frame", # Q-2567
+    "crates/cs-world/src/environment/mod.rs::support_light", # Q-2567: ENV-051's support light, its colours of the moment
+    "crates/cs-engine/src/scene/world.rs::support_light", # Q-2567
+    "crates/cs-client/src/front/screens/world.rs::support_light", # Q-2567
+    "crates/cs-client/src/capture/scene.rs::preview_support", # Q-2567: none without a world
 ]
 tested = [
     "cs-profile::engine::ui_bindings::companion::tests::q2416_fam_032a_model_area_binds_and_frees_img_familiar", # Q-2416
     "cs-profile/tests/familiar_profile.rs::fam_032a_q2416_model_area_defaults_parse_and_validate", # Q-2416
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_032a_q2416_model_stands_for_the_familiar_out_and_follows_it", # Q-2416
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_032a_q2416_model_area_is_empty_without_a_worn_match_or_the_key", # Q-2416
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_032a_the_model_holds_its_template_s_weapons_as_in_the_world",
+    "cs-client::items::preview::tests::gpu::fam_032a_iwn_023_an_npc_look_is_drawn_and_lit_as_the_inventory_figure", # GPU; at its template's scale
+    "cs-profile/tests/familiar_profile.rs::fam_032a_q2567_preview_defaults_to_iwn_preview_and_loads_its_light_keys", # Q-2567
+    "cs-client::items::preview::tests::fam_032a_q2567_without_fam_preview_the_familiar_area_is_drawn_as_by_iwn_preview", # Q-2567
+    "cs-client::items::preview::tests::fam_032a_q2567_fam_preview_lights_from_its_position_raised_by_the_model_s_height", # Q-2567
+    "cs-client::items::preview::tests::fam_032a_q2567_support_adds_the_world_s_support_light_as_it_is_now", # Q-2567
+    "cs-engine::scene::draw::tests::fam_032a_a_world_light_lights_an_area_model_in_the_camera_s_frame", # Q-2567
+    "cs-world/tests/environment.rs::env_051_fam_032a_the_support_light_now_is_the_frame_s", # Q-2567
+    "cs-client::items::preview::tests::gpu::fam_032a_q2567_an_inside_out_two_sided_familiar_is_lit_by_fam_preview_and_the_support_light", # Q-2567: GPU
 ]
 
 [id."FAM-033"]
