@@ -39,7 +39,7 @@ pub const WITH_MESSAGE: [&str; 3] = ["attack_refused", "skill_refused", "skill_u
 /// most 0.15 s before it, on a swing's `action_start` which of the two swing clips plays (`a` or `b`), on a
 /// refusal or a skill's use the text of its line, and on CS's `action_end` the time its blend into the next clip
 /// ends (`until`, TST-051A): the far end of the span the end may be seen in. Reference files have no `until`, and
-/// no `join` or `draw` (TST-051A items 7 and 3).
+/// no `join`, `draw` or `periodic` (TST-051A items 7, 3 and 10).
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -61,6 +61,10 @@ pub struct Event {
     /// nearly still for longer. Written only when true; reference files have none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draw: bool,
+    /// TST-051A item 10 (Q-2540): on CS's side, a `damage` that is a periodic tick of an effect over time, which may
+    /// come up to 0.2 s before the reference's. Written only when true; reference files have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub periodic: bool,
 }
 
 impl Event {
@@ -74,6 +78,7 @@ impl Event {
             until: None,
             join: false,
             draw: false,
+            periodic: false,
         }
     }
 
@@ -106,6 +111,12 @@ impl Event {
     /// TST-051A item 3 (Q-2383): the event is the start of a bow's draw by a skill's key.
     pub fn drawn(mut self) -> Self {
         self.draw = true;
+        self
+    }
+
+    /// TST-051A item 10 (Q-2540): the event is the `damage` of a periodic tick of an effect over time.
+    pub fn periodic_tick(mut self) -> Self {
+        self.periodic = true;
         self
     }
 
@@ -185,6 +196,12 @@ impl EventFile {
                         format!("run {}: draw = true is taken only by an action_start", index + 1).into(),
                     );
                 }
+                // TST-051A item 10: a periodic tick is a `damage` line.
+                if event.periodic && event.kind != "damage" {
+                    return Err(
+                        format!("run {}: periodic = true is taken only by a damage", index + 1).into(),
+                    );
+                }
                 // TST-051A: `until` ends an `action_end`'s span, so it is that event's and not before it.
                 if let Some(until) = event.until
                     && (event.kind != "action_end" || !until.is_finite() || until < event.t)
@@ -239,6 +256,9 @@ impl EventFile {
                 }
                 if event.draw {
                     text.push_str(", draw = true");
+                }
+                if event.periodic {
+                    text.push_str(", periodic = true");
                 }
                 text.push_str(" },\n");
             }
@@ -407,6 +427,41 @@ events = [
             EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'action_end', draw = true }]")
                 .is_err()
         );
+    }
+
+    /// TST-051A item 10 (Q-2540): a periodic tick's `damage` keeps `periodic = true` in a saved line, for a later
+    /// comparison; a line saved without the key (an older report, or a reference file) reads as none, and another
+    /// kind, `miss` and `hp_lost` among them, refuses it.
+    #[test]
+    fn tst_051a_q_2540_a_periodic_tick_is_kept_in_the_file_and_defaults_to_none() {
+        let file = EventFile {
+            version: 1,
+            runs: vec![Run {
+                frames_missed: 0,
+                events: vec![
+                    Event::new(1.5, "damage").with_step(0),
+                    Event::new(3.5, "damage").periodic_tick(),
+                ],
+            }],
+            header: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(
+            text.contains("{ t = 3.500, kind = \"damage\", periodic = true }"),
+            "{text}"
+        );
+        assert!(
+            text.contains("{ t = 1.500, kind = \"damage\", step = 0 },"),
+            "{text}"
+        );
+        assert_eq!(EventFile::parse(&text).unwrap().runs, file.runs);
+        let plain = EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'damage' }]").unwrap();
+        assert!(!plain.runs[0].events[0].periodic);
+        for kind in ["miss", "hp_lost", "action_start"] {
+            let bad =
+                format!("version = 1\n[[run]]\nevents = [{{ t = 1, kind = '{kind}', periodic = true }}]");
+            assert!(EventFile::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     /// TST-051A: CS's `action_end` carries `until`, the end of its blend, which a saved file keeps for a later

@@ -301,6 +301,7 @@ impl Hud {
             && let Some((string, line)) =
                 hp_line(text, &self.settings, &text.entity_name(entity, npcs), change)
         {
+            self.trace_damage_line(string, from);
             self.information_from(ui, string.id(), line);
         }
         let Some((id, generation)) = self.target.selected else {

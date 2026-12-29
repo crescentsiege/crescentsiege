@@ -2161,3 +2161,153 @@ fn iwn_089a_q2414_a_preview_a_refusal_and_a_plain_outcome_play_no_run() {
         }
     }
 }
+
+/// The icon of the fixture's result item (`stack(502, 1)`).
+const RESULT_ICON: &str = "icons/test-material-b.ktx2";
+
+/// IWN-089A (#225): what the result cell shows: the icon drawn in it, and whether `img_upgrade` and `img_result` show.
+fn result_view(front: &mut FrontRuntime) -> (Option<String>, bool, bool) {
+    let rect = window_tree(front, SERVICE)
+        .node(control(front, SERVICE, "result"))
+        .unwrap()
+        .rect;
+    let upgrade = visible(front, SERVICE, "img_upgrade");
+    let covered = visible(front, SERVICE, "img_result");
+    (roulette_icon(front, rect), upgrade, covered)
+}
+
+/// IWN-089A (#225): opens the run fixture, stages, performs, and runs frames until the reply with `outcome` lands and
+/// its run shows its first frame.
+fn perform_run(outcome: u8, what: &str) -> (FrontRuntime, FrameLoop) {
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, outcome);
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                1250,
+                0,
+                100,
+                vec![(at(BAG, 0), stack(100, 5)), (at(BAG, 1), stack(501, 6))],
+            ),
+        )
+        .at(
+            0,
+            ServerMessage::ServiceOpen {
+                npc: NPC,
+                service: SERVICE_ID,
+            },
+        )
+        .on_send(service_request(0, ServiceAction::Perform), [(0, reply)]);
+    let (mut front, mut clock, log) = start_run(script);
+    assert_eq!(result_view(&mut front), (None, false, true), "{what}: opening");
+    stage(&mut front, &mut clock);
+    click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+    assert_eq!(
+        item_messages(&log),
+        vec![service_request(0, ServiceAction::Perform)],
+        "{what}"
+    );
+    wait_for_reply(&mut front, &mut clock, what);
+    assert_eq!(run_frames_shown(&front), [0], "{what}: the run starts");
+    (front, clock)
+}
+
+// IWN-089A (Q-2414, #225): a run plays its frames, "then all are hidden and the result shows". Through a success's
+// frames the result cell stays empty, `img_upgrade` hidden and `img_result` over the cell, as with no result; once the
+// last frame is done the success shows its item, with `img_upgrade` and without `img_result` (Q-2167).
+#[test]
+fn iwn_089a_q2414_a_success_shows_its_result_after_the_last_frame() {
+    let (mut front, mut clock) = perform_run(1, "success");
+    for step in 0..RUN_FRAMES.len() * 6 {
+        assert_eq!(run_frames_shown(&front), [step / 6], "step {step}");
+        assert_eq!(result_view(&mut front), (None, false, true), "step {step}");
+        clock.run(&mut front);
+    }
+    assert!(run_frames_shown(&front).is_empty(), "the run is over");
+    for step in 0..12 {
+        assert_eq!(
+            result_view(&mut front),
+            (Some(RESULT_ICON.to_owned()), true, false),
+            "after the run, step {step}"
+        );
+        clock.run(&mut front);
+    }
+}
+
+// IWN-089A (Q-2414, #225): a failure's frames hold the result as a success's do: the result cell stays empty under
+// `img_result` until the last frame; then the result shows, still under `img_result`, as a perform result that is not
+// a success (Q-2167).
+#[test]
+fn iwn_089a_q2414_a_failure_leaves_the_result_cell_empty_through_its_frames() {
+    let (mut front, mut clock) = perform_run(2, "failure");
+    for step in 0..RUN_FRAMES.len() * 6 {
+        assert_eq!(run_frames_shown(&front), [step / 6], "step {step}");
+        assert_eq!(result_view(&mut front), (None, false, true), "step {step}");
+        clock.run(&mut front);
+    }
+    assert!(run_frames_shown(&front).is_empty(), "the run is over");
+    for step in 0..12 {
+        assert_eq!(
+            result_view(&mut front),
+            (Some(RESULT_ICON.to_owned()), false, true),
+            "after the run, step {step}"
+        );
+        clock.run(&mut front);
+    }
+}
+
+// IWN-089A (Q-2414, #225): only a run's frames hold the result. A preview reply (whose outcome has an animation) and a
+// perform whose outcome has none play no frames, so their result shows on the frame the reply lands: a preview without
+// `img_result` (IWN-089, Q-1870), the plain perform result under it.
+#[test]
+fn iwn_089a_q2414_a_preview_or_a_plain_outcome_shows_its_result_at_once() {
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                1250,
+                0,
+                100,
+                vec![(at(BAG, 0), stack(100, 5)), (at(BAG, 1), stack(501, 6))],
+            ),
+        )
+        .at(
+            0,
+            ServerMessage::ServiceOpen {
+                npc: NPC,
+                service: SERVICE_ID,
+            },
+        )
+        .on_send(
+            service_request(0, ServiceAction::Preview),
+            [(0, service_result(0, ServiceAction::Preview, ItemCode::Ok, 1))],
+        )
+        .on_send(
+            service_request(1, ServiceAction::Perform),
+            [(0, service_result(1, ServiceAction::Perform, ItemCode::Ok, 3))],
+        );
+    let (mut front, mut clock, log) = start_run(script);
+    stage(&mut front, &mut clock);
+    // A preview keeps the staging, so OK then performs with it.
+    for (seq, action, button, reply, shown) in [
+        (0_u16, ServiceAction::Preview, "btn_review", "preview", false),
+        (1, ServiceAction::Perform, "btn_ok", "no animation", true),
+    ] {
+        click_at(&mut front, &mut clock, SERVICE, button, MouseButton::Left);
+        assert_eq!(
+            item_messages(&log).last(),
+            Some(&service_request(seq, action)),
+            "{reply}"
+        );
+        wait_for_reply(&mut front, &mut clock, reply);
+        for step in 0..12 {
+            assert!(run_frames_shown(&front).is_empty(), "{reply} step {step}");
+            assert_eq!(
+                result_view(&mut front),
+                (Some(RESULT_ICON.to_owned()), false, shown),
+                "{reply} step {step}"
+            );
+            clock.run(&mut front);
+        }
+    }
+}

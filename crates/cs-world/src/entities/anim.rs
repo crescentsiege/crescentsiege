@@ -568,6 +568,21 @@ pub(super) struct State {
     pub death_started: bool,
     pub last_attack: Option<f64>,
     pub last_strike: Option<f64>,
+    /// TST-050 (sequence trace): the last model attach, for the trace of a redress in the middle of an action.
+    redress: Option<Redress>,
+}
+
+/// TST-050 (sequence trace): a model attach ([`Entity::attach_model`]): how many there have been, whether the
+/// controllers kept their state (ENT-091), whether the look or the weapon kind changed, and the overlay's serial
+/// before and after it.
+#[derive(Debug, Clone, PartialEq)]
+struct Redress {
+    count: u64,
+    preserve: bool,
+    reselect: bool,
+    weapon: Arc<str>,
+    placeholder: bool,
+    overlay: [Option<u64>; 2],
 }
 
 impl State {
@@ -953,6 +968,48 @@ impl Entity {
         )
     }
 
+    /// TST-050 (sequence trace): the overlay playing, its name, serial, controller and ENT-060 flags (`repeat`: the own
+    /// swing chain holds it; `interval`: the interval started it), and the model's weapon kind, as one trace field.
+    pub fn overlay_trace(&self) -> String {
+        let weapon = self
+            .anim
+            .model
+            .as_ref()
+            .map_or("-", |model| model.weapon.as_ref());
+        match &self.anim.overlay {
+            Some(overlay) => format!(
+                "overlay {} serial {} upper {} repeat {} interval {} predicted {} started {} weapon {weapon}",
+                overlay.request.name,
+                overlay.serial,
+                overlay.upper,
+                overlay.request.repeat,
+                overlay.request.interval,
+                overlay.request.predicted,
+                overlay.started,
+            ),
+            None => format!("overlay none weapon {weapon}"),
+        }
+    }
+
+    /// TST-050 (sequence trace): the last model attach as one trace field: its count, `preserve` (ENT-091: the
+    /// controllers kept their state), whether the look or weapon kind changed, the weapon kind, a placeholder, and the
+    /// overlay's serial before and after it.
+    pub fn redress_trace(&self) -> String {
+        match &self.anim.redress {
+            Some(redress) => format!(
+                "redress {} preserve {} reselect {} weapon {} placeholder {} overlay {:?} -> {:?}",
+                redress.count,
+                redress.preserve,
+                redress.reselect,
+                redress.weapon,
+                redress.placeholder,
+                redress.overlay[0],
+                redress.overlay[1],
+            ),
+            None => "redress none".to_owned(),
+        }
+    }
+
     /// The serial of the overlay playing: a new overlay has a new one, the next swing of the own chain included
     /// (ENT-060), though it starts on the frame the last one ends under the same action name.
     pub fn animation_overlay_serial(&self) -> Option<u64> {
@@ -1117,6 +1174,8 @@ impl Entity {
             .as_ref()
             .is_none_or(|old| old.look != model.look || old.weapon != model.weapon);
         let ready = !model.placeholder;
+        let before = self.anim.overlay.as_ref().map(|overlay| overlay.serial);
+        let traced = (Arc::clone(&model.weapon), model.placeholder);
         self.anim.model = Some(model);
         if reselect {
             self.anim.base = None;
@@ -1144,6 +1203,15 @@ impl Entity {
         {
             overlay.serial = pending.serial;
         }
+        let (weapon, placeholder) = traced;
+        self.anim.redress = Some(Redress {
+            count: self.anim.redress.as_ref().map_or(1, |last| last.count + 1),
+            preserve,
+            reselect,
+            weapon,
+            placeholder,
+            overlay: [before, self.anim.overlay.as_ref().map(|overlay| overlay.serial)],
+        });
     }
 
     pub(super) fn advance_animation(

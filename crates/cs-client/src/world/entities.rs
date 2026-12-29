@@ -65,6 +65,9 @@ pub(crate) struct WorldEntities {
     pub(crate) attack_centre_limit: Option<f32>,
     /// The own entity's repeating swing (ENT-060, Q-2289).
     own_swing: entities::strike::OwnSwingChain,
+    /// TST-050 (sequence trace): what the last frame gave the own swings, for [`Self::own_swing_trace`].
+    #[cfg(feature = "dev")]
+    last_swing_frame: Option<entities::strike::OwnSwingFrame>,
 }
 
 impl WorldEntities {
@@ -105,6 +108,8 @@ impl WorldEntities {
             attack_reach: None,
             attack_centre_limit: None,
             own_swing: Default::default(),
+            #[cfg(feature = "dev")]
+            last_swing_frame: None,
         }
     }
 
@@ -122,7 +127,32 @@ impl WorldEntities {
 
     /// ENT-060 (Q-2289): the own entity's swings of this frame, after its movement and before its animation.
     pub(crate) fn update_own_swing(&mut self, now: f64, frame: entities::strike::OwnSwingFrame) {
+        #[cfg(feature = "dev")]
+        {
+            self.last_swing_frame = Some(frame);
+        }
         self.store.update_own_swing(now, &mut self.own_swing, frame);
+    }
+
+    /// TST-050 (sequence trace): the own swing's state after this frame, as one line without its time: the own
+    /// overlay (serial, `repeat`, `interval`), the chain, what the frame gave the swings (`armed`: auto-attack may
+    /// swing, `own_swing_armed`; `cut`: auto-attack went off or on, `swing_cut`), whether the interval has passed at
+    /// `now`, and the last model attach (ENT-091's `preserve`). `None` without an own entity.
+    #[cfg(feature = "dev")]
+    pub(crate) fn own_swing_trace(&self, now: f64) -> Option<String> {
+        let own = self.store.own_entity()?;
+        let frame = self.last_swing_frame.unwrap_or_default();
+        Some(format!(
+            "swing {} chain {} armed {} attackable {} cut {} command {} ready {} {}",
+            own.overlay_trace(),
+            self.own_swing.repeating(),
+            frame.armed,
+            frame.attackable,
+            frame.cut,
+            frame.command.is_some(),
+            self.store.own_swing_ready(now),
+            own.redress_trace(),
+        ))
     }
 
     /// SKC-057 (Q-2289): the player's command ends the own main skill action at once

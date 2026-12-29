@@ -1166,11 +1166,18 @@ impl Zone {
             // SKS-039: a row matches only a listed class; an empty list matches none.
             hand_matches && row.classes.contains(&player.character.class)
         })?;
-        let duration = self.skill_row(row.skill).map_or(0.0, |skill| {
-            self.skill_timing(&EntityRef::Player(player), &skill).duration
-        });
+        let timing = self
+            .skill_row(row.skill)
+            .map(|skill| self.skill_timing(&EntityRef::Player(player), &skill));
+        let duration = timing.as_ref().map_or(0.0, |timing| timing.duration);
         let speed = super::factor(player, "attack_speed");
-        Some((row.skill, (duration + settings.auto_attack_gap) / speed))
+        let interval = (duration + settings.auto_attack_gap) / speed;
+        // SKS-039 (Q-2543): with `skills.busy_through_action` the interval is never shorter than
+        // the shot's own action, which attack speed does not shorten.
+        let action = timing
+            .filter(|_| settings.busy_through_action)
+            .map_or(0.0, |timing| shot_action(&timing));
+        Some((row.skill, interval.max(action)))
     }
 
     pub(in crate::zone) async fn cast_automatic(&mut self, caster: EntityId, skill: u32, target: EntityId) {
@@ -1237,6 +1244,13 @@ const FIRE_MAX: f64 = 65.0;
 /// The shortest time from a main cast's request to its fire, when it has a cast time: 0.05 s
 /// (SKS-034, Q-2534), as a strike at the very start (`fire_at` 0) has.
 const FIRE_MIN: f64 = 0.05;
+
+/// SKS-039 (Q-2543): an automatic shot's own action, the lower bound of its interval under
+/// `skills.busy_through_action`: its cast time × `fire_at` + `fire_delay` + `action_time`
+/// (SKS-034), unrounded.
+fn shot_action(timing: &super::checks::Timing) -> f64 {
+    timing.duration * timing.fire_at + timing.fire_delay + timing.action_time
+}
 
 /// The ticks after the current one at which a cast that started `offset` after the current
 /// tick's boundary has run `time` seconds: the first boundary at or after that moment, never

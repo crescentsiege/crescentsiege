@@ -483,17 +483,18 @@ end
 /// interval, each on the first tick at or after it, so no rounding adds up; an automatic cast's
 /// own pause after fire (`busy_through_action`) never holds the next one. The skill's 1.35 s
 /// cast time is read from its f32 column (1.350000024 s); with the 0.5 s gap the interval is
-/// 1.85 s, which counts as 37 ticks, the storage error adding none. The `AttackStart` arrives
-/// 17 ms into tick S: the first cast starts with it, before any tick, and fires on S + 28 (the
-/// first boundary at or after 17 ms + 1.35 s); the next ones start on S + 38, S + 75 and
-/// S + 112 (17 ms + k × 1.85 s), 37 ticks apart after the first, although each shot's own
-/// 0.8 s pause after its fire runs past the next one's start.
+/// 1.85 s, which counts as 37 ticks, the storage error adding none. The shot's own action
+/// (1.35 s + its 0.5 s `action_time`) is as long, so the interval stays (Q-2543). The
+/// `AttackStart` arrives 17 ms into tick S: the first cast starts with it, before any tick, and
+/// fires on S + 28 (the first boundary at or after 17 ms + 1.35 s); the next ones start on S + 38,
+/// S + 75 and S + 112 (17 ms + k × 1.85 s), 37 ticks apart after the first, each on the tick
+/// where the shot before it ends its pause after fire (S + 28 + 10, and so on).
 #[tokio::test]
 async fn sks_039_q_2435_automatic_casts_count_from_the_attack_start_without_drift() {
     let _timed = Timed::start("sks_039_q_2435_chain");
     let rules = "rules.skill_timing = function(caster, skill)
     return {cast_time = skill.cast_time, cooldown = skill.cooldown,
-            action_time = if skill.id == 34 then 0.8 else 0}
+            action_time = if skill.id == 34 then 0.5 else 0}
 end
 ";
     let skills = format!(

@@ -594,6 +594,8 @@ fn play(
         // TST-051A item 4 (Q-2386): the event line reads a `miss` from the own blows' results.
         live.front.trace_own_blows();
         live.draws_every_frame = true;
+        // TST-051A item 1 (Q-2539): the frame at a step's time takes it; captures keep the next frame (Q-1003).
+        live.steps_at_their_time = true;
         live.frame_dump = frames.map(|(dir, every)| live::FrameDump::new(dir, every, &steps, end));
         live.events = Some((recorder, end));
         let drive = live.drive(&recording, None, None);

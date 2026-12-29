@@ -212,6 +212,22 @@ fn timing_items() -> String {
 /// The caster arena with the timing skills, items and rules, `TargetHp` pushes on, and `skill_34`
 /// added to the automatic skill's row.
 async fn timing_arena(skill_34: &str) -> Arena {
+    timing_arena_with(skill_34, Shots::default()).await
+}
+
+/// What [`timing_arena_with`] adds to the timing arena.
+#[derive(Default)]
+struct Shots<'a> {
+    /// Added to the skill settings.
+    settings: &'a str,
+    /// Added after [`TIMING_RULES`].
+    rules: &'a str,
+    /// Status 4 (skill 104) as an `attack_speed` modifier of this percentage.
+    attack_speed: Option<u32>,
+}
+
+/// As [`timing_arena`], with `shots` added.
+async fn timing_arena_with(skill_34: &str, shots: Shots<'_>) -> Arena {
     let skills = format!(
         "{}\n{}\n{TIMING_SKILLS}",
         include_str!("../../zone/skills_cast.toml").replace(
@@ -225,6 +241,18 @@ async fn timing_arena(skill_34: &str) -> Arena {
         include_str!("../../zone/skills_cast_effects.toml"),
         include_str!("../../zone/skills_effects_rows.toml"),
     );
+    let effects = match shots.attack_speed {
+        Some(percent) => {
+            let row = "status = 4\nduration = -1\n";
+            let mods = format!(
+                "mods = [{{ value = \"attack_speed\", add = 0, percent = {percent}, override = false }}]\n"
+            );
+            effects.replacen(row, &format!("{row}{mods}"), 1)
+        }
+        None => effects,
+    };
+    let settings = format!("{TIMING_SETTINGS}{}", shots.settings);
+    let rules = format!("{TIMING_RULES}{}", shots.rules);
     let items = timing_items();
     let files = [
         (
@@ -235,10 +263,10 @@ async fn timing_arena(skill_34: &str) -> Arena {
         ("tables/skills.toml", skills.as_str()),
         ("tables/skill_effects.toml", effects.as_str()),
         ("tables/items.toml", items.as_str()),
-        ("profile/skills.toml", TIMING_SETTINGS),
+        ("profile/skills.toml", settings.as_str()),
     ];
     let extras = ArenaExtras {
-        rules: TIMING_RULES,
+        rules: &rules,
         files: &files,
         ..ArenaExtras::default()
     };
@@ -545,4 +573,120 @@ async fn wld_080_sks_039_a_weapon_change_keeps_the_running_strike_interval() {
         );
         a.server.shutdown().await.unwrap();
     }
+}
+
+/// The bow's automatic shot (skill 34) as `skill_timing` gives it for the Q-2543 tests: a 1 s
+/// cast time, `fire_at` 0.6, a 0.1 s `fire_delay` and a 0.8 s `action_time`, so its action
+/// (1 × 0.6 + 0.1 + 0.8 = 1.5 s) is as long as its interval (1 s + the 0.5 s gap). Skill 402
+/// (kind 79, 1 s cast time) gets a 0.8 s `action_time`: a 1.8 s action, longer than its 1.5 s
+/// interval.
+const SHOT_ACTIONS: &str = "local timing = rules.skill_timing
+rules.skill_timing = function(caster, skill)
+    local t = timing(caster, skill)
+    if skill.id == 34 then
+        t.fire_at = 0.6
+        t.fire_delay = 0.1
+        t.action_time = 0.8
+    elseif skill.id == 402 then
+        t.action_time = 0.8
+    end
+    return t
+end
+";
+
+/// The ticks, from the `AttackStart`'s, of the automatic casts that start (skill 34 and 402).
+fn shot_starts(lines: &[Line]) -> Vec<u64> {
+    lines
+        .iter()
+        .filter(|line| {
+            line.what.starts_with("SkillCastStart skill 34 ")
+                || line.what.starts_with("SkillCastStart skill 402 ")
+        })
+        .map(|line| line.tick)
+        .collect()
+}
+
+/// SKS-039, SKS-034 (Q-2543): with `skills.busy_through_action` an automatic cast's interval,
+/// (cast time + `skills.auto_attack_gap`) ÷ the `attack_speed` modifier, is never shorter than the
+/// shot's own action (cast time × `fire_at` + `fire_delay` + `action_time`), which attack speed
+/// does not shorten. The bow's shot has a 1.5 s interval and a 1.5 s action: without a status the
+/// casts start 30 ticks apart as before; a 150 % attack speed status would make the interval 1 s
+/// (20 ticks) but leaves them 30 ticks apart, the action's length; a 50 % slow doubles the
+/// interval to 3 s (60 ticks). Without `busy_through_action` the 150 % status gives 20 ticks.
+#[tokio::test]
+async fn sks_039_q_2543_an_automatic_interval_is_never_shorter_than_the_shot_s_action() {
+    let _timed = Timed::start("sks_039_q_2543_interval");
+    // (busy_through_action, attack speed percentage, the starts in 61 ticks).
+    let cases = [
+        (true, None, vec![0, 30, 60]),
+        (true, Some(150), vec![0, 30, 60]),
+        (true, Some(50), vec![0, 60]),
+        (false, Some(150), vec![0, 20, 40, 60]),
+    ];
+    for (busy, attack_speed, expected) in cases {
+        let settings = format!("busy_through_action = {busy}\n");
+        let shots = Shots {
+            settings: &settings,
+            rules: SHOT_ACTIONS,
+            attack_speed,
+        };
+        let mut a = timing_arena_with("cast_time = 1\n", shots).await;
+        wield(&a, 4, 14, 96);
+        item_ok(&mut a.caster, 96).await;
+        if attack_speed.is_some() {
+            let owner = a.owner;
+            own_status(&mut a.caster, 104, owner).await;
+        }
+        a.caster.attack_start(a.npc).unwrap();
+        let lines = timeline(&mut a, 61, 0).await;
+        print(
+            &format!("shot action, busy {busy}, attack speed {attack_speed:?}"),
+            &lines,
+        );
+        assert_eq!(
+            shot_starts(&lines),
+            expected,
+            "busy {busy}, attack speed {attack_speed:?}: {lines:#?}"
+        );
+        a.server.shutdown().await.unwrap();
+    }
+}
+
+/// SKS-039 (Q-2463, Q-2543): a weapon change counts the worn weapon's interval with the same
+/// lower bound. Under a 150 % attack speed status the bow's chain starts on tick S (the
+/// `AttackStart`'s); kind 79 is worn on S + 5, while the bow's shot is still casting (it fires on
+/// S + 14). The bow's interval is held to its 1.5 s action; skill 402's, (1 s + 0.5 s) ÷ 1.5 = 1 s,
+/// to its own 1.8 s action, so it starts on S + 36, one such interval after the bow's shot started
+/// (S + 20 without the bound).
+#[tokio::test]
+async fn sks_039_q_2463_q_2543_a_weapon_change_counts_the_worn_weapon_s_bounded_interval() {
+    let _timed = Timed::start("sks_039_q_2543_weapon_change");
+    let shots = Shots {
+        settings: "busy_through_action = true\n",
+        rules: SHOT_ACTIONS,
+        attack_speed: Some(150),
+    };
+    let mut a = timing_arena_with("cast_time = 1\n", shots).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    wield(&a, 4, 14, 97);
+    item_ok(&mut a.caster, 97).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.caster.attack_start(a.npc).unwrap();
+    let before = timeline(&mut a, 5, 0).await;
+    assert_eq!(shot_starts(&before), [0], "{before:#?}");
+    // The bow goes back to kind 79's bag place.
+    wield(&a, 1, 11, 98);
+    let after = timeline(&mut a, 35, 0).await;
+    print("bounded weapon change: before", &before);
+    print("bounded weapon change: after", &after);
+    let starts: Vec<_> = shot_starts(&after).iter().map(|tick| tick + 5).collect();
+    assert_eq!(starts, [36], "{after:#?}");
+    assert!(
+        after
+            .iter()
+            .any(|line| line.tick + 5 == 36 && line.what.starts_with("SkillCastStart skill 402 ")),
+        "{after:#?}"
+    );
+    a.server.shutdown().await.unwrap();
 }

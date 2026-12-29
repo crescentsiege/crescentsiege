@@ -654,6 +654,19 @@ impl Session {
         self.clear_text = true;
     }
 
+    /// The result as the window shows it: its icon in the result cell, its overlay (`img_upgrade`, else `img_result`)
+    /// and its final name. IWN-089A (Q-2414, #225): a run plays its frames, "then all are hidden and the result
+    /// shows", so while a frame shows the reply's result waits, for a success and a failure alike; the window looks
+    /// as with no result until the last frame. The result still holds its bag place, so the copy does not show it
+    /// meanwhile. A reply that plays no frames (a preview, an outcome without animation) shows at once, and IWN-089's
+    /// covers open over a result already in its cell.
+    fn shown_result(&self) -> Option<&ResultItem> {
+        if self.rules.run.is_some() && matches!(self.cover, Cover::Frame(..)) {
+            return None;
+        }
+        self.result.as_ref()
+    }
+
     fn result_cells(&self, ui: &WindowManager, windows: &Windows) -> Vec<NodeId> {
         self.rules
             .result_controls()
@@ -1158,7 +1171,7 @@ impl Session {
     }
 
     fn final_name<'a>(&self, data: &'a Data<'_>) -> Option<&'a str> {
-        let result = self.result.as_ref().filter(|result| {
+        let result = self.shown_result().filter(|result| {
             self.rules.final_name
                 && result.action == ServiceAction::Perform
                 && result.animation != Animation::Failure
@@ -1443,10 +1456,10 @@ impl Service {
         // IWN-088 (Q-2167): `img_upgrade` shows over the target cell after a success, until the press that returns
         // the result; `img_result` covers the result cell while neither a success nor a preview shows: from opening,
         // after a reset or a reply without `result`, and over a perform result that is not a success. A rolling
-        // roulette counts as a preview from Start until the reply settles it (Q-2173).
+        // roulette counts as a preview from Start until the reply settles it (Q-2173). A run's result, and so its
+        // overlay, waits for the last frame (IWN-089A, #225).
         let shown = session
-            .result
-            .as_ref()
+            .shown_result()
             .filter(|_| !session.result_cells(ui, windows).is_empty());
         let success = shown.is_some_and(|result| result.animation == Animation::Success);
         let preview = shown.is_some_and(|result| result.action == ServiceAction::Preview);
@@ -1538,15 +1551,17 @@ impl Service {
             }
         }
         let result_cell = session.result_cells(ui, windows).first().copied();
+        // IWN-089A (#225): while a run's frames play, its result is not drawn yet.
+        let result = session.shown_result();
         for (cell, node) in &roles {
             if let Some(input) = session.staged.get(cell)
                 && let Some(item) = session.staged_item(core, input)
-                && (result_cell != Some(*node) || session.result.is_none())
+                && (result_cell != Some(*node) || result.is_none())
             {
                 draw_item(list, *node, item);
             }
         }
-        if let Some(result) = &session.result
+        if let Some(result) = result
             && let Some(node) = result_cell
         {
             draw_item(list, node, &result.item.inst);

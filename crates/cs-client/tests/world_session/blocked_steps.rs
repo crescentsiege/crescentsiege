@@ -1,5 +1,5 @@
-//! INP-093, INP-081 (Q-2330, Q-2339): a movement key held against an obstacle, its pose and the move marker, through
-//! the real input path with fixed frames and synthetic clips.
+//! INP-093, INP-081, INP-085 (Q-2330, Q-2339, Q-2336): a movement key held, or a run-up, against an obstacle, its pose
+//! and the move marker, through the real input path with fixed frames and synthetic clips.
 
 use super::casting::{
     FenceWorld, RUN_CURSOR, SECOND_RUN_CURSOR, animate_step_in, attach_with_upper, click_button, fixture_rig,
@@ -298,6 +298,96 @@ fn inp_093_feet_marker_shows_again_once_gone_while_still_blocked() {
             );
         }
     }
+}
+
+/// INP-085, INP-078, INP-093 (Q-2336): in the click-to-move view auto-attack on a monster 6 m ahead runs up to it, and
+/// a fence closing ahead stops the run-up and shows the feet marker. For 3 s after it,
+/// with auto-attack still on and the way still blocked, the player stands in its stance and does not run against the
+/// fence again: it stays where it stopped, no moving state is set and taken back (no lean), nothing further is
+/// reported, and the marker goes 2 s after the contact without showing again. R off and on starts a run-up blocked
+/// from its first frame, and the player still stands, with no new marker.
+#[test]
+fn q_2336_a_blocked_run_up_stands_while_the_way_stays_blocked() {
+    let script = WorldScript::new(OWN).at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 6.0, 2, 0));
+    let source = fixture::source(false, false).unwrap().with(
+        cs_profile::engine::controls::CONTROLS_FILE,
+        "[camera]\nstart_view = 'orbit'",
+    );
+    let (mut front, mut clock, log) =
+        movement_session_at_step(script, &source, &format!("{DT}"), npc_templates);
+    let world = FenceWorld::default();
+    let mut actors: [(u32, Animation<'_>); 0] = [];
+    step_player(&mut front, &mut clock);
+    for code in [KeyCode::KeyZ, KeyCode::KeyR] {
+        key(&mut front, code, true);
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+        key(&mut front, code, false);
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+    }
+    assert!(front.world_auto_attack(), "auto-attack is on");
+    let centre = own_position(&front);
+    let mut frames = 0;
+    while own_mode(&front) != Mode::Run {
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+        frames += 1;
+        assert!(frames < 10, "the run-up starts");
+    }
+    let mut previous = own_position(&front);
+    for _ in 0..4 {
+        previous = own_position(&front);
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+    }
+    assert_eq!(own_mode(&front), Mode::Run, "running up");
+    let position = own_position(&front);
+    world.close(centre, position, position.distance(previous));
+    animate_step_in(&world, &mut front, &mut clock, &mut actors);
+    assert_eq!(own_mode(&front), Mode::Stopped, "the fence stops the run-up");
+    let contact = now(&front);
+    let stood = own_position(&front);
+    let reports = move_reports(&log);
+    let first = marker(&front).expect("the blocked stop shows the feet marker");
+    while now(&front) < contact + 3.0 - EPS {
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+        let at = now(&front) - contact;
+        assert!(front.world_auto_attack(), "{at:.2} s: auto-attack stays on");
+        assert_eq!(own_mode(&front), Mode::Stopped, "{at:.2} s: standing");
+        assert_eq!(own_position(&front), stood, "{at:.2} s: the player stays");
+        assert_eq!(
+            front.world_controls().unwrap().passed_moving(),
+            None,
+            "{at:.2} s: no run-up against the fence sets the moving state"
+        );
+        if at < 2.0 - EPS {
+            assert_eq!(marker(&front), Some(first), "{at:.2} s: the contact's marker");
+        } else {
+            assert_eq!(marker(&front), None, "{at:.2} s: gone, and not shown again");
+        }
+    }
+    assert_eq!(move_reports(&log), reports, "nothing further is reported");
+    // R off and on again: the new run-up is blocked from its first frame, and the player still stands.
+    for on in [false, true] {
+        key(&mut front, KeyCode::KeyR, true);
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+        key(&mut front, KeyCode::KeyR, false);
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+        assert_eq!(front.world_auto_attack(), on, "R switches auto-attack");
+    }
+    for frame in 1..=20 {
+        animate_step_in(&world, &mut front, &mut clock, &mut actors);
+        assert_eq!(own_mode(&front), Mode::Stopped, "frame {frame} after R: standing");
+        assert_eq!(
+            own_position(&front),
+            stood,
+            "frame {frame} after R: the player stays"
+        );
+        assert_eq!(
+            front.world_controls().unwrap().passed_moving(),
+            None,
+            "frame {frame} after R: the run-up blocked from its first frame sets no moving state"
+        );
+        assert_eq!(marker(&front), None, "frame {frame} after R: no new marker");
+    }
+    assert_eq!(move_reports(&log), reports, "the new run-up reports nothing");
 }
 
 /// Clicks the ground at `cursor` (press, then release on the next frame) and returns the marker it shows.

@@ -1487,6 +1487,14 @@ pub(super) fn input_tick(t: f64, rate: f64) -> Option<u64> {
     (t >= 0.0 && n < f64::from(MAX_TICKS)).then_some((n + 1e-6).floor() as u64 + 1)
 }
 
+/// TST-051A item 1 (Q-2539): in a played sequence the frame at time T takes the steps with `t` ≤ T, as a live frame
+/// takes the input that is waiting, so a step takes effect from the first frame at or after its time: a step exactly
+/// on a frame plays on it, one just after a frame on the next. Captures keep [`input_tick`] (Q-1003).
+pub(super) fn played_tick(t: f64, rate: f64) -> Option<u64> {
+    let n = t * rate;
+    (t >= 0.0 && n < f64::from(MAX_TICKS)).then_some((n - 1e-6).ceil().max(0.0) as u64)
+}
+
 pub(super) fn pointer_ticks(seconds: Option<f64>, rate: f64) -> Option<u64> {
     tick(seconds.unwrap_or_default(), rate).map(|ticks| ticks.max(1))
 }
@@ -3444,6 +3452,23 @@ national_points = 1234
         assert_eq!(input_tick(0.3, 10.0), Some(4));
         assert_eq!(tick(46.0, 20.0), Some(920));
         assert_eq!(input_tick(-0.1, 20.0), None);
+    }
+
+    /// TST-051A item 1 (Q-2539): a played sequence's step takes effect from the first frame at or after its time: on
+    /// the frame it falls on exactly, else on the next one, never on the nearest earlier one.
+    #[test]
+    fn tst_051a_q_2539_a_played_step_takes_effect_on_the_frame_at_its_time() {
+        assert_eq!(played_tick(1.0, 30.0), Some(30));
+        assert_eq!(played_tick(1.01, 30.0), Some(31));
+        assert_eq!(played_tick(1.0 - 1e-9, 30.0), Some(30));
+        assert_eq!(played_tick(46.0, 20.0), Some(920));
+        assert_eq!(played_tick(45.98, 20.0), Some(920));
+        assert_eq!(played_tick(0.0, 20.0), Some(0));
+        assert_eq!(played_tick(0.3, 10.0), Some(3));
+        assert_eq!(played_tick(-0.1, 20.0), None);
+        // Q-1003 keeps captures on the next frame.
+        assert_eq!(input_tick(1.0, 30.0), Some(31));
+        assert_eq!(input_tick(1.01, 30.0), Some(31));
     }
 
     #[test]

@@ -1287,7 +1287,8 @@ impl FrontRuntime {
                     &world.store,
                     self.content.tables.get(cs_profile::engine::npcs::NPC_TEMPLATES),
                     &landing.entries,
-                    (damaging, self.time.now),
+                    // TST-051A item 10 (Q-2540): a later `SkillEffect` of a landed cast is a periodic tick.
+                    (damaging, landing.repeat, self.time.now),
                 );
             }
         }

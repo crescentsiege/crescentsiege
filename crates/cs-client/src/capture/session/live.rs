@@ -131,6 +131,10 @@ pub(super) struct Live<'a> {
     /// (and with them the CHR-004 radii INP-064's attack distance reads) and sets their pick detail, so an event line
     /// read from a replay that draws only some frames could differ from play.
     pub draws_every_frame: bool,
+    /// TST-051A item 1 (Q-2539): a played sequence's frame at T takes the steps with `t` ≤ T, as a live frame takes the
+    /// input that is waiting; a capture's takes them from the next frame (REF-033, Q-1003). Only a played sequence
+    /// sets it.
+    pub steps_at_their_time: bool,
     /// Q-2029 (REF-033): the start's `[[npc_pose]]` pins, which the client's NPCs hold from world entry.
     poses: Option<super::pose::Poses>,
     /// Q-2037 (REF-033): the capture's `[[cloud_phase]]` pins, each drawn in its checkpoint's first compared frame.
@@ -339,6 +343,7 @@ impl<'a> Live<'a> {
             events: None,
             frame_dump: None,
             draws_every_frame: false,
+            steps_at_their_time: false,
             poses,
             clouds,
             previews,
@@ -1892,7 +1897,9 @@ impl<'a> Live<'a> {
         let mut required = BTreeMap::new();
         // REF-033 (Q-1746): recorded times after an `arrive` step count from the run's own arrival. Q-1996: an entry
         // without its `arrive` step refuses a shared-setup capture only.
-        let mut clock = arrive::Clock::new(&recording.steps, self.rate, arrive::ARRIVE_WAIT);
+        // TST-051A item 1 (Q-2539): a played sequence's steps take effect on the frame at their time.
+        let mut clock = arrive::Clock::new(&recording.steps, self.rate, arrive::ARRIVE_WAIT)
+            .played(self.steps_at_their_time);
         if !recording.shared {
             clock = clock.warning(&recording.arrivals);
         }
@@ -2100,7 +2107,10 @@ impl<'a> Live<'a> {
                 recorder.observe(&self.front, t, drawn);
                 recorder.hotkey_lines(t, self.front.take_hotkey_trace());
                 // TST-051A item 4 (Q-2386): the frame's own blows, a `miss` for each that did nothing unprinted.
-                recorder.own_blows(t, &self.front.take_own_blows());
+                let blows = self.front.take_own_blows();
+                recorder.own_blows(t, &blows);
+                // TST-051A item 10 (Q-2540): the frame's `damage` of a periodic tick is marked.
+                recorder.periodic_ticks(t, &blows, &self.front.take_damage_lines());
                 // TST-051A: how long the own figure's main controller still blends into its clip.
                 let left = own
                     .and_then(|id| self.renderer.scene.session_main(id))
@@ -4154,6 +4164,68 @@ mod tests {
         assert!(selecting_plays(Some(Selection::Entity(8)), Some(7)));
         assert!(selecting_plays(Some(Selection::Object(7)), Some(7)));
         assert!(selecting_plays(None, Some(7)));
+    }
+
+    /// TST-051A item 1 (Q-2539): on a played sequence's clock the frame at a step's time takes it (t ≤ T): a key at
+    /// exactly 1 s at 30 frames a second is due at tick 30, one at 1.01 s at tick 31 (the next frame, not the nearest),
+    /// and an `rclick`'s selecting click likewise. A capture's clock keeps Q-1003: both keys at tick 31.
+    #[test]
+    fn tst_051a_q_2539_a_played_sequence_takes_a_step_on_the_frame_at_its_time() -> Result<()> {
+        let steps = script(
+            "[[step]]\nt = 1.0\naction = 'key'\nname = 'W'\n\
+             [[step]]\nt = 1.01\naction = 'key'\nname = 'R'\n\
+             [[step]]\nt = 2.0\naction = 'rclick'\nx = 1\ny = 1\nentity = 'guard'\n",
+        );
+        let rate = 30.0;
+        let selecting = selecting_clicks(&steps, &placements());
+        // What played, by label and tick.
+        let play = |clock: &arrive::Clock| -> Result<Vec<(String, u64)>> {
+            let mut queue = steps.iter().enumerate().peekable();
+            let mut clicks = selecting.iter().peekable();
+            let mut order = Vec::new();
+            for tick in 0..=90 {
+                let due = due_inputs(&mut queue, &mut clicks, clock, tick, |_, _| Ok(()))?;
+                order.extend(due.iter().map(|due| {
+                    let label = due.label();
+                    let head = label.split(" (").next().unwrap_or_default();
+                    let select = if label.contains("Q-1766") { " select" } else { "" };
+                    (format!("{head}{select}"), tick)
+                }));
+            }
+            assert!(queue.peek().is_none() && clicks.peek().is_none());
+            Ok(order)
+        };
+        let owned = |order: &[(&str, u64)]| -> Vec<(String, u64)> {
+            order
+                .iter()
+                .map(|&(label, tick)| (label.to_owned(), tick))
+                .collect()
+        };
+        let played = arrive::Clock::new(&steps, rate, arrive::ARRIVE_WAIT).played(true);
+        assert_eq!(
+            play(&played)?,
+            owned(&[
+                ("step 1", 30),
+                ("step 2", 31),
+                ("step 3 select", 51),
+                ("step 3", 60)
+            ])
+        );
+        let capture = arrive::Clock::new(&steps, rate, arrive::ARRIVE_WAIT);
+        assert_eq!(
+            play(&capture)?,
+            owned(&[
+                ("step 1", 31),
+                ("step 2", 31),
+                ("step 3 select", 52),
+                ("step 3", 61)
+            ])
+        );
+        assert_eq!(
+            play(&arrive::Clock::new(&steps, rate, arrive::ARRIVE_WAIT).played(false))?,
+            play(&capture)?
+        );
+        Ok(())
     }
 
     /// REF-030 (Q-1766): the selecting clicks leave the steps' indices, their ticks and report records, what they name

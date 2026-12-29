@@ -9649,6 +9649,7 @@ implemented = [
     "crates/cs-client/src/skills/cast.rs::instant_main_lock", # Q-2337
     "crates/cs-client/src/world/controls.rs::chase",
     "crates/cs-client/src/world/controls.rs::move_input",
+    "crates/cs-client/src/world/controls.rs::move_command", # INP-085 blocked first step (Q-2336)
     "crates/cs-client/src/world/controls.rs::step",
     "crates/cs-profile/src/engine/controls.rs::register_profile", # controls.chase_after_swing
     "crates/cs-world/src/entities/strike.rs::own_swing_ready",
@@ -9673,6 +9674,7 @@ tested = [
     "cs-client/tests/world_session/casting.rs::q2337_an_instant_skill_during_a_run_up_runs_on_and_arriving_ends_it_with_the_first_swing", # Q-2337
     "cs-client/tests/world_session/casting.rs::q2337_no_new_run_up_starts_during_the_own_skill_action", # Q-2337
     "cs-client/tests/world_session/casting.rs::q2337_a_cast_time_skill_during_a_run_up_stops_it_and_keeps_its_cast", # Q-2337
+    "cs-client/tests/world_session/blocked_steps.rs::q_2336_a_blocked_run_up_stands_while_the_way_stays_blocked", # INP-085 blocked first step (Q-2336)
 ]
 
 [id."INP-086"]
@@ -14687,6 +14689,7 @@ implemented = [
     "crates/cs-client/src/items/service.rs::observe",
     "crates/cs-client/src/items/service.rs::refresh",
     "crates/cs-client/src/items/service.rs::draw",
+    "crates/cs-client/src/items/service.rs::shown_result", # #225: the result waits for the last frame
     "crates/cs-client/src/items/service/playback.rs::cover",
 ]
 tested = [
@@ -14695,6 +14698,9 @@ tested = [
     "cs-profile/tests/items_ui.rs::iwn_089a_q2414_run_controls_bind_in_their_group_and_are_optional", # Q-2414
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2414_run_plays_its_frames_in_order_for_both_outcomes", # Q-2414
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2414_a_preview_a_refusal_and_a_plain_outcome_play_no_run", # Q-2414
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2414_a_success_shows_its_result_after_the_last_frame", # Q-2414, #225
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2414_a_failure_leaves_the_result_cell_empty_through_its_frames", # Q-2414, #225
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2414_a_preview_or_a_plain_outcome_shows_its_result_at_once", # Q-2414, #225
 ]
 
 [id."IWN-090"]
@@ -20756,6 +20762,7 @@ tested = [
     "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_switch_on_after_two_skills_strikes_on_the_first_tick", # engine#43 16073
     "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_auto_attack_swings",
     "cs-server/tests/unit_world/skills/casting.rs::wld_030_wld_080_a_side_turn_escape_or_weapon_change_keeps_the_next_swing_on_schedule", # engine#43 16090
+    "cs-server/tests/unit_world/combat.rs::wld_030_wld_080_a_short_back_step_mid_swing_skips_no_strike", # engine#153 pattern E
 ]
 
 [id."WLD-031"]
@@ -21084,6 +21091,7 @@ tested = [
     "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick",
     "cs-server/tests/unit_world/skills/casting.rs::wld_030_wld_080_a_side_turn_escape_or_weapon_change_keeps_the_next_swing_on_schedule", # engine#43 16090, spec fb36071
     "cs-server/tests/unit_world/skills/timing.rs::wld_080_sks_039_a_weapon_change_keeps_the_running_strike_interval",
+    "cs-server/tests/unit_world/combat.rs::wld_030_wld_080_a_short_back_step_mid_swing_skips_no_strike", # engine#153 pattern E
 ]
 
 [id."WLD-081"]
@@ -22193,6 +22201,10 @@ implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "cra
 tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/timing.rs::sks_036_038_wld_080_late_damage_bow_weapon_change_and_instant_shot", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_a_ground_cast_that_meets_an_enemy_lands_on_it_alone", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_with_aim_a_ground_cast_ignores_a_report_naming_an_enemy", "cs-server::sks_038_q_2464_the_distance_off_a_ground_line_is_to_its_nearest_point", "cs-server::sks_038_a_flight_lands_its_distance_over_its_speed_after_the_fire_within_60_s", "cs-server::sks_038_q_2464_a_hit_report_from_another_player_is_ignored", "cs-server::sks_038_a_report_naming_the_target_lands_a_targeted_flight_early", "cs-server::sks_038_q_2464_a_report_naming_an_enemy_off_the_line_is_ignored_when_due", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks"]
 
 [id."SKS-039"]
+# Q-2543: with `skills.busy_through_action` the automatic interval ((cast time + gap) ÷ `attack_speed`) is never shorter
+# than the shot's own action, cast time × `fire_at` + `fire_delay` + `action_time` (`automatic_skill`, `shot_action`),
+# unrounded and not shortened by attack speed; a slow still lengthens it, and a weapon change counts the worn weapon's
+# bounded interval (Q-2463).
 # Q-2536: an accepted `AttackStart` that switches automatic casts on and a `SkillCancel` that ends the caster's own
 # (not automatic) main cast before its fire, handled less than one tick period apart in either order (one client
 # frame's, SKC-057), lose the first automatic cast: the chain counts from the `AttackStart`, its first one a whole
@@ -22214,6 +22226,7 @@ file = "47-skills-server.md"
 implemented = [
     "crates/cs-server/src/zone/npc/combat.rs::check_swing_ready",
     "crates/cs-server/src/zone/skills/casting.rs::automatic_skill",
+    "crates/cs-server/src/zone/skills/casting.rs::shot_action",
     "crates/cs-server/src/zone/skills/casting.rs::cast_automatic",
     "crates/cs-server/src/zone/skills/casting.rs::item",
     "crates/cs-server/src/zone/inventory/requests.rs",
@@ -22275,6 +22288,8 @@ tested = [
     "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2536_a_cancel_after_the_fire_and_basic_strikes_are_unchanged",
     "cs-server::sks_039_q_2536_a_switch_on_that_ends_a_cast_loses_the_first_shot",
     "cs-server::sks_039_q_2536_halves_less_than_a_tick_apart_are_one_frame_s",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2543_an_automatic_interval_is_never_shorter_than_the_shot_s_action",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2463_q_2543_a_weapon_change_counts_the_worn_weapon_s_bounded_interval",
 ]
 
 [id."SKS-040"]
@@ -25453,9 +25468,39 @@ file = "60-testing.md"
 # the action of an own cast sent with its `seq` (not an automatic cast, which the server announces without one); a
 # reference start may then be up to 0.23 s later than it on top of the limit. A shot of the bow's auto-attack and
 # another line's skill keep 0.13 s.
+# Q-2539: item 1, in a played sequence the frame at a step's time takes the step (t <= T): the replay's clock plays a
+# step from the first frame at or after its time (a key at exactly 1 s at 30 frames a second on frame 30, one at
+# 1.01 s on frame 31), for its steps and an `rclick`'s selecting click alike. Only `--run-sequences` sets it; captures
+# keep REF-033's next frame (Q-1003).
+# Q-2540: item 10, the recorder marks CS's `damage` of a periodic tick of an own effect over time `periodic = true`
+# (written only when true; refused on any other kind): the HUD keeps, while it traces the own blows, whether an own
+# cast's entry is one of a later `SkillEffect` of a cast that has already landed (SKC-054's over-time tick) and the
+# entity of each damage line it prints (from the results, or from the `TargetHp` the server sends first); a frame's
+# `damage` whose line is for an entity such a tick took hp from is marked, one per tick, and none when the frame's
+# `damage` events are not its damage lines one for one. The comparer lets a marked `damage` come up to 0.2 s before
+# the reference's, the limit included; a later one has TST-051's limit alone. A line saved without the key compares
+# as before.
+# Q-2541: item 11, an input event a later one is measured from counts, on CS's side, at its point nearest the
+# reference's time when it is a span (an action's end, to its blend's end) or a start item 3 lets come late (0.13 s, a
+# bow's draw 0.23 s), in the comparison and in the choice of the joins left over alike; a point counts at its time.
+# Q-2542: item 11, in a running automatic attack a `skill_used`, `damage` or `miss` that names no step is measured
+# from the pair before it in its pairing (the shot or strike before it) when no step's key lies after that one and up
+# to its own time on either side; a periodic tick, or one after a periodic tick, is not. TST-051's limits stay.
 # Gap: an upper-body overlay's end takes no span (only the main controller's blend is read).
+# Gap: Q-2540, a tick of a cast the client has dropped (65 s after its fire) is taken for a landing, and is not
+# marked.
 implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::compare_delayed",
+    "crates/cs-client/src/capture/session/model.rs::played_tick", # Q-2539: item 1
+    "crates/cs-client/src/capture/session/arrive.rs::played", # Q-2539: item 1
+    "crates/cs-client/src/capture/session/live.rs::steps_at_their_time", # Q-2539: item 1
+    "crates/cs-client/src/capture/session/sequence/compare.rs::PERIODIC_EARLINESS", # Q-2540: item 10
+    "crates/cs-client/src/capture/session/sequence/events.rs::periodic_tick", # Q-2540: item 10
+    "crates/cs-client/src/capture/session/sequence/record.rs::periodic_ticks", # Q-2540: item 10
+    "crates/cs-client/src/hud/mod.rs::trace_damage_line", # Q-2540: item 10
+    "crates/cs-client/src/hud/runtime.rs::take_damage_lines", # Q-2540: item 10
+    "crates/cs-client/src/capture/session/sequence/compare.rs::anchor_point", # Q-2541: item 11
+    "crates/cs-client/src/capture/session/sequence/compare.rs::running_attack", # Q-2542: item 11
     "crates/cs-client/src/capture/session/sequence/record.rs::kind", # item 4, Q-2391: the earliest of equal templates
     "crates/cs-client/src/capture/session/sequence/record.rs::blow_miss", # item 4, Q-2386
     "crates/cs-client/src/capture/session/sequence/record.rs::own_blows", # item 4, Q-2386
@@ -25540,6 +25585,30 @@ tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2383_a_bow_skill_s_draw_may_be_up_to_0_23_s_later",
     "cs-client::capture::session::sequence::events::tests::tst_051a_q_2383_a_draw_is_kept_in_the_file_and_defaults_to_none", # Q-2383: item 3
     "cs-client/tests/world_session/casting.rs::tst_051a_q_2383_a_bow_skill_s_start_is_recorded_as_a_draw", # Q-2383: item 3
+    # Q-2539: item 1, a played step takes effect on the frame at its time.
+    "cs-client::capture::session::model::tests::tst_051a_q_2539_a_played_step_takes_effect_on_the_frame_at_its_time",
+    # Q-2539: item 1, the played clock against a capture's, for steps and a selecting click.
+    "cs-client::capture::session::live::tests::tst_051a_q_2539_a_played_sequence_takes_a_step_on_the_frame_at_its_time",
+    # Q-2539: item 1, a played key's `attack_on` and `action_start` at the key's time.
+    "cs-client::capture::session::server::setup_tests::tst_051a_q_2539_a_played_key_acts_on_the_frame_at_its_time",
+    # Q-2540: item 10, a periodic tick may be 0.2 s earlier, not later.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2540_a_periodic_tick_may_be_up_to_0_2_s_earlier",
+    # Q-2540: item 10, from the key when it names a step.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2540_a_periodic_tick_that_names_a_step_has_it_from_the_key",
+    # Q-2540: item 10, `periodic` in the file.
+    "cs-client::capture::session::sequence::events::tests::tst_051a_q_2540_a_periodic_tick_is_kept_in_the_file_and_defaults_to_none",
+    # Q-2540: item 10, the tick's `damage` is marked, the landing's and a strike's are not.
+    "cs-client::capture::session::sequence::record::tests::tst_051a_q_2540_a_status_s_periodic_tick_is_marked_and_a_landing_s_damage_is_not",
+    # Q-2540: item 10, the mark goes to the damage of the tick's own line.
+    "cs-client::capture::session::sequence::record::tests::tst_051a_q_2540_a_tick_marks_the_damage_of_its_own_line",
+    # Q-2541: item 11, an end after a late draw counts from the draw's nearest point.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2541_an_end_after_a_late_draw_counts_from_the_draw_s_nearest_point",
+    # Q-2541: item 11, a point anchor at its own time.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2541_a_point_anchor_counts_at_its_own_time",
+    # Q-2542: item 11, a running attack's shot from the one before; a step between keeps the old measure.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2542_a_running_attack_s_shot_is_measured_from_the_one_before",
+    # Q-2542: item 11, a periodic tick is no shot or strike.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2542_a_periodic_tick_is_not_measured_from_the_damage_before_it",
 ]
 
 [id."TST-052"]

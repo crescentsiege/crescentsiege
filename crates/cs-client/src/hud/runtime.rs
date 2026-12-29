@@ -135,7 +135,20 @@ impl FrontRuntime {
     pub(crate) fn trace_own_blows(&mut self) {
         if let Some(hud) = &mut self.hud {
             hud.own_blows.get_or_insert_with(Vec::new);
+            // TST-051A item 10 (Q-2540): and the entity of each damage line it prints.
+            hud.damage_lines.get_or_insert_with(Vec::new);
         }
+    }
+
+    /// TST-051A item 10 (dev, Q-2540): the entities of the `hud.target.damaged` lines the HUD printed since the last
+    /// call, in print order, while it traces the own blows.
+    #[cfg(feature = "dev")]
+    pub(crate) fn take_damage_lines(&mut self) -> Vec<crate::session::messages::EntityId> {
+        self.hud
+            .as_mut()
+            .and_then(|hud| hud.damage_lines.as_mut())
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// TST-051A item 4 (dev): the own blows the HUD took since the last call, in order.

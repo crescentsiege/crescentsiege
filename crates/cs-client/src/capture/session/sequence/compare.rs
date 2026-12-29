@@ -28,6 +28,10 @@ pub const START_LATENESS: f64 = 0.13;
 /// TST-051A item 3 (Q-2383): [`START_LATENESS`] for CS's `action_start` of a bow's shot by a skill's key (`draw`):
 /// the draw begins nearly still for longer. A shot of the bow's auto-attack has [`START_LATENESS`].
 pub const DRAW_LATENESS: f64 = 0.23;
+/// TST-051A item 10 (Q-2540): how much earlier than the reference's CS's `damage` of a periodic tick of an effect over
+/// time (`periodic`) may come, the limit included: the reference client notices a due tick up to 0.2 s late. A later
+/// one has the limit alone.
+pub const PERIODIC_EARLINESS: f64 = 0.2;
 
 /// A row's verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -227,6 +231,10 @@ struct Pairing<'a> {
 /// A side's compared events, each with its index in the side's line.
 type Entries<'a> = Vec<(usize, &'a Event)>;
 
+/// A pair: CS's event, by its index in CS's line, the reference run's, and the pair before it in its pairing
+/// (TST-051A item 11, Q-2542).
+type Paired<'a> = (usize, &'a Event, &'a Event, Option<(&'a Event, &'a Event)>);
+
 /// CS's events `ours` and a reference run's `theirs` by their [`Pairing`], each side's in the line's order.
 fn by_pairing<'a>(
     ours: &[(usize, &'a Event)],
@@ -288,14 +296,18 @@ fn of_kind<'a>(entries: &[(usize, &'a Event)], kind: &str) -> Entries<'a> {
 
 /// TST-051A item 7 (Q-2392): one way through CS's ends and starts while the joins left over are chosen: its pairs
 /// outside their limits, the time they lie outside them, the joins it leaves out (by their order in the line), and
-/// the pairs caused by input it has made (CS's time, then the reference run's), which later events are measured from.
+/// the pairs caused by input it has made ([`Input`]), which later events are measured from.
 #[derive(Clone, Debug, Default)]
 struct Path {
     outside: usize,
     off: f64,
     dropped: Vec<usize>,
-    inputs: Vec<(f64, f64)>,
+    inputs: Vec<Input>,
 }
+
+/// A pair caused by input, which later events are measured from: CS's time, the time CS's event counts at when an
+/// event is measured from it ([`anchor_point`], Q-2541), and the reference run's time.
+type Input = (f64, f64, f64);
 
 impl Path {
     /// Fewer pairs outside their limits than `other`, or as many and less time outside them.
@@ -376,7 +388,7 @@ fn leftover_joins(
     // A stable sort: of one time, the ends come first.
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
     // The pairs caused by input of the other kinds, which leaving out a join does not change.
-    let mut inputs: Vec<(f64, f64)> = Vec::new();
+    let mut inputs: Vec<Input> = Vec::new();
     for (pairing, [cs_side, reference_side]) in &by_pairing(ours, theirs) {
         if ACTIONS.contains(&pairing.kind) || cs_side.len() != reference_side.len() {
             continue;
@@ -386,7 +398,7 @@ fn leftover_joins(
                 .iter()
                 .zip(reference_side)
                 .filter(|(_, (_, theirs))| theirs.step.is_some())
-                .map(|((_, ours), (_, theirs))| (ours.t, theirs.t)),
+                .map(|((_, ours), (_, theirs))| (ours.t, anchor_point(ours, theirs), theirs.t)),
         );
     }
     // CS's event of `kind` at `place`, paired with the take's at that place less the joins `path` left out before it.
@@ -402,19 +414,19 @@ fn leftover_joins(
         let anchor = inputs
             .iter()
             .chain(&path.inputs)
-            .filter(|&&(cs_t, reference_t)| {
+            .filter(|&&(cs_t, _, reference_t)| {
                 // Before the pair in the comparison's order (CS's time, then the take's), and not after it in the take.
                 let before = cs_t < ours.t || (cs_t == ours.t && reference_t < theirs.t);
                 before && reference_t <= theirs.t + 1e-9
             })
-            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
-            .map(|&(cs_t, reference_t)| (cs_t, reference_t, String::new()));
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.2.total_cmp(&b.2)))
+            .map(|&(_, point, reference_t)| (point, reference_t, String::new()));
         let measure = Measure::of(run, (ours, theirs), anchor.as_ref(), from, steps);
         let off = measure.off();
         path.outside += usize::from(off > measure.base + ROUNDING);
         path.off += off;
         if theirs.step.is_some() {
-            path.inputs.push((ours.t, theirs.t));
+            path.inputs.push((ours.t, anchor_point(ours, theirs), theirs.t));
         }
     };
     // The best way through by the number of joins left out so far.
@@ -485,20 +497,20 @@ impl Measure {
         steps: &[f64],
     ) -> Self {
         let key = |step: Option<usize>| step.and_then(|step| steps.get(step).copied());
-        let span = cs_span(ours);
         if let Some(reference_key) = key(theirs.step) {
             let cs_key = key(ours.step).unwrap_or(reference_key);
+            let base = if SERVER_ANSWER.contains(&theirs.kind.as_str()) {
+                OTHER_LIMIT
+            } else {
+                STEP_LIMIT
+            };
             return Self {
                 run,
                 reference_t: theirs.t,
                 cs: ours.t - cs_key,
-                span,
+                span: cs_span(ours, base),
                 reference: theirs.t - reference_key,
-                base: if SERVER_ANSWER.contains(&theirs.kind.as_str()) {
-                    OTHER_LIMIT
-                } else {
-                    STEP_LIMIT
-                },
+                base,
                 from: format!("the key of step {}", theirs.step.unwrap_or_default()),
                 step: theirs.step,
             };
@@ -511,7 +523,7 @@ impl Measure {
             run,
             reference_t: theirs.t,
             cs: ours.t - cs_from,
-            span,
+            span: cs_span(ours, OTHER_LIMIT),
             reference: theirs.t - reference_from,
             base: OTHER_LIMIT,
             from: named,
@@ -531,16 +543,57 @@ impl Measure {
 
 /// TST-051A: how far CS's measure of `event` reaches past its time. An `action_end` is seen anywhere from the frame
 /// the action ends or is cut to the end of its blend into the next clip (`until`); an `action_start` is seen up to
-/// [`START_LATENESS`] after its frame, a bow's draw by a skill's key up to [`DRAW_LATENESS`] (item 3, Q-2383). Every
-/// other event is a point.
-fn cs_span(event: &Event) -> f64 {
+/// [`START_LATENESS`] after its frame, a bow's draw by a skill's key up to [`DRAW_LATENESS`] (item 3, Q-2383). A
+/// periodic tick's `damage` (item 10, Q-2540) reaches [`PERIODIC_EARLINESS`] less its limit `base`, so that with the
+/// limit it may come [`PERIODIC_EARLINESS`] before the reference's. Every other event is a point.
+fn cs_span(event: &Event, base: f64) -> f64 {
     match event.kind.as_str() {
         "action_end" => event.until.map_or(0.0, |until| (until - event.t).max(0.0)),
         // Q-2383: a bow's draw by a skill's key.
         "action_start" if event.draw => DRAW_LATENESS,
         "action_start" => START_LATENESS,
+        // Q-2540: earlier only; a later tick has the limit alone.
+        "damage" if event.periodic => (PERIODIC_EARLINESS - base).max(0.0),
         _ => 0.0,
     }
+}
+
+/// TST-051A item 11 (Q-2541): the time CS's `ours`, paired with the reference run's `theirs`, counts at when a later
+/// event is measured from it. A CS span (an action's end, to the end of its blend) or a start that item 3 lets come
+/// late counts at its point nearest the reference's time, as a pair is held to its limit (item 4), so its own
+/// allowance is not charged again to the event after it; any other event counts at its own time.
+fn anchor_point(ours: &Event, theirs: &Event) -> f64 {
+    let span = match ours.kind.as_str() {
+        "action_end" | "action_start" => cs_span(ours, OTHER_LIMIT),
+        _ => 0.0,
+    };
+    theirs.t.max(ours.t).min(ours.t + span)
+}
+
+/// TST-051A item 11 (Q-2542): the kinds, by their pairing key, of a running automatic attack's shots and strikes that
+/// are measured from the one before them: a `skill_used`, and a `damage` or `miss`.
+const RUNNING: [&str; 2] = ["skill_used", "damage"];
+
+/// TST-051A item 11 (Q-2542): the pair before `ours` and `theirs` in their pairing (`previous`, the shot or strike
+/// before them) when they follow it in a running automatic attack, which they are then measured from: a `skill_used`,
+/// `damage` or `miss` that names no step on either side, with no step's key (`steps`) after the one before it and up
+/// to its own time on either side. A periodic tick (item 10) is no shot or strike, and nor is the one before it.
+/// Otherwise `None`, and the pair is measured as before.
+fn running_attack<'a>(
+    (ours, theirs): (&Event, &Event),
+    previous: Option<(&'a Event, &'a Event)>,
+    steps: &[f64],
+) -> Option<(&'a Event, &'a Event)> {
+    let (cs_before, reference_before) = previous?;
+    let between = |from: f64, to: f64| steps.iter().any(|&key| from < key && key <= to + 1e-9);
+    (RUNNING.contains(&theirs.key())
+        && ours.step.is_none()
+        && theirs.step.is_none()
+        && !ours.periodic
+        && !cs_before.periodic
+        && !between(cs_before.t, ours.t)
+        && !between(reference_before.t, theirs.t))
+    .then_some((cs_before, reference_before))
 }
 
 /// A message's words: its rows and spacing aside, as a line may wrap onto two rows.
@@ -755,7 +808,7 @@ pub fn compare_delayed(
         let groups = by_pairing(&ours, &theirs);
         // TST-051A item 4 (Q-2363): within each pairing, first with first, and only where both sides have it as many
         // times: an event is never paired across a missing or an extra one.
-        let mut pairs: Vec<(usize, &Event, &Event)> = Vec::new();
+        let mut pairs: Vec<Paired<'_>> = Vec::new();
         let mut take = Take {
             counted: 0,
             found: Vec::new(),
@@ -768,11 +821,18 @@ pub fn compare_delayed(
             take.counted += cs_side.len().abs_diff(reference_side.len());
             let text = pairing.text.as_ref().map(|words| words.join(" "));
             if cs_side.len() == reference_side.len() {
+                let paired: Vec<(usize, &Event, &Event)> = cs_side
+                    .iter()
+                    .zip(reference_side)
+                    .map(|(&(index, ours), &(_, theirs))| (index, ours, theirs))
+                    .collect();
+                let before =
+                    std::iter::once(None).chain(paired.iter().map(|&(_, ours, theirs)| Some((ours, theirs))));
                 pairs.extend(
-                    cs_side
+                    paired
                         .iter()
-                        .zip(reference_side)
-                        .map(|(&(index, ours), &(_, theirs))| (index, ours, theirs)),
+                        .zip(before)
+                        .map(|(&(index, ours, theirs), before)| (index, ours, theirs, before)),
                 );
             } else if cs_side.is_empty() || reference_side.is_empty() {
                 for &(_, event) in reference_side {
@@ -795,7 +855,7 @@ pub fn compare_delayed(
         // The pairs in time order, CS's first: an event without a step is measured from the last pair caused by input
         // that comes before it on both sides (the anchor), as a pair of another kind may come the other way round.
         pairs.sort_by(|a, b| a.1.t.total_cmp(&b.1.t).then(a.2.t.total_cmp(&b.2.t)));
-        for (at, &(index, ours, theirs)) in pairs.iter().enumerate() {
+        for (at, &(index, ours, theirs, before)) in pairs.iter().enumerate() {
             if WITH_MESSAGE.contains(&theirs.kind.as_str())
                 && let Some(message) = theirs.message.as_deref()
                 && words(ours.message.as_deref().unwrap_or_default()) != words(message)
@@ -806,22 +866,37 @@ pub fn compare_delayed(
                     ..presence("message", ours, run, true)
                 });
             }
-            let anchor = pairs
-                .get(..at)
-                .unwrap_or_default()
-                .iter()
-                .rev()
-                .find(|(_, _, input)| input.step.is_some() && input.t <= theirs.t + 1e-9)
-                .map(|&(_, cs_input, input)| {
-                    (
-                        cs_input.t,
-                        input.t,
-                        format!(
-                            "the previous input event ({} at {:.3} s in the reference run)",
-                            input.kind, input.t
-                        ),
-                    )
-                });
+            // TST-051A item 11 (Q-2542): in a running automatic attack, from the shot or strike before it.
+            let shot = running_attack((ours, theirs), before, steps).map(|(cs_shot, shot)| {
+                (
+                    cs_shot.t,
+                    shot.t,
+                    format!(
+                        "the shot or strike before it ({} at {:.3} s in the reference run)",
+                        shot.kind, shot.t
+                    ),
+                )
+            });
+            // Q-2541: an input event that is a CS span, or a start item 3 lets come late, at its point nearest the
+            // reference's time.
+            let anchor = shot.or_else(|| {
+                pairs
+                    .get(..at)
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                    .find(|(_, _, input, _)| input.step.is_some() && input.t <= theirs.t + 1e-9)
+                    .map(|&(_, cs_input, input, _)| {
+                        (
+                            anchor_point(cs_input, input),
+                            input.t,
+                            format!(
+                                "the previous input event ({} at {:.3} s in the reference run)",
+                                input.kind, input.t
+                            ),
+                        )
+                    })
+            });
             let measure = Measure::of(run, (ours, theirs), anchor.as_ref(), window[0], steps);
             take.measures.push((index, measure));
         }
@@ -1423,6 +1498,193 @@ mod tests {
         assert!((DRAW_LATENESS - 0.23).abs() < 1e-12);
     }
 
+    /// TST-051A item 10 (Q-2540): CS's `damage` of a periodic tick (`periodic`) may come up to 0.2 s before the
+    /// reference's, the limit included, measured as any other event without a step from the last input event; later
+    /// it has TST-051's 0.1 s alone. A `damage` that is no tick keeps 0.1 s both ways.
+    #[test]
+    fn tst_051a_q_2540_a_periodic_tick_may_be_up_to_0_2_s_earlier() {
+        let at = |cs: Event| {
+            compare(
+                &[Event::new(1.1, "attack_on").with_step(0), cs],
+                &[run(vec![
+                    Event::new(1.1, "attack_on").with_step(0),
+                    Event::new(3.1, "damage"),
+                ])],
+                [0.0, 10.0],
+                &STEPS,
+            )
+        };
+        let tick = |off: f64| at(Event::new(3.1 + off, "damage").periodic_tick());
+        let plain = |off: f64| at(Event::new(3.1 + off, "damage"));
+        // Earlier: 0.15 s passes, 0.25 s fails.
+        assert_eq!(tick(-0.15).status, Status::Pass);
+        assert_eq!(tick(-0.19).status, Status::Pass);
+        let early = tick(-0.25);
+        assert_eq!(early.status, Status::Fail);
+        let difference = &early.differences[0];
+        assert_eq!((difference.kind, difference.event.as_str()), ("timing", "damage"));
+        assert_eq!(difference.limit, Some(OTHER_LIMIT));
+        let span = difference.cs_span.unwrap();
+        assert!((span + OTHER_LIMIT - PERIODIC_EARLINESS).abs() < 1e-12, "{span}");
+        // Later: the limit alone.
+        assert_eq!(tick(0.09).status, Status::Pass);
+        assert_eq!(tick(0.12).status, Status::Fail);
+        // Without `periodic`: 0.1 s both ways.
+        assert_eq!(plain(-0.09).status, Status::Pass);
+        assert_eq!(plain(-0.15).status, Status::Fail);
+        assert_eq!(plain(0.09).status, Status::Pass);
+        assert_eq!(plain(0.12).status, Status::Fail);
+        assert!((PERIODIC_EARLINESS - 0.2).abs() < 1e-12);
+    }
+
+    /// TST-051A item 10 (Q-2540): a periodic tick's `damage` that names a step (it came soon after a key) is measured
+    /// from the key, as a server answer is (Q-2366), and has the same 0.2 s earlier from it.
+    #[test]
+    fn tst_051a_q_2540_a_periodic_tick_that_names_a_step_has_it_from_the_key() {
+        // The key is at 1 s; the reference's tick 0.25 s after it, CS's 0.1 s after it, 0.15 s earlier.
+        let at = |cs: Event| {
+            compare(
+                &[cs],
+                &[run(vec![Event::new(1.25, "damage").with_step(0)])],
+                [0.0, 10.0],
+                &STEPS,
+            )
+            .status
+        };
+        let cs = Event::new(1.1, "damage").with_step(0);
+        assert_eq!(at(cs.clone().periodic_tick()), Status::Pass);
+        assert_eq!(at(cs), Status::Fail);
+    }
+
+    /// TST-051A item 11 (Q-2541): an end measured from a bow's draw (a start item 3 lets come 0.23 s late) counts from
+    /// the draw's point nearest the reference's start, so the draw's lateness is not charged again: CS's draw at 1.033
+    /// against the reference's 1.228, then CS's end at 2.600 (blending to 2.800) against the takes' 2.603 and 2.663,
+    /// passes. Measured from the draw's own time (1.567 s against 1.375 s and 1.435 s) it would fail.
+    #[test]
+    fn tst_051a_q_2541_an_end_after_a_late_draw_counts_from_the_draw_s_nearest_point() {
+        let cs = [
+            Event::new(1.033, "action_start").with_step(0).drawn(),
+            Event::new(2.6, "action_end").with_until(2.8),
+        ];
+        let take = |end: f64| {
+            run(vec![
+                Event::new(1.228, "action_start").with_step(0),
+                Event::new(end, "action_end"),
+            ])
+        };
+        let result = compare(&cs, &[take(2.603), take(2.663)], [0.0, 10.0], &STEPS);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        // A start that is no draw reaches 0.13 s, to 1.163: an end the reference shows at 2.45 is measured from there,
+        // and fails.
+        let plain = [
+            Event::new(1.033, "action_start").with_step(0),
+            Event::new(2.6, "action_end").with_until(2.8),
+        ];
+        let result = compare(&plain, &[take(2.45)], [0.0, 10.0], &STEPS);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        let difference = &result.differences[0];
+        assert_eq!(difference.event, "action_end");
+        let [cs_measure, reference_measure] = difference.measured.unwrap();
+        let nearest = 1.033 + START_LATENESS;
+        assert!((cs_measure - (2.6 - nearest)).abs() < 1e-9, "{cs_measure}");
+        assert!(
+            (reference_measure - (2.45 - 1.228)).abs() < 1e-9,
+            "{reference_measure}"
+        );
+    }
+
+    /// TST-051A item 11 (Q-2541): an anchor that is a point (`attack_on`) counts at its own time, wherever the
+    /// reference's lies: a `damage` 0.123 s early from it fails, 0.083 s early passes.
+    #[test]
+    fn tst_051a_q_2541_a_point_anchor_counts_at_its_own_time() {
+        let at = |damage: f64| {
+            compare(
+                &[
+                    Event::new(1.033, "attack_on").with_step(0),
+                    Event::new(damage, "damage"),
+                ],
+                &[run(vec![
+                    Event::new(1.0, "attack_on").with_step(0),
+                    Event::new(1.5, "damage"),
+                ])],
+                [0.0, 10.0],
+                &STEPS,
+            )
+        };
+        assert_eq!(at(1.45).status, Status::Pass);
+        let early = at(1.41);
+        assert_eq!(early.status, Status::Fail, "{early:?}");
+        let [cs_measure, reference_measure] = early.differences[0].measured.unwrap();
+        assert!((cs_measure - (1.41 - 1.033)).abs() < 1e-9, "{cs_measure}");
+        assert!((reference_measure - 0.5).abs() < 1e-9, "{reference_measure}");
+    }
+
+    /// TST-051A item 11 (Q-2542): in a running automatic attack each shot is measured from the one before it, as the
+    /// reference client adds a frame or two to every interval: CS's shots at 2.367, 3.833 and 5.267 s against the
+    /// reference's 2.303, 3.803 and 5.303 s pass, the third 0.066 s early from the second. From the key's `attack_on`
+    /// (CS 1.067, reference 1.0) the third would be 0.103 s early. A strike's `damage` is measured the same way. A step
+    /// between the second shot and the third keeps today's measure, from the last input event, and fails.
+    #[test]
+    fn tst_051a_q_2542_a_running_attack_s_shot_is_measured_from_the_one_before() {
+        let line = |attack_on: f64, shots: [f64; 3], kind: &str| {
+            let mut events = vec![Event::new(attack_on, "attack_on").with_step(0)];
+            events.extend(shots.map(|t| match kind {
+                "skill_used" => used(t, "Arrow"),
+                _ => Event::new(t, kind),
+            }));
+            events
+        };
+        for kind in ["skill_used", "damage"] {
+            let cs = line(1.067, [2.367, 3.833, 5.267], kind);
+            let reference = [run(line(1.0, [2.303, 3.803, 5.303], kind))];
+            let result = compare(&cs, &reference, [0.0, 10.0], &[1.0]);
+            assert_eq!(result.status, Status::Pass, "{kind}: {result:?}");
+            // A step (a mark) at 4.5 s comes between the second shot and the third.
+            let result = compare(&cs, &reference, [0.0, 10.0], &[1.0, 4.5]);
+            assert_eq!(result.status, Status::Fail, "{kind}: {result:?}");
+            let difference = &result.differences[0];
+            assert_eq!(
+                (difference.kind, difference.cs_t),
+                ("timing", Some(5.267)),
+                "{kind}"
+            );
+            assert!(
+                difference
+                    .from
+                    .as_deref()
+                    .is_some_and(|from| from.starts_with("the previous input event (attack_on")),
+                "{kind}: {difference:?}"
+            );
+        }
+    }
+
+    /// TST-051A item 11 (Q-2542): a periodic tick (item 10) is no shot or strike: a tick's `damage` after a strike's,
+    /// with no step between, is still measured from the last input event.
+    #[test]
+    fn tst_051a_q_2542_a_periodic_tick_is_not_measured_from_the_damage_before_it() {
+        let cs = [
+            Event::new(1.067, "attack_on").with_step(0),
+            Event::new(1.5, "damage"),
+            Event::new(3.4, "damage").periodic_tick(),
+        ];
+        let reference = [run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.5, "damage"),
+            Event::new(3.55, "damage"),
+        ])];
+        // From the attack's start: 2.333 s against 2.55 s, outside even item 10's 0.2 s; from the strike, 1.9 s
+        // against 2.05 s, inside.
+        let result = compare(&cs, &reference, [0.0, 10.0], &[1.0]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert!(
+            result.differences[0]
+                .from
+                .as_deref()
+                .is_some_and(|from| from.starts_with("the previous input event")),
+            "{result:?}"
+        );
+    }
+
     fn kinds_of(result: &Outcome) -> Vec<(&'static str, &str)> {
         result
             .differences
@@ -1855,8 +2117,10 @@ mod tests {
         ]
     }
 
-    /// A take of those swings whose first start shows 0.15 s late, with an end 0.16 s after each of `joins` and a
-    /// start 3 frames (0.1 s, a rest the picture shows: TST-051A item 9) after that end.
+    /// A take of those swings whose first start shows 0.15 s late, with an end 0.14 s after each of `joins` and a
+    /// start 3 frames (0.1 s, a rest the picture shows: TST-051A item 9) after that end. Q-2541 (item 11): CS's first
+    /// start, the join's measure is taken from, counts at its point nearest the take's (1.13 s, the end of its 0.13 s),
+    /// so the take's lateness is no longer charged to the join: its end and start are 0.02 s nearer than before.
     fn late_take(joins: &[f64]) -> Run {
         let mut events = vec![
             Event::new(1.0, "attack_on").with_step(0),
@@ -1864,16 +2128,17 @@ mod tests {
             Event::new(2.98, "action_end"),
         ];
         for &at in joins {
-            events.push(Event::new(at + 0.16, "action_end"));
-            events.push(Event::new(at + 0.26, "action_start").with_clip("a"));
+            events.push(Event::new(at + 0.14, "action_end"));
+            events.push(Event::new(at + 0.24, "action_start").with_clip("a"));
         }
         run(events)
     }
 
     /// TST-051A item 7 (Q-2392): a CS join is paired with the take's end and start like any other end and start (items
-    /// 2 and 3) before any join is dropped. Measured from the late first start, as the pairing measures them, the
-    /// take's end and start lie in the join's spans, though on one clock its start comes 0.26 s after the join's frame:
-    /// the join is kept, and the counts are the take's.
+    /// 2 and 3) before any join is dropped. Measured from the late first start, as the pairing measures them (that start
+    /// at its point nearest the take's, Q-2541), the take's end and start lie in the join's spans within the limit,
+    /// though on one clock its start comes 0.24 s after the join's frame: the join is kept, and the counts are the
+    /// take's.
     #[test]
     fn tst_051a_q_2392_a_join_is_paired_before_any_join_is_dropped() {
         let result = outcome(&one_join(), &[late_take(&[1.9])]);

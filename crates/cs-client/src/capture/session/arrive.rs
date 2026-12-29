@@ -45,6 +45,9 @@ pub(super) struct Clock {
     /// gave a warning for, by kind (world, zone), still to meet at run time; `None` for a shared-setup capture, whose
     /// entries without one are refused.
     warned: Option<[usize; 2]>,
+    /// TST-051A item 1 (Q-2539): a played sequence's clock, on which a step takes effect from the frame at its time
+    /// ([`model::played_tick`]); a capture's takes it from the next frame (Q-1003, [`model::input_tick`]).
+    played: bool,
 }
 
 /// Q-1994, Q-1996: what the run's own entry into the world or a zone settled.
@@ -77,7 +80,15 @@ impl Clock {
             arrives,
             arrived: Vec::new(),
             warned: None,
+            played: false,
         }
+    }
+
+    /// TST-051A item 1 (Q-2539): when `played`, the clock of a played sequence: a step at T takes effect on the frame
+    /// at T ([`model::played_tick`]). Otherwise a capture's, from the next frame (Q-1003).
+    pub fn played(mut self, played: bool) -> Self {
+        self.played = played;
+        self
     }
 
     /// Q-1996: the clock of a capture without `setup = "shared"`: an entry without its `arrive` step is a warning, not
@@ -188,9 +199,15 @@ impl Clock {
         self.ticks(None, t, model::tick)
     }
 
-    /// The tick from which step `step` at recorded time `t` takes effect, as [`model::input_tick`].
+    /// The tick from which step `step` at recorded time `t` takes effect, as [`model::input_tick`]; on a played
+    /// sequence's clock ([`Clock::played`]) as [`model::played_tick`] (Q-2539).
     pub fn input_tick(&self, step: usize, t: f64) -> Option<u64> {
-        self.ticks(Some(step), t, model::input_tick)
+        let ticks = if self.played {
+            model::played_tick
+        } else {
+            model::input_tick
+        };
+        self.ticks(Some(step), t, ticks)
     }
 
     fn ticks(&self, step: Option<usize>, t: f64, ticks: fn(f64, f64) -> Option<u64>) -> Option<u64> {

@@ -1123,9 +1123,18 @@ impl WorldControls {
                     return Outcome::default();
                 }
                 let start = follow.start || self.mover.mode == Mode::Stopped;
-                return self
+                let outcome = self
                     .mover
                     .command(Command::Forward, world, &self.settings, *step, start);
+                if follow.chase && outcome.blocked {
+                    // INP-085 (Q-2336): while the way is blocked from its first step (INP-078), the player stands in
+                    // the stance, with no run and no new marker, and starts once the way is free; also a run-up
+                    // blocked on its first frame. No moving clip's first frame shows (INP-093's lean is a held key's)
+                    // and the movement state does not change. The approach asks again on the next frame.
+                    self.follow = None;
+                    return Outcome::default();
+                }
+                return outcome;
             }
         }
         Outcome::default()

@@ -7831,6 +7831,58 @@ fn tst_050_the_event_line_is_the_same_with_and_without_frames() {
     assert!(dumped.join("warrior/attack/frames/0.000.png").is_file());
 }
 
+/// TST-051A item 1 (Q-2539): in a played sequence the frame at a step's time takes it: `R` at exactly 1 s, on a frame
+/// of the 30 a second, turns auto-attack on on the frame at 1 s, not the next one (1.033 s), and the swing starts on
+/// the frame after it (1.033 s, not 1.067 s). Both events name the step.
+#[test]
+#[cfg(feature = "gpu")]
+fn tst_051a_q_2539_a_played_key_acts_on_the_frame_at_its_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = fight_release(root);
+    let sequences = root.join("sequences");
+    let folder = sequences.join("warrior/attack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        sequences.join("matrix.toml"),
+        "[matrix]\nversion = 1\nrecording_delay = 0\n\
+         [[row]]\nid = 'warrior-attack'\nline = 'warrior'\ncase = 'auto-attack alone'\ninterrupter = 'none'\n\
+         during = 'swing'\nmoment = 'none'\nview = 'follow'\nsequence = 'attack'\nwindow = [0.0, 2.0]\n",
+    )
+    .unwrap();
+    fs::write(folder.join("start.toml"), fight_start("target", "")).unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[session]\nrate = 30\ntail = 1\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("events.toml"),
+        "version = 1\n[[run]]\nframes_missed = 0\nevents = []\n",
+    )
+    .unwrap();
+    let out = root.join("report");
+    super::super::sequence::run(&sequences, &release, &out, None).unwrap();
+    let events = super::super::sequence::events::EventFile::read(&out.join("warrior/attack/events.toml"))
+        .unwrap()
+        .runs
+        .remove(0)
+        .events;
+    let first = |kind: &str| {
+        events
+            .iter()
+            .find(|event| event.kind == kind)
+            .map(|event| (event.t, event.step))
+            .unwrap_or_else(|| panic!("no {kind}: {events:?}"))
+    };
+    // The event file writes times to 3 decimals.
+    for (kind, at) in [("attack_on", 1.0), ("action_start", 1.0 + 1.0 / 30.0)] {
+        let (t, step) = first(kind);
+        assert!((t - at).abs() < 1e-3, "{kind} at {t}: {events:?}");
+        assert_eq!(step, Some(0), "{kind}: {events:?}");
+    }
+}
+
 /// What the client shows on a played start's first frame: the selection, whether auto-attack is on, the message
 /// lines, the own figure's base action, and whether its main controller still blends. (The fight release has no HUD
 /// layouts, so there is no target bar window to read.)

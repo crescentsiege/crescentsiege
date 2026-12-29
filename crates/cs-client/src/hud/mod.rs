@@ -99,6 +99,11 @@ pub struct OwnBlow {
     pub damaging: bool,
     /// The HUD printed a line for it (HUD-090: a missed or a damage line), which the runner reads as its event.
     pub printed: bool,
+    /// The entity struck: the strike's or the entry's target.
+    pub target: EntityId,
+    /// TST-051A item 10 (Q-2540): an entry of a later `SkillEffect` of a cast that has already landed, a periodic
+    /// tick of an effect over time (SKC-054, SKS-054). A strike and a cast's landing are none.
+    pub periodic: bool,
 }
 
 impl OwnBlow {
@@ -107,6 +112,7 @@ impl OwnBlow {
         match message {
             ServerMessage::AttackResult {
                 attacker,
+                target,
                 result,
                 damage,
                 ..
@@ -115,6 +121,8 @@ impl OwnBlow {
                 lost: *damage,
                 damaging: true,
                 printed,
+                target: *target,
+                periodic: false,
             }),
             _ => None,
         }
@@ -132,7 +140,15 @@ impl OwnBlow {
             lost: hit.hp.min(0).unsigned_abs(),
             damaging: damaging && own != Some(hit.target),
             printed,
+            target: hit.target,
+            periodic: false,
         }
+    }
+
+    /// TST-051A item 10 (Q-2540): the blow is an entry of a periodic tick when `periodic`.
+    pub(crate) fn ticked(mut self, periodic: bool) -> Self {
+        self.periodic = periodic;
+        self
     }
 }
 
@@ -372,6 +388,9 @@ pub struct Hud {
     /// TST-051A item 4 (Q-2386): the own blows taken since the runner last took them, while it traces them (`None`
     /// otherwise, so nothing is kept in play).
     pub(crate) own_blows: Option<Vec<OwnBlow>>,
+    /// TST-051A item 10 (Q-2540): while the own blows are traced, the entity of each `hud.target.damaged` line printed
+    /// since the runner last took them, in print order (`None` otherwise).
+    pub(crate) damage_lines: Option<Vec<EntityId>>,
 }
 
 impl Hud {
@@ -457,6 +476,7 @@ impl Hud {
             confirmation: None,
             start_minimap,
             own_blows: None,
+            damage_lines: None,
         }
     }
 
@@ -726,7 +746,7 @@ impl Hud {
         entities: &EntityStore,
         npcs: Option<&Table>,
         entries: &[crate::session::messages::SkillHit],
-        (damaging, now): (bool, f64),
+        (damaging, periodic, now): (bool, bool, f64),
     ) {
         self.chat.set_time(now);
         let own = entities.own();
@@ -755,9 +775,10 @@ impl Hud {
                 ),
             });
             if let Some(blows) = &mut self.own_blows {
-                blows.push(OwnBlow::entry(hit, own, damaging, line.is_some()));
+                blows.push(OwnBlow::entry(hit, own, damaging, line.is_some()).ticked(periodic));
             }
             if let Some((string, line)) = line {
+                self.trace_damage_line(string, hit.target);
                 self.information_from(ui, string.id(), line);
             }
         }
@@ -793,6 +814,9 @@ impl Hud {
             blows.push(blow);
         }
         if let Some((string, line)) = line {
+            if let ServerMessage::AttackResult { target, .. } = message {
+                self.trace_damage_line(string, *target);
+            }
             self.information_from(ui, string.id(), line);
         }
         let frame = WorldTextContext {
@@ -1471,6 +1495,16 @@ impl Hud {
 
     pub(crate) fn information(&mut self, ui: &mut WindowManager, _text: Text<'_>, line: Line) {
         self.information_line(ui, line, None);
+    }
+
+    /// TST-051A item 10 (Q-2540): notes, while the own blows are traced, that a line of `string` is printed for
+    /// `target`, when it is a `hud.target.damaged` line.
+    pub(crate) fn trace_damage_line(&mut self, string: HudString, target: EntityId) {
+        if string == HudString::TargetDamaged
+            && let Some(lines) = &mut self.damage_lines
+        {
+            lines.push(target);
+        }
     }
 
     /// An information line made from string `string`, which puts it in its HUD-109 group (Q-2401).
@@ -2166,7 +2200,7 @@ mod tests {
                 store,
                 None,
                 &[wolf_entry(hp)],
-                (true, at),
+                (true, false, at),
             );
             seen.push(
                 hud.lines()

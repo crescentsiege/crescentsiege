@@ -383,6 +383,8 @@ pub struct EventRecorder {
     ends: Ends,
     events: Vec<Event>,
     hotkeys: HotkeyTrace,
+    /// TST-050 (sequence trace): the own swing's last traced state ([`trace_swing`]).
+    swing: Option<String>,
 }
 
 /// TST-050 (a sequence's notes): the hotkey bar and the start's hotkey skills at t = 0, and each traced `hotkey:N`
@@ -450,6 +452,7 @@ impl EventRecorder {
             ends: Ends::default(),
             events: Vec::new(),
             hotkeys: HotkeyTrace::default(),
+            swing: None,
         }
     }
 
@@ -524,6 +527,7 @@ impl EventRecorder {
             _ => {}
         }
         self.target = target;
+        trace_swing(&mut self.swing, front, t);
         let Some(own) = front.world_entities().and_then(|store| store.own_entity()) else {
             return;
         };
@@ -607,6 +611,51 @@ impl EventRecorder {
         }
     }
 
+    /// TST-051A item 10 (Q-2540): the frame at `t`'s own blows ([`FrontRuntime::take_own_blows`]) and the entity of
+    /// each damage line the HUD printed for it, in print order ([`FrontRuntime::take_damage_lines`]), after
+    /// [`Self::observe`]: each `damage` of the frame whose line is for an entity a periodic tick of an own effect over
+    /// time took hp from (a later `SkillEffect` of a landed cast, SKC-054) is marked `periodic`, one per tick. A
+    /// landing's or a strike's `damage` is not. When the frame's `damage` events are not its damage lines one for one
+    /// (a line held back for a window not yet built), none is marked.
+    pub fn periodic_ticks(&mut self, t: f64, blows: &[OwnBlow], damage_lines: &[EntityId]) {
+        let mut ticked: Vec<EntityId> = blows
+            .iter()
+            .filter(|blow| blow.periodic && blow.lost > 0)
+            .map(|blow| blow.target)
+            .collect();
+        if ticked.is_empty() {
+            return;
+        }
+        let frame: Vec<usize> = self
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.kind == "damage" && event.t == t)
+            .map(|(index, _)| index)
+            .collect();
+        if frame.len() != damage_lines.len() {
+            tracing::debug!(
+                target: SEQUENCE_TRACE,
+                "sequence {t:.4} s: {} damage events for {} damage lines; no periodic tick marked",
+                frame.len(),
+                damage_lines.len()
+            );
+            return;
+        }
+        for (index, target) in frame.into_iter().zip(damage_lines) {
+            if let Some(at) = ticked.iter().position(|ticked| ticked == target) {
+                ticked.remove(at);
+                if let Some(event) = self.events.get_mut(index) {
+                    event.periodic = true;
+                    tracing::debug!(
+                        target: SEQUENCE_TRACE,
+                        "sequence {t:.4} s: the damage on {target} is a periodic tick"
+                    );
+                }
+            }
+        }
+    }
+
     /// TST-051A: the own figure's main controller at `t` blends into its clip for `left` more seconds (`None`: it does
     /// not blend). Called after [`Self::observe`] on each frame; it reaches the last `action_end`'s `until` to the
     /// blend's end.
@@ -642,6 +691,28 @@ fn bow_draw(front: &FrontRuntime, serial: Option<u64>) -> bool {
     };
     crate::world::pick::auto_attack_row_matches(&front.content, &world.store)
         && world.skills.requested_own_action(world.store.own(), serial)
+}
+
+/// TST-050 (sequence trace, ENT-060, ENT-091): the own swing's state after the frame at `t`, one line on the frame
+/// it changes (the own overlay's serial and flags, the chain, `armed`, `cut`, the interval and the last model
+/// attach's `preserve`), so a swing that ends or starts again on a redress can be followed. Nothing is built while
+/// the target is off.
+fn trace_swing(last: &mut Option<String>, front: &FrontRuntime, t: f64) {
+    if !tracing::enabled!(target: SEQUENCE_TRACE, tracing::Level::DEBUG) {
+        return;
+    }
+    let now = front.front_time().now;
+    let Some(line) = front
+        .world_entities
+        .as_ref()
+        .and_then(|world| world.own_swing_trace(now))
+    else {
+        return;
+    };
+    if last.as_deref() != Some(line.as_str()) {
+        tracing::debug!(target: SEQUENCE_TRACE, "sequence {t:.4} s: {line}");
+        *last = Some(line);
+    }
 }
 
 /// TST-050: the sequence trace's line for `event` as the recorder writes it, on the sequence's clock.
@@ -1255,6 +1326,7 @@ mod tests {
             ends: Ends::default(),
             events: Vec::new(),
             hotkeys: HotkeyTrace::default(),
+            swing: None,
         }
     }
 
@@ -1465,6 +1537,11 @@ mod tests {
     /// The own character (1) in the world with monsters 7 "Wolf", 8 "Boar" and 9 "Crow", nothing selected, the HUD
     /// up under `hud.combat.damage_lines = target_hp` and `hud.target.damaged` = "{name} takes {amount} damage".
     fn target_hp_front() -> FrontRuntime {
+        lines_front("target_hp")
+    }
+
+    /// [`target_hp_front`] with `hud.combat.damage_lines` = `damage_lines`.
+    fn lines_front(damage_lines: &str) -> FrontRuntime {
         use crate::{
             front::{FrontOptions, roles::FrontContent, stub::StubConfig},
             hud::Hud,
@@ -1473,7 +1550,7 @@ mod tests {
         };
 
         let source = cs_testdata::hud::source_with_strings(
-            "combat.damage_lines = 'target_hp'",
+            &format!("combat.damage_lines = '{damage_lines}'"),
             false,
             "\"hud.target.damaged\" = \"{name} takes {amount} damage\"",
         )
@@ -1636,6 +1713,149 @@ mod tests {
             kinds(&recorder.events()),
             [(1.0, "damage"), (1.0, "damage"), (1.0, "damage"), (2.0, "damage")]
         );
+    }
+
+    /// TST-051A item 10 (Q-2540; SKC-054, SKS-054): an own cast lands on the wolf at 1 s and its status ticks at 3 s
+    /// and 5 s, the server's later `SkillEffect`s of the landed cast; at 5 s an own strike on the boar prints its
+    /// damage line just before the tick's. Whether the HUD prints the damage lines from the results (`attack_result`)
+    /// or from the hp changes the server sends first (`target_hp`), the ticks' `damage` are `periodic` and the
+    /// landing's and the strike's are not, though the strike's shares the tick's frame.
+    #[test]
+    fn tst_051a_q_2540_a_status_s_periodic_tick_is_marked_and_a_landing_s_damage_is_not() {
+        use cs_formats::table::{NoResolver, RowInput, Table, TableBuilder};
+
+        const BOAR: EntityId = 8;
+        for damage_lines in ["attack_result", "target_hp"] {
+            let mut front = lines_front(damage_lines);
+            let schemas = cs_profile::engine::engine_tables().unwrap();
+            let mut skills = TableBuilder::new(schemas.get("skills").unwrap());
+            assert!(skills.push_row(RowInput::new(()).with("id", 30u32).with("name", "skills.fixture")));
+            front.content.tables.insert(
+                "skills".into(),
+                Table::from_bytes(skills.finish(&NoResolver).unwrap().bytes()).unwrap(),
+            );
+            front.trace_own_blows();
+            let mut recorder = EventRecorder::new(&front, []);
+            front.time.now = 1.0;
+            front.observe_skills(&ServerMessage::SkillFire {
+                caster: OWN,
+                cast: 40,
+                skill: 30,
+                target: Some(WOLF),
+                point: None,
+                item: None,
+                landing: 0.0,
+                seq: Some(3),
+                cooldown: None,
+            });
+            let target_hp = |id, change| ServerMessage::TargetHp {
+                id,
+                hp: 50,
+                hp_max: 100,
+                change,
+            };
+            // Each frame's time, the wolf's hp change, and whether the boar is struck on it.
+            for (at, hp, struck) in [(1.0, -20, false), (3.0, -6, false), (5.0, -6, true)] {
+                front.time.now = at;
+                if struck {
+                    if damage_lines == "target_hp" {
+                        observe_hud(&mut front, &target_hp(BOAR, -9), at);
+                    }
+                    let strike = ServerMessage::AttackResult {
+                        attacker: OWN,
+                        target: BOAR,
+                        result: AttackOutcome::Hit,
+                        damage: 9,
+                        target_hp_pct: 50,
+                        kind: None,
+                    };
+                    observe_hud(&mut front, &strike, at);
+                }
+                // The server sends a skill's hp change before its effect.
+                if damage_lines == "target_hp" {
+                    observe_hud(&mut front, &target_hp(WOLF, hp), at);
+                }
+                front.observe_skills(&ServerMessage::SkillEffect {
+                    cast: 40,
+                    skill: 30,
+                    caster: Some(OWN),
+                    point: None,
+                    blocked: false,
+                    entries: vec![entry(WOLF, SkillHitResult::Hit, hp)],
+                });
+                // The frame's casts and landings, and the wait a landing may take for its caster's hit event.
+                front.advance_skill_casts();
+                front.advance_skill_landings();
+                front.time.now = at + 1.5;
+                front.advance_skill_landings();
+                recorder.read_lines(at, lines(&front));
+                let blows = front.take_own_blows();
+                recorder.own_blows(at, &blows);
+                recorder.periodic_ticks(at, &blows, &front.take_damage_lines());
+            }
+            let damage: Vec<_> = lines(&front)
+                .into_iter()
+                .filter(|line| line.contains(" takes "))
+                .collect();
+            assert_eq!(
+                damage,
+                [
+                    "Wolf takes 20 damage",
+                    "Wolf takes 6 damage",
+                    "Boar takes 9 damage",
+                    "Wolf takes 6 damage"
+                ],
+                "{damage_lines}"
+            );
+            let marked: Vec<_> = recorder
+                .events()
+                .iter()
+                .map(|event| (event.t, event.kind.clone(), event.periodic))
+                .collect();
+            let expected: Vec<_> = [(1.0, false), (3.0, true), (5.0, false), (5.0, true)]
+                .into_iter()
+                .map(|(t, periodic)| (t, "damage".to_owned(), periodic))
+                .collect();
+            assert_eq!(marked, expected, "{damage_lines}");
+        }
+    }
+
+    /// TST-051A item 10 (Q-2540): the frame's damage lines, by their entities, say which `damage` a tick's is; a
+    /// tick that took no hp (immune) marks none, nor does a blow that is no tick; and when the frame's `damage`
+    /// events are not its damage lines one for one, none is marked.
+    #[test]
+    fn tst_051a_q_2540_a_tick_marks_the_damage_of_its_own_line() {
+        let damage = || {
+            let mut recorder = bare_recorder(vec![Template {
+                kind: "damage",
+                row: 0,
+                pieces: texts(&["", " takes ", " damage"]),
+                literal: " takes  damage".len(),
+            }]);
+            recorder.read_lines(1.0, texts(&["Boar takes 9 damage", "Wolf takes 6 damage"]));
+            recorder
+        };
+        let own = Some(OWN);
+        let tick = |hp| OwnBlow::entry(&entry(WOLF, SkillHitResult::Hit, hp), own, true, true).ticked(true);
+        let landing = OwnBlow::entry(&entry(WOLF, SkillHitResult::Hit, -6), own, true, true);
+        let marked = |blows: &[OwnBlow], lines: &[EntityId]| {
+            let mut recorder = damage();
+            recorder.periodic_ticks(1.0, blows, lines);
+            recorder
+                .events()
+                .iter()
+                .map(|event| event.periodic)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&[tick(-6)], &[8, WOLF]), [false, true]);
+        assert_eq!(marked(&[tick(-6)], &[WOLF, 8]), [true, false]);
+        assert_eq!(marked(&[tick(0)], &[8, WOLF]), [false, false]);
+        assert_eq!(marked(&[landing], &[8, WOLF]), [false, false]);
+        assert_eq!(marked(&[tick(-6)], &[WOLF]), [false, false]);
+        // Another frame's `damage` is not this one's.
+        let mut recorder = damage();
+        recorder.periodic_ticks(2.0, &[tick(-6)], &[WOLF]);
+        assert!(recorder.events().iter().all(|event| !event.periodic));
     }
 
     #[test]

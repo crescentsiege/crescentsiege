@@ -1674,3 +1674,161 @@ async fn ses_015_a_strike_starts_the_combat_logout_delay_and_a_strike_on_the_pla
     ));
     arena.stop().await;
 }
+
+/// engine#153 pattern E: every strike hits for nothing, from 2 m of weapon reach, every 1.2 s.
+const BACK_STEP_RULES: &str = r#"
+return {
+    derive_stats = function(c)
+        return {hp_max = 100, mp_max = 50, attack_interval = 1.2, attack_reach = 2.0, values = {attack = 1}}
+    end,
+    hit_chance = function() return "normal" end,
+    damage = function() return {hp = 0, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+    regen = function() return {hp = 0, mp = 0} end,
+}
+"#;
+
+/// One case of [`wld_030_wld_080_a_short_back_step_mid_swing_skips_no_strike`].
+#[derive(Clone, Copy, Debug)]
+struct BackStep {
+    /// The attacker's x before the step (the monster stands at x = 10).
+    from: f32,
+    /// The monster fights back once struck (else it is peaceful).
+    fighting: bool,
+    /// A `back` report halfway through the step, as a client reporting every 0.05 s sends.
+    halfway: bool,
+    /// The client's attackable test flickers with the step (INP-063): `AttackStop` with the
+    /// `back` report, `AttackStart` again 0.2 s after it, after the `stop`.
+    flicker: bool,
+}
+
+/// WLD-030, WLD-080 (engine#153 pattern E): a player auto-attacking a monster at (10, 0, 4) with
+/// a 1.2 s interval (24 ticks) and 2 m of reach (radius share 0.5, both radii 0.5, slack 0: in
+/// reach up to 2.5 m between centres) strikes on the tick after its `AttackStart` (tick 1). On tick
+/// 5 its client starts a 0.1 s back step at the default back speed (1.5 m/s): a `back` report
+/// where it stands (and, in some cases, another halfway), then, on tick 7, the `stop` report
+/// 0.15 m further back. From 2 m away it stays in reach (2.15 m) and strikes again on tick 25, the
+/// next interval, whether the monster is peaceful or fights back, and also when the client's
+/// attackable test sent `AttackStop` with the step and `AttackStart` 0.2 s later (the interval
+/// runs on, WLD-030); nothing is skipped. From 2.4 m away the step leaves it 2.55 m away, past
+/// reach: the server does not swing on tick 25 and auto-attack stays on (WLD-080), and a step
+/// forward into reach again swings on the next tick.
+#[tokio::test]
+async fn wld_030_wld_080_a_short_back_step_mid_swing_skips_no_strike() {
+    let _timed = Timed::start("wld_080_back_step");
+    let case = |from, fighting, halfway, flicker| BackStep {
+        from,
+        fighting,
+        halfway,
+        flicker,
+    };
+    let cases = [
+        case(8.0, false, false, false),
+        case(8.0, true, false, false),
+        case(8.0, false, true, false),
+        case(8.0, true, true, true),
+        case(8.0, false, false, true),
+        case(7.6, false, false, false),
+    ];
+    for case in cases {
+        let aggression = if case.fighting {
+            ""
+        } else {
+            "aggression = 'peaceful'"
+        };
+        let content = Content::new()
+            .part("interest", "region_size = 8.0\nradius = 1\n")
+            .part(
+                "combat",
+                "radius_share = 0.5\nplayer_radius = 0.5\nreach_slack = 0.0\n",
+            )
+            .part("regen", "interval = 60.0\n")
+            .rules(BACK_STEP_RULES)
+            .templates(&rows(&[(1, "nation = 2\nbody_radius = 0.5")]))
+            .combat(&rows(&[(1, aggression)]))
+            .zone(&spawns(&[(1, 10.0, 4.0)]));
+        let x = case.from;
+        let in_reach = x - 0.15 >= 7.5;
+        let mut arena = Arena::start(content, &[player("Priest", x, 4.0)]).await;
+        let (own, monster) = (arena.ids[0], arena.npcs[&1]);
+        let own_strikes = |messages: &[ServerMessage]| {
+            hits(messages)
+                .iter()
+                .filter(|hit| hit.attacker == own && hit.target == monster)
+                .count()
+        };
+        let report = |seq, x, mode| MoveInput {
+            seq,
+            tick: u32::MAX,
+            position: [x, 0.0, 4.0],
+            heading: 0.0,
+            mode,
+            speed: Some(if mode == MoveMode::Back { -1.5 } else { 0.0 }),
+        };
+        arena.bots[0].attack_start(monster).unwrap();
+        arena.messages(0).await;
+        arena.tick(1).await;
+        assert_eq!(own_strikes(&arena.messages(0).await), 1, "{case:?}: first strike");
+        let first = arena.selection(0).await.2.unwrap();
+
+        // The back step: its start on tick 5, its stop 0.1 s later, on tick 7.
+        arena.tick(3).await;
+        arena.bots[0].move_input(report(1, x, MoveMode::Back)).unwrap();
+        if case.flicker {
+            arena.bots[0].attack_stop().unwrap();
+        }
+        arena.tick(1).await;
+        if case.halfway {
+            arena.bots[0]
+                .move_input(report(2, x - 0.075, MoveMode::Back))
+                .unwrap();
+        }
+        arena.tick(1).await;
+        arena.bots[0]
+            .move_input(report(3, x - 0.15, MoveMode::Stop))
+            .unwrap();
+        arena.tick(1).await;
+        let mut during = arena.messages(0).await;
+        // Tick 9: `AttackStart` again, 0.2 s after the `AttackStop`.
+        arena.tick(2).await;
+        if case.flicker {
+            arena.bots[0].attack_start(monster).unwrap();
+        }
+        during.extend(arena.messages(0).await);
+        assert!(
+            !during
+                .iter()
+                .any(|message| matches!(message, ServerMessage::MoveCorrection(_))),
+            "{case:?}: {during:?}"
+        );
+        assert_eq!(own_strikes(&during), 0, "{case:?}");
+
+        // Up to tick 24 no strike; the interval ends on tick 25.
+        arena.tick(15).await;
+        assert_eq!(
+            own_strikes(&arena.messages(0).await),
+            0,
+            "{case:?}: before the interval"
+        );
+        arena.tick(1).await;
+        let due = own_strikes(&arena.messages(0).await);
+        let (selected, attacking, last) = arena.selection(0).await;
+        assert_eq!((selected, attacking), (Some(monster), true), "{case:?}");
+        if in_reach {
+            assert_eq!((due, last), (1, Some(first + 24)), "{case:?}: the next interval");
+        } else {
+            assert_eq!((due, last), (0, Some(first)), "{case:?}: out of reach");
+            // A step forward into reach again: the next tick swings.
+            arena.bots[0]
+                .move_input(report(4, x + 0.1, MoveMode::Walk))
+                .unwrap();
+            arena.messages(0).await;
+            arena.tick(1).await;
+            assert_eq!(
+                own_strikes(&arena.messages(0).await),
+                1,
+                "{case:?}: back in reach"
+            );
+        }
+        arena.stop().await;
+    }
+}
