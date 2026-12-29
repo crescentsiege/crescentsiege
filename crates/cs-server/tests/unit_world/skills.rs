@@ -63,6 +63,9 @@ struct ArenaExtras<'a> {
     speed_mods: bool,
     /// Source files added or replaced last.
     files: &'a [(&'a str, &'a str)],
+    /// The zone's ticks and fires between ticks run on Tokio's clock, not the harness's manual
+    /// ticks (`background_zone_ticks_for_test`).
+    clocked: bool,
 }
 
 /// The running server with the [`Server`] test hooks at hand; [`Srv::shutdown`] stops it.
@@ -304,6 +307,7 @@ return {{
         config.limits.rate_gm_burst = 400;
         config.limits.rate_other_burst = 400;
         config.limits.rate_social_burst = 400;
+        config.background_zone_ticks_for_test = extras.clocked;
         let harness = Harness::start(config).await.unwrap();
 
         let inventory: Vec<InventorySlot> = [

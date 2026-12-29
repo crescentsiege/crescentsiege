@@ -21083,6 +21083,12 @@ tested = ["cs-server/tests/zone/combat.rs::t_wld_12_npc_regeneration_uses_its_in
 # Q-1780: the positive `attack_centre_limit` of the same test goes as SelfStats.attack_centre_limit (0 = off, clamped to
 # 0 – 1,000 m) on the occasions of attack_reach; load bots cap their approach at that limit − combat.approach_margin.
 [id."WLD-080"]
+# Q-2553: with no interval running, the first basic strike falls while the accepted `AttackStart` that turns
+# auto-attack on is handled (`request`, `SwingAt::Start`; a repeat on the target already attacked strikes nothing,
+# Q-1753), and its moment (`Beat`), not its tick, is the last swing the next interval counts from; later strikes fall
+# on the first tick at or after they are due and count from the due moment (`Chain`, `Targeting::swung`), so the
+# rounding never adds up; a strike later than that (a pause, out of reach) starts a new chain from its own moment.
+# An automatic chain after a strike counts from the strike's moment (SKS-039, Q-2463).
 file = "43-world.md"
 implemented = [
     "crates/cs-server/src/zone/npc/combat.rs::check_swing_ready",
@@ -21108,6 +21114,9 @@ implemented = [
     "crates/cs-bot/src/reach.rs",
     "crates/cs-bot/src/walk.rs::Walker::hunt",
     "crates/cs-server/src/zone/npc/mod.rs::ticks",
+    "crates/cs-server/src/zone/npc/combat.rs::Beat",
+    "crates/cs-server/src/zone/npc/combat.rs::Chain",
+    "crates/cs-server/src/zone/npc/combat.rs::Targeting::swung",
 ]
 tested = [
     "cs-server/tests/unit_world/combat.rs::wld_080_q_1560_reach_tests_measure_the_paced_point_under_distance",
@@ -21142,7 +21151,11 @@ tested = [
     "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick",
     "cs-server/tests/unit_world/skills/casting.rs::wld_030_wld_080_a_side_turn_escape_or_weapon_change_keeps_the_next_swing_on_schedule", # engine#43 16090, spec fb36071
     "cs-server/tests/unit_world/skills/timing.rs::wld_080_sks_039_a_weapon_change_keeps_the_running_strike_interval",
-    "cs-server/tests/unit_world/combat.rs::wld_030_wld_080_a_short_back_step_mid_swing_skips_no_strike", # engine#153 pattern E
+    "cs-server/tests/unit_world/combat.rs::wld_030_wld_080_a_short_back_step_mid_swing_skips_no_strike", # engine#153 pattern E,
+    "cs-server/tests/unit_world/skills/timing.rs::wld_080_q_2553_the_first_strike_falls_while_the_attack_start_is_handled",
+    "cs-server/tests/unit_world/skills/timing.rs::wld_080_sks_039_q_2553_a_weapon_change_counts_from_the_first_strike_s_moment",
+    "cs-server::wld_080_sks_039_q_2553_a_chain_counts_from_its_due_moments",
+    "cs-server::wld_080_q_2553_moments_between_ticks_and_on_boundaries",
 ]
 
 [id."WLD-081"]
@@ -22156,8 +22169,14 @@ implemented = ["crates/cs-server/src/zone/skills/checks.rs::skill_in_range", "cr
 tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_05_interruptions_and_fire_recheck", "cs-server/tests/unit_world/combat.rs::wld_080_q_1561_players_strike_to_the_reach_radius_else_the_body_radius", "cs-server/tests/unit_world/skills/checks.rs::sks_033_the_casters_radius_adds_to_the_range_when_configured", "cs-server/tests/unit_world/skills/casting.rs::sks_033_039_q_2440_an_automatic_cast_starts_in_range_without_the_tolerance"]
 
 [id."SKS-034"]
+# Q-2553: on a virtual clock (a replay's or a played sequence's server: the zone's own timers on a paused Tokio
+# clock) a fire between ticks happens at its due moment, not at the zone's wake (Tokio wakes a timer on the millisecond
+# at or after its deadline, and the clock moves in steps): `DueRun` takes the due moment for what fell due while the zone
+# waited (`Zone::run` records when it began to wait), before a command it then takes and before a tick whose boundary is
+# later (`run_waited`, the tick arm), and the wake for what fell due while it was busy. Debug lines "zone tick clock
+# started", "player cast began", "player cast fire" and "auto-attack invoking skill" give the moments on the zone clock.
 # Q-2534: a player's main cast is due cast time × fire_at + fire_delay (at least 0.05 s) after its request and fires
-# at that moment between ticks (`Zone::run`'s fire timer, one for the earliest due cast; `fire_due_casts`), the caster's
+# at that moment between ticks (`Zone::run`'s fire timer, one for the earliest due cast; `fire_due_cast`), the caster's
 # waiting moves applied and SKS-035's checks run first; a busy zone fires it right after, at the latest in the tick
 # boundary's casts as before (`ready`), never before. NPC, familiar and background casts, and manual ticks (no wall
 # clock; `CombatTestCommand::FireDue` runs the fire at a test moment), stay on the boundary. Everything a fire times
@@ -22177,8 +22196,8 @@ tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-s
 # automatic cast due in the pause after fire is not tried (`check_swing_ready` "casting") and starts on the tick the
 # pause ends; that already held before Q-2390 and the test pins it.
 file = "47-skills-server.md"
-implemented = ["crates/cs-profile/src/rules/skills.rs::signatures", "crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/npc/combat.rs::check_swing_ready", "crates/cs-server/src/zone/skills/casting.rs::ticks_after", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/mod.rs::arrival_offset", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::end_action", "crates/cs-server/src/zone/live.rs::apply_move", "crates/cs-server/src/zone/npc/combat.rs::request", "crates/cs-server/src/zone/skills/casting.rs::end_shot", "crates/cs-server/src/zone/skills/casting.rs::fire_due_casts", "crates/cs-server/src/zone/mod.rs::run", "crates/cs-server/src/zone/mod.rs::finish_request", "crates/cs-server/src/zone/skills/mod.rs::ticks_from", "crates/cs-server/src/zone/skills/casting.rs::forget_cast"]
-tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server::t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2390_a_main_cast_fires_its_fire_delay_later", "cs-server/tests/unit_world/skills/casting.rs::sks_034_039_q_2390_an_automatic_cast_due_in_a_manual_cast_s_pause_waits_for_its_end", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status", "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick", "cs-server::sks_034_q_2289_an_early_action_end_ends_only_the_pause_after_fire", "cs-server::sks_034_q_2367_the_fire_tick_counts_from_the_arrival_within_the_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2367_a_cast_never_fires_before_its_time_after_arrival", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2373_the_pause_after_an_instant_fire_counts_from_the_fire", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_switch_on_after_two_skills_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_auto_attack_swings", "cs-server::sks_034_q_2435_an_automatic_cast_s_own_pause_never_holds_the_next_one", "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2435_automatic_casts_count_from_the_attack_start_without_drift", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_cast_fires_at_its_due_moment_between_ticks", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_busy_zone_fires_right_after_or_on_the_boundary_never_before", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_035_q_2534_waiting_moves_are_applied_and_interrupt_before_the_fire", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_036_q_2534_targets_are_judged_where_they_stand_at_the_fire", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_main_cast_is_due_at_least_a_twentieth_after_its_request", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_037_q_2534_cooldowns_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_status_ends_counted_from_the_fire_moment", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_054_q_2534_periodic_ticks_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks", "cs-server/tests/unit_world/skills/npc.rs::sks_034_q_2534_an_npc_cast_fires_on_the_boundary_not_between_ticks", "cs-server::sks_034_q_2534_timers_count_from_the_fire_moment", "cs-server::sks_034_q_2534_a_status_counts_from_the_moment_it_is_put_on"]
+implemented = ["crates/cs-profile/src/rules/skills.rs::signatures", "crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/npc/combat.rs::check_swing_ready", "crates/cs-server/src/zone/skills/casting.rs::ticks_after", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/mod.rs::arrival_offset", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::end_action", "crates/cs-server/src/zone/live.rs::apply_move", "crates/cs-server/src/zone/npc/combat.rs::request", "crates/cs-server/src/zone/skills/casting.rs::end_shot", "crates/cs-server/src/zone/skills/casting.rs::fire_due_cast", "crates/cs-server/src/zone/mod.rs::run", "crates/cs-server/src/zone/mod.rs::finish_request", "crates/cs-server/src/zone/skills/mod.rs::ticks_from", "crates/cs-server/src/zone/skills/casting.rs::forget_cast", "crates/cs-server/src/zone/skills/casting.rs::DueRun", "crates/cs-server/src/zone/mod.rs::run_waited", "crates/cs-server/src/zone/skills/casting.rs::run_due"]
+tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server::t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2390_a_main_cast_fires_its_fire_delay_later", "cs-server/tests/unit_world/skills/casting.rs::sks_034_039_q_2390_an_automatic_cast_due_in_a_manual_cast_s_pause_waits_for_its_end", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status", "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick", "cs-server::sks_034_q_2289_an_early_action_end_ends_only_the_pause_after_fire", "cs-server::sks_034_q_2367_the_fire_tick_counts_from_the_arrival_within_the_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2367_a_cast_never_fires_before_its_time_after_arrival", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2373_the_pause_after_an_instant_fire_counts_from_the_fire", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_switch_on_after_two_skills_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_auto_attack_swings", "cs-server::sks_034_q_2435_an_automatic_cast_s_own_pause_never_holds_the_next_one", "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2435_automatic_casts_count_from_the_attack_start_without_drift", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_cast_fires_at_its_due_moment_between_ticks", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_busy_zone_fires_right_after_or_on_the_boundary_never_before", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_035_q_2534_waiting_moves_are_applied_and_interrupt_before_the_fire", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_036_q_2534_targets_are_judged_where_they_stand_at_the_fire", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_main_cast_is_due_at_least_a_twentieth_after_its_request", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_037_q_2534_cooldowns_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2534_a_status_ends_counted_from_the_fire_moment", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_054_q_2534_periodic_ticks_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks", "cs-server/tests/unit_world/skills/npc.rs::sks_034_q_2534_an_npc_cast_fires_on_the_boundary_not_between_ticks", "cs-server::sks_034_q_2534_timers_count_from_the_fire_moment", "cs-server::sks_034_q_2534_a_status_counts_from_the_moment_it_is_put_on", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2553_a_virtual_clock_fires_at_the_due_moment_when_it_jumps_past_it", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2553_a_step_before_the_timer_s_millisecond_comes_after_the_fire", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_q_2553_a_busy_zone_on_a_virtual_clock_fires_right_after"]
 
 [id."SKS-035"]
 # Q-2534: a player's cast fired between ticks applies the caster's waiting move reports and runs these checks first.
@@ -22193,7 +22212,7 @@ implemented = [
     "crates/cs-server/src/zone/npc/combat.rs::finish_skill_hit",
     "crates/cs-server/src/zone/npc/combat.rs::resolve_strike",
     "crates/cs-server/src/zone/skills/settings.rs::Settings",
-    "crates/cs-server/src/zone/skills/casting.rs::fire_due_casts",
+    "crates/cs-server/src/zone/skills/casting.rs::fire_due_cast",
     "crates/cs-server/src/zone/skills/casting.rs::check_main_interruption",
 ]
 tested = [
@@ -22252,6 +22271,15 @@ implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "cra
 tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/timing.rs::sks_036_038_wld_080_late_damage_bow_weapon_change_and_instant_shot", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_a_ground_cast_that_meets_an_enemy_lands_on_it_alone", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_with_aim_a_ground_cast_ignores_a_report_naming_an_enemy", "cs-server::sks_038_q_2464_the_distance_off_a_ground_line_is_to_its_nearest_point", "cs-server::sks_038_a_flight_lands_its_distance_over_its_speed_after_the_fire_within_60_s", "cs-server::sks_038_q_2464_a_hit_report_from_another_player_is_ignored", "cs-server::sks_038_a_report_naming_the_target_lands_a_targeted_flight_early", "cs-server::sks_038_q_2464_a_report_naming_an_enemy_off_the_line_is_ignored_when_due", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks"]
 
 [id."SKS-039"]
+# Q-2553: the floor of Q-2543 holds only behind a shot whose action plays to its end: the chain keeps whether its last
+# swing played (a strike, or an automatic cast that fired: `shot_fired`); behind one refused (a failed check answered
+# with its code) or cancelled before its fire, the next is due after the plain interval, (cast time + gap) ÷ attack
+# speed, from its start (`Automatic::plain`, `Targeting::shot_interval`).
+# Q-2553: the later automatic casts of a chain start between ticks at the moment they are due (one zone timer for the
+# earliest, shared with the fires of SKS-034: `Zone::due_shots`, `arm_shot`, `rearm_shot`, `start_due_shot`, `run_due`),
+# as a requested cast starts while its request is handled: the caster's waiting moves applied, then the checks of the
+# tick's swing (`SwingAt::Due`); their fire counts from that start. A busy zone starts one right after, at the latest
+# on the boundary at or after it, never before; manual ticks start them in `CombatTestCommand::FireDue`. NPCs unchanged.
 # Q-2543: with `skills.busy_through_action` the automatic interval ((cast time + gap) ÷ `attack_speed`) is never shorter
 # than the shot's own action, cast time × `fire_at` + `fire_delay` + `action_time` (`automatic_skill`, `shot_action`),
 # unrounded and not shortened by attack speed; a slow still lengthens it, and a weapon change counts the worn weapon's
@@ -22262,13 +22290,13 @@ tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_d
 # interval later, unless a running chain or last swing is due later still. After the fire and for basic strikes
 # nothing changes.
 # Q-2463: a weapon change (any change of the interval) makes the next automatic cast due one interval of the worn weapon
-# after the chain's last cast started (`ShotAnchor::due`), at once when that has passed; a basic strike since ends the chain,
+# after the chain's last cast started (`Chain::due`), at once when that has passed; a basic strike since ends the chain,
 # so the last swing counts. An automatic cast already casting goes on and holds the main slot until it fires.
 # Q-2436, Q-2446: under `fires` auto-attack goes off on the tick the kept shot lands, failed or interrupted
 # (`end_attack`, `settle_held_ends`); the selection of a vanished target clears at once. Q-2440: no range tolerance at an automatic cast's start.
 # Q-2441: an `AttackStop` ends no automatic cast already casting, and the interval runs on through it.
 # Q-2435: the first automatic cast starts while the `AttackStart` is handled, counted from its moment; the later
-# ones fall due at that moment + k × the interval (`ShotAnchor`); a time just over a tick boundary counts as on it.
+# ones fall due at that moment + k × the interval (`Chain`); a time just over a tick boundary counts as on it.
 # Q-2436: `skills.auto_attack_target_lost = fires` keeps an automatic cast whose target died or vanished: it fires
 # without a target entity where the target last was, pays its costs and hits nothing.
 # Q-2390: an automatic cast that falls due in the `busy_through_action` pause after a main fire is not tried, so never
@@ -22289,8 +22317,8 @@ implemented = [
     "crates/cs-server/src/zone/npc/mod.rs::ticks",
     "crates/cs-server/src/zone/npc/combat.rs::request",
     "crates/cs-server/src/zone/npc/combat.rs::swing",
-    "crates/cs-server/src/zone/npc/combat.rs::Targeting::shot_waiting",
-    "crates/cs-server/src/zone/npc/combat.rs::Targeting::shot_started",
+    "crates/cs-server/src/zone/npc/combat.rs::Targeting::next_due",
+    "crates/cs-server/src/zone/npc/combat.rs::Targeting::swung",
     "crates/cs-server/src/zone/skills/casting.rs::cast_offset",
     "crates/cs-server/src/zone/skills/casting.rs::keep_lost_shot",
     "crates/cs-server/src/zone/skills/checks.rs::lost_shot_check",
@@ -22300,13 +22328,20 @@ implemented = [
     "crates/cs-server/src/zone/npc/death.rs::finish_death",
     "crates/cs-server/src/zone/skills/casting.rs::lost_shot_pending",
     "crates/cs-server/src/zone/skills/flight.rs::lost_shot",
-    "crates/cs-server/src/zone/npc/combat.rs::ShotAnchor::due",
+    "crates/cs-server/src/zone/npc/combat.rs::Chain::due",
     "crates/cs-server/src/zone/npc/combat.rs::automatic_switch_on",
     "crates/cs-server/src/zone/npc/combat.rs::own_cast_cancelled",
     "crates/cs-server/src/zone/npc/combat.rs::lose_first_shot",
     "crates/cs-server/src/zone/npc/combat.rs::same_frame",
     "crates/cs-server/src/zone/skills/casting.rs::own_main_casting",
     "crates/cs-server/src/zone/skills/casting.rs::skill_request",
+    "crates/cs-server/src/zone/npc/combat.rs::start_due_shot",
+    "crates/cs-server/src/zone/npc/combat.rs::arm_shot",
+    "crates/cs-server/src/zone/npc/combat.rs::rearm_shot",
+    "crates/cs-server/src/zone/skills/casting.rs::run_due",
+    "crates/cs-server/src/zone/npc/combat.rs::shot_fired",
+    "crates/cs-server/src/zone/npc/combat.rs::Targeting::shot_interval",
+    "crates/cs-server/src/zone/skills/casting.rs::Automatic",
 ]
 tested = [
     "cs-server/tests/unit_world/skills/casting.rs::sks_034_039_q_2390_an_automatic_cast_due_in_a_manual_cast_s_pause_waits_for_its_end",
@@ -22341,6 +22376,10 @@ tested = [
     "cs-server::sks_039_q_2536_halves_less_than_a_tick_apart_are_one_frame_s",
     "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2543_an_automatic_interval_is_never_shorter_than_the_shot_s_action",
     "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2463_q_2543_a_weapon_change_counts_the_worn_weapon_s_bounded_interval",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2553_automatic_casts_start_between_ticks_at_their_due_moments",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2553_a_busy_zone_starts_an_automatic_cast_on_the_boundary",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2553_a_shot_that_did_not_play_is_followed_after_the_plain_interval",
+    "cs-server::sks_039_q_2553_the_action_floor_holds_only_behind_a_shot_that_played",
 ]
 
 [id."SKS-040"]

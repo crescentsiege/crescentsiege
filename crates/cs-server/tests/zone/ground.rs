@@ -438,17 +438,16 @@ money_max = 10
     let (world, ids) = GroundWorld::start(&release, &[("Hunter", &[], 8)]).await;
     let (mut hunter, entry) = world.login("Hunter", ids[0]).await;
     let npc = entry.npcs().next().unwrap().clone();
+    // The killing strike falls while the `AttackStart` is handled (WLD-080, Q-2553); two
+    // ticks run after it, as when it fell in the first of three.
     hunter.attack_start(npc.id).unwrap();
-    #[cfg(feature = "test-hooks")]
-    {
-        zone_barrier(&mut hunter, npc.id, |_| false).await;
-        world.advance(3).await;
-    }
     receive(&mut hunter, |message| match message {
         ServerMessage::Death(death) if death.id == npc.id => Some(()),
         _ => None,
     })
     .await;
+    #[cfg(feature = "test-hooks")]
+    world.advance(2).await;
     let bundle = bundle_spawn(&mut hunter, Some(npc.id)).await;
     hunter.open_loot(bundle.id).unwrap();
     let opened = contents(&mut hunter, bundle.id).await;
@@ -469,17 +468,16 @@ async fn t_ent_13_q1476_corpse_linked_bundle_goes_with_its_corpse() {
         let (world, ids) = GroundWorld::start(&release, &[("Hunter", &[], 8), ("Latecomer", &[], 0)]).await;
         let (mut hunter, entry) = world.login("Hunter", ids[0]).await;
         let npc = entry.npcs().next().unwrap().clone();
+        // The killing strike falls while the `AttackStart` is handled (WLD-080, Q-2553); two
+        // ticks run after it, as when it fell in the first of three.
         hunter.attack_start(npc.id).unwrap();
-        #[cfg(feature = "test-hooks")]
-        {
-            zone_barrier(&mut hunter, npc.id, |_| false).await;
-            world.advance(3).await;
-        }
         receive(&mut hunter, |message| match message {
             ServerMessage::Death(death) if death.id == npc.id => Some(()),
             _ => None,
         })
         .await;
+        #[cfg(feature = "test-hooks")]
+        world.advance(2).await;
         let bundle = bundle_spawn(&mut hunter, Some(npc.id)).await;
         hunter.open_loot(bundle.id).unwrap();
         assert_eq!(contents(&mut hunter, bundle.id).await.money, 7);
@@ -568,12 +566,9 @@ money_max = 10
     let (mut hunter, entry) = world.login("Hunter", ids[0]).await;
     let npc = entry.npcs().next().unwrap().clone();
     let (mut watcher, _) = world.login("Watcher", ids[1]).await;
+    // The killing strike falls while the `AttackStart` is handled (WLD-080, Q-2553); two
+    // ticks run after it, as when it fell in the first of three.
     hunter.attack_start(npc.id).unwrap();
-    #[cfg(feature = "test-hooks")]
-    {
-        zone_barrier(&mut hunter, npc.id, |_| false).await;
-        world.advance(3).await;
-    }
     let attack = receive(&mut hunter, |message| match message {
         ServerMessage::AttackResult(result) if result.target == npc.id => Some(result),
         _ => None,
@@ -581,6 +576,8 @@ money_max = 10
     .await;
     assert_eq!(attack.damage, 1);
     assert_eq!(timeout(WAIT, hunter.death()).await.unwrap().unwrap().id, npc.id);
+    #[cfg(feature = "test-hooks")]
+    world.advance(2).await;
     let bundle = bundle_spawn(&mut hunter, Some(npc.id)).await;
     assert_eq!(bundle.position, npc.position);
     assert_eq!(bundle.template, 77);
@@ -913,13 +910,12 @@ return {
         let (mut hunter, hunter_id, entry) = world.login_with_entity("Hunter", ids[0]).await;
         let (mut watcher, _) = world.login("Watcher", ids[1]).await;
         let npc = entry.npcs().next().unwrap().id;
+        // The killing strike falls while the `AttackStart` is handled (WLD-080, Q-2553); two
+        // ticks run after it, as when it fell in the first of three.
         hunter.attack_start(npc).unwrap();
-        #[cfg(feature = "test-hooks")]
-        {
-            zone_barrier(&mut hunter, npc, |_| false).await;
-            world.advance(3).await;
-        }
         let bundle = bundle_spawn(&mut hunter, Some(npc)).await;
+        #[cfg(feature = "test-hooks")]
+        world.advance(2).await;
         hunter.take_loot(1, bundle.id, None).unwrap();
         let messages = results(&mut hunter, 1, ItemCode::Ok).await;
         let credit_at = messages
@@ -1010,13 +1006,12 @@ return {
     }
 
     let npc = entry.npcs().next().unwrap().id;
+    // The killing strike falls while the `AttackStart` is handled (WLD-080, Q-2553); two
+    // ticks run after it, as when it fell in the first of three.
     hunter.attack_start(npc).unwrap();
-    #[cfg(feature = "test-hooks")]
-    {
-        zone_barrier(&mut hunter, npc, |_| false).await;
-        world.advance(3).await;
-    }
     let bundle = bundle_spawn(&mut hunter, Some(npc)).await;
+    #[cfg(feature = "test-hooks")]
+    world.advance(2).await;
     hunter.take_loot(1, bundle.id, None).unwrap();
     let expected = [
         MoneyBonus {
@@ -1202,9 +1197,8 @@ async fn q_1240_kill_reports_its_drop_outcome() {
         let mut outcomes = world.server.subscribe_drop_outcomes().unwrap();
         let (mut hunter, entry) = world.login("Hunter", ids[0]).await;
         let npc = entry.npcs().next().unwrap().clone();
+        // The killing strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
         hunter.attack_start(npc.id).unwrap();
-        zone_barrier(&mut hunter, npc.id, |_| false).await;
-        world.advance(3).await;
         let outcome = timeout(WAIT, outcomes.recv()).await.unwrap().unwrap();
         assert_eq!((outcome.victim, outcome.template), (npc.id, 1));
         if drops {
@@ -1373,13 +1367,12 @@ async fn t_isv_07_q_1413_money_notices_carry_each_credited_share() {
     goto(&mut far, 12.0).await;
 
     let npc = entry.npcs().next().unwrap().id;
+    // The killing strike falls while the `AttackStart` is handled (WLD-080, Q-2553); two
+    // ticks run after it, as when it fell in the first of three.
     hunter.attack_start(npc).unwrap();
-    #[cfg(feature = "test-hooks")]
-    {
-        zone_barrier(&mut hunter, npc, |_| false).await;
-        world.advance(3).await;
-    }
     let bundle = bundle_spawn(&mut hunter, Some(npc)).await;
+    #[cfg(feature = "test-hooks")]
+    world.advance(2).await;
     hunter.take_loot(1, bundle.id, None).unwrap();
     let taken = results(&mut hunter, 1, ItemCode::Ok).await;
     // 7 split between the two in range; the taker keeps the remainder.

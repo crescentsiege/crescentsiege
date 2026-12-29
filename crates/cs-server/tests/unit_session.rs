@@ -139,6 +139,13 @@ fn release() -> SyntheticRelease {
             "profile/rules/regen.luau",
             "return { regen = function() return {hp = 0, mp = 0} end }",
         ),
+        // A first strike falls while its `AttackStart` is handled (WLD-080, Q-2553): a set grade
+        // and loss keep that row's replies the same from run to run.
+        (
+            "profile/rules/combat.luau",
+            "return { hit_chance = function() return \"normal\" end, damage = function() \
+             return {hp = 1, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end }",
+        ),
         ("tables/inventory_areas.toml", AREAS),
         ("tables/equipment_slots.toml", SLOTS),
         ("tables/items.toml", ITEMS),
@@ -535,7 +542,8 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("ChatSend", "ChatReceive", "=", "="),
     ("WhisperBlock", "-", "=", "="),
     ("Target", "-", "=", "="),
-    ("AttackStart", "-", "=", "="),
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
+    ("AttackStart", "AttackResult(Hit) + EntityState", "-", "="),
     ("AttackStop", "-", "=", "="),
     ("TargetHpRequest", "-", "=", "="),
     ("GmCommand", "GmResult", "=", "="),

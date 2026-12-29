@@ -18,7 +18,7 @@ pub(super) use requests::NpclessOffer;
 pub(crate) use requests::Request as PointAndClassRequest;
 
 pub(crate) use casting::Request;
-pub(super) use casting::{Casts, Input};
+pub(super) use casting::{Automatic, Casts, DueRun, Input};
 pub(super) use flight::Flights;
 pub(super) use settings::Settings;
 

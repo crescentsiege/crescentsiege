@@ -237,6 +237,10 @@ impl Arena {
         let release = content().build();
         let mut config = Harness::config(&release.root, REALM).unwrap();
         config.worlds[0].simulation_seed = Some(5_301);
+        // The run's manual ticks fall on the paused clock at the tick period, and a request
+        // arrives as far into its tick as that clock says: a first strike falls at its
+        // `AttackStart`'s arrival (WLD-080, Q-2553).
+        config.clocked_manual_zone_ticks_for_test = true;
         // The harness's limits clock never refills a bucket.
         config.limits.rate_movement_burst = 10_000;
         config.limits.rate_combat_burst = 10_000;

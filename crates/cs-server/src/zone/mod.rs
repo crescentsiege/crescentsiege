@@ -95,6 +95,7 @@ use self::simulation::Residency;
 pub(crate) use self::simulation::Simulation;
 pub use self::simulation::{TickPhases, ZoneTickStats};
 pub(crate) use self::simulation::{WorldPresence, ZoneOutput, ZoneSession};
+use self::skills::DueRun;
 
 pub(crate) fn quest_updates_after_load(
     simulation: &Simulation,
@@ -1756,10 +1757,12 @@ impl ZoneSupervisor {
             tick: 0,
             moves_tick: 0,
             tick_at: created,
+            clock_start: created,
             tick_due: created,
             request_offset: Duration::ZERO,
             test_request_offset: Duration::ZERO,
             due_casts: BTreeSet::new(),
+            due_shots: BTreeSet::new(),
             landing_moment: Duration::ZERO,
             applying_moves: false,
             war_npc_links: BTreeMap::new(),
@@ -1970,6 +1973,9 @@ struct Zone {
     /// one cap for each tick period since (ARCH-082, Q-2456).
     moves_tick: u64,
     tick_at: Instant,
+    /// When the zone's tick timer started: tick k's boundary is k periods after it. The zone
+    /// clock's origin for the timing lines of casts (SKS-034, Q-2553).
+    clock_start: Instant,
     /// When the current tick was due: the boundary a request's arrival is measured from (Q-2367).
     tick_due: Instant,
     /// How long after the current tick's boundary the command being handled arrived; zero while a
@@ -1981,6 +1987,9 @@ struct Zone {
     /// The players' main casts waiting to fire between ticks, by the moment each is due and its
     /// cast ID (SKS-034, Q-2534). An entry whose cast has since fired or ended is skipped.
     due_casts: BTreeSet<(Instant, u32)>,
+    /// The players' next automatic casts, by the moment each is due, to start between ticks
+    /// (SKS-039, Q-2553). An entry its player no longer has armed is skipped.
+    due_shots: BTreeSet<(Instant, EntityId)>,
     /// How far into the current tick the landing being applied happens: a landing at its fire,
     /// at the fire's own moment; zero for one in a tick. The statuses it puts on count from it
     /// (SKS-034, Q-2534).
@@ -2002,14 +2011,24 @@ impl Zone {
     async fn run(mut self, mut receive: mpsc::Receiver<Command>) {
         let period = Duration::from_secs_f64(1.0 / f64::from(self.hz));
         let start = Instant::now();
+        self.clock_start = start;
+        // Q-2553: where the zone's tick boundaries sit on the zone clock (a virtual one included).
+        debug!(
+            zone = self.map.server.id,
+            start = ?start,
+            since_created = start.saturating_duration_since(self.tick_at).as_secs_f64(),
+            period = period.as_secs_f64(),
+            "zone tick clock started"
+        );
         let mut timer = interval_at(start + period, period);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut transfers = interval_at(start + Duration::from_millis(20), Duration::from_millis(20));
         transfers.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut command_work = Duration::ZERO;
         let mut pending_ticks = TickWindow::default();
-        // SKS-034 (Q-2534): one timer for the earliest player main cast due between ticks, set
-        // again whenever that changes; none under manual ticks, which have no wall clock.
+        // SKS-034 (Q-2534), SKS-039 (Q-2553): one timer for the earliest player main cast due
+        // between ticks, or automatic cast due to start, set again whenever that changes; none
+        // under manual ticks, which have no wall clock.
         let fire_timer = tokio::time::sleep_until(start);
         tokio::pin!(fire_timer);
         let mut fire_armed: Option<Instant> = None;
@@ -2018,6 +2037,9 @@ impl Zone {
                 .due_casts
                 .first()
                 .map(|&(at, _)| at)
+                .into_iter()
+                .chain(self.due_shots.first().map(|&(at, _)| at))
+                .min()
                 .filter(|_| !self.simulation.manual_ticks());
             if next_fire != fire_armed {
                 if let Some(at) = next_fire {
@@ -2025,9 +2047,19 @@ impl Zone {
                 }
                 fire_armed = next_fire;
             }
+            // SKS-034 (Q-2553): the zone waits from here. What falls due while it waits happens at
+            // its own moment, even when the zone wakes after it: Tokio wakes a timer on the
+            // millisecond at or after its deadline, and a virtual clock moves in steps.
+            let waiting = Instant::now();
             let command = tokio::select! {
                 biased;
                 due = timer.tick(), if !self.simulation.manual_ticks() => {
+                    // What fell due before this boundary while the zone waited comes first.
+                    let began = Instant::now();
+                    if self.run_due(DueRun::Waited { since: waiting, before: due }).await {
+                        self.finish_request().await;
+                        command_work = command_work.saturating_add(began.elapsed());
+                    }
                     let began = Instant::now();
                     self.tick_at = began;
                     self.tick_due = due;
@@ -2037,13 +2069,20 @@ impl Zone {
                     phases.commands = command_work;
                     let duration = self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
                     simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period, &phases);
+                    // What fell due after the boundary while the zone still waited comes right
+                    // after the tick, at its own moment (Q-2553).
+                    let after = Instant::now();
+                    if self.run_due(DueRun::Timer { since: waiting, woke: began }).await {
+                        self.finish_request().await;
+                        command_work = command_work.saturating_add(after.elapsed());
+                    }
                     continue;
                 }
                 () = &mut fire_timer, if fire_armed.is_some() => {
                     // A completed timer is set again before it is polled next.
                     fire_armed = None;
                     let began = Instant::now();
-                    self.fire_due_casts(None).await;
+                    self.run_due(DueRun::Timer { since: waiting, woke: began }).await;
                     self.finish_request().await;
                     command_work = command_work.saturating_add(began.elapsed());
                     continue;
@@ -2078,6 +2117,8 @@ impl Zone {
             };
             let Some(command) = command else { break };
             let began = Instant::now();
+            // SKS-034 (Q-2553): a client step at or after a due moment comes after it.
+            self.run_waited(waiting, period).await;
             self.request_offset = self.arrival_offset(began);
             if let Some(character) = command.moves_first()
                 && let Ok(entity) = self.entity(character)
@@ -2659,6 +2700,18 @@ impl Zone {
         }
     }
 
+    /// SKS-034 (Q-2553): before the zone takes a command after waiting since `since`, what fell due in this tick period while it waited, whose timer has not woken yet,
+    /// happens first, at its own moment, as the timer would have had it. None under manual ticks.
+    async fn run_waited(&mut self, since: Instant, period: Duration) {
+        if self.simulation.manual_ticks() {
+            return;
+        }
+        let before = self.tick_due.checked_add(period).unwrap_or(self.tick_due);
+        if self.run_due(DueRun::Waited { since, before }).await {
+            self.finish_request().await;
+        }
+    }
+
     /// What follows each command, and each fire between ticks (SKS-034, Q-2534), before the
     /// zone waits again.
     async fn finish_request(&mut self) {
@@ -2681,6 +2734,10 @@ impl Zone {
     /// How long after the current tick's boundary a command handled at `now` arrived (Q-2367):
     /// the test clock's offset under manual ticks, else the time since the tick was due.
     fn arrival_offset(&self, now: Instant) -> Duration {
+        #[cfg(feature = "test-hooks")]
+        if self.simulation.clocked_manual_ticks() && self.test_request_offset.is_zero() {
+            return now.saturating_duration_since(self.tick_due);
+        }
         if self.simulation.manual_ticks() {
             self.test_request_offset
         } else {

@@ -1304,6 +1304,13 @@ pub struct ServerConfig {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub manual_zone_ticks_for_test: bool,
+    /// Under manual zone ticks, each manual tick's boundary is Tokio's clock when it runs, and a
+    /// request arrives as far into its tick as that clock has moved since, for a test that runs
+    /// manual ticks on a paused clock at the tick period (WLD-080, Q-2553): without it a request
+    /// between manual ticks arrives on the boundary unless the test sets its offset.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub clocked_manual_zone_ticks_for_test: bool,
     /// The world war tick (`war::TICK`) runs only when a test calls
     /// [`crate::server::Harness::war_tick`], not on Tokio's clock.
     #[cfg(feature = "test-hooks")]
@@ -1314,6 +1321,12 @@ pub struct ServerConfig {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub background_war_ticks_for_test: bool,
+    /// Under [`crate::server::Harness`], keeps the zones' ticks and their fires between ticks on
+    /// Tokio's clock instead of the harness's manual ticks, for tests on a paused clock of what a
+    /// zone's own timers do (SKS-034, Q-2553).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub background_zone_ticks_for_test: bool,
     /// The time source of the connection and message limits (LIM-011); the system clock when unset.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -1638,9 +1651,13 @@ impl ServerConfig {
             #[cfg(feature = "test-hooks")]
             manual_zone_ticks_for_test: false,
             #[cfg(feature = "test-hooks")]
+            clocked_manual_zone_ticks_for_test: false,
+            #[cfg(feature = "test-hooks")]
             manual_war_ticks_for_test: false,
             #[cfg(feature = "test-hooks")]
             background_war_ticks_for_test: false,
+            #[cfg(feature = "test-hooks")]
+            background_zone_ticks_for_test: false,
             #[cfg(feature = "test-hooks")]
             limits_clock_for_test: LimitsClockForTest::default(),
             #[cfg(feature = "test-hooks")]

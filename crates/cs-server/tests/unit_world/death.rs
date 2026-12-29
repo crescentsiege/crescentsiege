@@ -231,17 +231,13 @@ async fn wld_090_dead_npc_sends_death_loses_its_targeters_and_despawns_after_the
         })
         .await;
     assert_eq!(arena.brain_of(guard).await.target, Some(victim));
+    // The first strike falls while the `AttackStart` is handled, and kills it (WLD-080, Q-2553).
     arena.bots[0].attack_start(victim).unwrap();
-    arena.messages(0).await;
-    arena.messages(1).await;
-
-    arena.strike(0, 1).await;
+    let mut seen = [arena.messages(0).await, Vec::new()];
     arena.apply(Command::Kill(quick)).await;
-    for index in [0, 1] {
-        assert_eq!(
-            deaths(&arena.messages(index).await),
-            [(victim, Some(arena.ids[0])), (quick, None)]
-        );
+    for (index, seen) in seen.iter_mut().enumerate() {
+        seen.extend(arena.messages(index).await);
+        assert_eq!(deaths(seen), [(victim, Some(arena.ids[0])), (quick, None)]);
     }
     let fallen = arena.brain_of(victim).await;
     assert_eq!(fallen.state, "dead");
@@ -734,7 +730,13 @@ async fn wld_095_experience_loss_drops_one_level_from_lose_min_and_floors_at_zer
     arena.stop().await;
 }
 
+/// A player's strike on an NPC takes nothing: a player's first strike falls while its
+/// `AttackStart` is handled (WLD-080, Q-2553), and the NPC it attacks stays alive to strike back.
 const DEATH: &str = r#"
+    damage = function(attacker, target)
+        local loss = if target.kind == "player" then 200 else 0
+        return {hp = loss, mp = loss, attacker_hp = 0, attacker_mp = 0, stun = 0}
+    end,
     regen = function(entity) return {hp = if entity.kind == "player" then 1 else 0, mp = 0} end,
     death_penalty = function(victim, killer, cause)
         assert(victim.kind == "player" and victim.hp == 0)

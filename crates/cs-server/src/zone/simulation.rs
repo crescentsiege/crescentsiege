@@ -69,6 +69,8 @@ pub(crate) struct Simulation {
     #[cfg(feature = "test-hooks")]
     manual_ticks: bool,
     #[cfg(feature = "test-hooks")]
+    clocked_manual_ticks: bool,
+    #[cfg(feature = "test-hooks")]
     pub(crate) fortune_test_time: std::sync::atomic::AtomicI64,
     #[cfg(feature = "test-hooks")]
     pub(crate) item_expiry_test_time: std::sync::atomic::AtomicI64,
@@ -363,6 +365,8 @@ impl Simulation {
             #[cfg(feature = "test-hooks")]
             manual_ticks: config.manual_zone_ticks_for_test,
             #[cfg(feature = "test-hooks")]
+            clocked_manual_ticks: config.clocked_manual_zone_ticks_for_test,
+            #[cfg(feature = "test-hooks")]
             fortune_test_time: std::sync::atomic::AtomicI64::new(i64::MIN),
             #[cfg(feature = "test-hooks")]
             item_expiry_test_time: std::sync::atomic::AtomicI64::new(i64::MIN),
@@ -386,6 +390,13 @@ impl Simulation {
         {
             false
         }
+    }
+
+    /// Manual ticks whose boundaries and request arrivals are on Tokio's clock
+    /// (`clocked_manual_zone_ticks_for_test`).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn clocked_manual_ticks(&self) -> bool {
+        self.manual_ticks && self.clocked_manual_ticks
     }
 
     pub(crate) fn board(&self, world: WorldId) -> Option<&board::Board> {

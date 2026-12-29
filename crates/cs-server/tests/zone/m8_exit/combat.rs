@@ -30,23 +30,24 @@ pub(super) async fn watch(session: &Session<'_>) {
 pub(super) async fn kill(session: &mut Session<'_>, npc: EntityId, rng: &Rng) -> Death {
     let zone = session.scenario.zone;
     let attacker = session.a.id;
-    if !session.external {
-        session.a.attack_start(npc).unwrap();
-        session.a.sync().await;
-    }
     let mut bundles = Vec::new();
-    for _ in 0..600 {
+    for round in 0..600 {
         let ticks = u64::from(session.server.config().worlds[0].tick_rate_hz);
-        let command = if session.external {
+        if session.external {
             // Use normal strikes without letting unrelated NPC AI advance the zone RNG.
-            Command::Strike {
+            let command = Command::Strike {
                 attacker,
                 target: npc,
-            }
+            };
+            assert!(session.server.test_combat(WORLD, zone, command).await.is_some());
+        } else if round == 0 {
+            // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553): this
+            // round reads it, and its kill, as the later rounds read those of their ticks.
+            session.a.attack_start(npc).unwrap();
         } else {
-            Command::AdvanceTicks(ticks)
-        };
-        assert!(session.server.test_combat(WORLD, zone, command).await.is_some());
+            let command = Command::AdvanceTicks(ticks);
+            assert!(session.server.test_combat(WORLD, zone, command).await.is_some());
+        }
         let mut calls = if session.external {
             let Some(Reply::RuleInputs(calls)) = session
                 .server

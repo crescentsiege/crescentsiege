@@ -1275,14 +1275,16 @@ async fn war_050_a_keeper_notice_names_a_top_damager_who_left() {
         .find(|spawn| spawn.template == 1)
         .map(|spawn| spawn.id)
         .unwrap();
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553): it leaves
+    // before any tick after it, as it did when that strike fell in a tick.
     first.attack_start(keeper).unwrap();
-    tick_until(
-        &world,
-        &mut first,
-        first_entity,
-        |m| matches!(m, S::AttackResult(hit) if hit.target == keeper && hit.damage == 60 && hit.target_hp_pct > 0),
-    )
-    .await;
+    let seen = zone_barrier(&mut first, first_entity).await;
+    assert!(
+        seen.iter().any(
+            |m| matches!(m, S::AttackResult(hit) if hit.target == keeper && hit.damage == 60 && hit.target_hp_pct > 0)
+        ),
+        "{seen:?}"
+    );
     first.attack_stop().unwrap();
     zone_barrier(&mut first, first_entity).await;
     assert!(matches!(
@@ -2311,21 +2313,16 @@ async fn war_051_a_monument_whose_top_damager_left_is_captured_for_its_stored_na
         .find(|spawn| spawn.template == 2)
         .map(|spawn| spawn.id)
         .unwrap();
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553): it leaves
+    // before any tick after it, as it did when that strike fell in a tick.
     first.attack_start(monument).unwrap();
-    stepped(
-        &world,
-        async || {
-            world.tick(1).await.unwrap();
-            world.war_tick().await.unwrap();
-            zone_barrier(&mut first, first_entity).await
-        },
-        |seen| {
-            seen.iter().any(
-                |m| matches!(m, S::AttackResult(hit) if hit.target == monument && hit.damage == 60 && hit.target_hp_pct > 0),
-            )
-        },
-    )
-    .await;
+    let seen = zone_barrier(&mut first, first_entity).await;
+    assert!(
+        seen.iter().any(
+            |m| matches!(m, S::AttackResult(hit) if hit.target == monument && hit.damage == 60 && hit.target_hp_pct > 0)
+        ),
+        "{seen:?}"
+    );
     first.attack_stop().unwrap();
     zone_barrier(&mut first, first_entity).await;
     assert!(matches!(

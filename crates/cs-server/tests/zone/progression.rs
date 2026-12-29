@@ -676,13 +676,16 @@ async fn t_wld_04_seeded_fight_death_respawn_regeneration_and_level_up() {
     let (fixture, chars) = Fixture::start(&release, &[("Fighter", 1)]).await;
     let (mut bot, entry, nearby) = fixture.login("Fighter", chars[0]).await;
     let npc = nearby[0].id;
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553), the next an
+    // interval (2 ticks) later.
     bot.attack_start(npc).unwrap();
-    command_barrier(&mut bot, npc).await;
     for (ticks, grade, damage, hp_pct, hp) in [
-        (1, AttackOutcome::Hit, 14, 36, 90),
+        (0, AttackOutcome::Hit, 14, 36, 90),
         (2, AttackOutcome::Critical, 8, 0, 80),
     ] {
-        fixture.advance(1, ticks).await;
+        if ticks > 0 {
+            fixture.advance(1, ticks).await;
+        }
         assert_eq!(self_stats(&mut bot).await.hp, hp);
         let hit: AttackResult = receive(&mut bot, |message| match message {
             ServerMessage::AttackResult(hit) => Some(hit),
@@ -720,7 +723,8 @@ async fn t_wld_04_seeded_fight_death_respawn_regeneration_and_level_up() {
     fixture.advance(1, 5).await;
     let respawn = npc_respawn(&mut bot).await;
     assert_eq!((respawn.id, respawn.hp_pct), (npc, 100));
-    fixture.advance(1, 3).await;
+    // The regen interval (0.75 s) ends on tick 15.
+    fixture.advance(1, 4).await;
     let regen = self_stats(&mut bot).await;
     assert_eq!((regen.hp, regen.mp, regen.experience), (87, 53, 40));
     fixture.server.shutdown().await.unwrap();

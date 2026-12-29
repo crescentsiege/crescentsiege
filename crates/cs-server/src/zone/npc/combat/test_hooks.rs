@@ -48,9 +48,14 @@ pub enum CombatTestCommand {
     RequestOffset(Duration),
     /// Runs the zone's fire between ticks as its timer would this long after the current tick's
     /// boundary on the test clock (SKS-034, Q-2534): each player main cast due by then fires at
-    /// that moment, its caster's waiting move reports applied first. Manual ticks only (they
+    /// that moment, and each automatic cast due by then starts at it (SKS-039, Q-2553), its
+    /// caster's waiting move reports applied first. Manual ticks only (they
     /// have no timer of their own, so their casts otherwise fire on the boundary); `Applied`.
     FireDue(Duration),
+    /// Answers `ZoneClock` with the zone's tick and the moment its boundary was due on the zone
+    /// clock: with background zone ticks on a paused clock, where a test's moments fall in the
+    /// zone's tick periods (SKS-034, Q-2553).
+    ZoneClock,
     /// Marks the player's inventory as waiting on an item transfer's write (or clears it), as a
     /// pending clan, rename or trade write does; item edits meanwhile answer `busy`.
     ItemTransferPending {
@@ -144,6 +149,10 @@ pub enum CombatTestCommand {
 #[derive(Debug)]
 pub enum CombatTestReply {
     Applied,
+    ZoneClock {
+        tick: u64,
+        boundary: Instant,
+    },
     Count(usize),
     ClockAdvanced(i64),
     RuleEntity(cs_script::Value),
@@ -205,7 +214,11 @@ async fn manual_tick_timed(
 ) -> (Duration, crate::zone::simulation::TickPhases) {
     ctx.tick += 1;
     ctx.tick_at += clock;
-    ctx.tick_due = ctx.tick_at;
+    ctx.tick_due = if ctx.simulation.clocked_manual_ticks() {
+        Instant::now()
+    } else {
+        ctx.tick_at
+    };
     ctx.test_request_offset = Duration::ZERO;
     let began = Instant::now();
     let phases = ctx.simulate_tick(timed).await;
@@ -309,7 +322,13 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
                 return None;
             }
             let now = ctx.tick_due.checked_add(offset)?;
-            ctx.fire_due_casts(Some(now)).await;
+            ctx.run_due(crate::zone::skills::DueRun::Test(now)).await;
+        }
+        CombatTestCommand::ZoneClock => {
+            return Some(CombatTestReply::ZoneClock {
+                tick: ctx.tick,
+                boundary: ctx.tick_due,
+            });
         }
         CombatTestCommand::ItemTransferPending { entity, pending } => {
             ctx.residents.get_mut(&entity)?.inventory.transfer_pending = pending;

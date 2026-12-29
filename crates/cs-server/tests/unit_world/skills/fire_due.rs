@@ -1,7 +1,9 @@
 //! A player's cast fires at the moment it is due, between ticks, and what a fire times counts from
 //! the fire's own moment (SKS-034, Q-2534). The zone's between-ticks fire runs here through
 //! `CombatTestCommand::FireDue`, the test clock's stand-in for its timer: manual ticks have no wall
-//! clock, so without it their casts fire on the boundary as before.
+//! clock, so without it their casts fire on the boundary as before. The tests at the end run the
+//! zone's own timers on Tokio's paused clock, stepped as a played sequence's runner steps it
+//! (SKS-034, Q-2553).
 
 use std::time::Duration;
 
@@ -136,6 +138,11 @@ amount = -1
 
 /// The cast arena with the rows above; `global`: a 0.5 s global cooldown; `rules`: added rules.
 async fn arena(global: bool, rules: &str) -> Arena {
+    arena_on(global, rules, false).await
+}
+
+/// As [`arena`]; `clocked`: the zone's own timers run on Tokio's clock (no manual ticks).
+async fn arena_on(global: bool, rules: &str, clocked: bool) -> Arena {
     let skills = format!(
         "{}\n{}\n{SKILLS}",
         include_str!("../../zone/skills_cast.toml"),
@@ -153,6 +160,7 @@ async fn arena(global: bool, rules: &str) -> Arena {
     let extras = ArenaExtras {
         rules,
         files: &files,
+        clocked,
         ..ArenaExtras::default()
     };
     Arena::configured(1, false, global, false, None, extras).await
@@ -472,4 +480,219 @@ async fn sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks() {
     a.tick(1).await;
     effect(&mut a.caster, main.cast).await;
     a.server.shutdown().await.unwrap();
+}
+
+/// The tick period of these tests.
+const PERIOD: Duration = Duration::from_millis(50);
+
+/// The moment a boundary of the zone's ticks was due, on the zone clock: stepped until the zone
+/// has run a tick, so it is one of the timer's.
+async fn zone_clock(a: &Arena) -> tokio::time::Instant {
+    for _ in 0..200 {
+        let Reply::ZoneClock { tick, boundary } = a.command(Command::ZoneClock).await else {
+            unreachable!()
+        };
+        if tick > 0 {
+            return boundary;
+        }
+        step_to(tokio::time::Instant::now() + Duration::from_millis(1)).await;
+    }
+    panic!("no tick within 200 ms");
+}
+
+/// Lets the zone take what reached it at the clock's time, as the runner's settle does.
+async fn settle() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Runs the held clock to `target` a millisecond (Tokio's timer step) at a time, settling after
+/// each, as a played sequence's runner runs its server to a step's time.
+async fn step_to(target: tokio::time::Instant) {
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= target {
+            return;
+        }
+        tokio::time::advance((target - now).min(Duration::from_millis(1))).await;
+        settle().await;
+    }
+}
+
+/// Runs the held clock to `target` in one step, as a runner's step past a due moment does.
+async fn jump_to(target: tokio::time::Instant) {
+    let now = tokio::time::Instant::now();
+    tokio::time::advance(target.saturating_duration_since(now)).await;
+}
+
+/// The next millisecond of Tokio's timer wheel, on which a timer wakes: found by stepping the
+/// held clock a microsecond at a time until a 1 ns sleep, whose deadline the wheel rounds up to
+/// that millisecond, has woken.
+async fn timer_millisecond() -> tokio::time::Instant {
+    use std::future::Future;
+    let probe = tokio::time::sleep(Duration::from_nanos(1));
+    tokio::pin!(probe);
+    for _ in 0..2_000 {
+        let woken =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(probe.as_mut().poll(cx).is_ready())).await;
+        if woken {
+            return tokio::time::Instant::now();
+        }
+        tokio::time::advance(Duration::from_micros(1)).await;
+    }
+    panic!("no timer millisecond within 2 ms");
+}
+
+/// Messages up to the reply to a `TargetHp` request on `barrier`: whether the `SkillFire` of
+/// `cast` came first, and its `landing`.
+async fn fire_before_reply(bot: &mut Bot, barrier: EntityId, cast: u32) -> Option<f32> {
+    bot.target_hp(barrier).unwrap();
+    let mut landing = None;
+    loop {
+        let message = bot.recv_without_social_notices().await.unwrap();
+        match message {
+            ServerMessage::TargetHp(reply) if reply.id == barrier => return landing,
+            ServerMessage::SkillFire(shot) if shot.cast == cast => landing = Some(shot.landing),
+            ServerMessage::SkillInterrupted(stop) if stop.cast == cast => panic!("{stop:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// The 1 s flight of skill 409 fired at `moment` lands on the first boundary at or after
+/// `moment` + 1 s; `SkillFire.landing` is the time from the fire to it.
+fn landing_from(moment: tokio::time::Instant, boundary: tokio::time::Instant) -> f32 {
+    let lands = moment + Duration::from_secs(1);
+    let periods = lands
+        .saturating_duration_since(boundary)
+        .as_nanos()
+        .div_ceil(PERIOD.as_nanos());
+    let on = boundary + PERIOD * u32::try_from(periods).unwrap();
+    (on - moment).as_secs_f32()
+}
+
+/// SKS-034 (Q-2553): on a virtual clock (the zone's own timers on Tokio's paused clock, no manual
+/// ticks) a cast fires between ticks at its due moment, not when the zone wakes: the clock jumps
+/// from 2 ms before the due moment to a step 6 ms after it, in the same tick period, and the
+/// fire's `SkillFire.landing` is counted from the due moment (1.033 s for a fire 17 ms after its
+/// boundary), before the step's own request is answered. Jumping past the next boundary too
+/// (from 2 ms before to 8 ms after), the cast due 3 ms before that boundary fires at its moment
+/// before that tick runs (landing 1.003 s), not in the tick; and one due 3 ms after a boundary
+/// the clock jumps across (from 5 ms before the due moment to 5 ms after) fires at its moment
+/// right after that tick (landing 1.047 s). Old code took the zone's wake as the moment (landing
+/// 1.027 s and 1.042 s), and in the second case fired it in the tick, on the boundary (1.000 s).
+#[tokio::test]
+async fn sks_034_q_2553_a_virtual_clock_fires_at_the_due_moment_when_it_jumps_past_it() {
+    let _timed = Timed::start("sks_034_q_2553_jump");
+    let mut a = arena_on(false, "", true).await;
+    let npc = a.npc;
+    a.command(Command::MoveNpc(npc, GROUND)).await;
+    let passive = a.passive;
+    crate::held_clock::paused(WATCHDOG, async {
+        for (into, before, past) in [(17, 2, 6), (47, 2, 8), (3, 5, 5)] {
+            let boundary = zone_clock(&a).await;
+            let asked = boundary + PERIOD * 2 + Duration::from_millis(into);
+            step_to(asked).await;
+            a.caster.skill_cast(request(409, Some(npc), None)).unwrap();
+            let main = start(&mut a.caster, 409).await;
+            let due = asked + Duration::from_millis(500);
+            step_to(due - Duration::from_millis(before)).await;
+            jump_to(due + Duration::from_millis(past)).await;
+            let landing = fire_before_reply(&mut a.caster, passive, main.cast)
+                .await
+                .expect("the fire before the later step's request");
+            let expected = landing_from(due, boundary);
+            assert!((landing - expected).abs() < 1e-4, "{landing} {expected}");
+            effect_after(&mut a, main.cast).await;
+        }
+    })
+    .await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-034 (Q-2553): a step before the timer's millisecond. Tokio wakes the fire's timer on the
+/// first millisecond of its wheel at or after the due moment; a runner's step (a frame's time,
+/// not a whole millisecond) can fall between the two. The cast due 0.5 ms after such a
+/// millisecond fires, at its due moment, before the request of a step 0.2 ms after it, though
+/// its timer has not woken yet. Old code answered the request first and fired at the next
+/// millisecond.
+#[tokio::test]
+async fn sks_034_q_2553_a_step_before_the_timer_s_millisecond_comes_after_the_fire() {
+    let _timed = Timed::start("sks_034_q_2553_sub_ms");
+    let mut a = arena_on(false, "", true).await;
+    let npc = a.npc;
+    a.command(Command::MoveNpc(npc, GROUND)).await;
+    let passive = a.passive;
+    crate::held_clock::paused(WATCHDOG, async {
+        let boundary = zone_clock(&a).await;
+        let millisecond = timer_millisecond().await;
+        // The request on a whole millisecond of the wheel and a half, its due moment 2 to 48 ms
+        // into a tick period, clear of the boundaries.
+        let mut asked = millisecond + Duration::from_micros(500) + PERIOD * 2;
+        loop {
+            let phase = (asked + Duration::from_millis(500))
+                .duration_since(boundary)
+                .as_nanos()
+                % PERIOD.as_nanos();
+            if (2_000_000..48_000_000).contains(&phase) {
+                break;
+            }
+            asked += Duration::from_millis(1);
+        }
+        step_to(asked).await;
+        a.caster.skill_cast(request(409, Some(npc), None)).unwrap();
+        let main = start(&mut a.caster, 409).await;
+        let due = asked + Duration::from_millis(500);
+        step_to(due + Duration::from_micros(200)).await;
+        let landing = fire_before_reply(&mut a.caster, passive, main.cast)
+            .await
+            .expect("the fire before the step's request");
+        let expected = landing_from(due, boundary);
+        assert!((landing - expected).abs() < 1e-4, "{landing} {expected}");
+        effect_after(&mut a, main.cast).await;
+    })
+    .await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-034 (Q-2534, Q-2553): on a virtual clock too, a zone busy at the due moment fires right
+/// after: the zone blocked from 5 ms before the due moment to 15 ms after it fires when it is
+/// free (a landing of 1.016 s to 1.018 s, not the due moment's 1.033 s), before its next tick.
+/// Unchanged from old code, which also fired at the zone's wake.
+#[tokio::test]
+async fn sks_034_q_2553_a_busy_zone_on_a_virtual_clock_fires_right_after() {
+    let _timed = Timed::start("sks_034_q_2553_busy");
+    let mut a = arena_on(false, "", true).await;
+    let npc = a.npc;
+    a.command(Command::MoveNpc(npc, GROUND)).await;
+    let passive = a.passive;
+    crate::held_clock::paused(WATCHDOG, async {
+        let boundary = zone_clock(&a).await;
+        let asked = boundary + PERIOD * 2 + Duration::from_millis(17);
+        step_to(asked).await;
+        a.caster.skill_cast(request(409, Some(npc), None)).unwrap();
+        let main = start(&mut a.caster, 409).await;
+        let due = asked + Duration::from_millis(500);
+        step_to(due - Duration::from_millis(5)).await;
+        let (blocked, ()) = tokio::join!(a.command(Command::Block(Duration::from_millis(20))), async {
+            settle().await;
+            step_to(due + Duration::from_millis(20)).await;
+        });
+        assert!(matches!(blocked, Reply::Applied), "{blocked:?}");
+        let landing = fire_before_reply(&mut a.caster, passive, main.cast)
+            .await
+            .expect("the fire once the zone is free");
+        assert!((1.0155..1.0185).contains(&landing), "{landing}");
+        effect_after(&mut a, main.cast).await;
+    })
+    .await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// Steps the held clock until the 1 s flight of `cast` has landed, and takes its `SkillEffect`.
+async fn effect_after(a: &mut Arena, cast: u32) {
+    let until = tokio::time::Instant::now() + Duration::from_millis(1_100);
+    step_to(until).await;
+    effect(&mut a.caster, cast).await;
 }

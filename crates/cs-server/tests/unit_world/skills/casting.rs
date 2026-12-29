@@ -1154,12 +1154,11 @@ end
     let mut a = Arena::with_rules(1, false, false, false, rules, "busy_through_action = true").await;
     let late = std::time::Duration::from_millis(17);
     a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
     a.caster.attack_start(a.npc).unwrap();
-    zone_barrier(&mut a.caster, a.npc, casting).await;
-    a.tick(1).await;
     strike(&mut a).await;
 
-    // Mid-tick: 17 ms + 1 s is past the 20th boundary; the 0.25 s interval has long passed.
+    // Mid-tick: 17 ms + 1 s is past the 20th boundary; the 0.25 s interval passes long before.
     a.command(Command::RequestOffset(late)).await;
     a.caster.skill_cast(request(31, None, None)).unwrap();
     let shot = fire(&mut a.caster, 31).await;
@@ -2743,8 +2742,8 @@ enum BeforeSkill {
 
 /// WLD-030, WLD-080, SKS-034 (Q-2289, engine#43 16063): an instant main melee skill at a monster
 /// in reach, then, after the skill's action has ended (20 ticks), `AttackStart` on the same
-/// target: the first tick after it swings, whether or not auto-attack ran before the skill (and
-/// was stopped), with `skills.busy_through_action` on and off.
+/// target: it swings while the `AttackStart` is handled (Q-2553), whether or not auto-attack ran
+/// before the skill (and was stopped), with `skills.busy_through_action` on and off.
 #[tokio::test]
 async fn wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on_the_first_tick() {
     let _timed = Timed::start("wld_030_switch_on_after_skill");
@@ -2754,8 +2753,6 @@ async fn wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on
             let npc = a.npc;
             if before != BeforeSkill::Off {
                 a.caster.attack_start(npc).unwrap();
-                no_own_attack(&mut a).await;
-                a.tick(1).await;
                 own_attack(&mut a).await;
                 if before == BeforeSkill::StoppedFirst {
                     a.caster.attack_stop().unwrap();
@@ -2770,8 +2767,6 @@ async fn wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on
             a.tick(25).await;
             no_own_attack(&mut a).await;
             a.caster.attack_start(npc).unwrap();
-            no_own_attack(&mut a).await;
-            a.tick(1).await;
             own_attack(&mut a).await;
             // The interval (5 ticks) paces the next.
             a.tick(4).await;
@@ -2785,7 +2780,9 @@ async fn wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on
 
 /// WLD-030, WLD-080, SKS-034 (Q-2289): auto-attack stays on through an instant main melee skill;
 /// `AttackStart` again on the same target inside the skill's action (10 ticks after its fire, the
-/// interval long passed) ends the pause and the first tick after it swings.
+/// interval long passed) ends the pause and the first tick after it swings: a repeated
+/// `AttackStart` strikes nothing itself (Q-1753). The first swing falls while the first
+/// `AttackStart` is handled (Q-2553).
 #[tokio::test]
 async fn wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_auto_attack_swings() {
     let _timed = Timed::start("wld_030_restart_in_action");
@@ -2793,8 +2790,6 @@ async fn wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_
         let mut a = melee_skill_arena(busy).await;
         let npc = a.npc;
         a.caster.attack_start(npc).unwrap();
-        no_own_attack(&mut a).await;
-        a.tick(1).await;
         own_attack(&mut a).await;
         melee_skill(&mut a).await;
         if busy {
@@ -2815,7 +2810,8 @@ async fn wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_
 /// WLD-030, WLD-080, SKS-034 (Q-2289, engine#43 16073): the played `warrior/auto-skills-ctm`
 /// session on the test clock (20 Hz, a 1.15 s interval of 23 ticks, a 1.34 s action): auto-attack
 /// on with five swings and off again, an instant main melee skill 1.7 s later and again 4 s after
-/// it, no swing between, then `AttackStart` 1.7 s after the second: the first tick after it swings.
+/// it, no swing between, then `AttackStart` 1.7 s after the second: it swings while that
+/// `AttackStart` is handled, as the first did (Q-2553).
 #[tokio::test]
 async fn wld_030_sks_034_q_2289_switch_on_after_two_skills_strikes_on_the_first_tick() {
     let _timed = Timed::start("wld_030_two_skills");
@@ -2859,8 +2855,6 @@ rules.damage = function() return { hp = 1, mp = 0, attacker_hp = 0, attacker_mp 
         a.command(Command::MoveNpc(npc, [7.0, 0.0, 4.0])).await;
         a.caster.target(Some(npc)).unwrap();
         a.caster.attack_start(npc).unwrap();
-        no_own_attack(&mut a).await;
-        a.tick(1).await;
         own_attack(&mut a).await;
         for _ in 0..4 {
             a.tick(22).await;
@@ -2879,8 +2873,6 @@ rules.damage = function() return { hp = 1, mp = 0, attacker_hp = 0, attacker_mp 
         a.tick(34).await;
         no_own_attack(&mut a).await;
         a.caster.attack_start(npc).unwrap();
-        no_own_attack(&mut a).await;
-        a.tick(1).await;
         own_attack(&mut a).await;
         a.server.shutdown().await.unwrap();
     }
@@ -2901,7 +2893,8 @@ enum MidSwing {
 /// WLD-030, WLD-080 (engine#43 16090, spec fb36071: "a side turn, Escape or a weapon change never
 /// skips a hit"): with a 1.15 s interval (23 ticks), a side turn, an Escape or a weapon change
 /// 0.76 s after a swing leaves the next swing on its tick, 23 ticks after the last, and the one
-/// after it 23 ticks later again.
+/// after it 23 ticks later again. The first swing falls while the `AttackStart` is handled
+/// (Q-2553).
 #[tokio::test]
 async fn wld_030_wld_080_a_side_turn_escape_or_weapon_change_keeps_the_next_swing_on_schedule() {
     let _timed = Timed::start("wld_080_mid_swing");
@@ -2927,8 +2920,6 @@ rules.damage = function() return { hp = 1, mp = 0, attacker_hp = 0, attacker_mp 
         a.command(Command::MoveNpc(npc, [7.0, 0.0, 4.0])).await;
         a.caster.target(Some(npc)).unwrap();
         a.caster.attack_start(npc).unwrap();
-        no_own_attack(&mut a).await;
-        a.tick(1).await;
         own_attack(&mut a).await;
         a.tick(15).await;
         no_own_attack(&mut a).await;
@@ -3021,8 +3012,8 @@ async fn sks_039_q_2536_a_switch_on_that_cancels_a_cast_loses_the_first_shot_in_
 
 /// SKS-039 (Q-2536): after the own cast's fire, and for basic strikes, nothing changes. A cancel
 /// with the `AttackStart` after the fire leaves the first automatic cast to start with the
-/// `AttackStart` (Q-2435); without an automatic row the first basic swing comes on the next tick
-/// (Q-2289), as before. (That a running interval due later still is kept is
+/// `AttackStart` (Q-2435); without an automatic row the first basic swing falls while the
+/// `AttackStart` is handled, after the cancel (WLD-080, Q-2553), as an automatic cast does. (That a running interval due later still is kept is
 /// `sks_039_q_2536_a_switch_on_that_ends_a_cast_loses_the_first_shot`: with one interval in force
 /// the running one always ends before the `AttackStart` + it, and the `AttackStart` ends the
 /// pause after a fire, so a zone cannot reach it.)
@@ -3043,7 +3034,7 @@ async fn sks_039_q_2536_a_cancel_after_the_fire_and_basic_strikes_are_unchanged(
     automatic_start(&mut a).await;
     a.server.shutdown().await.unwrap();
 
-    // Basic strikes: the first swing on the next tick.
+    // Basic strikes: the first swing while the `AttackStart` is handled.
     let mut a = Arena::start(1, false, false).await;
     let npc = a.npc;
     a.command(Command::MoveNpc(npc, [7.0, 0.0, 4.0])).await;
@@ -3052,8 +3043,6 @@ async fn sks_039_q_2536_a_cancel_after_the_fire_and_basic_strikes_are_unchanged(
     a.caster.skill_cancel().unwrap();
     a.caster.attack_start(npc).unwrap();
     interrupted(&mut a.caster, own, SkillInterruptedReason::Cancelled).await;
-    no_own_attack(&mut a).await;
-    a.tick(1).await;
     own_attack(&mut a).await;
     a.server.shutdown().await.unwrap();
 }

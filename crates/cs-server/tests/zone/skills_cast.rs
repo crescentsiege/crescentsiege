@@ -1077,9 +1077,8 @@ end
         )
         .await;
         a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+        // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
         a.caster.attack_start(a.npc).unwrap();
-        zone_barrier(&mut a.caster, a.npc, casting).await;
-        a.tick(1).await;
         strike(&mut a).await;
         a.caster.skill_cast(request(31, None, None)).unwrap();
         let shot = fire(&mut a.caster, 31).await;
@@ -1135,9 +1134,8 @@ end
         )
         .await;
         a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+        // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
         a.caster.attack_start(a.npc).unwrap();
-        zone_barrier(&mut a.caster, a.npc, casting).await;
-        a.tick(1).await;
         strike(&mut a).await;
         a.caster.skill_cast(request(31, None, None)).unwrap();
         let shot = fire(&mut a.caster, 31).await;
@@ -1346,9 +1344,8 @@ async fn t_sks_039_automatic_skill_uses_only_its_configured_hand() {
             })
             .unwrap();
         item_ok(&mut a.caster, 80).await;
+        // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
         a.caster.attack_start(a.npc).unwrap();
-        zone_barrier(&mut a.caster, a.npc, casting).await;
-        a.tick(1).await;
         let basic = world_message(&mut a.caster, |message| match message {
             ServerMessage::AttackResult(hit) => Some(Some(hit)),
             message if casting(&message) => Some(None),

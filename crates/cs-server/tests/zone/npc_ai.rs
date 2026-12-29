@@ -367,10 +367,9 @@ return {
         arena.advance(1).await;
     }
     assert_eq!(arena.brain(1).await.position, [5.5, 0.0, 4.0]);
-    arena.advance(14).await;
+    arena.advance(15).await;
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
     arena.bots[0].0.attack_start(target).unwrap();
-    arena.messages(0).await;
-    arena.advance(1).await;
     let messages = arena.messages(0).await;
     assert!(messages.iter().any(|message| {
         matches!(message, ServerMessage::AttackResult(result) if result.target == target && result.damage == 1)

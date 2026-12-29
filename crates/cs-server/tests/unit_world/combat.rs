@@ -79,11 +79,13 @@ async fn wld_031_swings_call_the_rules_with_the_seeded_source_and_report_to_inte
         (AttackOutcome::Hit, 5, 75 - drawn as u8),
     ];
     arena.bots[0].attack_start(target).unwrap();
-    arena.messages(0).await;
     let mut swings = Vec::new();
     for (grade, loss, pct) in expected {
-        // One swing each attack interval of 0.4 s.
-        arena.tick(if swings.is_empty() { 1 } else { 8 }).await;
+        // The first swing while the `AttackStart` is handled (WLD-080, Q-2553), then one each
+        // attack interval of 0.4 s.
+        if !swings.is_empty() {
+            arena.tick(8).await;
+        }
         let own = hits(&arena.messages(0).await);
         assert_eq!(own.len(), 1, "{own:?}");
         assert_eq!(
@@ -124,15 +126,14 @@ async fn wld_031_swings_call_the_rules_with_the_seeded_source_and_report_to_inte
 
 /// WLD-030 (Q-1753): a repeated `AttackStart` on the target already under auto-attack changes
 /// nothing: no message, no swing, and the next swing stays one attack interval (0.4 s, 8 ticks)
-/// after the last.
+/// after the last. The first swing falls while the first `AttackStart` is handled (WLD-080,
+/// Q-2553).
 #[tokio::test]
 async fn wld_030_q_1753_a_repeated_attack_start_keeps_the_swing_interval() {
     let _timed = Timed::start("wld_030_repeat");
     let mut arena = Arena::start(combat(SCRIPT), &[player("Duellist", 6.375, 4.0)]).await;
     let target = arena.npcs[&1];
     arena.bots[0].attack_start(target).unwrap();
-    arena.messages(0).await;
-    arena.tick(1).await;
     assert_eq!(hits(&arena.messages(0).await).len(), 1);
     let first = arena.selection(0).await.2.unwrap();
     arena.tick(3).await;
@@ -182,8 +183,8 @@ async fn wld_081_attack_result_names_the_reported_result_whatever_the_grade() {
     let mut arena = Arena::start(combat(REPORTED_RULES), &[player("Duellist", 6.375, 4.0)]).await;
     let target = arena.npcs[&1];
     arena.bots[0].attack_start(target).unwrap();
-    arena.messages(0).await;
-    let mut seen = Vec::new();
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
+    let mut seen = hits(&arena.messages(0).await);
     for _ in 0..400 {
         arena.tick(1).await;
         seen.extend(hits(&arena.messages(0).await));
@@ -354,7 +355,8 @@ return rules
 
 /// WLD-098, Q-1724: a window of 0 never sets the combat flag. An auto-attack swing and the regen
 /// run in the same tick: the regen sees the swing as in combat under a window of one tick and
-/// not under one of 0.
+/// not under one of 0. A first swing in reach falls while the `AttackStart` is handled (WLD-080,
+/// Q-2553), so the NPC is out of reach then, and back in reach for the next tick.
 #[tokio::test]
 async fn wld_098_q_1724_a_window_of_0_never_sets_the_combat_flag() {
     let _timed = Timed::start("wld_098_window_0");
@@ -367,10 +369,12 @@ async fn wld_098_q_1724_a_window_of_0_never_sets_the_combat_flag() {
         )
         .await;
         let npc = arena.npcs[&1];
+        arena.apply(Command::MoveNpc(npc, [12.0, 0.0, 4.0])).await;
         arena.bots[0].attack_start(npc).unwrap();
         arena.messages(0).await;
         let (_, attacking, swung) = arena.selection(0).await;
         assert_eq!((attacking, swung), (true, None));
+        arena.apply(Command::MoveNpc(npc, [5.0, 0.0, 4.0])).await;
         arena.tick(1).await;
         let (_, _, swung) = arena.selection(0).await;
         assert_eq!(swung, Some(1), "the swing runs in the regen's tick");
@@ -818,13 +822,12 @@ return {
     assert_eq!(arena.vitals(5).await.hp, 60);
 
     // Template 6 is attackable, of no nation, and the rule accepts it.
+    // Its first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
     let allowed = arena.npcs[&6];
     arena.bots[0].attack_start(allowed).unwrap();
-    arena.messages(0).await;
+    let swing = hits(&arena.messages(0).await);
     assert_eq!(arena.selection(0).await.0, Some(allowed));
     assert!(arena.selection(0).await.1);
-    arena.tick(1).await;
-    let swing = hits(&arena.messages(0).await);
     assert_eq!(swing.len(), 1);
     assert_eq!((swing[0].target, swing[0].damage), (allowed, 7));
     arena.stop().await;
@@ -1177,12 +1180,11 @@ async fn wld_080_q_1560_reach_tests_measure_the_paced_point_under_distance() {
             }
         };
 
-        // Moving away: auto-attack starts 10 ticks into the step.
+        // Moving away: auto-attack starts 10 ticks into the step, its first swing tried while
+        // the `AttackStart` is handled (WLD-080, Q-2553).
         arena.apply(step(16.0)).await;
-        arena.tick(9).await;
+        arena.tick(10).await;
         attack(&arena, true);
-        swings(&mut arena).await;
-        arena.tick(1).await;
         let expected = if paced { [1, 1] } else { [0, 0] };
         assert_eq!(swings(&mut arena).await, expected, "away, paced {paced}");
         arena.tick(1).await;
@@ -1703,7 +1705,8 @@ struct BackStep {
 
 /// WLD-030, WLD-080 (engine#153 pattern E): a player auto-attacking a monster at (10, 0, 4) with
 /// a 1.2 s interval (24 ticks) and 2 m of reach (radius share 0.5, both radii 0.5, slack 0: in
-/// reach up to 2.5 m between centres) strikes on the tick after its `AttackStart` (tick 1). On tick
+/// reach up to 2.5 m between centres) strikes while its `AttackStart` after tick 1 is handled
+/// (tick 1; WLD-080, Q-2553). On tick
 /// 5 its client starts a 0.1 s back step at the default back speed (1.5 m/s): a `back` report
 /// where it stands (and, in some cases, another halfway), then, on tick 7, the `stop` report
 /// 0.15 m further back. From 2 m away it stays in reach (2.15 m) and strikes again on tick 25, the
@@ -1764,9 +1767,8 @@ async fn wld_030_wld_080_a_short_back_step_mid_swing_skips_no_strike() {
             mode,
             speed: Some(if mode == MoveMode::Back { -1.5 } else { 0.0 }),
         };
-        arena.bots[0].attack_start(monster).unwrap();
-        arena.messages(0).await;
         arena.tick(1).await;
+        arena.bots[0].attack_start(monster).unwrap();
         assert_eq!(own_strikes(&arena.messages(0).await), 1, "{case:?}: first strike");
         let first = arena.selection(0).await.2.unwrap();
 

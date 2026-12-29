@@ -187,20 +187,22 @@ async fn record_crowd() -> Vec<String> {
 }
 
 /// Each recorded player's stream as (messages, digest), as the zone sent them before the
-/// crowd work of SRV-010A (recorded on main at 84101920c plus the tick timing alone).
+/// crowd work of SRV-010A (recorded on main at 84101920c plus the tick timing alone), recorded
+/// again when a first basic strike came to fall while its `AttackStart` is handled (WLD-080,
+/// Q-2553): each auto-attack's strikes one tick earlier, nothing else changed.
 const RECORDED: [(usize, u64); RECORDED_PLAYERS] = [
-    (154, 13428679485081486269),
-    (154, 13428679485081486269),
-    (154, 13428679485081486269),
-    (154, 13428679485081486269),
-    (133, 11828554399748490285),
-    (133, 2552940569358586925),
-    (133, 4555917525004784358),
-    (137, 3877762176565217383),
-    (133, 15496617557917416065),
-    (133, 12886057076215660714),
-    (72, 14984425116369088742),
-    (154, 2461439894805911392),
+    (154, 17251972434269472861),
+    (154, 10835484842089359486),
+    (154, 8006267365382810171),
+    (154, 8512832831287813568),
+    (133, 5299018587550373484),
+    (133, 13769515018853349788),
+    (133, 11592251689956977861),
+    (137, 10539095846428461992),
+    (133, 5067193411883956696),
+    (133, 7820533106892367219),
+    (72, 13870203186560409715),
+    (154, 17954151779467085749),
 ];
 
 /// SRV-010A (Q-2454, cs-spec 16798): the crowd work changes nothing a player sees. Twelve players

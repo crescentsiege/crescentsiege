@@ -347,12 +347,8 @@ async fn t_wld_12_seeded_swings_reach_interval_immunity_and_refusals() {
     }
     no_swing(&server, bot, 10).await;
 
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553).
     bot.attack_start(invulnerable).unwrap();
-    #[cfg(feature = "test-hooks")]
-    {
-        zone_barrier(bot, attacker, |_| false).await;
-        advance_ticks(&server, 1).await;
-    }
     // The observer sees the same strike and grade even when immunity zeroes both losses.
     let shown = strike(observer).await;
     assert_eq!(
@@ -542,14 +538,10 @@ async fn t_wld_12_npc_regeneration_uses_its_interval_and_combat_window() {
     .await;
 
     let npc = npcs[&6];
+    // The first strike falls while the `AttackStart` is handled (WLD-080, Q-2553): after tick 16.
     #[cfg(feature = "test-hooks")]
-    advance_ticks(&server, 1).await;
+    advance_ticks(&server, 2).await;
     bot.attack_start(npc).unwrap();
-    #[cfg(feature = "test-hooks")]
-    {
-        zone_barrier(bot, *id, |_| false).await;
-        advance_ticks(&server, 1).await;
-    }
     let result = strike(bot).await;
     assert_eq!((result.damage, result.target_hp_pct), (30, 70));
     bot.attack_stop().unwrap();
@@ -561,7 +553,7 @@ async fn t_wld_12_npc_regeneration_uses_its_interval_and_combat_window() {
     {
         let regen = |msg: &ServerMessage| npc_regen(msg.clone()).is_some();
         zone_barrier(bot, *id, regen).await;
-        // The strike lands on tick 16. NPC regen is due on multiples of five ticks.
+        // The strike lands with tick 16. NPC regen is due on multiples of five ticks.
         for (before, expected) in [(3, 78), (4, 81), (4, 84)] {
             advance_ticks(&server, before).await;
             zone_barrier(bot, *id, regen).await;
@@ -1212,7 +1204,8 @@ async fn npc_strike_gate_runs_before_hit_chance() {
 return {
     npc_strike_allowed = function(player, npc)
         assert(player.kind == "player" and player.name == "Striker")
-        return npc.template.id == 6 and npc.hp == npc.hp_max
+        -- The first strike, while the `AttackStart` is handled (WLD-080, Q-2553), and one more.
+        return npc.template.id == 6 and npc.hp + 7 >= npc.hp_max
     end,
     hit_chance = function() return "normal" end,
     damage = function() return {hp = 7, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,

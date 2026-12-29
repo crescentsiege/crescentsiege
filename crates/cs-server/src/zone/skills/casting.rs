@@ -472,6 +472,11 @@ impl Zone {
         Ok(cast)
     }
 
+    /// `at` on the zone clock: the seconds since the zone's tick timer started (Q-2553).
+    pub(in crate::zone) fn clock_seconds(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.clock_start).as_secs_f64()
+    }
+
     /// How far into the current tick a cast starts, or fires (SKS-034, SKC-052, Q-2367, Q-2373):
     /// a requested cast at its request's arrival, and so an automatic cast that an `AttackStart`
     /// starts (SKS-039, Q-2435); zero while a tick runs. An NPC's cast on the tick boundary.
@@ -496,6 +501,22 @@ impl Zone {
         }
         if cast.duration == 0.0 {
             return self.fire_cast(cast).await;
+        }
+        if self.residents.contains_key(&cast.caster) {
+            // Q-2553: the cast's start and due moment on the zone clock, for a replay to check.
+            tracing::debug!(
+                zone = self.map.server.id,
+                caster = %cast.caster,
+                cast = cast.id,
+                skill = cast.input.skill,
+                automatic = cast.input.automatic,
+                tick = self.tick,
+                boundary = self.clock_seconds(self.tick_due),
+                offset = self.cast_offset(cast.input).as_secs_f64(),
+                cast_time = cast.duration,
+                due = cast.due.map(|due| self.clock_seconds(due)),
+                "player cast began"
+            );
         }
 
         let Some(casts) = self.caster_casts_mut(cast.caster) else {
@@ -585,45 +606,70 @@ impl Zone {
         }
     }
 
-    /// SKS-034 (Q-2534): fires each player main cast due by now, between ticks, as an instant
-    /// cast fires while its request is handled: at its fire's own moment into the tick, after
-    /// the caster's waiting move reports are applied and SKS-035's checks have run, its targets
-    /// judged where they then stand. Casts due together fire in the order they fell due (a tie
-    /// in cast ID order). One that is not due yet stays. `now` is the zone clock: the wall clock
-    /// when `None`, a test's moment under manual ticks.
-    pub(in crate::zone) async fn fire_due_casts(&mut self, now: Option<Instant>) {
+    /// SKS-034 (Q-2534, Q-2553), SKS-039 (Q-2553): what `run` finds due between ticks, in the
+    /// order it fell due (a cast's fire before a start due with it): each player main cast fires
+    /// and each automatic cast starts at its moment. Whether it handled any.
+    pub(in crate::zone) async fn run_due(&mut self, run: DueRun) -> bool {
+        let mut handled = false;
         loop {
-            let moment = now.unwrap_or_else(Instant::now);
-            let Some(&(due, id)) = self.due_casts.first() else {
+            let (cast, shot) = match run {
+                DueRun::Waited { since, .. } => (
+                    self.due_casts.range((since, 0)..).next().copied(),
+                    self.due_shots.iter().find(|&&(at, _)| at >= since).copied(),
+                ),
+                DueRun::Test(_) | DueRun::Timer { .. } => {
+                    (self.due_casts.first().copied(), self.due_shots.first().copied())
+                }
+            };
+            let shot = match (cast, shot) {
+                (Some((fire, _)), Some(shot)) => (shot.0 < fire).then_some(shot),
+                (None, Some(shot)) => Some(shot),
+                (_, None) => None,
+            };
+            let Some(due) = shot.map(|(at, _)| at).or(cast.map(|(at, _)| at)) else {
                 break;
             };
             // Never before its moment.
-            if due > moment {
+            let Some(moment) = run.moment(due) else {
                 break;
-            }
-            self.due_casts.remove(&(due, id));
-            let Some(&caster) = self.casts_in_use.get(&id) else {
-                continue;
             };
-            if !self
-                .main_cast(caster)
-                .is_some_and(|cast| cast.id == id && cast.due == Some(due))
-            {
-                continue;
-            }
-            self.request_offset = moment.saturating_duration_since(self.tick_due);
-            self.apply_moves_before_request(caster).await;
-            self.check_main_interruption(caster);
-            let Some(cast) = self
-                .caster_casts_mut(caster)
-                .and_then(|casts| casts.main.take_if(|cast| cast.id == id))
-            else {
-                continue;
+            handled |= match (shot, cast) {
+                (Some((at, player)), _) => combat::start_due_shot(self, player, at, moment).await,
+                (None, Some((due, id))) => self.fire_due_cast(due, id, moment).await,
+                (None, None) => false,
             };
+        }
+        self.request_offset = Duration::ZERO;
+        handled
+    }
+
+    /// SKS-034 (Q-2534): fires the player main cast `id` due at `due` between ticks, at `moment`,
+    /// as an instant cast fires while its request is handled: at its fire's own moment into the
+    /// tick, after the caster's waiting move reports are applied and SKS-035's checks have run,
+    /// its targets judged where they then stand. Whether it was still waiting to fire.
+    async fn fire_due_cast(&mut self, due: Instant, id: u32, moment: Instant) -> bool {
+        self.due_casts.remove(&(due, id));
+        let Some(&caster) = self.casts_in_use.get(&id) else {
+            return false;
+        };
+        if !self
+            .main_cast(caster)
+            .is_some_and(|cast| cast.id == id && cast.due == Some(due))
+        {
+            return false;
+        }
+        self.request_offset = moment.saturating_duration_since(self.tick_due);
+        self.apply_moves_before_request(caster).await;
+        self.check_main_interruption(caster);
+        if let Some(cast) = self
+            .caster_casts_mut(caster)
+            .and_then(|casts| casts.main.take_if(|cast| cast.id == id))
+        {
             self.forget_cast(cast);
             self.fire_cast(cast).await;
         }
         self.request_offset = Duration::ZERO;
+        true
     }
 
     async fn fire_cast(&mut self, mut cast: Cast) -> bool {
@@ -658,6 +704,21 @@ impl Zone {
         // its landing and its pause count from that moment (SKC-052, Q-2373). A fire in a tick has
         // offset zero.
         let offset = self.cast_offset(cast.input);
+        if cast.duration > 0.0 && self.residents.contains_key(&cast.caster) {
+            // Q-2553: the fire's moment against its due moment and the zone clock's now.
+            tracing::debug!(
+                zone = self.map.server.id,
+                caster = %cast.caster,
+                cast = cast.id,
+                skill = cast.input.skill,
+                tick = self.tick,
+                boundary = self.clock_seconds(self.tick_due),
+                offset = offset.as_secs_f64(),
+                due = cast.due.map(|due| self.clock_seconds(due)),
+                now = self.clock_seconds(Instant::now()),
+                "player cast fire"
+            );
+        }
         let result = match plan {
             Ok((mut check, timing, key, speed)) => {
                 // SKS-110 (Q-2375): an `on_effect` mp cost, checked again above, waits for an
@@ -693,6 +754,10 @@ impl Zone {
                     // at fire, once its cost is taken; an instant cast counted once, at its request.
                     if cast.duration > 0.0 && !cast.input.automatic && !cast.input.gm {
                         combat::count_cast_fire(self, cast.caster);
+                    }
+                    // SKS-039 (Q-2553): an automatic shot that fires plays its action.
+                    if cast.input.automatic {
+                        combat::shot_fired(self, cast.caster);
                     }
                     plan
                 }
@@ -1149,7 +1214,7 @@ impl Zone {
         }
     }
 
-    pub(in crate::zone) fn automatic_skill(&self, player: &Resident) -> Option<(u32, f64)> {
+    pub(in crate::zone) fn automatic_skill(&self, player: &Resident) -> Option<Automatic> {
         let settings = &self.simulation.skills;
         if settings.auto_attack.is_empty() {
             return None;
@@ -1177,7 +1242,11 @@ impl Zone {
         let action = timing
             .filter(|_| settings.busy_through_action)
             .map_or(0.0, |timing| shot_action(&timing));
-        Some((row.skill, interval.max(action)))
+        Some(Automatic {
+            skill: row.skill,
+            interval: interval.max(action),
+            plain: interval,
+        })
     }
 
     pub(in crate::zone) async fn cast_automatic(&mut self, caster: EntityId, skill: u32, target: EntityId) {
@@ -1234,6 +1303,66 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
         offset: Duration::ZERO,
         speed: 0.0,
         first_hit: None,
+    }
+}
+
+/// SKS-039: the automatic cast of a player's matching `skills.auto_attack` row and its intervals.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::zone) struct Automatic {
+    pub(in crate::zone) skill: u32,
+    /// The interval behind a shot whose action plays to its end: (cast time + gap) ÷ attack
+    /// speed, and with `skills.busy_through_action` never shorter than the shot's own action
+    /// (Q-2543).
+    pub(in crate::zone) interval: f64,
+    /// The plain interval, (cast time + gap) ÷ attack speed: behind a shot that was refused, or
+    /// cancelled before its fire (Q-2553).
+    pub(in crate::zone) plain: f64,
+}
+
+/// How a run of what falls due between ticks takes its moments (SKS-034, Q-2534, Q-2553).
+///
+/// Tokio wakes a timer on the first millisecond of its wheel at or after the deadline, and a
+/// virtual clock (a replay's, a played sequence's, specs/61) moves in steps, so the zone can wake
+/// after the moment it waits for: what fell due while it waited still happens at its own moment.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::zone) enum DueRun {
+    /// Under manual ticks, the test clock's moment (`CombatTestCommand::FireDue`): what is due by
+    /// then happens at it.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(dead_code, reason = "only the test hooks' `FireDue` runs it")
+    )]
+    Test(Instant),
+    /// The zone's timer woke at `woke`, the zone having waited since `since`: what fell due while
+    /// it waited happens at its own moment; what fell due while it was busy, right after: now.
+    Timer { since: Instant, woke: Instant },
+    /// Before a command, or a tick whose boundary is `before`, that the zone takes after waiting
+    /// since `since`: what fell due while it waited, before `before`, happens first, at its own
+    /// moment; a client step's request at or after that moment comes after it (Q-2553). What fell
+    /// due while the zone was busy is left to the timer or the tick.
+    Waited { since: Instant, before: Instant },
+}
+
+impl DueRun {
+    /// The moment at which what is due at `due` happens in this run (`None`: not in this run,
+    /// and nothing due later is either).
+    pub(in crate::zone) fn moment(self, due: Instant) -> Option<Instant> {
+        match self {
+            Self::Test(now) => (due <= now).then_some(now),
+            Self::Timer { since, woke } => {
+                let now = Instant::now();
+                if due > now {
+                    None
+                } else if since <= due && due <= woke {
+                    Some(due)
+                } else {
+                    Some(now)
+                }
+            }
+            Self::Waited { since, before } => {
+                (since <= due && due < before && due <= Instant::now()).then_some(due)
+            }
+        }
     }
 }
 

@@ -25,6 +25,8 @@ use cs_server::server::{CombatTestCommand as Command, CombatTestReply as Reply, 
 use cs_storage::{CharId, CharacterState, GmLevel, NewCharacter};
 use tokio::time::timeout;
 
+#[path = "support/held_clock.rs"]
+mod held_clock;
 #[path = "unit_world/release.rs"]
 mod release;
 use release::{Content, REALM, Release};

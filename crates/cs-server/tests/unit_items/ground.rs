@@ -328,16 +328,16 @@ async fn bundle_spawn(bot: &mut Bot, corpse: Option<EntityId>) -> EntitySpawn {
     spawn
 }
 
-/// Kill `npc` (1 hp) with one basic attack of `hunter`.
+/// Kill `npc` (1 hp) with one basic attack of `hunter`, which falls while the `AttackStart` is
+/// handled (WLD-080, Q-2553), and run two ticks after it.
 async fn kill(world: &World, hunter: &mut Bot, npc: EntityId) {
     hunter.attack_start(npc).unwrap();
-    zone_barrier(hunter, npc, |_| false).await;
-    world.tick_zone(WORLD, 1, 3).await.unwrap();
     message(hunter, |message| match message {
         ServerMessage::Death(death) if death.id == npc => Some(()),
         _ => None,
     })
     .await;
+    world.tick_zone(WORLD, 1, 2).await.unwrap();
 }
 
 fn drop_request(seq: u16, slot: &InventorySlot, count: u32) -> ItemDrop {
