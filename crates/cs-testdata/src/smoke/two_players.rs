@@ -1,5 +1,8 @@
 //! TST-056: the smoke fixture with the windows two players use together (player menu, whisper, trade, stall, chat
-//! room, clan chat), in compact synthetic layouts, and a stackable item to trade and sell.
+//! room, clan chat; party and its board, friends, letters, clan and duel in [`social`]), in compact synthetic layouts,
+//! and a stackable item to trade and sell.
+
+mod social;
 
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
@@ -20,6 +23,8 @@ const LOOKS: [&str; 4] = [
     "ui/duo/look_hover.ktx2",
     "ui/duo/look_disabled.ktx2",
 ];
+/// The player menu's dynamic rows: whisper, trade, party, clan and duel, and one spare.
+const MENU_ROWS: i32 = 6;
 /// The frame drawn behind a chat room's title (CSC-153), first among the title's children.
 const TITLE_FRAME: &str = "ui/duo/title_frame.ktx2";
 
@@ -49,7 +54,20 @@ cmd.list = [
     { word = 'hud.duo.trade', action = 'server', arg = 'trade' },
     { word = 'hud.duo.stall', action = 'server', arg = 'stall' },
     { word = 'hud.duo.room', action = 'social', arg = 'room_create' },
+    { word = 'hud.duo.promote', action = 'server', arg = 'party_promote' },
+    { word = 'hud.duo.board', action = 'server', arg = 'board' },
+    { word = 'hud.duo.friends', action = 'window', arg = 'friends' },
+    { word = 'hud.duo.mail', action = 'window', arg = 'mail' },
+    { word = 'hud.duo.exit', action = 'exit' },
+    { word = 'hud.duo.found', action = 'social', arg = 'clan_create' },
+    { word = 'hud.duo.notice', action = 'social', arg = 'clan_notice' },
+    { word = 'hud.duo.clan_leave', action = 'social', arg = 'clan_leave' },
 ]
+windows.friends.rows.List_Friends = { rows = [
+    { label = 'group_row0/str_name', group = 'group_row0', marks = { online = 'group_row0/img_on', party = 'group_row0/img_party', offline = 'group_row0/img_off' } },
+    { label = 'group_row1/str_name', group = 'group_row1', marks = { online = 'group_row1/img_on', party = 'group_row1/img_party', offline = 'group_row1/img_off' } },
+    { label = 'group_row2/str_name', group = 'group_row2', marks = { online = 'group_row2/img_on', party = 'group_row2/img_party', offline = 'group_row2/img_off' } },
+], select = 'img_choice' }
 ";
 
 const HUD_STRINGS: &str = "
@@ -57,6 +75,14 @@ const HUD_STRINGS: &str = "
 \"hud.duo.trade\" = \"trade\"
 \"hud.duo.stall\" = \"stall\"
 \"hud.duo.room\" = \"room\"
+\"hud.duo.promote\" = \"promote\"
+\"hud.duo.board\" = \"recruit\"
+\"hud.duo.friends\" = \"friends\"
+\"hud.duo.mail\" = \"mail\"
+\"hud.duo.exit\" = \"quit\"
+\"hud.duo.found\" = \"found\"
+\"hud.duo.notice\" = \"notice\"
+\"hud.duo.clan_leave\" = \"leaveclan\"
 ";
 
 const SOCIAL: &str = "
@@ -64,7 +90,16 @@ const SOCIAL: &str = "
 dynamic = [
     { label = 'menu.duo.whisper', action = 'whisper' },
     { label = 'menu.duo.trade', action = 'trade' },
+    { label = 'menu.duo.party', action = 'party_invite' },
+    { label = 'menu.duo.clan', action = 'clan_invite' },
+    { label = 'menu.duo.duel', action = 'duel' },
 ]
+[clans]
+appoint_duty = 3
+# The page asks for the member list on opening and again on each join or leave: no interval between the two.
+list_interval = 0.0
+[mail]
+page_size = 2
 ";
 
 const STALLS: &str = "
@@ -141,7 +176,7 @@ fn add_two_players(files: &mut BTreeMap<String, Vec<u8>>) -> Result<(), Box<dyn 
     for &(window, styles) in CLIENT_STYLES {
         registry = with_styles(&registry, window, styles);
     }
-    for (name, rect, children, entry) in windows() {
+    for (name, rect, children, entry) in windows().into_iter().chain(social::windows()) {
         let asset = format!("ui/duo/{name}.cslayout");
         writeln!(registry, "\n[{name}]\nlayout = {asset:?}\n{entry}")?;
         files.insert(
@@ -157,6 +192,7 @@ fn add_two_players(files: &mut BTreeMap<String, Vec<u8>>) -> Result<(), Box<dyn 
             .into_bytes(),
         );
     }
+    let registry = social::place_windows(&registry)?;
     put(files, registry_id, &registry);
 
     // HUD-100: the chat window's channel buttons.
@@ -176,8 +212,10 @@ fn add_two_players(files: &mut BTreeMap<String, Vec<u8>>) -> Result<(), Box<dyn 
         files.insert((*texture).into(), swatch.clone());
     }
 
-    let manifest = text(files, "profile/profile.toml")?
-        .replace("'quests_party_ui']", "'quests_party_ui','social','stalls_ui']");
+    let manifest = text(files, "profile/profile.toml")?.replace(
+        "'quests_party_ui']",
+        "'quests_party_ui','quests_party','social','stalls_ui','war','wkc']",
+    );
     put(files, "profile/profile.toml", &manifest);
     let hud = format!("{HUD}{}", text(files, "profile/hud.toml")?);
     put(files, "profile/hud.toml", &hud);
@@ -210,9 +248,11 @@ fn add_two_players(files: &mut BTreeMap<String, Vec<u8>>) -> Result<(), Box<dyn 
     put(
         files,
         "strings/en/menu.toml",
-        "'menu.duo.whisper'='Whisper'\n'menu.duo.trade'='Trade'\n",
+        "'menu.duo.whisper'='Whisper'\n'menu.duo.trade'='Trade'\n'menu.duo.party'='Party'\n\
+         'menu.duo.clan'='Clan'\n'menu.duo.duel'='Duel'\n",
     );
     put(files, "strings/en/rooms.toml", ROOM_STRINGS);
+    social::add(files)?;
     Ok(())
 }
 
@@ -380,7 +420,7 @@ fn dialog(entry_id: &str, digits: bool) -> Vec<LayoutNode> {
 
 /// Each window's registry name, root rectangle, controls and registry lines besides its layout.
 fn windows() -> Vec<(&'static str, Rect, Vec<LayoutNode>, &'static str)> {
-    let menu_rows = (0..4).flat_map(|n| {
+    let menu_rows = (0..MENU_ROWS).flat_map(|n| {
         let rect = [0, n * 20, 110, n * 20 + 20];
         [
             image(&format!("img_dynamic{n:02}"), rect, None),
@@ -423,11 +463,19 @@ fn windows() -> Vec<(&'static str, Rect, Vec<LayoutNode>, &'static str)> {
     vec![
         (
             "player_menu",
-            [0, 0, 110, 120],
+            [0, 0, 110, 40 + MENU_ROWS * 20],
             vec![
                 image("img_head", [0, 0, 110, 20], None),
-                group("base_dynamic", [0, 20, 110, 100], menu_rows.collect()),
-                group("base_default", [0, 100, 110, 120], vec![]),
+                group(
+                    "base_dynamic",
+                    [0, 20, 110, 20 + MENU_ROWS * 20],
+                    menu_rows.collect(),
+                ),
+                group(
+                    "base_default",
+                    [0, 20 + MENU_ROWS * 20, 110, 40 + MENU_ROWS * 20],
+                    vec![],
+                ),
             ],
             "styles = ['hide_on_move']",
         ),
@@ -570,7 +618,7 @@ mod tests {
         let mut files = fixture_files(None).unwrap();
         add_two_players(&mut files).unwrap();
         let registry = text(&files, layout::registry::ASSET_ID).unwrap();
-        for (name, ..) in windows() {
+        for (name, ..) in windows().into_iter().chain(social::windows()) {
             assert_eq!(
                 registry.matches(&format!("[{name}]\n")).count(),
                 1,
@@ -594,6 +642,99 @@ mod tests {
             entry("task_bar")
         );
         assert!(files.contains_key(LOOKS[3]));
+    }
+
+    /// TST-056's second part: the package turns on the party, war and duel parts, keeps the party board's queries
+    /// unthrottled, names an appointable clan duty and the duel arena's hostility row, gives the inventory bag cells
+    /// to drag a letter's item from and the clan page controls a press reaches, and moves that page off the centre.
+    #[test]
+    fn tst_056_two_player_package_carries_the_second_parts_profile_tables_and_pages() {
+        let mut files = fixture_files(None).unwrap();
+        add_two_players(&mut files).unwrap();
+        let manifest = text(&files, "profile/profile.toml").unwrap();
+        for part in ["'quests_party'", "'social'", "'war'", "'wkc'"] {
+            assert!(manifest.contains(part), "{part} in {manifest}");
+        }
+        assert!(
+            text(&files, "profile/ui/quests_party.toml")
+                .unwrap()
+                .contains("recruit_at = 2")
+        );
+        assert!(
+            text(&files, "profile/world/quests_party.toml")
+                .unwrap()
+                .contains("query_interval = 0.0")
+        );
+        assert!(
+            text(&files, "profile/social.toml")
+                .unwrap()
+                .contains("appoint_duty = 3")
+        );
+        assert!(
+            text(&files, "profile/social.toml")
+                .unwrap()
+                .contains("list_interval = 0.0")
+        );
+        assert!(files.contains_key("fonts/ui.ttf"));
+        assert!(
+            text(&files, "profile/ui/fonts.toml")
+                .unwrap()
+                .contains("regular = 'fonts/ui.ttf'")
+        );
+        assert!(text(&files, "package.toml").unwrap().contains("[licences]"));
+        assert!(text(&files, "profile/war.toml").unwrap().contains("arenas = [2]"));
+        assert!(
+            text(&files, "tables/clan_duties.toml")
+                .unwrap()
+                .contains("appointable = true")
+        );
+        assert!(
+            text(&files, "tables/hostility.toml")
+                .unwrap()
+                .contains("players = 'all'")
+        );
+        let hud = text(&files, "profile/hud.toml").unwrap();
+        for arg in [
+            "party_promote",
+            "'board'",
+            "'friends'",
+            "'mail'",
+            "clan_create",
+            "clan_notice",
+            "clan_leave",
+        ] {
+            assert!(hud.contains(arg), "{arg} in {hud}");
+        }
+        let social = text(&files, "profile/social.toml").unwrap();
+        for action in ["party_invite", "clan_invite", "'duel'"] {
+            assert!(social.contains(action), "{action} in {social}");
+        }
+        let inventory = layout::read(files.get("ui/smoke/inventory.cslayout").unwrap()).unwrap();
+        let bag = inventory
+            .root
+            .children
+            .iter()
+            .filter(|child| child.id.starts_with("inv_bag_"))
+            .count();
+        assert_eq!(bag, social::INVENTORY_BAG_CELLS as usize);
+        let clan = layout::read(files.get("ui/smoke/clan.cslayout").unwrap()).unwrap();
+        for id in ["Btn_clan_Appoint", "List_clan_ChrID", "text_notice"] {
+            let control = clan.root.children.iter().find(|child| child.id == id).unwrap();
+            assert_ne!(control.rect, [0; 4], "{id}");
+        }
+        let registry = text(&files, layout::registry::ASSET_ID).unwrap();
+        assert!(
+            registry
+                .contains("[clan]\nlayout = \"ui/smoke/clan.cslayout\"\nplace = {centre={offset=[-330,0]}}"),
+            "{registry}"
+        );
+        let menu = layout::read(files.get("ui/duo/player_menu.cslayout").unwrap()).unwrap();
+        let rows = menu.root.children[1]
+            .children
+            .iter()
+            .filter(|row| row.id.starts_with("btn_dynamic"))
+            .count();
+        assert_eq!(rows, MENU_ROWS as usize);
     }
 
     #[test]

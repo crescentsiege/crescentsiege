@@ -47,9 +47,33 @@ fn tst_056_clan_chat() {
 }
 
 #[test]
-#[ignore = "waits for #192"]
+fn tst_056_party() {
+    play(Feature::Party);
+}
+
+#[test]
 fn tst_056_party_board() {
     play(Feature::PartyBoard);
+}
+
+#[test]
+fn tst_056_friends() {
+    play(Feature::Friends);
+}
+
+#[test]
+fn tst_056_letters() {
+    play(Feature::Letters);
+}
+
+#[test]
+fn tst_056_clan() {
+    play(Feature::Clan);
+}
+
+#[test]
+fn tst_056_duel() {
+    play(Feature::Duel);
 }
 
 /// Plays `feature` on a fresh synthetic two-player release and fails with the first failed step.

@@ -26067,18 +26067,30 @@ implemented = [
     "crates/cs-client/src/capture/session/smoke/two_players/mod.rs::run_two_players",
     "crates/cs-client/src/capture/session/smoke/two_players/steps.rs",
     "crates/cs-client/src/capture/session/smoke/two_players/screen.rs",
+    "crates/cs-client/src/capture/session/smoke/two_players/steps/party.rs",
+    "crates/cs-client/src/capture/session/smoke/two_players/steps/social.rs",
+    "crates/cs-client/src/capture/session/smoke/two_players/steps/clan.rs",
+    "crates/cs-client/src/capture/session/smoke/two_players/steps/duel.rs",
     "crates/cs-testdata/src/smoke/two_players.rs::generate_two_players",
+    "crates/cs-testdata/src/smoke/two_players/social.rs",
 ]
 tested = [
     "cs-testdata::smoke::two_players::tests::tst_056_two_player_package_registers_its_windows_and_the_client_set_styles",
     "cs-testdata::smoke::two_players::tests::tst_056_styles_join_an_existing_list_or_start_one",
+    "cs-testdata::smoke::two_players::tests::tst_056_two_player_package_carries_the_second_parts_profile_tables_and_pages",
+    "cs-testdata::smoke::two_players::social::tests::tst_056_the_clan_page_and_its_frame_move_off_the_centre",
     "cs-client/tests/two_players.rs::tst_056_player_menu",
     "cs-client/tests/two_players.rs::tst_056_whisper",
     "cs-client/tests/two_players.rs::tst_056_trade",
     "cs-client/tests/two_players.rs::tst_056_stall",
     "cs-client/tests/two_players.rs::tst_056_chat_room",
     "cs-client/tests/two_players.rs::tst_056_clan_chat",
-    "cs-client/tests/two_players.rs::tst_056_party_board", # part 2, #192
+    "cs-client/tests/two_players.rs::tst_056_party",
+    "cs-client/tests/two_players.rs::tst_056_party_board",
+    "cs-client/tests/two_players.rs::tst_056_friends",
+    "cs-client/tests/two_players.rs::tst_056_letters",
+    "cs-client/tests/two_players.rs::tst_056_clan",
+    "cs-client/tests/two_players.rs::tst_056_duel",
 ]
 
 [file."61-reference-captures.md"]

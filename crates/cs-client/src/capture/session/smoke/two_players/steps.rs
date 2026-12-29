@@ -1,5 +1,11 @@
 //! TST-056's steps, one group per feature. Each step plays one player's input and then checks both screens; a step
 //! that fails stops its feature, since the later steps build on it. A step that fails until an issue is fixed names it.
+//! The second part's features (party and its board, friends, letters, clan, duel) are in the child modules.
+
+mod clan;
+mod duel;
+mod party;
+mod social;
 
 use std::path::Path;
 
@@ -121,7 +127,22 @@ pub(super) fn play(
             run.pair.settle(1.0)?;
             clan_chat(run);
         }
-        Feature::PartyBoard => return Err("the party board has no steps yet".into()),
+        Feature::Party => party::party(run),
+        Feature::PartyBoard => party::board(run),
+        Feature::Friends => social::friends(run),
+        Feature::Letters => {
+            let a = &mut run.pair.a;
+            for command in [format!("give {} 10", content.stack_item), "money 1000".to_owned()] {
+                run.pair.notes.push(format!(
+                    "A: {command}: {}",
+                    gm(a, server, GmLevel::GameMaster, &command)?
+                ));
+            }
+            run.pair.settle(0.5)?;
+            social::letters(run, content);
+        }
+        Feature::Clan => clan::clan(run),
+        Feature::Duel => duel::duel(run),
     }
     Ok(())
 }
@@ -278,6 +299,24 @@ fn wait_box(pair: &mut Pair<'_>, side: Side, text_id: &str, after: &str) -> std:
             )
         },
     )
+}
+
+/// Waits until `side`'s lines hold `text`; the error names the side and gives the lines.
+fn wait_line(pair: &mut Pair<'_>, side: Side, text: &str, after: &str) -> std::result::Result<(), String> {
+    let result = pair.wait("", |a, b| {
+        let live = match side {
+            Side::A => a,
+            Side::B => b,
+        };
+        screen::said(&live.front, text)
+    });
+    result.map_err(|_| {
+        format!(
+            "{}: no line {text:?} after {after}; the lines are {:?}",
+            side.label(),
+            screen::lines(&pair.get(side).front)
+        )
+    })
 }
 
 /// A click on `window.path`; the failure names the side and the control.

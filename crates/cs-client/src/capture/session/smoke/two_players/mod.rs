@@ -33,6 +33,8 @@ const CHIEF_ACCOUNT: &str = "Duo2";
 const APART: f32 = 3.0;
 /// The longest a step waits for both screens to show what it expects.
 const WAIT: Duration = Duration::from_secs(10);
+/// The longest a step waits for a zone change, a logout or a fight to finish.
+pub(super) const LONG_WAIT: Duration = Duration::from_secs(45);
 
 /// One feature of TST-056's table, run as its own session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,8 +46,18 @@ pub enum Feature {
     Stall,
     ChatRoom,
     ClanChat,
-    /// The party board and its dialog (#192); its steps come with the session's second part.
+    /// Invite, refuse, accept, the bars, a leader change, a member leaving and a disband.
+    Party,
+    /// The party board and its dialog, which open by themselves when the party forms (NQP-066, NQP-074, #192).
     PartyBoard,
+    /// A friend added from the friends page, with their online, party and offline marks, and removed.
+    Friends,
+    /// A letter with an item and coins, read and taken.
+    Letters,
+    /// A clan founded, an invite, a join, an appointment, a notice and a leave.
+    Clan,
+    /// A duel asked and accepted, a hit that counts in the arena, and the end.
+    Duel,
 }
 
 /// What a release offers the steps: the items they trade and sell, and the clan the setup seeds. The synthetic
@@ -137,11 +149,6 @@ pub fn run_two_players(
         setup: Vec::new(),
         elapsed_seconds: 0.0,
     };
-    if feature == Feature::PartyBoard {
-        report.setup_error = Some("the party board steps come with the session's second part".into());
-        fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
-        return Ok(report);
-    }
     let source = Content::open(release)?;
     let profile = source.profile()?;
     let race = *profile
@@ -394,13 +401,18 @@ impl<'a> Pair<'a> {
                 .ok_or("no world controls")?
                 .face(other);
         }
-        self.wait("each client to hold the other's loaded model", |a, b| {
+        self.in_view("each client to hold the other's loaded model", WAIT)
+    }
+
+    /// Waits at most `limit` until each client holds the other's loaded model, then lets a turn or a placement settle
+    /// for a second before the steps press anything.
+    pub(super) fn in_view(&mut self, label: &str, limit: Duration) -> std::result::Result<(), String> {
+        self.wait_for(label, limit, |a, b| {
             [(&*a, Side::B), (&*b, Side::A)].into_iter().all(|(live, other)| {
                 screen::other(&live.front, other)
                     .is_some_and(|id| live.renderer.scene.entity_clips(id).is_some())
             })
         })?;
-        // The turn to face each other finishes before the steps press anything.
         for _ in 0..(RATE as usize) {
             self.frame().map_err(|error| error.to_string())?;
         }
@@ -420,9 +432,19 @@ impl<'a> Pair<'a> {
     pub(super) fn wait(
         &mut self,
         label: &str,
+        ready: impl FnMut(&mut Live<'a>, &mut Live<'a>) -> bool,
+    ) -> std::result::Result<(), String> {
+        self.wait_for(label, WAIT, ready)
+    }
+
+    /// [`Pair::wait`] for at most `limit`.
+    pub(super) fn wait_for(
+        &mut self,
+        label: &str,
+        limit: Duration,
         mut ready: impl FnMut(&mut Live<'a>, &mut Live<'a>) -> bool,
     ) -> std::result::Result<(), String> {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + limit;
         loop {
             if ready(&mut self.a, &mut self.b) {
                 return Ok(());
@@ -430,7 +452,7 @@ impl<'a> Pair<'a> {
             if Instant::now() >= deadline {
                 return Err(format!(
                     "{label} (waited {} s); A shows {}; B shows {}",
-                    WAIT.as_secs(),
+                    limit.as_secs(),
                     screen::summary(&self.a.front),
                     screen::summary(&self.b.front)
                 ));

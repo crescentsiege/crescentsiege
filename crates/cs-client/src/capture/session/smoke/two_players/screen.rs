@@ -129,6 +129,15 @@ pub(super) fn lines(front: &FrontRuntime) -> String {
     windows_text(front, &["chat", "info_box"])
 }
 
+/// Whether the lines a player reads hold `text`, read across the breaks a window's width wraps a line at.
+pub(super) fn said(front: &FrontRuntime, text: &str) -> bool {
+    lines(front)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains(text)
+}
+
 pub(super) fn has_box(front: &FrontRuntime, text_id: &str) -> bool {
     front.state().boxes.iter().any(|posted| posted.text_id == text_id)
 }
@@ -376,4 +385,56 @@ pub(super) fn entry_focused(front: &FrontRuntime, id: WindowId, path: &str) -> b
         && front.ui.windows.window(id).is_some_and(|window| {
             window.tree.focused_entry().is_some() && window.tree.focused_entry() == node(window, path)
         })
+}
+
+/// Whether `path` of the first visible `name` window is shown: the window, the control and every group above it.
+pub(super) fn visible(front: &FrontRuntime, name: &str, path: &str) -> bool {
+    window(front, name, |_| true)
+        .and_then(|(_, window)| node(window, path).map(|id| window.tree.is_visible(id)))
+        .unwrap_or(false)
+}
+
+/// The value a progress bar of the first visible `name` window shows.
+pub(super) fn progress(front: &FrontRuntime, name: &str, path: &str) -> Option<f64> {
+    let (_, window) = window(front, name, |_| true)?;
+    let id = node(window, path)?;
+    match &window.tree.node(id)?.control {
+        ControlState::Progress(bar) => Some(bar.value()),
+        _ => None,
+    }
+}
+
+/// A list of the first visible `name` window: its rows' texts and the selected row.
+pub(super) fn list(front: &FrontRuntime, name: &str, path: &str) -> Option<(Vec<String>, Option<usize>)> {
+    let (_, window) = window(front, name, |_| true)?;
+    let id = node(window, path)?;
+    match &window.tree.node(id)?.control {
+        ControlState::List(list) => Some((
+            list.rows().iter().map(|row| row.text.clone()).collect(),
+            list.selected(),
+        )),
+        _ => None,
+    }
+}
+
+/// The rectangle on the screen of `path` in the first visible `name` window.
+pub(super) fn rect(front: &FrontRuntime, name: &str, path: &str) -> Option<[i32; 4]> {
+    let (_, window) = window(front, name, |_| true)?;
+    let id = node(window, path)?;
+    Some(window.tree.node(id)?.rect)
+}
+
+/// The zone the player is in.
+pub(super) fn zone(front: &FrontRuntime) -> Option<u16> {
+    front.world_player().map(|player| player.zone)
+}
+
+/// The text of the posted box with `text_id`.
+pub(super) fn box_text(front: &FrontRuntime, text_id: &str) -> Option<String> {
+    front
+        .state()
+        .boxes
+        .iter()
+        .find(|posted| posted.text_id == text_id)
+        .map(|posted| posted.text.clone())
 }
