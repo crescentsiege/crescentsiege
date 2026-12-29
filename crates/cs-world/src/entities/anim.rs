@@ -575,6 +575,10 @@ pub(super) struct State {
     swing_clips: VecDeque<u16>,
 }
 
+/// TST-051 (Q-2562): the own swing while moving, whose single clip is the same for every weapon: a replay's fixed
+/// swing clips pass it by ([`super::EntityStore::fix_own_swing_clips`]).
+const MOVING_SWING: &str = "attack_moving";
+
 /// TST-050 (sequence trace): a model attach ([`Entity::attach_model`]): how many there have been, whether the
 /// controllers kept their state (ENT-091), whether the look or the weapon kind changed, and the overlay's serial
 /// before and after it.
@@ -921,8 +925,9 @@ impl super::EntityStore {
     }
 
     /// TST-051 (Q-2552): a played sequence's runner, playing a row again with a take's swing clips: the own entity's
-    /// next swings (`attack`, `attack_moving` and `shoot`) play the clips at `variants` of their binding rows
-    /// (ENT-056), one each in their order, and draw nothing; a swing past them draws as always. A swing that does not
+    /// next swings (`attack` and `shoot`) play the clips at `variants` of their binding rows (ENT-056), one each in
+    /// their order, and draw nothing; a swing past them draws as always. TST-051 (Q-2562): a swing while moving
+    /// (`attack_moving`) has a single clip, the same for every weapon, so it takes none of them and plays its own. A swing that does not
     /// start takes none, and one looked up again (a redress, ENT-091) keeps its own. A runner hook only: play never
     /// sets it, and the client in play always draws (Q-2376). Returns whether the store holds the own entity.
     pub fn fix_own_swing_clips(&mut self, variants: impl IntoIterator<Item = u16>) -> bool {
@@ -1070,7 +1075,11 @@ impl Entity {
             return None;
         }
         // TST-051 (Q-2552): a swing of a replay with a take's clips plays the next one given, and draws nothing.
-        let fixed = request.attack && request.variant.is_none() && !self.anim.swing_clips.is_empty();
+        // Q-2562: a swing while moving has one clip, so it takes none.
+        let fixed = request.attack
+            && request.name.as_ref() != MOVING_SWING
+            && request.variant.is_none()
+            && !self.anim.swing_clips.is_empty();
         if fixed {
             request.variant = self.anim.swing_clips.front().copied();
         }

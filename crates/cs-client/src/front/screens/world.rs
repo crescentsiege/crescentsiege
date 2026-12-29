@@ -1238,7 +1238,6 @@ impl PlaceholderWorld {
         // drives, and ENT-110's crowding sum culled with the camera.
         self.steps.begin(WorldStep::Entities);
         self.entity_elapsed = step;
-        let mut selection_cleared = false;
         if let Some(entities) = &mut front.world_entities {
             self.own_entity = entities.store.own();
             self.hide_other_characters = entities.hide_other_characters;
@@ -1256,7 +1255,11 @@ impl PlaceholderWorld {
                 },
                 Some(&mut front.audio.mixer),
             )?;
-            selection_cleared = entities.prune_selection(&front.content.profile);
+        }
+        // HUD-050, ENT-072 (Q-1606, Q-2379): a selection that became a corpse or vanished in this animation is cleared
+        // on this frame, and the loss of auto-attack's target cuts the own swing and prints its line on it too.
+        let selection_cleared = front.finish_entity_frame();
+        if let Some(entities) = &front.world_entities {
             self.selected_entity = entities.selected;
         }
         front.advance_skill_casts();

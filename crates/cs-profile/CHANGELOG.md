@@ -4,6 +4,8 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `skills.whole_point` (server, bool, default false) in `profile/skills.toml`: the x and z of an accepted aim point lose
+  their fraction, toward 0 (SKS-050, Q-2570).
 - `fam.preview` (optional, unset by default) in `profile/ui/companions.toml`: `iwn.preview`'s keys and checks for the
   familiar pages' model areas, in place of `iwn.preview`, with two more optional keys in `light`: `by_height` (float,
   default 0: this many times the model's drawn height is added to `position`'s y) and `support` (bool, default false:

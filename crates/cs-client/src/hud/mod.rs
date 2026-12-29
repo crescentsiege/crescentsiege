@@ -751,6 +751,45 @@ impl Hud {
         self.minimap.observe_party(own, message);
     }
 
+    /// TST-051A item 4 (Q-2386, Q-2364, Q-2569): whether the own blow of an own cast's entry that prints no line of
+    /// its own is taken on the arrival of its `SkillEffect` ([`Self::skill_blows_arrived`]) rather than at its landing
+    /// ([`Self::skill_hit_feedback`]). An unprinted `miss` counts on the frame a hit's damage line would show on: with
+    /// `hud.combat.damage_lines` = `target_hp` that is the `TargetHp` the server sends with the result (HUD-057), on
+    /// its arrival, while the entries' own lines wait for the caster's hit event (SKC-054); with `attack_result` it is
+    /// the entry's own line, at its landing.
+    fn skill_blows_on_arrival(&self) -> bool {
+        self.settings.combat_damage_lines == hud::DamageLines::TargetHp
+    }
+
+    /// TST-051A item 4 (Q-2386, Q-2569): on the arrival of an own cast's `SkillEffect` with `entries`, while the HUD
+    /// traces the own blows, the blows of the entries that print no line of their own, when
+    /// [`Self::skill_blows_on_arrival`]: a `miss` entry under `hud.combat.missed_skills` = false, an hp loss whose line
+    /// is the `TargetHp`'s. The flags are [`Self::skill_hit_feedback`]'s (`damaging`, `periodic`, `projectile`). The
+    /// entries themselves still land as SKC-054 says; their landing takes no second blow for them.
+    pub(crate) fn skill_blows_arrived(
+        &mut self,
+        own: Option<EntityId>,
+        entries: &[crate::session::messages::SkillHit],
+        (damaging, periodic, projectile): (bool, bool, bool),
+    ) {
+        if !self.skill_blows_on_arrival() {
+            return;
+        }
+        let Some(blows) = &mut self.own_blows else {
+            return;
+        };
+        for hit in entries
+            .iter()
+            .filter(|hit| skill_hit_string(&self.settings, hit).is_none())
+        {
+            blows.push(
+                OwnBlow::entry(hit, own, damaging, false)
+                    .ticked(periodic)
+                    .answering(projectile),
+            );
+        }
+    }
+
     pub(crate) fn skill_hit_feedback(
         &mut self,
         ui: &mut WindowManager,
@@ -762,6 +801,7 @@ impl Hud {
     ) {
         self.chat.set_time(now);
         let own = entities.own();
+        let on_arrival = self.skill_blows_on_arrival();
         for hit in entries {
             let name = entities
                 .get(hit.target)
@@ -786,7 +826,11 @@ impl Hud {
                     },
                 ),
             });
-            if let Some(blows) = &mut self.own_blows {
+            // TST-051A item 4 (Q-2569): an entry that prints no line had its blow taken on arrival, if the HUD takes
+            // them there.
+            if let Some(blows) = &mut self.own_blows
+                && (line.is_some() || !on_arrival)
+            {
                 blows.push(
                     OwnBlow::entry(hit, own, damaging, line.is_some())
                         .ticked(periodic)
@@ -2239,6 +2283,83 @@ mod tests {
                 "Wolf takes 8 damage"
             ]
         );
+    }
+
+    /// TST-051A item 4 (Q-2386, Q-2569; SKC-054, HUD-057): while the HUD traces the own blows, the blow of an own
+    /// cast's entry that prints no line of its own is taken on the arrival of its `SkillEffect` when the damage lines
+    /// come from `TargetHp`, and its landing takes no second one; an entry that prints a line, and every entry when the
+    /// damage lines come from the results, is taken at its landing, with its line. For a `miss` entry and an entry
+    /// losing 12 hp: (damage lines, `missed_skills`) → the blows taken on arrival, then at the landing, as (missed,
+    /// printed).
+    #[test]
+    fn tst_051a_q_2386_an_entry_that_prints_no_line_is_taken_on_arrival_under_target_hp_lines() {
+        use cs_profile::engine::hud::DamageLines;
+
+        use crate::session::messages::{SkillHit, SkillHitResult};
+
+        /// The blows the HUD took since the last call, as (missed, printed), each on the wolf and meant to take hp.
+        fn taken(hud: &mut Hud) -> Vec<(bool, bool)> {
+            let blows = std::mem::take(hud.own_blows.as_mut().unwrap());
+            assert!(blows.iter().all(|blow| blow.target == 7 && blow.damaging));
+            blows.iter().map(|blow| (blow.missed, blow.printed)).collect()
+        }
+
+        let miss = SkillHit {
+            result: SkillHitResult::Miss,
+            ..wolf_entry(0)
+        };
+        let entries = [miss, wolf_entry(-12)];
+        for (damage_lines, missed_skills, arrival, landing) in [
+            (
+                DamageLines::TargetHp,
+                false,
+                vec![(true, false), (false, false)],
+                vec![],
+            ),
+            (
+                DamageLines::TargetHp,
+                true,
+                vec![(false, false)],
+                vec![(true, true)],
+            ),
+            (
+                DamageLines::AttackResult,
+                false,
+                vec![],
+                vec![(true, false), (false, true)],
+            ),
+        ] {
+            let mut front = ticking_front();
+            let text = Text {
+                profile: &front.content.profile,
+                catalog: &front.content.strings,
+                language: "en",
+            };
+            let store = &front.world_entities.as_ref().unwrap().store;
+            let hud = front.hud.as_mut().unwrap();
+            hud.own_blows = Some(Vec::new());
+            hud.settings.combat_damage_lines = damage_lines;
+            hud.settings.combat_missed_skills = missed_skills;
+            hud.skill_blows_arrived(Some(1), &entries, (true, false, false));
+            assert_eq!(
+                taken(hud),
+                arrival,
+                "{damage_lines:?}, {missed_skills}: on arrival"
+            );
+            hud.skill_hit_feedback(
+                &mut front.ui.windows,
+                text,
+                store,
+                None,
+                &entries,
+                (true, false, false, 1.0),
+            );
+            assert_eq!(
+                taken(hud),
+                landing,
+                "{damage_lines:?}, {missed_skills}: at the landing"
+            );
+        }
     }
 
     /// SKC-054, HUD-090 (SKS-054): each `SkillEffect` of the own cast prints its damage lines, the over-time ticks the

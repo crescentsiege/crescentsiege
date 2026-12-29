@@ -352,6 +352,7 @@ fn settings_default_and_reject_invalid_values() {
         ("skills", "range_tolerance", "1.0", "21"),
         ("skills", "area_target_radius", "false", "1"),
         ("skills", "area_skip_protected", "false", "1"),
+        ("skills", "whole_point", "false", "1"),
         ("skills", "move_tolerance", "0.1", "3"),
         ("skills", "cooldown_tolerance", "0.0", "2"),
         ("skills", "global_cooldown", "0.0", "11"),

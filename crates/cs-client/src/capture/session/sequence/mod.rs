@@ -9,6 +9,9 @@
 //! or [`DEFAULT_RECORDING_DELAY`]; `--compare <report>` compares an earlier report's CS lines again, playing nothing.
 //! TST-051 (Q-2552): a row whose play leaves a swing uncovered by chance is compared with a play of its sequence with
 //! the swing clips of the row's first take that names them, written as `<line>/<sequence>/replay-<take>/events.toml`.
+//! TST-051 (Q-2562): a row that fails where no take names its swing clips is played again with each order of the
+//! weapon's clips for its swings, at most 16 plays, each written as `<line>/<sequence>/order-<clips>/events.toml`; it
+//! passes when one of them does.
 
 pub mod compare;
 pub mod events;
@@ -28,8 +31,9 @@ use serde::{Deserialize, Serialize};
 
 use self::{
     compare::{
-        DEFAULT_RECORDING_DELAY, DRAW_LATENESS, Difference, MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome,
-        PROJECTILE_EARLINESS, SERVER_ANSWER, SHORT_REST, SPAN_CLOSE_TOLERANCE, START_LATENESS, STEP_LIMIT,
+        BRIEF_REST, DEFAULT_RECORDING_DELAY, DRAW_LATENESS, Difference, HIT_SIDE, MAX_ORDERS,
+        MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome, PROJECTILE_EARLINESS, SERVER_ANSWER, SHORT_REST,
+        SPAN_CLOSE_TOLERANCE, START_LATENESS, STEP_LIMIT, SWING_CLIPS,
     },
     events::{Event, EventFile, FRAME, Run},
     record::{EventRecorder, STEP_WINDOW},
@@ -232,6 +236,86 @@ struct RowReport {
     /// from, when its first play left a swing uncovered.
     #[serde(skip_serializing_if = "Option::is_none")]
     replayed: Option<Replayed>,
+    /// TST-051 (Q-2562): the plays of the sequence with orders of the swing clips, when the row failed and no take
+    /// names its clips: the play the row's verdict and outcome are from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ordered: Option<Ordered>,
+}
+
+/// TST-051 (Q-2562): a row played again with each order of the weapon's swing clips for its swings: "the row passes
+/// when one of them does; the report names that order. When none does, it shows the play with the fewest differences."
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Ordered {
+    /// The clips of the row's swings in the order the row's verdict is from: the first that passed, else the play with
+    /// the fewest differences (the first of equals).
+    clips: Vec<String>,
+    /// Every clip that play fixed from the sequence's start, the row's swings' after the ones its first play drew.
+    played: Vec<String>,
+    passed: bool,
+    /// The row's swings while moving, which keep their one clip in every order.
+    moving: usize,
+    /// The plays compared, stopping at the first that passed; the orders to try (at most 16); and how many there are.
+    tried: usize,
+    orders: usize,
+    all: usize,
+    /// The play's CS line, under the report.
+    events: String,
+    /// The first play's verdict, and its differences.
+    first_status: &'static str,
+    first_differences: usize,
+}
+
+/// TST-051 (Q-2562): what one play of a row with an order of its swings' clips gave.
+#[derive(Debug)]
+enum OrderPlay {
+    /// Its comparison, and where its CS line was written.
+    Compared(Box<Outcome>, String),
+    /// Compared again, the earlier report holds no such play.
+    Missing,
+    Failed(String),
+}
+
+/// TST-051 (Q-2562): the plays of a row with its orders of the clips: the plays compared, and the order (by its index)
+/// and comparison the row's verdict is from: the first that passed, else the one with the fewest differences, the
+/// first of equals. A play that does not run ends the trial with its error.
+#[derive(Debug, Default)]
+struct OrderTrial {
+    tried: usize,
+    passed: bool,
+    best: Option<(usize, Outcome, String)>,
+    failed: Option<String>,
+}
+
+/// TST-051 (Q-2562): plays a row with each of `orders` in turn by `play`, stopping at the first that passes: "the
+/// runner plays it again with each order of the weapon's swing clips for the row's swings, at most 16 plays, and the
+/// row passes when one of them does". A play missing from an earlier report is passed over.
+fn try_orders(orders: &[Vec<String>], mut play: impl FnMut(&[String]) -> OrderPlay) -> OrderTrial {
+    let mut trial = OrderTrial::default();
+    for (index, order) in orders.iter().enumerate() {
+        match play(order) {
+            OrderPlay::Compared(outcome, file) => {
+                trial.tried += 1;
+                let passed = outcome.status == compare::Status::Pass;
+                let fewer = trial
+                    .best
+                    .as_ref()
+                    .is_none_or(|(_, best, _)| outcome.differences.len() < best.differences.len());
+                if passed || fewer {
+                    trial.best = Some((index, *outcome, file));
+                }
+                if passed {
+                    trial.passed = true;
+                    break;
+                }
+            }
+            OrderPlay::Missing => {}
+            OrderPlay::Failed(error) => {
+                trial.failed = Some(error);
+                break;
+            }
+        }
+    }
+    trial
 }
 
 /// TST-051 (Q-2552): a row compared with a play of its sequence with the swing clips of its first take that names
@@ -257,10 +341,24 @@ enum Replay {
 }
 
 /// TST-051 (Q-2552): where a play of the sequence in `folder` with take `run`'s swing clips writes its CS line.
+#[cfg(test)]
 fn replay_file(folder: &str, run: usize) -> PathBuf {
-    Path::new(folder)
-        .join(format!("replay-{run}"))
-        .join("events.toml")
+    play_file(folder, &replay_name(run))
+}
+
+/// TST-051 (Q-2552): the folder of a play with take `run`'s swing clips.
+fn replay_name(run: usize) -> String {
+    format!("replay-{run}")
+}
+
+/// TST-051 (Q-2562): the folder of a play whose own swings are fixed to `clips` from the sequence's start.
+fn order_name(clips: &[String]) -> String {
+    format!("order-{}", clips.concat())
+}
+
+/// TST-051 (Q-2552, Q-2562): where a play of the sequence in `folder` named `name` writes its CS line.
+fn play_file(folder: &str, name: &str) -> PathBuf {
+    Path::new(folder).join(name).join("events.toml")
 }
 
 /// TST-051 (Q-2552): the swing clips `clips` as the indexes the hook gives the own swings: `a` and `b` are the swing
@@ -390,20 +488,20 @@ fn cs_line(file: &Path) -> Result<Vec<Event>> {
     Ok(run.events.clone())
 }
 
-/// TST-051 (Q-2552): the sequence of `row` in the sequences' `root` played again with the own swings' clips fixed to
-/// `asked`'s, in their order (a swing past them draws as always), its CS line written to `out` as
-/// [`replay_file`] says; compared again (`--compare`), the line an earlier report wrote there, if it holds one.
+/// TST-051 (Q-2552, Q-2562): the sequence of `row` in the sequences' `root` played again with the own swings' clips
+/// fixed to `clips`, in their order (a swing past them draws as always), its CS line written to `out` under the play's
+/// `name` ([`play_file`]); compared again (`--compare`), the line an earlier report wrote there, if it holds one.
 /// `source` and `gpu` are the run's, opened on first use.
 fn replay_sequence(
     lines: Lines<'_>,
     (root, out): (&Path, &Path),
     row: &Row,
-    asked: &compare::Replay,
+    (name, clips): (&str, &[String]),
     (source, gpu): (&mut Option<Arc<Content>>, &mut Option<GpuDevice>),
     notes: &mut Vec<String>,
 ) -> Replay {
     let folder = row.folder();
-    let file = replay_file(&folder, asked.run);
+    let file = play_file(&folder, name);
     let events = match lines {
         Lines::Again(earlier) => {
             let saved = earlier.join(&file);
@@ -423,14 +521,7 @@ fn replay_sequence(
             if let Ok(content) = &content {
                 *source = Some(Arc::clone(content));
             }
-            let frames = every.map(|every| {
-                (
-                    out.join(&folder)
-                        .join(format!("replay-{}", asked.run))
-                        .join("frames"),
-                    every,
-                )
-            });
+            let frames = every.map(|every| (out.join(&folder).join(name).join("frames"), every));
             content.and_then(|content| {
                 let id = format!("{}-{}", row.line, row.sequence);
                 let (events, _) = play(
@@ -438,7 +529,7 @@ fn replay_sequence(
                     id,
                     row.view()?,
                     (root, release),
-                    (content, frames, asked.clips.as_slice()),
+                    (content, frames, clips),
                     gpu,
                     notes,
                 )?;
@@ -593,14 +684,16 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
         rows: Vec::new(),
         sequences: Vec::new(),
     };
-    // TST-051 (Q-2552): the plays with a take's swing clips, by sequence and take, each played once for all its rows.
-    let mut replays: BTreeMap<(String, usize), Replay> = BTreeMap::new();
+    // TST-051 (Q-2552, Q-2562): the plays with fixed swing clips, by sequence and play (a take's clips or an order of
+    // them), each played once for all its rows.
+    let mut replays: BTreeMap<(String, String), Replay> = BTreeMap::new();
     for row in rows {
         let played_row = match row.window {
             Some(window) if row.recorded() => played.get(&row.folder()).map(|played| (played, window)),
             _ => None,
         };
         let mut replayed = None;
+        let mut ordered = None;
         let (status, reason, outcome) = match played_row.map(|(played, _)| played) {
             None if !row.recorded() => ("not run", Some("the row is not recorded yet".to_owned()), None),
             None => ("not run", Some("the sequence was not played".to_owned()), None),
@@ -621,16 +714,87 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                 let outcome = compared(events.as_slice());
                 // TST-051 (Q-2552): a swing left uncovered by chance: the play with the clips of the row's first take
                 // that names them counts.
-                match outcome.replay.clone() {
-                    None => (outcome.status.name(), None, Some(outcome)),
-                    Some(asked) => {
-                        let replay = replays.entry((row.folder(), asked.run)).or_insert_with(|| {
+                match (outcome.replay.clone(), outcome.orders.clone()) {
+                    (None, None) => (outcome.status.name(), None, Some(outcome)),
+                    // TST-051 (Q-2562): a failing row whose takes name no swing clip: each order of the clips is
+                    // played until one passes.
+                    (None, Some(orders)) => {
+                        let trial = try_orders(&orders.orders, |order| {
+                            let clips = orders.queue(order);
+                            let name = order_name(&clips);
+                            let replay = replays.entry((row.folder(), name.clone())).or_insert_with(|| {
+                                let mut notes = Vec::new();
+                                let replay = replay_sequence(
+                                    lines,
+                                    (root, out),
+                                    &row,
+                                    (name.as_str(), clips.as_slice()),
+                                    (&mut source, &mut gpu),
+                                    &mut notes,
+                                );
+                                if let Some(sequence) = sequences
+                                    .iter_mut()
+                                    .find(|sequence| sequence.sequence == row.folder())
+                                {
+                                    sequence.notes.append(&mut notes);
+                                }
+                                replay
+                            });
+                            match replay {
+                                Replay::Ran { events, file } => {
+                                    OrderPlay::Compared(Box::new(compared(events.as_slice())), file.clone())
+                                }
+                                Replay::Missing(_) => OrderPlay::Missing,
+                                Replay::Failed(error) => OrderPlay::Failed(error.clone()),
+                            }
+                        });
+                        let failed = trial.failed.map(|error| {
+                            format!(
+                                "the sequence did not play again with an order of the swing clips {}: {error}",
+                                SWING_CLIPS.join(", ")
+                            )
+                        });
+                        match trial.best {
+                            Some((index, again, events)) => {
+                                let clips = orders.orders.get(index).cloned().unwrap_or_default();
+                                ordered = Some(Ordered {
+                                    played: orders.queue(&clips),
+                                    clips,
+                                    moving: orders.moving,
+                                    passed: trial.passed,
+                                    tried: trial.tried,
+                                    orders: orders.orders.len(),
+                                    all: orders.all,
+                                    events,
+                                    first_status: outcome.status.name(),
+                                    first_differences: outcome.differences.len(),
+                                });
+                                (again.status.name(), failed, Some(again))
+                            }
+                            None => (
+                                if failed.is_some() {
+                                    "fail"
+                                } else {
+                                    outcome.status.name()
+                                },
+                                Some(failed.unwrap_or_else(|| {
+                                    "not played again: the earlier report holds no play with an order of the \
+                                     swing clips"
+                                        .to_owned()
+                                })),
+                                Some(outcome),
+                            ),
+                        }
+                    }
+                    (Some(asked), _) => {
+                        let name = replay_name(asked.run);
+                        let replay = replays.entry((row.folder(), name.clone())).or_insert_with(|| {
                             let mut notes = Vec::new();
                             let replay = replay_sequence(
                                 lines,
                                 (root, out),
                                 &row,
-                                &asked,
+                                (name.as_str(), asked.clips.as_slice()),
                                 (&mut source, &mut gpu),
                                 &mut notes,
                             );
@@ -694,6 +858,7 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
             reason,
             outcome,
             replayed,
+            ordered,
         });
     }
     report.sequences = sequences;
@@ -783,7 +948,7 @@ fn play(
                 return Err("a replay's swing clips need the own character in the world".into());
             }
             notes.push(format!(
-                "played again with the own swings' clips {} in their order, then drawn (Q-2552)",
+                "played again with the own swings' clips {} in their order, then drawn (Q-2552, Q-2562)",
                 clips.join(", ")
             ));
         }
@@ -916,8 +1081,63 @@ fn difference_line(difference: &Difference) -> String {
             .map_or_else(String::new, |span| format!(" to {:.3} s", cs + span));
         let _ = write!(
             line,
-            "; from {from}: CS {cs:.3} s{span}, reference {reference:.3} s, limit {limit:.3} s{}",
-            if difference.widened { " (widened)" } else { "" }
+            "; from {from}: CS {cs:.3} s{span}, reference {reference:.3} s, limit {limit:.3} s"
+        );
+        // Q-2560: the takes' range, which CS lies outside of by more than the limit.
+        if let Some([low, high]) = difference.range {
+            let _ = write!(line, "; the takes {low:.3} to {high:.3} s");
+        }
+    }
+    line
+}
+
+/// TST-051 (Q-2562): the summary's line for a row played with orders of the clips: which order passed, or which play
+/// is shown, how many plays were tried of how many orders, and, past 16, which orders those are.
+/// TST-051 (Q-2562): `moving` swings while moving of a row played with each order of the clips.
+fn moving_line(moving: usize) -> String {
+    format!(
+        "its {moving} swings while moving keep their one clip in every order, as there is nothing to try for them"
+    )
+}
+
+fn ordered_line(ordered: &Ordered) -> String {
+    let mut line = format!(
+        "played again with each order of the swing clips {} for its {} swings (Q-2562): {} plays tried of {} orders",
+        SWING_CLIPS.join(", "),
+        ordered.clips.len(),
+        ordered.tried,
+        ordered.orders
+    );
+    if ordered.moving > 0 {
+        let _ = write!(line, "; {}", moving_line(ordered.moving));
+    }
+    if ordered.all > ordered.orders {
+        let _ = write!(
+            line,
+            " (the first {MAX_ORDERS} of {}: counted in base {} with the row's first swing changing fastest, its \
+             later swings keep clip {})",
+            ordered.all,
+            SWING_CLIPS.len(),
+            SWING_CLIPS.first().copied().unwrap_or_default()
+        );
+    }
+    let first = format!(
+        "the first play was {} with {} differences",
+        ordered.first_status, ordered.first_differences
+    );
+    if ordered.passed {
+        let _ = write!(
+            line,
+            "; the order {} passed and counts, {first} ({})",
+            ordered.clips.join(", "),
+            ordered.events
+        );
+    } else {
+        let _ = write!(
+            line,
+            "; none passed, and the play with the fewest differences is shown, the order {}, {first} ({})",
+            ordered.clips.join(", "),
+            ordered.events
         );
     }
     line
@@ -937,11 +1157,14 @@ fn summary(report: &Report) -> String {
          matched input event or the window start; what the server's answer brings ({}) has {:.3} s also after a \
          key, from that key; an event's step is the one whose key went down at most {STEP_WINDOW} s before it.\n\
          Takes (TST-051A item 6, Q-2550): the reference runs are grouped by their own count of every kind, \
-         action_end and action_start included; CS is compared with each group whose counts are its own once its \
-         joins left over (item 7) are out, by that group's times alone, a limit widening to its runs' spread only, \
-         and the row passes when one group passes. When none passes, the row fails with the differences of the \
-         group with the fewest per run compared (the first of equals); when no group has CS's counts, of any \
-         group. Of the groups with CS's counts only those that leave the fewest CS events uncovered are asked \
+         action_end and action_start included, and takes of equal counts are two groups where an action_start or \
+         action_end lies on different sides of an own hit (damage, miss or skill_used) that both show, more than \
+         {HIT_SIDE:.3} s from it in each (Q-2559); CS is compared with each group whose counts are its own once its \
+         joins left over (item 7) are out, by that group's times alone, and the row passes when one group passes. \
+         Where the group's runs differ in a time, CS's must lie between the earliest and the latest of them, or \
+         outside by no more than the limit; no other widening is allowed (TST-051, Q-2560). When none passes, the \
+         row fails with the differences of the group with the fewest per run compared (the first of equals); when \
+         no group has CS's counts, of any group. Of the groups with CS's counts only those that leave the fewest CS events uncovered are asked \
          (Q-2551).\n\
          Joins (TST-051A item 7): where one standing swing follows another on the frame it ends, CS's line has an \
          action_end and an action_start marked join; a join a reference run's line lacks is left out of that run's \
@@ -951,7 +1174,11 @@ fn summary(report: &Report) -> String {
          Short rests (TST-051A item 9, Q-2437): on both sides an action_end and the next action_start less than \
          {SHORT_REST:.3} s apart, as recorded, are taken out and the two actions count as one; a join is item 7's. \
          In CS an action_start before the last action_end's blend has ended, or within {SPAN_CLOSE_TOLERANCE:.3} s \
-         after, is no rest either (Q-2535).\n\
+         after, is no rest either (Q-2535). A rest that only one side shows is no difference while it lasts less \
+         than {BRIEF_REST:.3} s, in a reference run from its action_end, in CS from the end of the blend, to the next \
+         action_start or sit_start: where one side has more ends or starts, such rests are left out of it as item 7's \
+         joins are. A bow's draw cut within {DRAW_LATENESS:.3} s of its start, before it shows, is taken out of CS's \
+         line (Q-2561).\n\
          Windows: an event that names a step is compared in the row whose window holds its step's key, on both \
          sides and whatever its own time; any other event, or one whose key lies in no row's window, in the row \
          whose window holds its time.\n\
@@ -970,7 +1197,10 @@ fn summary(report: &Report) -> String {
          start, its hits up to the next skill_used, cast_started or action_start, its end before that, and the \
          action_start that follows its end without a step; the row is then compared with a play of the sequence \
          with the swing clips of its first reference run that names them, in their order, a swing past them drawn \
-         (TST-051, Q-2552).\n\
+         (TST-051, Q-2552). Where no reference run names its clips and the row fails, it is played again with each \
+         order of the clips {clips} for its swings, at most {MAX_ORDERS} plays, the swings before its own keeping the \
+         clips the first play drew, and passes when one of them does; when none does, the play with the fewest \
+         differences is shown (Q-2562).\n\
          Projectiles (TST-051A item 12, Q-2554): CS's damage, miss or mp_used that answers a ProjectileHit, \
          marked projectile, may come up to {PROJECTILE_EARLINESS:.3} s earlier than its limit allows, never later.\n\
          Recording delay (TST-051A): {:.3} s ({}) taken off every reference time, \
@@ -992,6 +1222,7 @@ fn summary(report: &Report) -> String {
             "matrix" => "the matrix's recording_delay",
             _ => "the default; the matrix gives none",
         },
+        clips = SWING_CLIPS.join(", "),
     );
     if let Some(earlier) = &report.compared_again {
         let _ = writeln!(
@@ -1031,6 +1262,22 @@ fn summary(report: &Report) -> String {
                 replay.run,
                 replay.clips.join(", ")
             );
+        }
+        // TST-051 (Q-2562): the plays with orders of the clips when no take names them.
+        if let Some(ordered) = &row.ordered {
+            let _ = writeln!(text, "  {}", ordered_line(ordered));
+        } else if let Some(orders) = &outcome.orders {
+            let _ = writeln!(
+                text,
+                "  not played again: no reference run names its swing clips; plays with {} orders of the clips {} for \
+                 its {} swings would be tried (Q-2562)",
+                orders.orders.len(),
+                SWING_CLIPS.join(", "),
+                orders.swings
+            );
+            if orders.moving > 0 {
+                let _ = writeln!(text, "  {}", moving_line(orders.moving));
+            }
         }
         let runs = |takes: &[usize]| takes.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
         if outcome.groups.len() > 1 {
@@ -1074,13 +1321,6 @@ fn summary(report: &Report) -> String {
                 event.kind,
                 event.t,
                 event.clip.as_deref().unwrap_or("of its swing")
-            );
-        }
-        for widened in &outcome.widened {
-            let _ = writeln!(
-                text,
-                "  widened limit: {} at {:.3} s, {:.3} s instead of {:.3} s ({})",
-                widened.event, widened.cs_t, widened.limit, widened.base, widened.reason
             );
         }
         for missed in &outcome.missed_frames {
@@ -1502,6 +1742,210 @@ mod tests {
         let (report, _) = read();
         assert_eq!(report["rows"][0]["status"], "fail", "{report}");
         assert_eq!(report["rows"][0]["replayed"]["first_status"], "pass");
+    }
+
+    /// TST-051 (Q-2562): a comparison with `differences` CS damage lines a take lacks; none passes.
+    fn with_differences(differences: usize) -> Outcome {
+        let cs: Vec<Event> = (0..differences)
+            .map(|index| Event::new(1.0 + index as f64, "damage"))
+            .collect();
+        compare::compare(&cs, &[Run::default()], [0.0, 10.0], &[])
+    }
+
+    /// TST-051 (Q-2562): "the runner plays it again with each order of the weapon's swing clips for the row's swings,
+    /// at most 16 plays, and the row passes when one of them does; ... When none does, it shows the play with the
+    /// fewest differences." With the play stubbed: the orders are played in turn and the first that passes ends the
+    /// trial; with none passing, the play with the fewest differences is kept, the first of equals; a play missing
+    /// from an earlier report is passed over, and one that does not run ends the trial.
+    #[test]
+    fn tst_051_q_2562_the_orders_are_played_in_turn_until_one_passes() {
+        let orders = compare::ClipOrders::new(Vec::new(), 2).orders;
+        let mut played = Vec::new();
+        let trial = try_orders(&orders, |order| {
+            played.push(order.concat());
+            let differences = if order == ["a", "b"] { 0 } else { 2 };
+            OrderPlay::Compared(Box::new(with_differences(differences)), order_name(order))
+        });
+        assert_eq!(played, ["aa", "ba", "ab"]);
+        assert!(trial.passed);
+        assert_eq!(trial.tried, 3);
+        let (index, outcome, file) = trial.best.unwrap();
+        assert_eq!((index, file.as_str()), (2, "order-ab"));
+        assert_eq!(outcome.status, compare::Status::Pass);
+        let counts = [3, 1, 2, 1];
+        let trial = try_orders(&orders, |order| {
+            let at = orders.iter().position(|known| known == order).unwrap();
+            OrderPlay::Compared(Box::new(with_differences(counts[at])), String::new())
+        });
+        assert_eq!((trial.tried, trial.passed), (4, false));
+        assert_eq!(
+            trial
+                .best
+                .map(|(index, outcome, _)| (index, outcome.differences.len())),
+            Some((1, 1))
+        );
+        let trial = try_orders(&orders, |order| match order.concat().as_str() {
+            "aa" => OrderPlay::Missing,
+            "ba" => OrderPlay::Compared(Box::new(with_differences(1)), String::new()),
+            _ => OrderPlay::Failed("no adapter".to_owned()),
+        });
+        assert_eq!((trial.tried, trial.passed), (1, false));
+        assert_eq!(trial.failed.as_deref(), Some("no adapter"));
+        assert_eq!(trial.best.map(|(index, ..)| index), Some(1));
+    }
+
+    /// TST-051 (Q-2562): compared again, a row that fails where its take names no swing clip is compared with the
+    /// earlier report's plays with each order of the clips for its two swings, in turn: `a, a` fails as the first play
+    /// did, `b, a` passes and counts, and `b, b` after it is never read, as the trial stops at the first that passes.
+    /// The summary names the order and the plays tried. Without `b, a` the row passes by `b, b`, the missing orders
+    /// passed over; with `a, a` alone it fails and shows that play; with none it keeps the first play's verdict and says
+    /// so.
+    #[test]
+    fn tst_051_q_2562_a_row_is_played_with_each_order_of_the_clips_until_one_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let folder = root.join("dagger/swing");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            root.join("matrix.toml"),
+            "[matrix]\nversion = 1\nrecording_delay = 0.067\n\
+             [[row]]\nid = 'one'\nline = 'dagger'\nsequence = 'swing'\nwindow = [0, 5]\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("start.toml"),
+            "[session.start.character]\nrace = 1\nclass = 1\nlevel = 2\nzone = 1\nposition = [5, 0, 5]\nheading = 0\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("steps.toml"),
+            "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("events.toml"),
+            "version = 1\n[[run]]\nevents = [\n  { t = 1.07, kind = 'attack_on', step = 0 },\n  \
+             { t = 1.07, kind = 'action_start', step = 0 },\n  { t = 1.5, kind = 'damage' },\n  \
+             { t = 2.0, kind = 'action_end' },\n  { t = 2.4, kind = 'action_start' },\n  \
+             { t = 2.8, kind = 'damage' },\n  { t = 3.3, kind = 'action_end' },\n]\n",
+        )
+        .unwrap();
+        let swings = |first: &str, second: &str, damage: f64| {
+            vec![
+                Event::new(1.0, "attack_on").with_step(0),
+                Event::new(1.0, "action_start").with_step(0).with_clip(first),
+                Event::new(1.433, "damage"),
+                Event::new(1.933, "action_end").with_until(2.0),
+                Event::new(2.333, "action_start").with_clip(second),
+                Event::new(damage, "damage"),
+                Event::new(3.233, "action_end").with_until(3.3),
+            ]
+        };
+        let earlier = dir.path().join("earlier");
+        write_events(
+            &earlier.join("dagger/swing/events.toml"),
+            &swings("a", "a", 2.533),
+        )
+        .unwrap();
+        let order = |clips: &str| earlier.join(play_file("dagger/swing", &format!("order-{clips}")));
+        write_events(&order("aa"), &swings("a", "a", 2.533)).unwrap();
+        write_events(&order("ba"), &swings("b", "a", 2.733)).unwrap();
+        write_events(&order("bb"), &swings("b", "b", 2.733)).unwrap();
+        let again = |out: &str| -> (bool, serde_json::Value, String) {
+            let out = dir.path().join(out);
+            let passed = compare_again(&root, &earlier, &out, None).unwrap();
+            (
+                passed,
+                serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap(),
+                fs::read_to_string(out.join("summary.txt")).unwrap(),
+            )
+        };
+        let (passed, report, summary) = again("first");
+        let row = &report["rows"][0];
+        assert!(passed, "{report}");
+        assert_eq!(row["status"], "pass", "{report}");
+        let ordered = &row["ordered"];
+        assert_eq!(ordered["clips"], serde_json::json!(["b", "a"]), "{report}");
+        assert_eq!(ordered["played"], serde_json::json!(["b", "a"]));
+        assert_eq!(
+            (ordered["tried"].as_u64(), ordered["orders"].as_u64()),
+            (Some(2), Some(4))
+        );
+        assert_eq!(ordered["passed"], true);
+        assert_eq!(ordered["first_status"], "fail");
+        assert_eq!(ordered["first_differences"], 1);
+        assert!(
+            summary.contains(
+                "played again with each order of the swing clips a, b for its 2 swings (Q-2562): 2 plays tried of \
+                 4 orders; the order b, a passed and counts"
+            ),
+            "{summary}"
+        );
+        let out = dir.path().join("first");
+        assert!(out.join(play_file("dagger/swing", "order-ba")).is_file());
+        assert!(!out.join(play_file("dagger/swing", "order-bb")).is_file());
+        fs::remove_file(order("ba")).unwrap();
+        let (passed, report, _) = again("second");
+        assert!(passed, "{report}");
+        assert_eq!(
+            report["rows"][0]["ordered"]["clips"],
+            serde_json::json!(["b", "b"])
+        );
+        assert_eq!(report["rows"][0]["ordered"]["tried"], 2);
+        fs::remove_file(order("bb")).unwrap();
+        let (passed, report, summary) = again("third");
+        assert!(!passed);
+        let row = &report["rows"][0];
+        assert_eq!(row["status"], "fail", "{report}");
+        assert_eq!(row["ordered"]["clips"], serde_json::json!(["a", "a"]));
+        assert_eq!(row["ordered"]["passed"], false);
+        assert!(
+            summary
+                .contains("none passed, and the play with the fewest differences is shown, the order a, a"),
+            "{summary}"
+        );
+        fs::remove_file(order("aa")).unwrap();
+        let (passed, report, summary) = again("fourth");
+        assert!(!passed);
+        let row = &report["rows"][0];
+        assert_eq!(row["status"], "fail", "{report}");
+        assert!(row.get("ordered").is_none(), "{report}");
+        assert_eq!(
+            row["reason"],
+            "not played again: the earlier report holds no play with an order of the swing clips"
+        );
+        assert!(
+            summary.contains("not played again: no reference run names its swing clips; plays with 4 orders"),
+            "{summary}"
+        );
+    }
+
+    /// TST-051 (Q-2562): past 16 orders the summary says which 16 were tried, as the spec does not.
+    #[test]
+    fn tst_051_q_2562_the_summary_says_which_16_orders_of_more_were_tried() {
+        let clips = |clip: &str| vec![clip.to_owned(); 5];
+        let ordered = Ordered {
+            clips: clips("a"),
+            played: clips("a"),
+            moving: 0,
+            passed: false,
+            tried: 16,
+            orders: 16,
+            all: 32,
+            events: "dagger/swing/order-aaaaa/events.toml".to_owned(),
+            first_status: "fail",
+            first_differences: 2,
+        };
+        let line = ordered_line(&ordered);
+        assert!(
+            line.contains(
+                "16 plays tried of 16 orders (the first 16 of 32: counted in base 2 with the row's first swing \
+                 changing fastest, its later swings keep clip a); none passed"
+            ),
+            "{line}"
+        );
+        let all = ordered_line(&Ordered { all: 16, ..ordered });
+        assert!(!all.contains("the first 16"), "{all}");
     }
 
     /// The steps of a `steps.toml`'s `[[step]]` tables, one table's keys per entry.

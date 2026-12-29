@@ -237,6 +237,11 @@ pub(super) fn register_profile(schema: &mut ProfileSchema) -> Result<(), Registe
             "Skip protected entities in area selection.",
         ),
         (
+            "skills.whole_point",
+            false,
+            "Drop the fraction of an accepted aim point's x and z, toward 0 (SKS-050).",
+        ),
+        (
             "skills.miss_resets_cooldown",
             false,
             "Reset a skill cooldown on a miss.",

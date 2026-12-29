@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-use super::{checks, distance, flight::Flight, persistence::Clock, seconds, ticks_from};
+use super::{checks, distance, flight::Flight, persistence::Clock, seconds, settings::Settings, ticks_from};
 
 #[derive(Debug)]
 pub(crate) enum Request {
@@ -69,18 +69,20 @@ pub(super) enum ExtraCast {
 }
 
 impl Input {
-    /// The cast of an item use; `item_place` as [`Self::item_place`].
+    /// The cast of an item use; `item_place` as [`Self::item_place`]. Its aim point is settled
+    /// here, once, as a `SkillCast`'s (SKS-050, Q-2570).
     pub(in crate::zone) fn item(
         skill: u32,
         item: u32,
         item_place: Option<ItemPlace>,
         input: &ItemUse,
+        settings: &Settings,
     ) -> Self {
         Self {
             skill,
             seq: None,
             target: input.target,
-            point: input.point,
+            point: input.point.map(|point| settings.accepted_point(point)),
             status: input.status,
             power: None,
             item: Some(item),
@@ -246,11 +248,15 @@ impl Zone {
                 {
                     return;
                 }
+                // SKS-050 (Q-2570): the aim point is settled once, here: the held skill (SKS-039),
+                // the range test, the flight, the landing, the area and every message use it.
                 let input = Input {
                     skill: input.skill,
                     seq: Some(input.seq),
                     target: input.target,
-                    point: input.point,
+                    point: input
+                        .point
+                        .map(|point| self.simulation.skills.accepted_point(point)),
                     power: input.power,
                     status: input.status,
                     item: None,

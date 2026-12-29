@@ -4,6 +4,12 @@
 //! TST-051A item 6 (Q-2550): the takes are grouped by their own counts, and CS passes when it is like one group.
 //! TST-051 (Q-2552): a swing whose clip no take plays is left uncovered with what only its clip's length decides, and
 //! the row names the take whose clips a replay plays.
+//! TST-051 (Q-2560): where the takes differ in a time, CS's lies between the earliest and the latest of them, or
+//! outside by no more than the limit; no other widening is allowed.
+//! TST-051 (Q-2562): a row that fails where no take names its swing clips names the orders of the clips to play it in.
+//! TST-051A item 6 (Q-2559): takes of equal counts part where an action's start or end lies on different sides of an
+//! own hit. Item 9 (Q-2561): a rest under 0.2 s that one side alone shows, and a bow's draw cut before it shows, need
+//! no pair.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,6 +37,9 @@ pub const START_LATENESS: f64 = 0.13;
 /// TST-051A item 3 (Q-2383): [`START_LATENESS`] for CS's `action_start` of a bow's shot by a skill's key (`draw`):
 /// the draw begins nearly still for longer. A shot of the bow's auto-attack has [`START_LATENESS`].
 pub const DRAW_LATENESS: f64 = 0.23;
+/// TST-051A item 9 (Q-2561, Q-2568): a bow's draw cut within this of its start, before it shows, needs no pair: item 3's
+/// [`DRAW_LATENESS`] and the frame on which the cut falls.
+pub const CUT_DRAW: f64 = 0.25;
 /// TST-051A item 10 (Q-2540): how much earlier than the reference's CS's `damage` of a periodic tick of an effect over
 /// time (`periodic`) may come, the limit included: the reference client notices a due tick up to 0.2 s late. A later
 /// one has the limit alone.
@@ -38,6 +47,20 @@ pub const PERIODIC_EARLINESS: f64 = 0.2;
 /// TST-051A item 12 (Q-2554): how much earlier than TST-051 allows CS's `damage`, `miss` or `mp_used` that answers
 /// a `ProjectileHit` (`projectile`) may come, on top of the limit: two frames. A later one has the limit alone.
 pub const PROJECTILE_EARLINESS: f64 = 2.0 * FRAME;
+/// TST-051A item 9 (Q-2561): "A rest that only one side shows is no difference while it lasts less than 0.2 s", on the
+/// reference's side from its `action_end`, "in CS from the close of the span, to the next `action_start` or
+/// `sit_start`: the last frames of the blend look like the stance."
+pub const BRIEF_REST: f64 = 0.2;
+/// TST-051A item 6 (Q-2559): how far from an own hit an action's start or end must lie in each of two takes, on
+/// different sides of it, for takes with equal counts to be two groups: "more than 0.1 s from it in each".
+pub const HIT_SIDE: f64 = 0.1;
+/// TST-051A item 6 (Q-2559): the own hits, by their pairing key ([`Event::key`]): "`damage`, `miss` or `skill_used`".
+const OWN_HITS: [&str; 2] = ["damage", "skill_used"];
+/// TST-051 (Q-2562): the weapon's swing clips, as CS's line names them: the first and the second clip the swing's
+/// binding row gives ([`super::CLIP_MAPPING`]).
+pub const SWING_CLIPS: [&str; 2] = ["a", "b"];
+/// TST-051 (Q-2562): "at most 16 plays" of a row with the orders of its swings' clips.
+pub const MAX_ORDERS: usize = 16;
 
 /// A row's verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -86,7 +109,10 @@ pub struct Difference {
     pub from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
-    pub widened: bool,
+    /// TST-051 (Q-2560): a timing difference's reference measures over the takes compared, the earliest and the
+    /// latest, where more than one take is compared: CS's lies outside them on one side by more than the limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<[f64; 2]>,
     /// A `message` difference's text on each side, CS's then the reference run's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<[Option<String>; 2]>,
@@ -97,16 +123,6 @@ pub struct Difference {
     /// A `count` difference's times on each side, CS's then the reference run's, in the line's order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub times: Option<[Vec<f64>; 2]>,
-}
-
-/// An event whose limit widened to the reference runs' own spread.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Widened {
-    pub event: String,
-    pub cs_t: f64,
-    pub base: f64,
-    pub limit: f64,
-    pub reason: String,
 }
 
 /// A reference run that missed frames: used, and its events named.
@@ -127,7 +143,6 @@ pub struct Outcome {
     /// CS's events of a swing whose clip no reference run's same swing plays: its start, hits and end, and the start
     /// that follows its end without naming a step (TST-051, Q-2552).
     pub not_covered: Vec<Event>,
-    pub widened: Vec<Widened>,
     pub missed_frames: Vec<MissedFrames>,
     /// The number of reference runs (takes).
     pub runs: usize,
@@ -144,6 +159,10 @@ pub struct Outcome {
     /// swing clips of the row's first take that names them, in their order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<Replay>,
+    /// TST-051 (Q-2562): where the row fails and no take names its swing clips, the orders of the weapon's clips for
+    /// the row's swings that the runner plays it with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orders: Option<ClipOrders>,
 }
 
 /// TST-051 (Q-2552): a play of the sequence with a take's swing clips: the take (from 1), and the clips its swings
@@ -152,6 +171,68 @@ pub struct Outcome {
 pub struct Replay {
     pub run: usize,
     pub clips: Vec<String>,
+}
+
+/// TST-051 (Q-2562): "Where no take names its clips and the row fails, the runner plays it again with each order of
+/// the weapon's swing clips for the row's swings, at most 16 plays, and the row passes when one of them does; the
+/// report names that order." The weapon's clips are [`SWING_CLIPS`]. A play fixes the own swings' clips from the
+/// sequence's start ([`ClipOrders::queue`]): CS's swings before the row's keep the clips its first play drew, the row's
+/// take the order's, and a swing past them is drawn as always. A swing while moving ([`Event::moving_swing`]) has a
+/// single clip, the same for every weapon, so there is nothing to try for it: it takes no part in the orders, and the
+/// replay hook gives it none of the clips (cs-world's `fix_own_swing_clips`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClipOrders {
+    /// The clips CS's first play drew for its own standing swings before the row's, in their order.
+    pub before: Vec<String>,
+    /// The row's swings whose clip is tried: CS's standing swings that name a clip from the first to the last in the
+    /// row's window.
+    pub swings: usize,
+    /// The row's swings while moving, which play their one clip in every order, for the summary.
+    pub moving: usize,
+    /// How many orders there are: the number of clips to the power of the row's swings (at most `usize::MAX`).
+    pub all: usize,
+    /// The orders played, each the clips of the row's swings in their order: all of them, or where there are more
+    /// than [`MAX_ORDERS`], the first 16. The spec does not say which 16; they are counted in base 2 with the row's
+    /// first swing changing fastest, so every order of its first four swings is tried and the later swings keep the
+    /// first clip.
+    pub orders: Vec<Vec<String>>,
+}
+
+impl ClipOrders {
+    /// The orders of the weapon's [`SWING_CLIPS`] for `swings` swings after the clips `before`, at most [`MAX_ORDERS`]
+    /// of them: order `n` gives swing `i` (from 0) the clip at digit `i` of `n` in base 2, the first swing changing
+    /// fastest.
+    pub fn new(before: Vec<String>, swings: usize) -> Self {
+        let clips = SWING_CLIPS.len();
+        let all = (0..swings)
+            .try_fold(1_usize, |all, _| all.checked_mul(clips))
+            .unwrap_or(usize::MAX);
+        let orders = (0..all.min(MAX_ORDERS))
+            .map(|number| {
+                let mut rest = number;
+                (0..swings)
+                    .map(|_| {
+                        let clip = SWING_CLIPS.get(rest % clips).copied().unwrap_or_default();
+                        rest /= clips;
+                        clip.to_owned()
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            before,
+            swings,
+            moving: 0,
+            all,
+            orders,
+        }
+    }
+
+    /// The clips a play with `order` fixes from the sequence's start, one for each standing swing: the swings' before
+    /// the row's, then the order's. A swing while moving takes none.
+    pub fn queue(&self, order: &[String]) -> Vec<String> {
+        self.before.iter().chain(order).cloned().collect()
+    }
 }
 
 /// TST-051A item 6: the take named when no group holds CS's count of every kind: the first of the group shown, with
@@ -199,7 +280,6 @@ struct Judged {
     /// The events those takes' counts differ from CS's by.
     counted: usize,
     differences: Vec<Difference>,
-    widened: Vec<Widened>,
     /// CS's events not covered: every take compared leaves them out, as a swing's whose clip its same swing does not
     /// play or as a join left over, and one as the former.
     uncovered: BTreeSet<usize>,
@@ -261,40 +341,11 @@ fn within(events: &[Event], window: [f64; 2], windows: &[[f64; 2]], steps: &[f64
     kept
 }
 
-/// A swing: an `action_start` that names its clip, with its damage or miss lines and its `action_end` (the events up
-/// to the next `action_start`), by their indexes in the line.
+/// A swing: an `action_start` that names its clip, with what only its clip's length decides ([`chanced`]), by their
+/// indexes in the line.
 struct Swing {
     clip: Option<String>,
     members: Vec<usize>,
-}
-
-/// The swings of `events`, each event with its index in the line, in the line's order.
-fn swings<'a>(events: impl IntoIterator<Item = (usize, &'a Event)>) -> Vec<Swing> {
-    let mut swings: Vec<Swing> = Vec::new();
-    let mut open = false;
-    for (index, event) in events {
-        match event.kind.as_str() {
-            "action_start" => {
-                open = event.clip.is_some();
-                if open {
-                    swings.push(Swing {
-                        clip: event.clip.clone(),
-                        members: vec![index],
-                    });
-                }
-            }
-            "damage" | "miss" | "action_end" if open => {
-                if let Some(swing) = swings.last_mut() {
-                    swing.members.push(index);
-                }
-                if event.kind == "action_end" {
-                    open = false;
-                }
-            }
-            _ => {}
-        }
-    }
-    swings
 }
 
 /// TST-051 (Q-2552): the kinds before the next of which a swing's hits come.
@@ -308,7 +359,7 @@ const AFTER_SWING: [&str; 3] = ["skill_used", "cast_started", "action_start"];
 /// of its own, the joined action's end is the next action's, and the shots of that action (after their `skill_used`)
 /// are not its hits. The start that follows its end is the bound itself when it names no step; another bound (a
 /// `skill_used` before it, or a start that names a step) leaves none. A swing starts at each `action_start` that names
-/// its clip, as for [`swings`], so the two give the swings in the same order.
+/// its clip.
 fn chanced<'a>(events: impl IntoIterator<Item = (usize, &'a Event)>) -> Vec<Swing> {
     let mut swings: Vec<Swing> = Vec::new();
     // The open swing's state: whether its end has come.
@@ -443,14 +494,16 @@ fn of_kind<'a>(entries: &[(usize, &'a Event)], kind: &str) -> Entries<'a> {
         .collect()
 }
 
-/// TST-051A item 7 (Q-2392): one way through CS's ends and starts while the joins left over are chosen: its pairs
-/// outside their limits, the time they lie outside them, the joins it leaves out (by their order in the line), and
-/// the pairs caused by input it has made ([`Input`]), which later events are measured from.
+/// TST-051A items 7 and 9 (Q-2392, Q-2561): one way through one side's ends and starts while the events left over are
+/// chosen: its pairs outside their limits, the time they lie outside them, the groups it leaves out (by their order),
+/// how many ends and starts those are, and the pairs caused by input it has made ([`Input`]), which later events are
+/// measured from.
 #[derive(Clone, Debug, Default)]
 struct Path {
     outside: usize,
     off: f64,
     dropped: Vec<usize>,
+    counts: [usize; 2],
     inputs: Vec<Input>,
 }
 
@@ -466,77 +519,193 @@ impl Path {
 }
 
 /// Puts `path` at `at` of `paths` unless the one there pairs as well: of equals, the first offered stays.
-fn offer(paths: &mut [Option<Path>], at: usize, path: Path) {
-    if let Some(slot) = paths.get_mut(at)
-        && slot.as_ref().is_none_or(|known| path.better(known))
-    {
-        *slot = Some(path);
+fn offer(paths: &mut BTreeMap<[usize; 2], Path>, at: [usize; 2], path: Path) {
+    match paths.entry(at) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(path);
+        }
+        std::collections::btree_map::Entry::Occupied(mut slot) => {
+            if path.better(slot.get()) {
+                slot.insert(path);
+            }
+        }
     }
 }
 
-/// TST-051A item 7 (Q-2392): the CS joins of `ours` left over once CS's ends and starts are paired with the reference
-/// run `theirs`'s like any other end and start (items 2 and 3), as the indexes of their two events. Only these are
-/// dropped from the take's comparison and its item 6 counts; a join is never dropped before the pairing. A join is CS's
-/// `action_end` and the `action_start` on its frame, both marked `join`, and a take shows some joins and not others.
+/// Which side's events [`left_over`] leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Cs,
+    Reference,
+}
+
+/// A group of one side's events that is left over whole or not at all, by their indexes in the side's line: an
+/// `action_end` and the `action_start` after it, or an `action_end` alone where a `sit_start` follows it.
+type Optional = [Option<usize>; 2];
+
+/// TST-051A items 7 and 9: CS's events of `ours` (each with its index in CS's line) that may be left over where a take
+/// lacks them. Item 7 (Q-2369): each join, an `action_end` and the `action_start` on its frame, both marked `join`.
+/// Item 9 (Q-2561): each rest that lasts less than [`BRIEF_REST`] "in CS from the close of the span", the end's
+/// `until` (its frame without one), "to the next `action_start` or `sit_start`": its end and its start, or its end
+/// alone before a `sit_start`, which stays the sit's. A join is no such rest.
+fn cs_optional(ours: &[(usize, &Event)]) -> Vec<Optional> {
+    let mut groups: Vec<Optional> = Vec::new();
+    for &(end, event) in ours
+        .iter()
+        .filter(|(_, event)| event.kind == "action_end" && event.join)
+    {
+        if let Some(&(start, _)) = ours.iter().find(|&&(at, start)| {
+            start.kind == "action_start"
+                && start.join
+                && (start.t - event.t).abs() < 1e-9
+                && !groups.iter().any(|group| group[1] == Some(at))
+        }) {
+            groups.push([Some(end), Some(start)]);
+        }
+    }
+    let close = |event: &Event| event.until.unwrap_or(event.t);
+    groups.extend(brief_rests(ours, close));
+    groups
+}
+
+/// TST-051A item 9 (Q-2561): the rests of `entries` (a side's events, each with its index in its line) that last less
+/// than [`BRIEF_REST`] from `close` of their `action_end` to the next action event when that is an `action_start` or a
+/// `sit_start`: the end and the start, or the end alone before a `sit_start`. Neither event may be a CS join (item 7).
+fn brief_rests(entries: &[(usize, &Event)], close: impl Fn(&Event) -> f64) -> Vec<Optional> {
+    let mut lined: Vec<(usize, &Event)> = entries.to_vec();
+    // By time, an end before a start of the same time, the line's order otherwise (the sort is stable).
+    lined.sort_by(|(_, a), (_, b)| {
+        a.t.total_cmp(&b.t)
+            .then_with(|| (a.kind == "action_start").cmp(&(b.kind == "action_start")))
+    });
+    let mut rests = Vec::new();
+    for (at, &(end, event)) in lined.iter().enumerate() {
+        if event.kind != "action_end" || event.join {
+            continue;
+        }
+        let next =
+            lined.get(at + 1..).unwrap_or_default().iter().find(|(_, later)| {
+                matches!(later.kind.as_str(), "action_start" | "action_end" | "sit_start")
+            });
+        if let Some(&(start, later)) = next
+            && !later.join
+            && later.kind != "action_end"
+            && later.t - close(event) < BRIEF_REST - REST_TOLERANCE
+        {
+            rests.push([Some(end), (later.kind == "action_start").then_some(start)]);
+        }
+    }
+    rests
+}
+
+/// TST-051A item 9 (Q-2561): a reference run's `events` as recorded, item 9's rests under 0.1 s already out, with each
+/// rest under [`BRIEF_REST`] on the reference's side, "from its `action_end`" to the next `action_start` or `sit_start`,
+/// marked ([`Event::brief_rest`]) on its end and its start, before the recording's delay moves either.
+fn marked_brief_rests(events: &[Event]) -> Vec<Event> {
+    let entries: Vec<(usize, &Event)> = events.iter().enumerate().collect();
+    let mut marks: BTreeMap<usize, usize> = BTreeMap::new();
+    for (number, rest) in brief_rests(&entries, |event| event.t).into_iter().enumerate() {
+        marks.extend(rest.into_iter().flatten().map(|index| (index, number)));
+    }
+    events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| Event {
+            brief_rest: marks.get(&index).copied(),
+            ..event.clone()
+        })
+        .collect()
+}
+
+/// TST-051A item 9 (Q-2561): the marked rests of a take's line in the window `theirs` ([`marked_brief_rests`]), each by
+/// the indexes of its end and its start that the window holds.
+fn reference_optional(theirs: &[(usize, &Event)]) -> Vec<Optional> {
+    let mut rests: BTreeMap<usize, Optional> = BTreeMap::new();
+    for &(index, event) in theirs {
+        if let Some(number) = event.brief_rest {
+            let rest = rests.entry(number).or_default();
+            match event.kind.as_str() {
+                "action_end" => rest[0] = Some(index),
+                "action_start" => rest[1] = Some(index),
+                _ => {}
+            }
+        }
+    }
+    rests.into_values().collect()
+}
+
+/// TST-051A items 7 and 9 (Q-2392, Q-2561): the events of `side` left over once CS's ends and starts (`ours`) are
+/// paired with the reference run `theirs`'s like any other end and start (items 2 and 3), as their indexes in that
+/// side's line. They are of `groups` ([`cs_optional`] on CS's side: its joins and its rests under 0.2 s;
+/// [`reference_optional`] on the take's: its rests under 0.2 s), and only these are dropped from the take's
+/// comparison and its item 6 counts; a group is never dropped before the pairing, and is left over whole.
 ///
-/// Where CS has `n` more ends and `n` more starts than the take, `n` joins are left over: those whose leaving out lets
-/// the rest pair, first with first within the kind (item 4), with the fewest pairs outside their limits and then the
-/// least time outside them; of equals, the later joins are the ones left over (the reading of item 7 the comparison
-/// takes, Q-2392: item 7 says which joins are dropped, not how to choose among them). A join is left over whole, its
-/// end and start together. A pair is measured as the comparison measures it ([`Measure::of`]: from its step's key in
-/// `steps`, else from the last pair caused by input before it, of any kind, or the window start `from`). None is left
-/// over where the take has as many ends or as many starts as CS, or more, so a reference end and start with no CS join
-/// near them stay a difference; where leaving out joins cannot make both counts CS's, as many are left over as the
-/// smaller excess allows. The swings are matched by their clips only after this (TST-051), so the choice reads times
-/// alone.
-fn leftover_joins(
+/// Where `side` has more ends or more starts than the other, as many of its ends and starts are left over as its
+/// groups allow without leaving it fewer than the other: those whose leaving out lets the rest pair, first with first
+/// within the kind (item 4), with the fewest pairs outside their limits and then the least time outside them; of
+/// equals, the later groups are the ones left over (the reading of item 7 the comparison takes, Q-2392: item 7 says
+/// which joins are dropped, not how to choose among them). A pair is measured as the comparison measures it
+/// ([`Measure::of`]: from its step's key in `steps`, else from the last pair caused by input before it, of any kind,
+/// or the window start `from`). None is left over where `side` has as many ends and as many starts as the other, or
+/// fewer, so a rest the other side shows too is paired and compared, and a reference end and start under 0.2 s apart
+/// with no CS join near them are no difference only as a rest CS lacks (Q-2561). The swings are matched by their clips
+/// only after this (TST-051), so the choice reads times alone.
+fn left_over(
     run: usize,
-    ours: &[(usize, &Event)],
-    theirs: &[(usize, &Event)],
+    side: Side,
+    [ours, theirs]: [&[(usize, &Event)]; 2],
+    groups: &[Optional],
     from: f64,
     steps: &[f64],
 ) -> BTreeSet<usize> {
-    /// A step of the walk through CS's action events in time order: an end or a start by its kind (its index in
-    /// [`ACTIONS`]) and its place among CS's events of the kind, or a join by its order.
+    /// A step of the walk through the side's action events in time order: an end or a start by its kind (its index in
+    /// [`ACTIONS`]) and its place among the side's events of the kind, or a group by its order.
     enum Item {
         One(usize, usize),
-        Join(usize),
+        Group(usize),
     }
     let cs = ACTIONS.map(|kind| of_kind(ours, kind));
     let reference = ACTIONS.map(|kind| of_kind(theirs, kind));
-    let [cs_ends, cs_starts] = &cs;
-    // Each join by the places of its end among CS's ends and of its start among its starts.
-    let mut joins: Vec<[usize; 2]> = Vec::new();
-    for (end, (_, event)) in cs_ends.iter().enumerate().filter(|(_, (_, event))| event.join) {
-        if let Some(start) = cs_starts
-            .iter()
-            .position(|(_, start)| start.join && (start.t - event.t).abs() < 1e-9)
-            && !joins.iter().any(|&[_, known]| known == start)
-        {
-            joins.push([end, start]);
-        }
-    }
-    let more = |kind: usize| {
-        let counted = cs.get(kind).map_or(0, Vec::len);
-        counted.saturating_sub(reference.get(kind).map_or(0, Vec::len))
+    let (leaving, other) = match side {
+        Side::Cs => (&cs, &reference),
+        Side::Reference => (&reference, &cs),
     };
-    let left_over = more(0).min(more(1)).min(joins.len());
-    if left_over == 0 {
+    // Each group by the places of its end among the side's ends and of its start among its starts.
+    let place = |kind: usize, index: Option<usize>| {
+        index.and_then(|index| leaving.get(kind)?.iter().position(|&(at, _)| at == index))
+    };
+    let groups: Vec<[Option<usize>; 2]> = groups
+        .iter()
+        .map(|&[end, start]| [place(0, end), place(1, start)])
+        .filter(|group| group.iter().any(Option::is_some))
+        .collect();
+    let more = |kind: usize| {
+        let counted = leaving.get(kind).map_or(0, Vec::len);
+        counted.saturating_sub(other.get(kind).map_or(0, Vec::len))
+    };
+    let most = [more(0), more(1)];
+    if groups.is_empty() || most == [0, 0] {
         return BTreeSet::new();
     }
     let mut items: Vec<(f64, Item)> = Vec::new();
-    for (kind, entries) in cs.iter().enumerate() {
-        for (place, (_, event)) in entries.iter().enumerate() {
-            match joins.iter().position(|join| join.get(kind) == Some(&place)) {
-                Some(join) if kind == 0 => items.push((event.t, Item::Join(join))),
+    for (kind, entries) in leaving.iter().enumerate() {
+        for (at, (_, event)) in entries.iter().enumerate() {
+            match groups
+                .iter()
+                .position(|group| group.get(kind).copied().flatten() == Some(at))
+            {
+                // A group is walked at its end, or at its start when the window holds no end of it.
+                Some(group) if kind == 0 || groups.get(group).is_some_and(|group| group[0].is_none()) => {
+                    items.push((event.t, Item::Group(group)));
+                }
                 Some(_) => {}
-                None => items.push((event.t, Item::One(kind, place))),
+                None => items.push((event.t, Item::One(kind, at))),
             }
         }
     }
     // A stable sort: of one time, the ends come first.
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // The pairs caused by input of the other kinds, which leaving out a join does not change.
+    // The pairs caused by input of the other kinds, which leaving out an end or a start does not change.
     let mut inputs: Vec<Input> = Vec::new();
     for (pairing, [cs_side, reference_side]) in &by_pairing(ours, theirs) {
         if ACTIONS.contains(&pairing.kind) || cs_side.len() != reference_side.len() {
@@ -550,15 +719,20 @@ fn leftover_joins(
                 .map(|((_, ours), (_, theirs))| (ours.t, anchor_point(ours, theirs), theirs.t)),
         );
     }
-    // CS's event of `kind` at `place`, paired with the take's at that place less the joins `path` left out before it.
-    let pair = |path: &mut Path, kind: usize, place: usize| {
-        let ours = cs.get(kind).and_then(|entries| entries.get(place));
-        let theirs = place
-            .checked_sub(path.dropped.len())
-            .and_then(|place| reference.get(kind).and_then(|entries| entries.get(place)));
-        let (Some(&(_, ours)), Some(&(_, theirs))) = (ours, theirs) else {
+    // The side's event of `kind` at `at`, paired with the other side's at that place less the events of the kind
+    // `path` left out before it.
+    let pair = |path: &mut Path, kind: usize, at: usize| {
+        let mine = leaving.get(kind).and_then(|entries| entries.get(at));
+        let others = at
+            .checked_sub(path.counts.get(kind).copied().unwrap_or_default())
+            .and_then(|at| other.get(kind).and_then(|entries| entries.get(at)));
+        let (Some(&(_, mine)), Some(&(_, others))) = (mine, others) else {
             path.outside += 1;
             return;
+        };
+        let (ours, theirs) = match side {
+            Side::Cs => (mine, others),
+            Side::Reference => (others, mine),
         };
         let anchor = inputs
             .iter()
@@ -578,44 +752,66 @@ fn leftover_joins(
             path.inputs.push((ours.t, anchor_point(ours, theirs), theirs.t));
         }
     };
-    // The best way through by the number of joins left out so far.
-    let mut paths: Vec<Option<Path>> = vec![None; left_over + 1];
-    offer(&mut paths, 0, Path::default());
+    // The best way through by the number of ends and starts left out so far.
+    let mut paths: BTreeMap<[usize; 2], Path> = BTreeMap::new();
+    offer(&mut paths, [0, 0], Path::default());
     for (_, item) in &items {
         match *item {
-            Item::One(kind, place) => {
-                for path in paths.iter_mut().flatten() {
-                    pair(path, kind, place);
+            Item::One(kind, at) => {
+                for path in paths.values_mut() {
+                    pair(path, kind, at);
                 }
             }
-            Item::Join(join) => {
-                let Some(&[end, start]) = joins.get(join) else {
+            Item::Group(group) => {
+                let Some(&[end, start]) = groups.get(group) else {
                     continue;
                 };
-                let mut next: Vec<Option<Path>> = vec![None; left_over + 1];
-                for (dropped, path) in paths.iter().enumerate() {
-                    let Some(path) = path else { continue };
-                    if dropped < left_over {
+                let cost = [usize::from(end.is_some()), usize::from(start.is_some())];
+                let mut next: BTreeMap<[usize; 2], Path> = BTreeMap::new();
+                for (&counts, path) in &paths {
+                    let to = [counts[0] + cost[0], counts[1] + cost[1]];
+                    if to[0] <= most[0] && to[1] <= most[1] {
                         let mut left = path.clone();
-                        left.dropped.push(join);
-                        offer(&mut next, dropped + 1, left);
+                        left.dropped.push(group);
+                        left.counts = to;
+                        offer(&mut next, to, left);
                     }
                     let mut kept = path.clone();
-                    pair(&mut kept, 0, end);
-                    pair(&mut kept, 1, start);
-                    offer(&mut next, dropped, kept);
+                    if let Some(end) = end {
+                        pair(&mut kept, 0, end);
+                    }
+                    if let Some(start) = start {
+                        pair(&mut kept, 1, start);
+                    }
+                    offer(&mut next, counts, kept);
                 }
                 paths = next;
             }
         }
     }
-    let Some(path) = paths.into_iter().nth(left_over).flatten() else {
+    // The way that leaves the most out, the one that pairs best of equals, the first of those.
+    let mut best: Option<([usize; 2], Path)> = None;
+    for (counts, path) in paths {
+        let replace = best.as_ref().is_none_or(|(known, known_path)| {
+            let (sum, known_sum) = (counts[0] + counts[1], known[0] + known[1]);
+            sum > known_sum || (sum == known_sum && path.better(known_path))
+        });
+        if replace {
+            best = Some((counts, path));
+        }
+    }
+    let Some((_, path)) = best else {
         return BTreeSet::new();
     };
     path.dropped
         .iter()
-        .filter_map(|&join| joins.get(join))
-        .flat_map(|&[end, start]| [cs_ends.get(end), cs_starts.get(start)])
+        .filter_map(|&group| groups.get(group))
+        .flat_map(|&[end, start]| {
+            [
+                end.and_then(|at| leaving.first()?.get(at)),
+                start.and_then(|at| leaving.get(1)?.get(at)),
+            ]
+        })
         .flatten()
         .map(|&(index, _)| index)
         .collect()
@@ -766,7 +962,7 @@ fn presence(kind: &'static str, event: &Event, run: usize, cs: bool) -> Differen
         cs_span: None,
         from: None,
         limit: None,
-        widened: false,
+        range: None,
         messages: None,
         text: None,
         times: None,
@@ -788,7 +984,7 @@ fn count(pairing: &Pairing, [ours, theirs]: &[Entries; 2], run: usize) -> Differ
         cs_span: None,
         from: None,
         limit: None,
-        widened: false,
+        range: None,
         messages: None,
         text: pairing.text.as_ref().map(|words| words.join(" ")),
         times: Some([times(ours), times(theirs)]),
@@ -884,6 +1080,126 @@ fn without_short_rests(events: &[Event], cs: bool) -> Vec<Event> {
         .collect()
 }
 
+/// TST-051A item 9 (Q-2561, Q-2568): CS's `events` without "a bow's draw that is cut within 0.25 s, before it shows
+/// (item 3's 0.23 s and the frame on which the cut falls)": an `action_start` marked `draw` (item 3) whose next action
+/// event is its `action_end` (not a join) no more than [`CUT_DRAW`] after it, or a `sit_start` that closes it (item 8) as soon. "Its `action_start` and `action_end` in
+/// CS need no pair": no take can show them, as the reference client shows a draw 0.27 s after its key at the soonest
+/// (Q-2383), so they are taken out before item 9's rests are read, and the start that follows the cut is measured as
+/// that action's own, not as the end of a rest inside the draw's blend (Q-2535).
+fn without_cut_draws(events: &[Event]) -> Vec<Event> {
+    let mut lined: Vec<(usize, &Event)> = events.iter().enumerate().collect();
+    // By time, an end before a start of the same time, the line's order otherwise (the sort is stable).
+    lined.sort_by(|(_, a), (_, b)| {
+        a.t.total_cmp(&b.t)
+            .then_with(|| (a.kind == "action_start").cmp(&(b.kind == "action_start")))
+    });
+    let mut taken_out = BTreeSet::new();
+    for (at, &(index, event)) in lined.iter().enumerate() {
+        if !event.draw || event.kind != "action_start" {
+            continue;
+        }
+        let next =
+            lined.get(at + 1..).unwrap_or_default().iter().find(|(_, later)| {
+                matches!(later.kind.as_str(), "action_start" | "action_end" | "sit_start")
+            });
+        if let Some(&(end, later)) = next
+            && !later.join
+            && later.t - event.t <= CUT_DRAW + REST_TOLERANCE
+        {
+            match later.kind.as_str() {
+                "action_end" => taken_out.extend([index, end]),
+                "sit_start" => {
+                    taken_out.insert(index);
+                }
+                _ => {}
+            }
+        }
+    }
+    events
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !taken_out.contains(index))
+        .map(|(_, event)| event.clone())
+        .collect()
+}
+
+/// TST-051A item 6 (Q-2559): whether two takes with equal counts, by their lines in the window `one` and `other`, are
+/// still two groups: "when an `action_start` or `action_end` of theirs lies on different sides of an own hit (`damage`,
+/// `miss` or `skill_used`) that both show, more than 0.1 s from it in each: one figure swung on through that hit, the
+/// other had come to rest before it." The takes' ends and starts, and their hits, are paired first with first within
+/// their kind (item 4), as their counts are equal: the `n`th end of one with the `n`th end of the other.
+fn parted(one: &[Event], other: &[Event]) -> bool {
+    let [one, other] = [one, other].map(|events| {
+        let entries: Entries<'_> = events.iter().enumerate().collect();
+        by_pairing(&[], &entries)
+    });
+    // The side of `hit` that `action` lies on, more than [`HIT_SIDE`] from it; 0 within it.
+    let side = |action: &Event, hit: &Event| {
+        let apart = action.t - hit.t;
+        if apart > HIT_SIDE + REST_TOLERANCE {
+            1
+        } else if apart < -(HIT_SIDE + REST_TOLERANCE) {
+            -1
+        } else {
+            0
+        }
+    };
+    for (pairing, [_, actions]) in one.iter().filter(|(pairing, _)| ACTIONS.contains(&pairing.kind)) {
+        let Some([_, other_actions]) = other.get(pairing) else {
+            continue;
+        };
+        for (struck, [_, hits]) in one.iter().filter(|(pairing, _)| OWN_HITS.contains(&pairing.kind)) {
+            let Some([_, other_hits]) = other.get(struck) else {
+                continue;
+            };
+            for ((_, action), (_, other_action)) in actions.iter().zip(other_actions) {
+                for ((_, hit), (_, other_hit)) in hits.iter().zip(other_hits) {
+                    if side(action, hit) * side(other_action, other_hit) < 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// TST-051 (Q-2562): the orders a failing row whose takes name no swing clip is played in: CS's own standing swings in
+/// its first play's line `played` that name a clip, in time order, the row's from the first to the last that belongs
+/// to `window` ([`belongs`]) and the ones before them keeping the clips the play drew. A swing while moving
+/// ([`Event::moving_swing`]) is none of them: "a swing while moving has a single clip, the same for all weapons", and
+/// the replay hook gives it no clip; the row's are counted for the summary. `None` when the row has no standing swing.
+fn clip_orders(
+    played: &[Event],
+    window: [f64; 2],
+    windows: &[[f64; 2]],
+    steps: &[f64],
+) -> Option<ClipOrders> {
+    let row = |event: &&Event| belongs(event, window, windows, steps);
+    let swing = |event: &&Event| event.kind == "action_start" && event.clip.is_some();
+    let mut standing: Vec<&Event> = played
+        .iter()
+        .filter(|event| swing(event) && !event.moving_swing)
+        .collect();
+    standing.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let first = standing.iter().position(row)?;
+    let last = standing.iter().rposition(row)?;
+    let before = standing
+        .get(..first)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|event| event.clip.clone())
+        .collect();
+    let moving = played
+        .iter()
+        .filter(|event| swing(event) && event.moving_swing && row(event))
+        .count();
+    Some(ClipOrders {
+        moving,
+        ..ClipOrders::new(before, last + 1 - first)
+    })
+}
+
 /// Compares CS's event line `cs` with the reference runs `reference` over `window`, the steps' key times being `steps` (the
 /// `t` of each `[[step]]`, by index). TST-051A: the recording's `delay` (seconds) is taken off every reference time
 /// first, so the window holds both lines on one clock. `windows` are the windows of every row over the sequence: an
@@ -892,7 +1208,11 @@ fn without_short_rests(events: &[Event], cs: bool) -> Vec<Event> {
 /// the last end's span too (Q-2535). Item 6 (Q-2550): the takes are grouped by their own count of every kind, and CS
 /// is compared with each group whose counts are its own once its joins left over are out ([`judge`]); the row passes
 /// by the first group that passes, else it shows the nearest ([`Judged::nearer`]). Q-2551: only the fitting groups
-/// that leave the fewest CS events uncovered are asked.
+/// that leave the fewest CS events uncovered are asked. Q-2559: takes of equal counts part where an action's start or
+/// end lies on different sides of an own hit ([`parted`]). Q-2561: a bow's draw cut before it shows is taken out of
+/// CS's line ([`without_cut_draws`]), and a rest under 0.2 s that one side alone shows is left over ([`left_over`]).
+/// Q-2560: CS's time lies within the range of the group's takes, or outside by no more than the limit ([`judge`]).
+/// Q-2562: a row that fails where no take names its swing clips names the orders to play it in ([`clip_orders`]).
 pub fn compare_delayed(
     cs: &[Event],
     reference: &[Run],
@@ -901,37 +1221,56 @@ pub fn compare_delayed(
     steps: &[f64],
     delay: f64,
 ) -> Outcome {
-    // Q-2552: the takes as recorded, whose swing clips a replay plays.
-    let recorded = reference;
-    // TST-051A item 9 (Q-2437): on both sides, a rest under 0.1 s is none, read from the times as recorded.
+    // Q-2552: the takes as recorded, whose swing clips a replay plays. Q-2562: CS's line as played, whose swings' clips
+    // the orders of a replay keep before the row's.
+    let (recorded, played) = (reference, cs);
+    // TST-051A item 9 (Q-2437): on both sides, a rest under 0.1 s is none, read from the times as recorded. Q-2561: a
+    // take's rest under 0.2 s is marked, read from the same times, before the delay moves them.
     let rested: Vec<Run> = reference
         .iter()
         .map(|run| Run {
             frames_missed: run.frames_missed,
-            events: without_short_rests(&run.events, false),
+            events: marked_brief_rests(&without_short_rests(&run.events, false)),
         })
         .collect();
     let reference = delayed(&rested, delay, steps);
     let reference = reference.as_slice();
-    // Q-2535: and in CS a start inside the last end's span, the blend into the stance, is none.
-    let cs = without_short_rests(cs, true);
+    // Q-2561: in CS a bow's draw cut before it shows needs no pair. Q-2535: and a start inside the last end's span, the
+    // blend into the stance, is no rest.
+    let cs = without_short_rests(&without_cut_draws(cs), true);
     let cs = within(&cs, window, windows, steps);
     let runs: Vec<Vec<Event>> = reference
         .iter()
         .map(|run| within(&run.events, window, windows, steps))
         .collect();
-    let cs_swings = swings(cs.iter().enumerate());
+    let every: Vec<(usize, &Event)> = cs.iter().enumerate().collect();
+    // TST-051A items 7 and 9: CS's joins, and its rests under 0.2 s from the close of the span (Q-2561).
+    let cs_groups = cs_optional(&every);
     let mut takes: Vec<Take> = Vec::new();
     for (run, events) in runs.iter().enumerate() {
-        let ours: Vec<(usize, &Event)> = cs.iter().enumerate().collect();
         let theirs: Vec<(usize, &Event)> = events.iter().enumerate().collect();
         // TST-051A item 7 (Q-2369, Q-2392): CS's joins are first paired with the take's ends and starts like any other
         // end and start; only the ones left over are no difference, and they are left out of its comparison and item 6
-        // counts, so a paired join counts as an end and a start.
-        let left_over = leftover_joins(run, &ours, &theirs, window[0], steps);
-        let ours: Vec<(usize, &Event)> = ours
+        // counts, so a paired join counts as an end and a start. Item 9 (Q-2561): a CS rest under 0.2 s that the take
+        // lacks is left over alike.
+        let kept_out = left_over(run, Side::Cs, [&every, &theirs], &cs_groups, window[0], steps);
+        let ours: Vec<(usize, &Event)> = every
+            .iter()
+            .copied()
+            .filter(|(index, _)| !kept_out.contains(index))
+            .collect();
+        // Q-2561: then a rest under 0.2 s of the take's that CS lacks.
+        let unseen = left_over(
+            run,
+            Side::Reference,
+            [&ours, &theirs],
+            &reference_optional(&theirs),
+            window[0],
+            steps,
+        );
+        let theirs: Vec<(usize, &Event)> = theirs
             .into_iter()
-            .filter(|(index, _)| !left_over.contains(index))
+            .filter(|(index, _)| !unseen.contains(index))
             .collect();
         // TST-051 (Q-2392): only then are the swings matched by their order, so a join the take does not show (its two
         // swings are one once it is out) moves the clip match of no later swing. A swing is compared with the run only
@@ -970,7 +1309,7 @@ pub fn compare_delayed(
             messages: Vec::new(),
             measures: Vec::new(),
             unmatched: dropped_cs,
-            left_over,
+            left_over: kept_out,
         };
         let found = &mut take.found;
         for (pairing, sides) in &groups {
@@ -1060,7 +1399,8 @@ pub fn compare_delayed(
         takes.push(take);
     }
     // TST-051A item 6 (Q-2550): the takes are grouped by their own count of every kind, `action_end` and
-    // `action_start` included, before any join of item 7 is left over (a CS join is no take's own).
+    // `action_start` included, before any join of item 7 is left over (a CS join is no take's own). Q-2559: a take
+    // joins the first group of its counts none of whose takes it parts from ([`parted`]), else it starts its own.
     let mut groups: Vec<(Counts<'_>, Vec<usize>)> = Vec::new();
     for (run, events) in runs.iter().enumerate() {
         let theirs: Vec<(usize, &Event)> = events.iter().enumerate().collect();
@@ -1068,20 +1408,19 @@ pub fn compare_delayed(
             .into_iter()
             .map(|(pairing, [_, side])| (pairing, side.len()))
             .collect();
-        match groups.iter_mut().find(|(known, _)| *known == counts) {
+        match groups.iter_mut().find(|(known, members)| {
+            *known == counts
+                && members
+                    .iter()
+                    .all(|&member| runs.get(member).is_none_or(|line| !parted(line, events)))
+        }) {
             Some((_, members)) => members.push(run),
             None => groups.push((counts, vec![run])),
         }
     }
-    // A swing's end is a pass when it matches any one reference take: the takes of one swing end at different times.
-    let swing_ends: BTreeSet<usize> = cs_swings
-        .iter()
-        .flat_map(|swing| swing.members.iter().copied())
-        .filter(|&index| cs.get(index).is_some_and(|event| event.kind == "action_end"))
-        .collect();
     let mut judged: Vec<Judged> = groups
         .iter()
-        .map(|(_, members)| judge(&cs, &swing_ends, &takes, members))
+        .map(|(_, members)| judge(&cs, &takes, members))
         .collect();
     // CS is compared with each group whose counts are its own once item 7 has been applied, by that group's times
     // alone, and the row passes when one group passes; when none passes, the group with the fewest differences is
@@ -1137,10 +1476,16 @@ pub fn compare_delayed(
         })
         .collect();
     let status = shown.status(cs.len());
+    // TST-051 (Q-2562): a row that fails where no take names its swing clips asks for plays with each order of them.
+    let names = |event: &Event| event.kind == "action_start" && event.clip.is_some();
+    let orders = if status == Status::Fail && replay.is_none() && !runs.iter().flatten().any(names) {
+        clip_orders(played, window, windows, steps)
+    } else {
+        None
+    };
     let Judged {
         takes: chosen,
         differences,
-        widened,
         uncovered,
         ..
     } = shown;
@@ -1154,21 +1499,27 @@ pub fn compare_delayed(
             .filter(|(index, _)| uncovered.contains(index))
             .map(|(_, event)| event.clone())
             .collect(),
-        widened,
         missed_frames,
         runs: runs.len(),
         takes: chosen.iter().map(|run| run + 1).collect(),
         nearest,
         groups: report,
         replay,
+        orders,
     }
 }
 
 /// TST-051A item 6 (Q-2368, Q-2550): CS's line `cs` compared with the takes of one `group` (by their index in `takes`),
 /// by the times of that group's takes alone: those whose counts differ from CS's by the fewest events, as a swing's
-/// clip may leave some of a take's events out (TST-051). Their differences are the row's; a limit widens to their
-/// spread only, and a swing's end (`swing_ends`, by CS's index) passes when it matches any one of them.
-fn judge(cs: &[Event], swing_ends: &BTreeSet<usize>, takes: &[Take], group: &[usize]) -> Judged {
+/// clip may leave some of a take's events out (TST-051). Their differences are the row's.
+///
+/// TST-051 (Q-2560): "Where the takes CS is compared with (item 6 of TST-051A) differ in a time, CS's must lie between
+/// the earliest and the latest of them, or outside by no more than the limit: it is held to what" the takes show, "not to
+/// every take at once. No other widening is allowed." Each take measures CS's event from its own anchor ([`Measure`]),
+/// so the event is a timing difference only where every take compared lies more than its limit on one side of CS's
+/// measure, all before it or all after its span; it is then one for each of them. With one take it is held to that
+/// take's limit, as before; an end of a swing that matches any one take lies inside the range or within the limit.
+fn judge(cs: &[Event], takes: &[Take], group: &[usize]) -> Judged {
     let counted = group
         .iter()
         .filter_map(|&run| takes.get(run))
@@ -1202,77 +1553,43 @@ fn judge(cs: &[Event], swing_ends: &BTreeSet<usize>, takes: &[Take], group: &[us
             }
         }
     }
-    let mut widened = Vec::new();
-    for (index, (event, measures)) in cs.iter().zip(&measures).enumerate() {
-        let take = measures
-            .iter()
-            .find(|measure| measure.off() <= measure.base + ROUNDING);
-        if swing_ends.contains(&index)
-            && let Some(take) = take
-        {
-            if measures
-                .iter()
-                .any(|measure| measure.off() > measure.base + ROUNDING)
-            {
-                widened.push(Widened {
-                    event: event.kind.clone(),
-                    cs_t: event.t,
-                    base: take.base,
-                    limit: take.base,
-                    reason: format!(
-                        "a swing's end matches reference run {}; its takes end at different times, so one take is enough",
-                        take.run + 1
-                    ),
-                });
-            }
+    // Q-2560: a take before CS's measure by more than its limit, or after its span by more.
+    let early = |measure: &&Measure| measure.cs - measure.reference > measure.base + ROUNDING;
+    let late = |measure: &&Measure| measure.reference - (measure.cs + measure.span) > measure.base + ROUNDING;
+    for (event, measures) in cs.iter().zip(&measures) {
+        if measures.is_empty() || !(measures.iter().all(early) || measures.iter().all(late)) {
             continue;
         }
-        let (low, high) = measures
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), measure| {
-                (low.min(measure.reference), high.max(measure.reference))
-            });
-        let spread = if measures.len() > 1 { high - low } else { 0.0 };
-        let base = measures.iter().map(|measure| measure.base).fold(0.0, f64::max);
-        let wide = spread > base + 1e-9;
-        if wide {
-            widened.push(Widened {
-                event: event.kind.clone(),
-                cs_t: event.t,
-                base,
-                limit: spread,
-                reason: format!(
-                    "the reference runs themselves differ by {spread:.3} s here, more than the {base:.3} s limit"
-                ),
-            });
-        }
+        let range = (measures.len() > 1).then(|| {
+            measures
+                .iter()
+                .fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], measure| {
+                    [low.min(measure.reference), high.max(measure.reference)]
+                })
+        });
         for measure in measures {
-            let limit = measure.base.max(spread);
-            if measure.off() > limit + ROUNDING {
-                differences.push(Difference {
-                    kind: "timing",
-                    event: event.kind.clone(),
-                    run: measure.run + 1,
-                    cs_t: Some(event.t),
-                    reference_t: Some(measure.reference_t),
-                    step: measure.step,
-                    measured: Some([measure.cs, measure.reference]),
-                    cs_span: (measure.span > 0.0).then_some(measure.span),
-                    from: Some(measure.from.clone()),
-                    limit: Some(limit),
-                    widened: wide,
-                    messages: None,
-                    text: None,
-                    times: None,
-                });
-            }
+            differences.push(Difference {
+                kind: "timing",
+                event: event.kind.clone(),
+                run: measure.run + 1,
+                cs_t: Some(event.t),
+                reference_t: Some(measure.reference_t),
+                step: measure.step,
+                measured: Some([measure.cs, measure.reference]),
+                cs_span: (measure.span > 0.0).then_some(measure.span),
+                from: Some(measure.from.clone()),
+                limit: Some(measure.base),
+                range,
+                messages: None,
+                text: None,
+                times: None,
+            });
         }
     }
     Judged {
         takes: chosen,
         counted,
         differences,
-        widened,
         uncovered,
     }
 }
@@ -1381,20 +1698,41 @@ mod tests {
         }
     }
 
+    /// TST-051 (Q-2560): "Where the takes CS is compared with differ in a time, CS's must lie between the earliest
+    /// and the latest of them, or outside by no more than the limit". Three takes of a key's `attack_on` 0.1 s, 0.233 s
+    /// and 0.167 s after it: CS 3 frames after the first lies between them; 2 frames after the latest or before the
+    /// earliest lies outside by the limit and passes, which the old widening to the takes' spread failed (6 frames from
+    /// the first take, beyond its 4-frame spread); 3 frames outside fails against each take, naming their range. One
+    /// take alone holds CS to its own limit.
     #[test]
-    fn tst_051_the_limit_widens_to_the_reference_runs_spread() {
+    fn tst_051_q_2560_cs_lies_between_the_takes_or_within_the_limit_of_them() {
         let at = |t: f64| run(vec![Event::new(t, "attack_on").with_step(0)]);
         let reference = [at(1.1), at(1.1 + 4.0 * FRAME), at(1.1 + 2.0 * FRAME)];
-        // 3 frames from the first run is inside the 4-frame spread.
-        let cs = vec![Event::new(1.1 + 3.0 * FRAME, "attack_on").with_step(0)];
-        let result = outcome(&cs, &reference);
-        assert_eq!(result.status, Status::Pass, "{result:?}");
-        assert_eq!(result.widened.len(), 1);
-        assert!((result.widened[0].limit - 4.0 * FRAME).abs() < 1e-9);
-        // Without the spread the same event fails.
-        let result = outcome(&cs, &reference[..1]);
+        let cs = |t: f64| vec![Event::new(t, "attack_on").with_step(0)];
+        for frames in [3.0, 6.0, -2.0] {
+            let result = outcome(&cs(1.1 + frames * FRAME), &reference);
+            assert_eq!(result.status, Status::Pass, "{frames}: {result:?}");
+        }
+        for frames in [7.0, -3.0] {
+            let result = outcome(&cs(1.1 + frames * FRAME), &reference);
+            assert_eq!(result.status, Status::Fail, "{frames}");
+            assert_eq!(kinds_of(&result), [("timing", "attack_on"); 3], "{result:?}");
+            assert_eq!(
+                result.differences.iter().map(|d| d.run).collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            let [low, high] = result.differences[0].range.unwrap();
+            assert!((low - 0.1).abs() < 1e-9 && (high - (0.1 + 4.0 * FRAME)).abs() < 1e-9);
+            assert_eq!(result.differences[0].limit, Some(STEP_LIMIT));
+        }
+        // One take: its own limit, and no range.
+        let result = outcome(&cs(1.1 + 3.0 * FRAME), &reference[..1]);
         assert_eq!(result.status, Status::Fail);
-        assert!(result.widened.is_empty());
+        assert_eq!(result.differences[0].range, None);
+        assert_eq!(
+            outcome(&cs(1.1 + 2.0 * FRAME), &reference[..1]).status,
+            Status::Pass
+        );
     }
 
     #[test]
@@ -1513,29 +1851,26 @@ mod tests {
             events[3].t = end;
             outcome(&events, &reference)
         };
-        // Within 0.1 s of the first take, though 0.48 s from the second and outside their 0.4 s spread.
+        // Within 0.1 s of the first take, though 0.48 s from the second: inside the takes' range by its limit (Q-2560).
         let result = ending(1.82);
         assert_eq!(result.status, Status::Pass, "{result:?}");
-        assert!(
-            result
-                .widened
-                .iter()
-                .any(|widened| widened.reason.contains("reference run 1"))
-        );
         let result = ending(1.75);
         assert_eq!(result.status, Status::Fail);
-        // An event that ends no swing still has to match every run.
+        // Q-2560: an event that ends no swing is held to the takes' range alike, no longer to every take at once.
         let off = |t: f64| {
             run(vec![
                 Event::new(1.0, "attack_on").with_step(0),
                 Event::new(t, "attack_off"),
             ])
         };
-        let cs = [
-            Event::new(1.0, "attack_on").with_step(0),
-            Event::new(1.82, "attack_off"),
-        ];
-        assert_eq!(outcome(&cs, &[off(1.9), off(2.3)]).status, Status::Fail);
+        let cs = |t: f64| {
+            [
+                Event::new(1.0, "attack_on").with_step(0),
+                Event::new(t, "attack_off"),
+            ]
+        };
+        assert_eq!(outcome(&cs(1.82), &[off(1.9), off(2.3)]).status, Status::Pass);
+        assert_eq!(outcome(&cs(1.75), &[off(1.9), off(2.3)]).status, Status::Fail);
     }
 
     #[test]
@@ -2209,8 +2544,11 @@ mod tests {
         let mut whole = start.clone();
         whole.push(Event::new(2.3, "action_end"));
         let takes = [run(rest(2.0)), run(rest(2.05)), run(whole.clone())];
+        // Q-2561: the resting takes' rest of 0.1 s, which CS lacks, is no difference, so they too have CS's counts once
+        // it is left out; their ends 0.25 s and more before CS's fail it, and CS passes by the third.
         let result = outcome(&whole, &takes);
         assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.groups, [group(&[1, 2], 0, 2), group(&[3], 0, 0)]);
         assert_eq!((result.takes.as_slice(), result.runs), ([3].as_slice(), 3));
         assert_eq!(result.nearest, None);
         // CS's line with a damage line no take holds: the nearest are the resting takes, one event apart.
@@ -2219,14 +2557,15 @@ mod tests {
         let result = outcome(&struck, &takes);
         assert_eq!(result.status, Status::Fail);
         assert_eq!(result.nearest, Some(Nearest { run: 1, counted: 1 }));
-        // Q-2550: the two resting takes are one group, shown whole: one difference per take against the third's three.
+        // Q-2550: the two resting takes are one group, shown whole: one difference per take against the third's two
+        // (CS's rest of 0.1 s, which the third lacks, being no difference there, Q-2561).
         assert_eq!(result.takes, [1, 2]);
         assert_eq!(kinds_of(&result), [("extra", "damage"), ("extra", "damage")]);
         assert_eq!(
             result.differences.iter().map(|d| d.run).collect::<Vec<_>>(),
             [1, 2]
         );
-        assert_eq!(result.groups, [group(&[1, 2], 1, 2), group(&[3], 3, 3)]);
+        assert_eq!(result.groups, [group(&[1, 2], 1, 2), group(&[3], 1, 2)]);
     }
 
     /// TST-051A item 6 (Q-2550): CS's line of a swing that goes on without resting: its first two swings are one action
@@ -2496,12 +2835,20 @@ mod tests {
     }
 
     /// TST-051A item 7: a reference end and start with no CS join near them is a difference, as is one whose join
-    /// comes 0.3 s away.
+    /// comes 0.3 s away. Q-2561: a rest the take shows for 0.2 s or more; one under 0.2 s that CS lacks is none.
     #[test]
     fn tst_051a_a_reference_join_with_no_cs_join_near_it_fails() {
         let mut plain = joined_swings(2.8);
         plain.retain(|event| !event.join);
-        let take = [take_with_joins(&[1.9])];
+        assert_eq!(outcome(&plain, &[take_with_joins(&[1.9])]).status, Status::Pass);
+        // The take's start 0.23 s after its end.
+        let mut longer = take_with_joins(&[1.9]);
+        for event in &mut longer.events {
+            if event.kind == "action_start" && (event.t - 2.1).abs() < 1e-9 {
+                event.t = 2.2;
+            }
+        }
+        let take = [longer];
         let result = outcome(&plain, &take);
         assert_eq!(result.status, Status::Fail);
         assert!(
@@ -2663,7 +3010,17 @@ mod tests {
     /// that take's counts.
     #[test]
     fn tst_051a_q_2392_item_6_counts_a_paired_join_as_an_end_and_a_start() {
-        let takes = [late_take(&[1.9]), late_take(&[]), late_take(&[1.9, 2.3])];
+        // Q-2561: the third take's rests last 0.21 s and 0.3 s, so neither is one under 0.2 s that CS lacks.
+        let resting_long = run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.15, "action_start").with_step(0).with_clip("a"),
+            Event::new(2.98, "action_end"),
+            Event::new(2.04, "action_end"),
+            Event::new(2.25, "action_start").with_clip("a"),
+            Event::new(2.44, "action_end"),
+            Event::new(2.74, "action_start").with_clip("a"),
+        ]);
+        let takes = [late_take(&[1.9]), late_take(&[]), resting_long];
         let result = outcome(&one_join(), &takes);
         assert_eq!(result.status, Status::Pass, "{result:?}");
         // Q-2550: each take is its own group; the row passes by the first, the second has CS's counts too once the
@@ -2675,10 +3032,20 @@ mod tests {
         );
         let mut plain = one_join();
         plain.retain(|event| !event.join);
+        // Q-2561: the first take's rest of 0.1 s, which CS lacks, is no difference: the row passes by the first take.
         let result = outcome(&plain, &takes);
         assert_eq!(result.status, Status::Pass, "{result:?}");
-        assert_eq!(result.takes, [2]);
-        let result = outcome(&plain, &takes[..1]);
+        assert_eq!(result.takes, [1]);
+        assert_eq!(outcome(&plain, &takes[1..2]).status, Status::Pass);
+        // A take whose rest lasts 0.3 s has an end and a start more than CS.
+        let rests_long = run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.15, "action_start").with_step(0).with_clip("a"),
+            Event::new(2.98, "action_end"),
+            Event::new(2.04, "action_end"),
+            Event::new(2.34, "action_start").with_clip("a"),
+        ]);
+        let result = outcome(&plain, &[rests_long]);
         assert_eq!(result.status, Status::Fail);
         assert_eq!(result.nearest, Some(Nearest { run: 1, counted: 2 }));
     }
@@ -2794,12 +3161,18 @@ mod tests {
     }
 
     /// TST-051A item 9 (Q-2437): a rest of 0.1 s or more stays: the two actions are two, on both sides, and against a
-    /// line that goes on in one action they are counted differently.
+    /// line that shows the rest too they pair. Q-2561: against a line that goes on in one action, a rest of 0.2 s or
+    /// more is counted differently; one under 0.2 s that one side alone shows is no difference.
     #[test]
     fn tst_051a_q_2437_a_rest_of_0_1_s_or_more_is_two_actions() {
         for start in [1.9 + 3.0 * FRAME, 2.0, 2.2] {
             let rested = rested_swings(1.9, start);
             assert_eq!(without_short_rests(&rested, false), rested, "{start}");
+            let result = outcome(&rested, &[run(rested.clone())]);
+            assert_eq!(result.status, Status::Pass, "{result:?}");
+        }
+        for start in [1.9 + BRIEF_REST + 0.001, 2.2] {
+            let rested = rested_swings(1.9, start);
             for (cs, take) in [(one_action(), rested.clone()), (rested.clone(), one_action())] {
                 let result = outcome(&cs, &[run(take)]);
                 assert_eq!(result.status, Status::Fail, "{start}");
@@ -2812,8 +3185,6 @@ mod tests {
                     "{result:?}"
                 );
             }
-            let result = outcome(&rested, &[run(rested.clone())]);
-            assert_eq!(result.status, Status::Pass, "{result:?}");
         }
     }
 
@@ -2825,7 +3196,8 @@ mod tests {
         assert!(std::hint::black_box(1.333) - std::hint::black_box(1.233) < SHORT_REST);
         let three = rested_swings(1.233, 1.333);
         assert_eq!(without_short_rests(&three, false), three);
-        assert_eq!(outcome(&one_action(), &[run(three)]).status, Status::Fail);
+        // Q-2561: kept, the rest of 0.1 s is still one a take alone shows for under 0.2 s, and no difference.
+        assert_eq!(outcome(&one_action(), &[run(three)]).status, Status::Pass);
         let under = rested_swings(1.234, 1.333);
         assert_eq!(
             line_of(&without_short_rests(&under, false)),
@@ -2877,13 +3249,17 @@ mod tests {
 
     /// TST-051A item 9 (Q-2535): a start after the span is measured from the end's frame, as before: a move at 2.667,
     /// two frames after an end whose span closed at 2.600 and 0.367 s after the end, is two actions and the rest is
-    /// kept. Without `until`, a start 0.05 s after the end is no rest (Q-2437), and a CS join (item 7) stays though
-    /// its blend reaches past its start.
+    /// kept. Q-2561: lasting 0.067 s from the span's close, it is no difference against a take that goes on in one
+    /// action; one 0.3 s after the close is. Without `until`, a start 0.05 s after the end is no rest (Q-2437), and a
+    /// CS join (item 7) stays though its blend reaches past its start.
     #[test]
     fn tst_051a_q_2535_a_start_after_the_span_is_measured_from_the_end_s_frame() {
         let cs = blended(2.3, 2.6, 2.667);
         assert_eq!(without_short_rests(&cs, true), cs);
-        let result = outcome(&cs, &[run(blended_as_one())]);
+        assert_eq!(outcome(&cs, &[run(blended_as_one())]).status, Status::Pass);
+        let later = blended(2.3, 2.6, 2.9);
+        assert_eq!(without_short_rests(&later, true), later);
+        let result = outcome(&later, &[run(blended_as_one())]);
         assert_eq!(result.status, Status::Fail);
         assert!(
             result
@@ -2892,7 +3268,7 @@ mod tests {
                 .all(|d| d.kind == "count" && matches!(d.event.as_str(), "action_end" | "action_start")),
             "{result:?}"
         );
-        assert_eq!(outcome(&cs, &[run(cs.clone())]).status, Status::Pass);
+        assert_eq!(outcome(&later, &[run(later.clone())]).status, Status::Pass);
         let plain = vec![
             Event::new(1.03, "action_start"),
             Event::new(2.3, "action_end"),
@@ -3126,5 +3502,311 @@ mod tests {
         assert_eq!(kinds_of(&result), [("timing", "mp_used")], "{result:?}");
         let late = with_mana(Event::new(10.703 + 0.12, "mp_used").projectile_hit());
         assert_eq!(late.status, Status::Fail);
+    }
+
+    /// TST-051A item 6 (Q-2559): two takes of a swing with the same counts. In the first the figure swings on through
+    /// the hit at 2.3 s and rests from `rest`; in the second it has come to rest at 1.9 s, before that hit.
+    fn through_and_before(rest: [f64; 2], end: f64) -> [Run; 2] {
+        let take = |rest: [f64; 2], end: f64| {
+            run(vec![
+                Event::new(1.0, "attack_on").with_step(0),
+                Event::new(1.03, "action_start").with_step(0),
+                Event::new(1.4, "damage"),
+                Event::new(2.3, "damage"),
+                Event::new(rest[0], "action_end"),
+                Event::new(rest[1], "action_start"),
+                Event::new(end, "action_end"),
+            ])
+        };
+        [take([2.8, 3.0], 3.6), take(rest, end)]
+    }
+
+    /// TST-051A item 6 (Q-2559): "Takes with equal counts are still two groups when an `action_start` or
+    /// `action_end` of theirs lies on different sides of an own hit ... that both show, more than 0.1 s from it in
+    /// each." The first take's first end comes 0.5 s after the hit at 2.3 s, the second's 0.4 s before it: two groups.
+    /// A CS line that ends where the second does and starts again where the first does is like neither; held to both
+    /// as one group it lay inside their range and passed, and now it fails by the group nearest it. A line like the
+    /// first take passes by the first group. Where the second take's end comes 0.05 s before the hit, within 0.1 s of
+    /// it, the takes stay one group.
+    #[test]
+    fn tst_051a_q_2559_takes_part_where_an_action_lies_on_two_sides_of_a_hit() {
+        let takes = through_and_before([1.9, 2.5], 3.2);
+        assert!(parted(&takes[0].events, &takes[1].events));
+        let mixed = [
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0),
+            Event::new(1.4, "damage"),
+            Event::new(1.9, "action_end"),
+            Event::new(2.3, "damage"),
+            Event::new(3.0, "action_start"),
+            Event::new(3.6, "action_end"),
+        ];
+        let result = outcome(&mixed, &takes);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(result.groups, [group(&[1], 0, 1), group(&[2], 0, 2)]);
+        assert_eq!((result.takes.as_slice(), result.nearest), ([1].as_slice(), None));
+        assert_eq!(kinds_of(&result), [("timing", "action_end")]);
+        let like_first = outcome(&takes[0].events, &takes);
+        assert_eq!(like_first.status, Status::Pass, "{like_first:?}");
+        assert_eq!(like_first.takes, [1]);
+        assert_eq!(like_first.groups.len(), 2);
+        // Within 0.1 s of the hit: one group, and the line like the first take passes by both.
+        let near = through_and_before([2.25, 2.5], 3.2);
+        assert!(!parted(&near[0].events, &near[1].events));
+        let result = outcome(&near[0].events, &near);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.groups, [group(&[1, 2], 0, 0)]);
+    }
+
+    /// TST-051A item 9 (Q-2561): CS's line of a cast from 1 s that a step cuts at 1.5 s, its blend into the stance
+    /// closing at 1.6 s, and the move that starts at `start` and ends at 2.5 s.
+    fn cut_cast(start: f64) -> Vec<Event> {
+        vec![
+            Event::new(1.0, "action_start").with_step(0),
+            Event::new(1.5, "action_end").with_until(1.6),
+            Event::new(start, "action_start"),
+            Event::new(2.5, "action_end").with_until(2.6),
+        ]
+    }
+
+    /// TST-051A item 9 (Q-2561): a take of a cast and a move, resting from `end` to `start` (none: one action).
+    fn resting(rest: Option<[f64; 2]>) -> Run {
+        let mut events = vec![Event::new(1.03, "action_start").with_step(0)];
+        if let Some([end, start]) = rest {
+            events.push(Event::new(end, "action_end"));
+            events.push(Event::new(start, "action_start"));
+        }
+        events.push(Event::new(2.5, "action_end"));
+        run(events)
+    }
+
+    /// TST-051A item 9 (Q-2561): "A rest that only one side shows is no difference while it lasts less than 0.2 s", on
+    /// the reference's side from its `action_end`, "in CS from the close of the span, to the next `action_start` or
+    /// `sit_start`". CS's stance of 0.15 s after its blend closes, which the take lacks, is none; 0.25 s is a rest the
+    /// take lacks. A take's rest of 0.15 s from its end, which CS lacks, is none; 0.25 s is one. A rest both sides
+    /// show is paired and compared: CS's 0.4 s before the take's fails on its times.
+    #[test]
+    fn tst_051a_q_2561_a_rest_under_0_2_s_one_side_alone_shows_is_no_difference() {
+        let counted = |result: &Outcome| {
+            result.status == Status::Fail
+                && result
+                    .differences
+                    .iter()
+                    .all(|d| d.kind == "count" && matches!(d.event.as_str(), "action_end" | "action_start"))
+        };
+        let result = outcome(&cut_cast(1.75), &[resting(None)]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(result.differences.is_empty(), "{result:?}");
+        assert!(counted(&outcome(&cut_cast(1.85), &[resting(None)])));
+        let one = [
+            Event::new(1.0, "action_start").with_step(0),
+            Event::new(2.5, "action_end").with_until(2.6),
+        ];
+        let result = outcome(&one, &[resting(Some([1.5, 1.65]))]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(counted(&outcome(&one, &[resting(Some([1.5, 1.75]))])));
+        let result = outcome(&cut_cast(1.75), &[resting(Some([1.9, 2.05]))]);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(
+            kinds_of(&result),
+            [("timing", "action_end"), ("timing", "action_start")],
+            "{result:?}"
+        );
+    }
+
+    /// TST-051A item 9 (Q-2561): a rest before a sit. CS's cast ends at 1.5 s, its blend closes at 1.6 s, and the sit
+    /// starts at `sit`; the take's sit closes the cast with no `action_end` (item 8). 0.1 s from the close, CS's end
+    /// needs no pair; 0.3 s from it, it is an extra end.
+    #[test]
+    fn tst_051a_q_2561_a_rest_before_a_sit_needs_no_end_on_the_other_side() {
+        let steps = [1.0, 1.65];
+        let at = |sit: f64| {
+            compare(
+                &[
+                    Event::new(1.0, "action_start").with_step(0),
+                    Event::new(1.5, "action_end").with_until(1.6),
+                    Event::new(sit, "sit_start").with_step(1),
+                ],
+                &[run(vec![
+                    Event::new(1.03, "action_start").with_step(0),
+                    Event::new(sit + 0.02, "sit_start").with_step(1),
+                ])],
+                [0.0, 10.0],
+                &steps,
+            )
+        };
+        let result = at(1.7);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        let result = at(1.9);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(kinds_of(&result), [("extra", "action_end")]);
+    }
+
+    /// TST-051A item 9 (Q-2561, Q-2568): "The same holds for a bow's draw that is cut within 0.25 s, before it shows
+    /// (item 3's 0.23 s and the frame on which the cut falls): its `action_start` and `action_end` in CS need no pair."
+    /// A draw from its key at 1 s that Escape cuts at 1.2 s or at 1.233 s (the first frame after a key 0.228 s after
+    /// the draw's), or a sit closes at 1.2 s, leaves only the step's own event to compare; cut at 1.3 s, past 0.25 s,
+    /// its start and end are extra, and so are those of a start that is no draw cut at 1.2 s.
+    #[test]
+    fn tst_051a_q_2561_a_bow_s_draw_cut_before_it_shows_needs_no_pair() {
+        let steps = [1.0, 1.2];
+        let escape = |start: Event, end: f64| {
+            compare(
+                &[
+                    start,
+                    Event::new(end, "action_end").with_until(end + 0.1),
+                    Event::new(1.2, "target_cleared").with_step(1),
+                ],
+                &[run(vec![Event::new(1.25, "target_cleared").with_step(1)])],
+                [0.0, 10.0],
+                &steps,
+            )
+        };
+        let draw = || Event::new(1.0, "action_start").with_step(0).drawn();
+        for end in [1.2, 1.233] {
+            let result = escape(draw(), end);
+            assert_eq!(result.status, Status::Pass, "{end} {result:?}");
+            assert_eq!(result.compared, 1);
+        }
+        for (start, end) in [(draw(), 1.3), (Event::new(1.0, "action_start").with_step(0), 1.2)] {
+            let result = escape(start, end);
+            assert_eq!(result.status, Status::Fail, "{end}");
+            assert_eq!(
+                kinds_of(&result),
+                [("extra", "action_start"), ("extra", "action_end")],
+                "{result:?}"
+            );
+        }
+        let sat = compare(
+            &[draw(), Event::new(1.2, "sit_start").with_step(1)],
+            &[run(vec![Event::new(1.22, "sit_start").with_step(1)])],
+            [0.0, 10.0],
+            &steps,
+        );
+        assert_eq!(sat.status, Status::Pass, "{sat:?}");
+    }
+
+    /// TST-051 (Q-2562): CS's line of two swings of clips `a` and `b` whose hits come at `hits`.
+    fn swings_hitting(hits: [f64; 2]) -> Vec<Event> {
+        vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(hits[0], "damage"),
+            Event::new(1.9, "action_end").with_until(2.0),
+            Event::new(2.3, "action_start").with_clip("b"),
+            Event::new(hits[1], "damage"),
+            Event::new(3.2, "action_end").with_until(3.3),
+        ]
+    }
+
+    /// TST-051 (Q-2562): "Where no take names its clips and the row fails, the runner plays it again with each order
+    /// of the weapon's swing clips for the row's swings". A row whose two swings hit 0.2 s early against takes that
+    /// name no clip asks for the four orders of `a` and `b`. A row whose window starts after the first swing varies
+    /// its second only and keeps the clip the play drew for the first. A row that passes, one whose take names its
+    /// clips, and one whose swings name no clip ask for none.
+    #[test]
+    fn tst_051_q_2562_a_failing_row_whose_takes_name_no_clip_asks_for_each_order() {
+        let unread = || two_swings_take(None, None);
+        let early = swings_hitting([1.2, 2.5]);
+        let result = outcome(&early, &[unread(), unread()]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(result.replay, None);
+        let orders = result.orders.unwrap();
+        assert_eq!(orders, ClipOrders::new(Vec::new(), 2));
+        assert_eq!((orders.swings, orders.all, orders.orders.len()), (2, 4, 4));
+        let late = compare(&early, &[unread()], [2.2, 10.0], &STEPS);
+        assert_eq!(late.status, Status::Fail, "{late:?}");
+        let orders = late.orders.unwrap();
+        assert_eq!(
+            (orders.before.as_slice(), orders.swings),
+            (["a".to_owned()].as_slice(), 1)
+        );
+        assert_eq!(orders.queue(&orders.orders[1]), ["a", "b"]);
+        let on_time = outcome(&swings_hitting([1.4, 2.7]), &[unread()]);
+        assert_eq!((on_time.status, on_time.orders), (Status::Pass, None));
+        let named = outcome(&early, &[two_swings_take(Some("a"), Some("b"))]);
+        assert_eq!(
+            (named.status, named.replay, named.orders),
+            (Status::Fail, None, None)
+        );
+        let mut no_clip = early.clone();
+        for event in &mut no_clip {
+            event.clip = None;
+        }
+        let result = outcome(&no_clip, &[unread()]);
+        assert_eq!((result.status, result.orders), (Status::Fail, None));
+    }
+
+    /// TST-051 (Q-2562): "at most 16 plays". The orders are counted in base 2, the row's first swing changing fastest:
+    /// two swings give all four; five give 32, of which the first 16 are played, every order of the first four swings
+    /// with the fifth keeping `a`; a play fixes the clips drawn before the row's first.
+    #[test]
+    fn tst_051_q_2562_the_orders_of_the_clips_are_at_most_16_the_first_swing_changing_fastest() {
+        let clips = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let two = ClipOrders::new(Vec::new(), 2);
+        assert_eq!(two.all, 4);
+        assert_eq!(
+            two.orders,
+            [
+                clips(&["a", "a"]),
+                clips(&["b", "a"]),
+                clips(&["a", "b"]),
+                clips(&["b", "b"])
+            ]
+        );
+        let five = ClipOrders::new(clips(&["b"]), 5);
+        assert_eq!((five.all, five.orders.len()), (32, MAX_ORDERS));
+        assert_eq!(five.orders[1], clips(&["b", "a", "a", "a", "a"]));
+        assert_eq!(five.orders[15], clips(&["b", "b", "b", "b", "a"]));
+        assert!(
+            five.orders
+                .iter()
+                .all(|order| order.len() == 5 && order[4] == "a")
+        );
+        assert_eq!(five.orders.iter().collect::<BTreeSet<_>>().len(), MAX_ORDERS);
+        assert_eq!(
+            five.queue(&five.orders[1]),
+            clips(&["b", "b", "a", "a", "a", "a"])
+        );
+        assert_eq!(ClipOrders::new(Vec::new(), 4).orders.len(), MAX_ORDERS);
+        assert_eq!(ClipOrders::new(Vec::new(), 200).all, usize::MAX);
+    }
+
+    /// TST-051 (Q-2562): "a swing while moving has a single clip, the same for all weapons", so there is nothing to try
+    /// for it. A row of two standing swings with one while moving between them gives the four orders of the two, not
+    /// eight, each a clip for the two standing swings alone, as the replay hook gives the moving one none; the moving
+    /// one is counted for the summary. Unmarked, the same line gives eight; a row whose only swing moves gives none;
+    /// a moving swing before the row takes no place among the clips before it.
+    #[test]
+    fn tst_051_q_2562_a_swing_while_moving_takes_no_part_in_the_orders() {
+        let line = |moving: bool| {
+            let middle = Event::new(2.3, "action_start").with_clip("a");
+            vec![
+                Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+                Event::new(1.9, "action_end").with_until(2.0),
+                if moving { middle.moving() } else { middle },
+                Event::new(3.2, "action_end").with_until(3.3),
+                Event::new(3.6, "action_start").with_clip("b"),
+                Event::new(4.5, "action_end").with_until(4.6),
+            ]
+        };
+        let clips = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let orders = clip_orders(&line(true), [0.0, 10.0], &[[0.0, 10.0]], &STEPS).unwrap();
+        assert_eq!(
+            (orders.swings, orders.moving, orders.all, orders.orders.len()),
+            (2, 1, 4, 4)
+        );
+        assert_eq!(orders.orders, ClipOrders::new(Vec::new(), 2).orders);
+        assert_eq!(orders.queue(&orders.orders[1]), clips(&["b", "a"]));
+        let unmarked = clip_orders(&line(false), [0.0, 10.0], &[[0.0, 10.0]], &STEPS).unwrap();
+        assert_eq!((unmarked.swings, unmarked.moving, unmarked.all), (3, 0, 8));
+        // Only the moving swing in the row's window: no order to try.
+        assert_eq!(clip_orders(&line(true), [2.2, 3.4], &[[2.2, 3.4]], &STEPS), None);
+        // Before the row, the moving swing takes no clip of the queue.
+        let late = clip_orders(&line(true), [3.4, 10.0], &[[3.4, 10.0]], &STEPS).unwrap();
+        assert_eq!(
+            (late.before.as_slice(), late.swings, late.moving),
+            (clips(&["a"]).as_slice(), 1, 0)
+        );
     }
 }

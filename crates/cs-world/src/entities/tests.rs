@@ -3264,3 +3264,55 @@ fn tst_051_q_2552_fixed_swing_clips_play_in_order_then_the_swings_draw_again() {
     let mut empty = EntityStore::new(EntitySettings::default(), SpeedLimits::default());
     assert!(!empty.fix_own_swing_clips([0]));
 }
+
+/// TST-051 (Q-2562): "a swing while moving has a single clip, the same for all weapons", so a replay's fixed clips
+/// pass it by. Given `b, a` over a standing swing, one while moving and another standing, the first plays `b`, the
+/// moving one its own clip on the upper body, and the second standing one `a`, the clip it is given, on every seed
+/// (were the moving swing to take `a`, the last would draw, and over the seeds the draws give both clips).
+#[test]
+fn tst_051_q_2562_a_swing_while_moving_takes_no_fixed_clip() {
+    let fixture = Fixture::new();
+    let player = AnimationKind::Player;
+    for seed in 0..8 {
+        let mut store = store(EntitySettings::default());
+        store.bindings = Bindings::for_test_seed(
+            vec![
+                AnimationBinding {
+                    choice: ClipChoice::Random,
+                    ..binding(player, "attack", "none", &[2, 3])
+                },
+                AnimationBinding {
+                    upper: true,
+                    ..binding(player, "attack_moving", "none", &[2])
+                },
+            ],
+            seed,
+        );
+        store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+        assert!(store.fix_own_swing_clips([1, 0]));
+        let mut runtime = fixture.runtime();
+        let mut clips = Vec::new();
+        for (n, mode) in [Mode::Stopped, Mode::Run, Mode::Stopped].into_iter().enumerate() {
+            let now = 1.0 + f64::from(u32::try_from(n).unwrap());
+            store.place_own(Vec3::ZERO, 0.0, mode, 1.0);
+            store.attack(attack(1, 3, Outcome::Hit), now).unwrap();
+            store.animate(1, &mut runtime, now, 0.0).unwrap();
+            let (name, upper) = store.own_entity().unwrap().animation_layers().1.unwrap();
+            let clip = if upper {
+                runtime.upper().map(|upper| upper.clip)
+            } else {
+                Some(runtime.main().clip)
+            };
+            clips.push((name.to_owned(), clip));
+        }
+        assert_eq!(
+            clips,
+            [
+                ("attack".to_owned(), Some(3)),
+                ("attack_moving".to_owned(), Some(2)),
+                ("attack".to_owned(), Some(2)),
+            ],
+            "seed {seed}"
+        );
+    }
+}

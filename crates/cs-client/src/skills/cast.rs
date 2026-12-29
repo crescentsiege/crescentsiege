@@ -734,6 +734,15 @@ impl FrontRuntime {
                     let melee_target = active.and_then(|active| active.melee_target);
                     let projectile = !repeat && active.is_some_and(|active| active.reported);
                     let caster = caster.or_else(|| active.map(|active| active.caster));
+                    // TST-051A item 4 (Q-2569): the own blows of the entries that print no line come with the result,
+                    // as a hit's `TargetHp` line does; the entries wait for the caster's hit event below (SKC-054).
+                    if caster.is_some()
+                        && caster == own
+                        && let Some(hud) = &mut self.hud
+                    {
+                        let damaging = takes_hp(self.content.tables.get("skill_effects"), *skill);
+                        hud.skill_blows_arrived(own, entries, (damaging, repeat, projectile));
+                    }
                     world.skills.pending_landings.push(Landing {
                         token,
                         skill: *skill,

@@ -39,7 +39,7 @@ pub const WITH_MESSAGE: [&str; 3] = ["attack_refused", "skill_refused", "skill_u
 /// most 0.15 s before it, on a swing's `action_start` which of the two swing clips plays (`a` or `b`), on a
 /// refusal or a skill's use the text of its line, and on CS's `action_end` the time its blend into the next clip
 /// ends (`until`, TST-051A): the far end of the span the end may be seen in. Reference files have no `until`, and
-/// no `join`, `draw`, `periodic` or `projectile` (TST-051A items 7, 3, 10 and 12).
+/// no `join`, `draw`, `periodic`, `projectile` or `moving_swing` (TST-051A items 7, 3, 10 and 12, TST-051).
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -69,6 +69,17 @@ pub struct Event {
     /// may come up to two frames earlier than TST-051 allows. Written only when true; reference files have none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub projectile: bool,
+    /// TST-051 (Q-2562): on CS's side, the `action_start` of a swing while moving (the `attack_moving` action), whose
+    /// one clip is the same for every weapon, so a replay has no order of clips to try for it. Written only when true;
+    /// reference files have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moving_swing: bool,
+    /// TST-051A item 9 (Q-2561): set by the comparison on a reference run as recorded, never read from a file or
+    /// written to one: the number of a rest under 0.2 s, from its `action_end` to the next `action_start` or
+    /// `sit_start`, on its end and on its start. "A rest that only one side shows is no difference while it lasts less
+    /// than 0.2 s": where CS lacks it, such a rest needs no pair.
+    #[serde(skip)]
+    pub brief_rest: Option<usize>,
 }
 
 impl Event {
@@ -84,6 +95,8 @@ impl Event {
             draw: false,
             periodic: false,
             projectile: false,
+            moving_swing: false,
+            brief_rest: None,
         }
     }
 
@@ -128,6 +141,12 @@ impl Event {
     /// TST-051A item 12 (Q-2554): the event is the `damage` or `miss` that answers a `ProjectileHit`.
     pub fn projectile_hit(mut self) -> Self {
         self.projectile = true;
+        self
+    }
+
+    /// TST-051 (Q-2562): the event is the start of a swing while moving.
+    pub fn moving(mut self) -> Self {
+        self.moving_swing = true;
         self
     }
 
@@ -207,6 +226,14 @@ impl EventFile {
                         format!("run {}: draw = true is taken only by an action_start", index + 1).into(),
                     );
                 }
+                // TST-051 (Q-2562): a swing while moving is an action's start.
+                if event.moving_swing && event.kind != "action_start" {
+                    return Err(format!(
+                        "run {}: moving_swing = true is taken only by an action_start",
+                        index + 1
+                    )
+                    .into());
+                }
                 // TST-051A item 10: a periodic tick is a `damage` line.
                 if event.periodic && event.kind != "damage" {
                     return Err(
@@ -281,6 +308,9 @@ impl EventFile {
                 }
                 if event.projectile {
                     text.push_str(", projectile = true");
+                }
+                if event.moving_swing {
+                    text.push_str(", moving_swing = true");
                 }
                 text.push_str(" },\n");
             }
@@ -422,6 +452,35 @@ events = [
             ..file
         };
         assert!(!written.to_toml().contains("join"));
+    }
+
+    /// TST-051 (Q-2562): a swing while moving keeps `moving_swing = true` in a saved line, for a later `--compare`; a
+    /// line without it has none, and no other kind takes it.
+    #[test]
+    fn tst_051_q_2562_a_moving_swing_is_kept_in_the_file_and_defaults_to_none() {
+        let file = EventFile {
+            version: 1,
+            runs: vec![Run {
+                frames_missed: 0,
+                events: vec![Event::new(1.2, "action_start").with_clip("a").moving()],
+            }],
+            header: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(
+            text.contains("{ t = 1.200, kind = \"action_start\", clip = \"a\", moving_swing = true }"),
+            "{text}"
+        );
+        assert_eq!(EventFile::parse(&text).unwrap().runs, file.runs);
+        let plain =
+            EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'action_start' }]").unwrap();
+        assert!(!plain.runs[0].events[0].moving_swing);
+        assert!(
+            EventFile::parse(
+                "version = 1\n[[run]]\nevents = [{ t = 1, kind = 'miss', moving_swing = true }]"
+            )
+            .is_err()
+        );
     }
 
     /// TST-051A item 3 (Q-2383): a bow's draw by a skill's key keeps `draw = true` in a saved line, for a later

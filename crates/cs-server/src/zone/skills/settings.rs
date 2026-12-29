@@ -23,6 +23,9 @@ pub(in crate::zone) struct Settings {
     pub(in crate::zone) stealth_despawn_delay: f64,
     pub(super) area_target_radius: bool,
     pub(super) area_skip_protected: bool,
+    /// `skills.whole_point` (SKS-050, Q-2570): a `SkillCast`'s aim point loses the fraction of
+    /// its x and z when the request is accepted ([`Settings::accepted_point`]).
+    pub(super) whole_point: bool,
     pub(super) statuses_max: usize,
     pub(super) over_time_max: usize,
     pub(super) stun_status: Option<String>,
@@ -82,6 +85,7 @@ impl Settings {
             stealth_despawn_delay: profile.float("skills.stealth_despawn_delay").unwrap_or(0.3),
             area_target_radius: profile.bool("skills.area_target_radius").unwrap_or(false),
             area_skip_protected: profile.bool("skills.area_skip_protected").unwrap_or(false),
+            whole_point: profile.bool("skills.whole_point").unwrap_or(false),
             statuses_max: profile.int("skills.statuses_max").unwrap_or(64) as usize,
             over_time_max: profile.int("skills.over_time_max").unwrap_or(20) as usize,
             stun_status: profile.str("skills.stun_status").map(str::to_owned),
@@ -104,6 +108,25 @@ impl Settings {
                 .collect(),
         }
     }
+}
+
+impl Settings {
+    /// SKS-050 (Q-2570): the aim point a `SkillCast` request is accepted with. Under
+    /// `skills.whole_point` its x and z lose their fraction, toward 0, before SKS-033's range
+    /// test; y is kept. Otherwise the point as sent.
+    pub(super) fn accepted_point(&self, point: [f32; 3]) -> [f32; 3] {
+        if self.whole_point {
+            whole_point(point)
+        } else {
+            point
+        }
+    }
+}
+
+/// `point` with the fraction of x and z dropped, toward 0; a result of zero is +0.
+fn whole_point([x, y, z]: [f32; 3]) -> [f32; 3] {
+    // Adding +0 turns the -0 of a truncated -0.6 into +0.
+    [x.trunc() + 0.0, y, z.trunc() + 0.0]
 }
 
 fn auto_attack(row: &ProfileValue) -> Option<AutoAttack> {
@@ -135,4 +158,19 @@ fn auto_attack(row: &ProfileValue) -> Option<AutoAttack> {
             _ => WeaponHand::Either,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole_point;
+
+    /// SKS-050 (Q-2570): x and z lose their fraction toward 0, y is kept, and -0.6 becomes +0.
+    #[test]
+    fn sks_050_q_2570_a_whole_point_drops_the_fraction_of_x_and_z_toward_zero() {
+        assert_eq!(whole_point([130.73, 2.5, -130.04]), [130.0, 2.5, -130.0]);
+        assert_eq!(whole_point([-130.9, -0.75, 0.6]), [-130.0, -0.75, 0.0]);
+        let [x, _, z] = whole_point([-0.6, 0.0, -0.99]);
+        assert_eq!((x.to_bits(), z.to_bits()), (0.0f32.to_bits(), 0.0f32.to_bits()));
+        assert_eq!(whole_point([12.0, 1.25, -4.0]), [12.0, 1.25, -4.0]);
+    }
 }

@@ -8,6 +8,7 @@ range_margin_ground = 0.25
 range_tolerance = 1.5
 area_target_radius = true
 area_skip_protected = true
+whole_point = true
 move_tolerance = 0.15
 cooldown_tolerance = 0.05
 global_cooldown = 0.5

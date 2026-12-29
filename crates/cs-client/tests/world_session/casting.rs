@@ -3624,6 +3624,18 @@ fn swing_session_at(
     entities: &str,
     extend: impl FnOnce(WorldScript) -> WorldScript,
 ) -> (FrontRuntime, FrameLoop, Recording) {
+    swing_session_files(interval, hud, bindings, entities, &[], extend)
+}
+
+/// [`swing_session_at`] with `files` put into its profile source last, in place of any file of the same path.
+fn swing_session_files(
+    interval: f32,
+    hud: Option<&str>,
+    bindings: &str,
+    entities: &str,
+    files: &[(&str, &str)],
+    extend: impl FnOnce(WorldScript) -> WorldScript,
+) -> (FrontRuntime, FrameLoop, Recording) {
     let stats = ServerMessage::SelfStats {
         hp: 100,
         hp_max: 100,
@@ -3687,6 +3699,9 @@ upper=true
 {bindings}"
             ),
         );
+    let source = files
+        .iter()
+        .fold(source, |source, &(path, text)| source.with(path, text));
     movement_session_from(script, &source, |content| {
         npc_templates(content);
         content.tables.insert("skills".into(), skills);
@@ -4029,6 +4044,184 @@ fn ent_060_q_2379_the_swing_repeats_past_the_death_until_the_loss_cuts_it() {
             "step {step}: the relaxed stance without a target"
         );
     }
+}
+
+/// HUD-050, ENT-072 (Q-1606, Q-2379): [`dying_swing_session`] at the 1.2 s interval, with
+/// `controls.attack_stop_on_loss` and its "Attack stopped" line, where the monster turns a corpse when its death clip
+/// ends (`die_max` is 5 s away).
+fn corpse_swing_session() -> (FrontRuntime, FrameLoop, Recording) {
+    let death = ServerMessage::Death {
+        id: OTHER,
+        killer: Some(OWN),
+    };
+    swing_session_files(
+        1.2,
+        Some("target.clear_dead = 'corpse'"),
+        "\n[[binding]]\nkind=['player']\naction='stance_idle'\nclips=['stance']",
+        "stance_when='hostile_target'\ndie_max=5.0",
+        &[
+            (
+                cs_profile::engine::controls::CONTROLS_FILE,
+                "[camera]\nstart_view='behind'\n[controls]\nattack_stop_on_loss=true",
+            ),
+            (
+                "strings/en/controls.toml",
+                "\"controls.attack_stop\" = \"Attack stopped\"",
+            ),
+        ],
+        |script| script.on_send(ClientMessage::AttackStart { target: OTHER }, [(4, death)]),
+    )
+}
+
+/// [`animate_step`], then the selection after the frame's animation as the world screen settles it
+/// ([`FrontRuntime::finish_entity_frame`]), in the order of a played frame.
+fn presented_step(front: &mut FrontRuntime, clock: &mut FrameLoop, actors: &mut [(u32, Animation<'_>)]) {
+    animate_step(front, clock, actors);
+    front.finish_entity_frame();
+}
+
+/// What [`corpse_run`] saw, in frames after auto-attack's switch-on.
+struct CorpseRun {
+    /// The first frame a swing of the chain followed the interval's swing while the monster was still selected.
+    repeat: Option<usize>,
+    /// The frame the monster became a corpse.
+    corpse: usize,
+}
+
+/// HUD-050, ENT-072, ENT-060 (Q-1606, Q-2379): [`corpse_swing_session`] with the own entity and the monster animated,
+/// the monster's `die` clip `die_frames` long at the rig's 30 fps. Until the monster is a corpse it stays selected,
+/// auto-attack stays on and no `attack_stop` line prints. On the frame its death clip ends, after that frame's
+/// animation, the selection is gone, auto-attack is off, one `attack_stop` line has printed and no own swing plays;
+/// after it no swing shows or starts, and the line is not printed again.
+fn corpse_run(die_frames: f32) -> CorpseRun {
+    let (mut front, mut clock, _) = corpse_swing_session();
+    let rig = fixture_rig();
+    let clips = dying_clips();
+    let layers = upper_layers();
+    let monster_clips = ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("die", 2.0, 2.0 + die_frames),
+    ])
+    .unwrap();
+    let whole_body = Layers {
+        lower: None,
+        upper: None,
+    };
+    step_player(&mut front, &mut clock);
+    let [own] = attach_with_upper(&mut front, &rig, &clips, &layers);
+    attach(&mut front, OTHER, &monster_clips);
+    let monster = Animation::new(
+        &rig.0,
+        &rig.1,
+        &monster_clips,
+        0,
+        &whole_body,
+        SpeedLimits::default(),
+    )
+    .unwrap();
+    let mut actors = [own, (OTHER, monster)];
+    press(&mut front, &mut clock, &mut actors, KeyCode::KeyZ);
+    presented_step(&mut front, &mut clock, &mut actors);
+    press(&mut front, &mut clock, &mut actors, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("attack"),
+        "the interval's swing"
+    );
+    let first = store(&front).own_entity().unwrap().animation_overlay_serial();
+    let strike = clips.index_of("strike").unwrap();
+    let selected = Some(cs_client::front::pick::Selection::Entity(OTHER));
+    let (mut repeat, mut corpse) = (None, None);
+    for frame in 1..=150 {
+        presented_step(&mut front, &mut clock, &mut actors);
+        if store(&front)
+            .get(OTHER)
+            .is_some_and(|entity| entity.life == cs_world::entities::Life::Corpse)
+        {
+            corpse = Some(frame);
+            break;
+        }
+        assert_eq!(
+            front.world_target(),
+            selected,
+            "frame {frame}: the dying monster stays selected"
+        );
+        assert!(front.world_auto_attack(), "frame {frame}");
+        assert_eq!(attack_stop_lines(&front), 0, "frame {frame}");
+        let serial = store(&front).own_entity().unwrap().animation_overlay_serial();
+        if repeat.is_none() && serial.is_some() && serial != first {
+            repeat = Some(frame);
+        }
+    }
+    assert!(
+        corpse.is_some(),
+        "the monster never became a corpse ({die_frames} death frames)"
+    );
+    let corpse = corpse.unwrap_or_default();
+    assert_eq!(
+        front.world_target(),
+        None,
+        "frame {corpse}: the corpse's own frame clears the selection"
+    );
+    assert!(
+        !front.world_auto_attack(),
+        "frame {corpse}: and switches auto-attack off"
+    );
+    assert_eq!(
+        attack_stop_lines(&front),
+        1,
+        "frame {corpse}: its line prints on that frame"
+    );
+    assert_eq!(
+        own_overlay(&front),
+        None,
+        "frame {corpse}: no own swing plays against the corpse"
+    );
+    for step in 1..=10 {
+        presented_step(&mut front, &mut clock, &mut actors);
+        assert_eq!(own_overlay(&front), None, "step {step} after the corpse");
+        assert!(actors[0].1.upper().is_none(), "step {step} after the corpse");
+        assert_ne!(
+            actors[0].1.main().clip,
+            strike,
+            "step {step} after the corpse: no swing shows"
+        );
+        assert!(!front.world_auto_attack(), "step {step} after the corpse");
+        assert_eq!(attack_stop_lines(&front), 1, "step {step}: one line");
+    }
+    CorpseRun { repeat, corpse }
+}
+
+/// T-ENT-07 (HUD-050, ENT-072, ENT-060; Q-1606, Q-2379): a monster kept selected while it dies
+/// (`hud.target.clear_dead = corpse`) becomes a corpse in the frame's animation, when its death clip ends. Its
+/// selection goes on that frame, not the next, and the loss finishes on it too: auto-attack goes off, its
+/// `attack_stop` line prints and the own swing is cut ([`corpse_run`]). Death clips of several lengths are tried, so
+/// that one ends on the frame the interval's half-second swing ends: the repeat that the same animation starts is cut
+/// with it, and no swing starts against the corpse.
+#[test]
+fn hud_050_q_2379_the_corpse_frame_clears_the_target_and_starts_no_swing() {
+    // A two-second death: the swing's repeat starts while the monster still dies, on the frame the swing ends.
+    let probe = corpse_run(60.0);
+    let ends = probe
+        .repeat
+        .expect("the half-second swing repeats while the monster dies");
+    assert!(probe.corpse > ends);
+    let mut together = false;
+    for die_frames in 1u16..=20 {
+        let run = corpse_run(f32::from(die_frames));
+        if run.corpse <= ends {
+            assert_eq!(
+                run.repeat, None,
+                "{die_frames} death frames: no repeat before the swing's end"
+            );
+        }
+        together |= run.corpse == ends;
+    }
+    assert!(
+        together,
+        "no death clip ended on frame {ends}, where the interval's swing ends"
+    );
 }
 
 /// The time of the frame just run, and whether it started a swing the interval counts (ENT-060, INP-085): the

@@ -51,6 +51,8 @@ mod status_ticks;
 mod statuses;
 #[path = "skills/timing.rs"]
 mod timing;
+#[path = "skills/whole_point.rs"]
+mod whole_point;
 
 const NO_REGEN: &str = "return { regen = function() return {hp = 0, mp = 0} end }";
 const ORIGIN: [f32; 3] = [6.0, 0.0, 4.0];

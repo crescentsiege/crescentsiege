@@ -11716,6 +11716,8 @@ implemented = [
     "crates/cs-client/src/world/pick.rs::lifecycle",
     "crates/cs-client/src/world/pick.rs::lose_target",
     "crates/cs-client/src/world/pick.rs::prune_corpse_selection",
+    "crates/cs-client/src/world/pick.rs::finish_entity_frame", # the corpse's frame, Q-2379
+    "crates/cs-client/src/front/screens/world.rs::run_steps",
     "crates/cs-profile/src/engine/hud.rs",
     "crates/cs-profile/src/engine/controls.rs::register_profile",
 ]
@@ -11724,6 +11726,7 @@ tested = [
     "cs-client::front::pick::audit_tests::q_1606_a_dying_target_stays_to_its_corpse_then_prints_attack_stop_once",
     "cs-client::front::pick::audit_tests::q_1606_a_despawned_living_target_prints_attack_stop_at_once",
     "cs-client/tests/world_session.rs::q_1606_a_dying_target_keeps_its_bar_until_its_corpse_then_prints_attack_stop",
+    "cs-client/tests/world_session/casting.rs::hud_050_q_2379_the_corpse_frame_clears_the_target_and_starts_no_swing",
 ]
 
 [id."HUD-051"]
@@ -12868,6 +12871,7 @@ implemented = [
     "crates/cs-client/src/net/mapping.rs::received",
     "crates/cs-client/src/world/entities.rs::apply",
     "crates/cs-client/src/world/pick.rs::step_world_with_picks",
+    "crates/cs-client/src/world/pick.rs::finish_entity_frame", # a loss in the animation cuts on its frame, Q-2379
     "crates/cs-world/src/entities/strike.rs::predict_own_swing",
     "crates/cs-world/src/entities/strike.rs::attack_with_swing",
     "crates/cs-world/src/entities/strike.rs::update_own_swing",
@@ -12915,6 +12919,7 @@ tested = [
     "cs-world::entities::tests::q2319_a_cut_killing_strike_still_lets_its_target_die", # Q-2319
     "cs-client/tests/world_session/casting.rs::ent_060_q_2379_the_swing_repeats_past_the_death_until_the_loss_cuts_it", # Q-2379
     "cs-client/tests/world_session/casting.rs::ent_060_q_2381_a_death_outlasting_the_interval_cuts_the_swing_when_it_passes", # Q-2381
+    "cs-client/tests/world_session/casting.rs::hud_050_q_2379_the_corpse_frame_clears_the_target_and_starts_no_swing", # Q-2379
 ]
 
 [id."ENT-061"]
@@ -22474,8 +22479,11 @@ tested = ["cs-server::t_sks_12_cancel_with_no_instance_and_cancel_while_dead", "
 
 [id."SKS-050"]
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/effects.rs::effect_targets", "crates/cs-server/src/zone/skills/effects.rs::land"]
-tested = ["cs-server::t_sks_07_area_centres_radius_ties_order_caps_and_immunity", "cs-server::t_sks_07_landing_cap_agrees_with_damage_on_257_candidates", "cs-server::t_sks_07_ties_are_independent_of_candidate_enumeration"]
+# Q-2570: with `skills.whole_point` (server, default false) the aim point of a `SkillCast`, and of an `ItemUse`'s
+# placed skill, loses the fraction of x and z, toward 0 (a zero is +0), when the request is accepted, before SKS-033's
+# range test; a held skill (SKS-039) keeps that point, and the flight, the landing, the area and every message use it.
+implemented = ["crates/cs-server/src/zone/skills/effects.rs::effect_targets", "crates/cs-server/src/zone/skills/effects.rs::land", "crates/cs-server/src/zone/skills/settings.rs::accepted_point", "crates/cs-server/src/zone/skills/casting.rs::skill_request", "crates/cs-server/src/zone/skills/casting.rs::item", "crates/cs-profile/src/engine/skill_server.rs"]
+tested = ["cs-server::t_sks_07_area_centres_radius_ties_order_caps_and_immunity", "cs-server::t_sks_07_landing_cap_agrees_with_damage_on_257_candidates", "cs-server::t_sks_07_ties_are_independent_of_candidate_enumeration", "cs-server::sks_050_q_2570_a_whole_point_drops_the_fraction_of_x_and_z_toward_zero", "cs-server/tests/unit_world/skills/whole_point.rs::sks_050_q_2570_a_whole_point_is_flown_landed_and_sent_without_its_fraction", "cs-server/tests/unit_world/skills/whole_point.rs::sks_050_q_2570_the_range_test_measures_the_whole_point", "cs-server/tests/unit_world/skills/whole_point.rs::sks_050_q_2570_the_area_lies_about_the_whole_point", "cs-server/tests/unit_world/skills/held_skill.rs::sks_050_q_2570_a_held_ground_skill_fires_at_the_whole_point", "cs-server/tests/unit_world/skills/whole_point.rs::sks_050_q_2570_an_item_s_placed_skill_takes_the_whole_point", "cs-profile/tests/skill_server.rs::settings_default_and_reject_invalid_values"]
 
 [id."SKS-051"]
 file = "47-skills-server.md"
@@ -25578,9 +25586,13 @@ file = "60-testing.md"
 # Q-2324: the comparer takes each matrix row's window of CS's line and the reference runs: the compared kinds, paired
 # within their kind as TST-051A item 4 gives (damage and miss one kind, the own damage line `hp_lost` compared, regen
 # and unknown kinds left out), input-caused events
-# within 2 frames of their step's key, others within 100 ms of the previous matched input event, widened to the reference
-# runs' spread with the reason, a swing's events only against reference swings of its clip (else `not covered`) and its
-# end against any one take, a refusal's text where the reference run gives it, runs with missed frames named; `report.json` and `summary.txt` give pass, fail, not covered or not run per row.
+# within 2 frames of their step's key, others within 100 ms of the previous matched input event, a swing's events only
+# against reference swings of its clip (else `not covered`), a refusal's text where the reference run gives it, runs with
+# missed frames named; `report.json` and `summary.txt` give pass, fail, not covered or not run per row.
+# Q-2560: where the takes differ in a time, CS's lies between the earliest and the latest of them, or outside by no more
+# than the limit (each take measured from its own anchor: an event fails only when it lies past its limit of every
+# take, all on the same side); this replaces the widened limit, which is gone with its summary lines. A failing event's
+# differences carry the takes' range (`range`), which `summary.txt` gives.
 # Q-2366: what the server's answer brings (`damage`, `miss`, `mp_used`, `hp_lost`) has the 100 ms limit also when it
 # names a step, measured from that step's key; the skill's `skill_used` line is the client's own at its fire and keeps
 # 2 frames.
@@ -25600,15 +25612,40 @@ file = "60-testing.md"
 # Gap: Q-2552, `cast_started` is no kind of the compared line, so it bounds no swing's hits there.
 # Gap: Q-2552, a replay's clips follow the take's named swings one for one; a swing the take's line shows no start
 # for (a join it does not show) or that names no clip shifts the clips of the later swings.
+# Q-2562: where no take's line in the window names its swing clips and the row fails (no Q-2552 replay asked), the
+# row names its swings (CS's named swings from the first to the last in the window, the clips of those before them
+# kept as the first play drew them) and the orders of the clips `a`, `b` for them, counted in base 2 with the first
+# swing changing fastest; the runner plays the sequence with each order in turn, at most 16 plays, written as
+# `<line>/<sequence>/order-<clips>/events.toml`, and stops at the first that passes, which counts; when none passes, the
+# play with the fewest differences (the first of equals) gives the row's outcome. `report.json` names the order
+# (`ordered`: clips, plays tried, orders, the first play's verdict) and `summary.txt` says which order passed and how
+# many plays were tried. `--compare` passes over an order play the earlier report lacks; with none, the first play's
+# verdict stays and the reason says so. A swing while moving (`attack_moving`) has a single clip, the same for all
+# weapons: the replay hook `fix_own_swing_clips` gives it none of the fixed clips (for Q-2552's replays too), the
+# recorder marks its `action_start` `moving_swing = true` (written only when true, refused on any other kind), and
+# such a swing takes no part in the orders or the clips before the row's; the summary counts the row's (#153).
+# Gap: Q-2562, past 16 orders the spec does not say which 16: the first 16 in the count above are played (the later
+# swings keep `a`), and the summary says so. The weapon's swing clips are taken as `a` and `b`, the swing row's two
+# variants, for every weapon.
 # Gap: TST-053's delay rows and random play are not run; the matrix itself (TST-052) is the reference side's.
 implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::compare",
+    "crates/cs-client/src/capture/session/sequence/compare.rs::judge", # Q-2560
+    "crates/cs-client/src/capture/session/sequence/mod.rs::difference_line", # Q-2560
+    "crates/cs-client/src/capture/session/sequence/compare.rs::ClipOrders", # Q-2562
+    "crates/cs-client/src/capture/session/sequence/compare.rs::clip_orders", # Q-2562
+    "crates/cs-client/src/capture/session/sequence/mod.rs::try_orders", # Q-2562
+    "crates/cs-client/src/capture/session/sequence/mod.rs::order_name", # Q-2562
+    "crates/cs-client/src/capture/session/sequence/mod.rs::ordered_line", # Q-2562
+    "crates/cs-world/src/entities/anim.rs::MOVING_SWING", # Q-2562: a swing while moving takes no fixed clip
+    "crates/cs-client/src/capture/session/sequence/events.rs::moving_swing", # Q-2562
+    "crates/cs-client/src/capture/session/sequence/record.rs::MOVING_SWING", # Q-2562
     "crates/cs-client/src/capture/session/sequence/mod.rs::summary",
     "crates/cs-client/src/capture/session/sequence/compare.rs::chanced", # Q-2552
     "crates/cs-client/src/capture/session/sequence/compare.rs::covering_replay", # Q-2552
     "crates/cs-client/src/capture/session/sequence/mod.rs::replay_sequence", # Q-2552
     "crates/cs-client/src/capture/session/sequence/mod.rs::swing_variants", # Q-2552
-    "crates/cs-world/src/entities/anim.rs::fix_own_swing_clips", # Q-2552
+    "crates/cs-world/src/entities/anim.rs::fix_own_swing_clips", # Q-2552; Q-2562: a swing while moving takes none
 ]
 tested = [
     "cs-client::capture::session::sequence::events::tests::tst_051_a_frames_events_are_sorted_by_kind_name",
@@ -25616,7 +25653,8 @@ tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051_a_missing_or_an_extra_compared_event_fails",
     "cs-client::capture::session::sequence::compare::tests::tst_051_a_step_caused_event_may_be_two_frames_late_not_three",
     "cs-client::capture::session::sequence::compare::tests::tst_051_an_event_without_a_step_is_timed_from_the_previous_input_event",
-    "cs-client::capture::session::sequence::compare::tests::tst_051_the_limit_widens_to_the_reference_runs_spread",
+    # Q-2560: CS's time between the takes' or within the limit of them passes; the widened limit is gone.
+    "cs-client::capture::session::sequence::compare::tests::tst_051_q_2560_cs_lies_between_the_takes_or_within_the_limit_of_them",
     "cs-client::capture::session::sequence::compare::tests::tst_051_damage_and_miss_are_one_kind",
     "cs-client::capture::session::sequence::compare::tests::tst_051_regen_and_unknown_kinds_are_not_compared",
     "cs-client::capture::session::sequence::compare::tests::tst_051_hp_lost_is_compared",
@@ -25641,6 +25679,24 @@ tested = [
     "cs-client::capture::session::sequence::tests::tst_051_q_2552_a_row_with_a_swing_left_uncovered_counts_the_play_with_the_take_s_clips",
     # Q-2552: the hook, the next swings take the given clips, then draw again.
     "cs-world::entities::tests::tst_051_q_2552_fixed_swing_clips_play_in_order_then_the_swings_draw_again",
+    # Q-2562: a failing row whose takes name no clip asks for each order of its swings' clips; others ask for none.
+    "cs-client::capture::session::sequence::compare::tests::tst_051_q_2562_a_failing_row_whose_takes_name_no_clip_asks_for_each_order",
+    # Q-2562: the orders, at most 16, the first swing changing fastest.
+    "cs-client::capture::session::sequence::compare::tests::tst_051_q_2562_the_orders_of_the_clips_are_at_most_16_the_first_swing_changing_fastest",
+    # Q-2562: the plays in turn, stopping at the first that passes; else the fewest differences (play stubbed).
+    "cs-client::capture::session::sequence::tests::tst_051_q_2562_the_orders_are_played_in_turn_until_one_passes",
+    # Q-2562: the row compared with the plays of each order, the summary naming the order and the plays tried.
+    "cs-client::capture::session::sequence::tests::tst_051_q_2562_a_row_is_played_with_each_order_of_the_clips_until_one_passes",
+    # Q-2562: past 16 orders the summary says which were tried.
+    "cs-client::capture::session::sequence::tests::tst_051_q_2562_the_summary_says_which_16_orders_of_more_were_tried",
+    # Q-2562: a swing while moving takes no part in the orders: two standing and one moving give 4, not 8.
+    "cs-client::capture::session::sequence::compare::tests::tst_051_q_2562_a_swing_while_moving_takes_no_part_in_the_orders",
+    # Q-2562: the recorder marks a swing while moving, not a standing one.
+    "cs-client::capture::session::sequence::record::tests::tst_051_q_2562_a_swing_while_moving_is_marked_and_a_standing_one_is_not",
+    # Q-2562: `moving_swing` in the file.
+    "cs-client::capture::session::sequence::events::tests::tst_051_q_2562_a_moving_swing_is_kept_in_the_file_and_defaults_to_none",
+    # Q-2562: the hook passes a swing while moving by: `b, a` over standing, moving, standing gives b, its own, a.
+    "cs-world::entities::tests::tst_051_q_2562_a_swing_while_moving_takes_no_fixed_clip",
 ]
 
 [id."TST-051A"]
@@ -25664,15 +25720,19 @@ file = "60-testing.md"
 # reference time less the delay may come just before the key; an event without a step, or whose key lies in no row's
 # window over the sequence, in the row whose window holds its time.
 # Item 6 (Q-2368): CS is compared with the takes whose count of every pairing key in the window is its own, by their
-# times, and a limit widens to those takes' spread only; with none, the row fails with the differences of the nearest
+# times (Q-2560: CS's time between the earliest and latest of them, or outside by no more than the limit); with none, the row fails with the differences of the nearest
 # take (its counts differ by the fewest events, the first of equals), named in the report and summary.
 # Q-2550: item 6, the takes are grouped by their own count of every pairing key in the window, `action_end` and
 # `action_start` included, before any join is left over; CS is compared with each group whose counts are its own
 # once its joins left over against each take are out (the group's takes whose counts differ by the fewest events,
-# all of them unless a swing's clip leaves a take's events out), by that group's times alone: the spread, the
-# "any one take" of a swing's end and what is not covered are the group's. The row passes by the first group that
+# all of them unless a swing's clip leaves a take's events out), by that group's times alone: the takes' range
+# (Q-2560) and what is not covered are the group's. The row passes by the first group that
 # passes; when none does, it shows the group with the fewest differences per take compared (the first of equals),
 # of the groups with CS's counts, or of every group when none has them. The report lists the groups.
+# Q-2559: item 6, takes of equal counts are still two groups when an `action_start` or `action_end` of theirs lies on
+# different sides of an own hit (`damage`/`miss` one kind, `skill_used`) that both show, more than 0.1 s from it in
+# each: a take joins the first group of its counts none of whose takes it parts from so (the window's lines after the
+# delay, the actions and the hits paired first with first within their kind).
 # Q-2551: item 6, of the groups with CS's counts only those that leave the fewest CS events uncovered (over each
 # group's own takes) are asked, so a group whose takes play other swing clips never hides another's failure with a
 # pass on the events left or a "not covered"; a row is not covered only when no such group can be compared.
@@ -25695,6 +25755,11 @@ file = "60-testing.md"
 # line; one that did nothing (a `miss` result, or an entry of a skill whose `skill_effects` take hp, a `strike` or a
 # `spell`/`over_time` harming `hp`, that lost none; a status that took hold is none) and printed none is a `miss` on
 # that frame, where a hit's line shows. A printed line stays the blow's one event (`damage` and `miss` one kind).
+# Item 4 (Q-2569; SKC-054, HUD-057): with `hud.combat.damage_lines` = `target_hp` a hit's line is the
+# `TargetHp`'s, printed on the result's arrival, so the blows of an own cast's entries that print no line of their own
+# are taken on the arrival of their `SkillEffect`, not at their landing, which SKC-054 still holds for the caster's hit
+# event (an instant skill's unprinted `miss` comes with its result, like its hits); the landing takes no second blow
+# for them. With `attack_result` every entry's blow is taken at its landing, with its line.
 # Item 4 (Q-2391, Q-2399): a line matching templates with equally much literal text takes the earliest one's kind,
 # so a cast's failure line that has a refusal string's text is `cast_failed`, not `skill_refused`.
 # Item 9 (Q-2437): on both sides, as recorded (before the delay), an `action_end` and the next `action_start` less
@@ -25704,6 +25769,14 @@ file = "60-testing.md"
 # into the stance), or within half a frame after its close, is no rest either, however long ago the action ended: the
 # end and the start are taken out and the two actions count as one. A start after the span is measured from the end's
 # frame as before; the reference side reads the end's time alone.
+# Q-2561: item 9, a rest that only one side shows is no difference while it lasts less than 0.2 s, on the reference
+# side from its `action_end` as recorded, in CS from the close of the end's span (its `until`, the end's frame
+# without one), to the next `action_start` or `sit_start`: such a rest (its end and its start, or its end alone before
+# a sit) is left over as item 7's joins are, per take, only from the side with more ends and starts and only as many
+# as that excess, chosen by the pairing's times; a rest both sides show is paired and compared. A join is no such
+# rest. A bow's draw (item 3's `draw`) whose next action event is an `action_end` within 0.25 s of its start (Q-2568:
+# item 3's 0.23 s and the frame on which the cut falls), before it shows, is taken out of CS's line with that end (a
+# `sit_start` that closes it stays).
 # Q-2383: item 3, the recorder marks CS's `action_start` of a bow's shot by a skill's key `draw = true`: a
 # `skills.auto_attack` row matches the own player (SKS-039, the bow's chain of shots) and the overlay starting plays
 # the action of an own cast sent with its `seq` (not an automatic cast, which the server announces without one); a
@@ -25764,6 +25837,8 @@ implemented = [
     "crates/cs-client/src/capture/session/sequence/record.rs::blow_miss", # item 4, Q-2386
     "crates/cs-client/src/capture/session/sequence/record.rs::own_blows", # item 4, Q-2386
     "crates/cs-client/src/hud/mod.rs::OwnBlow", # item 4, Q-2386
+    "crates/cs-client/src/hud/mod.rs::skill_blows_arrived", # item 4, Q-2569: an unprinted entry's blow on arrival
+    "crates/cs-client/src/hud/mod.rs::skill_blows_on_arrival", # item 4, Q-2569: under `target_hp` damage lines
     "crates/cs-client/src/skills/cast.rs::takes_hp", # item 4, Q-2386: a status that took hold is no miss
     "crates/cs-client/src/capture/session/sequence/compare.rs::cs_span",
     "crates/cs-client/src/capture/session/sequence/record.rs::blend",
@@ -25774,7 +25849,16 @@ implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::count",
     "crates/cs-client/src/capture/session/sequence/mod.rs::difference_line",
     "crates/cs-client/src/capture/session/sequence/compare.rs::belongs",
-    "crates/cs-client/src/capture/session/sequence/compare.rs::leftover_joins", # item 7, Q-2392
+    "crates/cs-client/src/capture/session/sequence/compare.rs::left_over", # item 7, Q-2392; item 9, Q-2561
+    "crates/cs-client/src/capture/session/sequence/compare.rs::parted", # Q-2559: item 6
+    "crates/cs-client/src/capture/session/sequence/compare.rs::HIT_SIDE", # Q-2559: item 6
+    "crates/cs-client/src/capture/session/sequence/compare.rs::BRIEF_REST", # Q-2561: item 9
+    "crates/cs-client/src/capture/session/sequence/compare.rs::brief_rests", # Q-2561: item 9
+    "crates/cs-client/src/capture/session/sequence/compare.rs::marked_brief_rests", # Q-2561: item 9
+    "crates/cs-client/src/capture/session/sequence/compare.rs::cs_optional", # Q-2561: item 9
+    "crates/cs-client/src/capture/session/sequence/compare.rs::reference_optional", # Q-2561: item 9
+    "crates/cs-client/src/capture/session/sequence/compare.rs::without_cut_draws", # Q-2561: item 9, a cut draw
+    "crates/cs-client/src/capture/session/sequence/events.rs::brief_rest", # Q-2561: item 9
     "crates/cs-client/src/capture/session/sequence/compare.rs::judge", # Q-2550: item 6, a group of takes
     "crates/cs-client/src/capture/session/sequence/compare.rs::TakeGroup", # Q-2550: item 6
     "crates/cs-client/src/capture/session/sequence/compare.rs::without_short_rests", # item 9, Q-2437
@@ -25782,6 +25866,7 @@ implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::SPAN_CLOSE_TOLERANCE",
     # Q-2383: item 3, a bow's draw by a skill's key has 0.23 s.
     "crates/cs-client/src/capture/session/sequence/compare.rs::DRAW_LATENESS",
+    "crates/cs-client/src/capture/session/sequence/compare.rs::CUT_DRAW", # Q-2568: item 9, a cut draw within 0.25 s
     "crates/cs-client/src/capture/session/sequence/record.rs::bow_draw", # Q-2383: item 3
     "crates/cs-client/src/capture/session/sequence/events.rs::drawn", # Q-2383: item 3
     "crates/cs-client/src/skills/cast.rs::requested_own_action", # Q-2383: item 3
@@ -25836,6 +25921,10 @@ tested = [
     "cs-client::capture::session::sequence::record::tests::tst_051a_q_2386_an_own_cast_s_entry_that_lost_no_hp_is_a_miss", # item 4
     "cs-client::capture::session::sequence::record::tests::tst_051a_q_2386_a_blow_whose_line_is_printed_is_one_event", # item 4
     "cs-client::capture::session::sequence::record::tests::tst_051a_q_2386_a_status_only_entry_with_no_hp_lost_writes_no_miss", # item 4
+    # Item 4, Q-2569: under `target_hp` lines an instant skill's unprinted `miss` comes with its result.
+    "cs-client::capture::session::sequence::record::tests::tst_051a_q_2386_an_instant_skill_s_unprinted_miss_comes_with_its_result_under_target_hp_lines",
+    # Item 4, Q-2569: an entry that prints no line is taken on arrival under `target_hp` lines, once.
+    "cs-client::hud::tests::tst_051a_q_2386_an_entry_that_prints_no_line_is_taken_on_arrival_under_target_hp_lines",
     "cs-client::capture::session::sequence::record::tests::tst_051a_q_2380_a_new_click_while_a_marker_shows_is_a_second_marker_on", # item 8
     "cs-client::capture::session::sequence::record::tests::tst_050_sitting_down_and_standing_up_start_on_their_overlay_s_first_frame", # item 8
     "cs-client::capture::session::sequence::events::tests::tst_051a_a_join_is_kept_in_the_file_and_defaults_to_none",
@@ -25851,6 +25940,14 @@ tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2535_a_start_inside_the_last_end_s_span_is_no_rest_in_cs",
     # Q-2535: item 9, a start after the span is measured from the end's frame.
     "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2535_a_start_after_the_span_is_measured_from_the_end_s_frame",
+    # Q-2561: item 9, a rest under 0.2 s one side alone shows needs no pair; one both show is compared.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2561_a_rest_under_0_2_s_one_side_alone_shows_is_no_difference",
+    # Q-2561: item 9, a rest before a sit needs no end on the other side.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2561_a_rest_before_a_sit_needs_no_end_on_the_other_side",
+    # Q-2561: item 9, a bow's draw cut within 0.23 s needs no pair.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2561_a_bow_s_draw_cut_before_it_shows_needs_no_pair",
+    # Q-2559: item 6, takes of equal counts part where an action lies on two sides of a hit.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2559_takes_part_where_an_action_lies_on_two_sides_of_a_hit",
     # Q-2383: item 3, a bow's draw by a skill's key may be 0.23 s later; other starts keep 0.13 s.
     "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2383_a_bow_skill_s_draw_may_be_up_to_0_23_s_later",
     "cs-client::capture::session::sequence::events::tests::tst_051a_q_2383_a_draw_is_kept_in_the_file_and_defaults_to_none", # Q-2383: item 3

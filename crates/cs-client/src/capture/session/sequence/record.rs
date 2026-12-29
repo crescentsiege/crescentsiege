@@ -21,7 +21,10 @@ use crate::{
 pub const STEP_WINDOW: f64 = 0.15;
 
 /// The own overlays that are swings, whose `action_start` names its clip.
-const SWINGS: [&str; 3] = ["attack", "attack_moving", "shoot"];
+const SWINGS: [&str; 3] = ["attack", MOVING_SWING, "shoot"];
+
+/// TST-051 (Q-2562): the own swing while moving, whose one clip is the same for every weapon (`moving_swing`).
+const MOVING_SWING: &str = "attack_moving";
 
 /// The base actions of the stance: standing, at peace or in the battle stance.
 const STANCE: [&str; 2] = ["idle", "stance_idle"];
@@ -282,9 +285,15 @@ impl Actions {
         let mut events = Vec::new();
         let start = |events: &mut Vec<Event>| {
             let event = Event::new(t, "action_start");
-            events.push(match figure.clip {
+            let event = match figure.clip {
                 Some(clip) => event.with_clip(clip),
                 None => event,
+            };
+            // TST-051 (Q-2562): a swing while moving has one clip, the same for every weapon.
+            events.push(if figure.overlay == Some(MOVING_SWING) {
+                event.moving()
+            } else {
+                event
             });
         };
         let stance = figure.stance();
@@ -604,7 +613,8 @@ impl EventRecorder {
 
     /// TST-051A item 4 (Q-2386): the own blows the HUD took on the frame at `t` ([`FrontRuntime::take_own_blows`]),
     /// after [`Self::observe`]: each that did nothing and printed no line ([`blow_miss`]) is a `miss` at `t`, the
-    /// frame a hit's line shows on (the result's arrival for a strike, the landing for a cast's entry). Item 12
+    /// frame a hit's line shows on (the result's arrival for a strike; for a cast's entry its landing, or the result's
+    /// arrival when the damage lines come from `TargetHp`, Q-2569, [`crate::hud::Hud::skill_blows_arrived`]). Item 12
     /// (Q-2554): the `miss` of an entry that answers a `ProjectileHit` is marked `projectile`.
     pub fn own_blows(&mut self, t: f64, blows: &[OwnBlow]) {
         for blow in blows.iter().filter(|blow| blow_miss(blow)) {
@@ -898,6 +908,36 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// TST-051 (Q-2562): the start of a swing while moving (`attack_moving`) is marked `moving_swing`, as its one
+    /// clip leaves a replay no order to try; a standing swing's start is not.
+    #[test]
+    fn tst_051_q_2562_a_swing_while_moving_is_marked_and_a_standing_one_is_not() {
+        let moving = [
+            (0.0, Some("idle"), None, None),
+            (0.1, Some("run"), Some("attack_moving"), Some("a")),
+            (0.5, Some("idle"), None, None),
+        ];
+        assert_eq!(
+            play(&mut Actions::default(), &moving),
+            [
+                Event::new(0.1, "action_start").with_clip("a").moving(),
+                Event::new(0.5, "action_end"),
+            ]
+        );
+        let standing = [
+            (0.0, Some("idle"), None, None),
+            (0.1, Some("idle"), Some("attack"), Some("b")),
+            (0.5, Some("idle"), None, None),
+        ];
+        assert_eq!(
+            play(&mut Actions::default(), &standing),
+            [
+                Event::new(0.1, "action_start").with_clip("b"),
+                Event::new(0.5, "action_end"),
+            ]
+        );
     }
 
     /// TST-051A item 7: a bow's shots that follow each other while standing join like swings; a shot that goes on
@@ -1591,6 +1631,11 @@ mod tests {
 
     /// [`target_hp_front`] with `hud.combat.damage_lines` = `damage_lines`.
     fn lines_front(damage_lines: &str) -> FrontRuntime {
+        hud_front(&format!("combat.damage_lines = '{damage_lines}'"))
+    }
+
+    /// [`target_hp_front`] with `hud` as the profile's `hud` part.
+    fn hud_front(hud: &str) -> FrontRuntime {
         use crate::{
             front::{FrontOptions, roles::FrontContent, stub::StubConfig},
             hud::Hud,
@@ -1599,7 +1644,7 @@ mod tests {
         };
 
         let source = cs_testdata::hud::source_with_strings(
-            &format!("combat.damage_lines = '{damage_lines}'"),
+            hud,
             false,
             "\"hud.target.damaged\" = \"{name} takes {amount} damage\"",
         )
@@ -1866,6 +1911,68 @@ mod tests {
                 .map(|(t, periodic)| (t, "damage".to_owned(), periodic))
                 .collect();
             assert_eq!(marked, expected, "{damage_lines}");
+        }
+    }
+
+    /// TST-051A item 4 (Q-2569; SKC-054, HUD-057): an own instant skill with a `cast_action` fires and its
+    /// `SkillEffect` arrives at 1 s with one `miss` entry, which prints no line (`hud.combat.missed_skills` = false).
+    /// The caster's action has not passed its hit event (the figure has no model yet, so it waits), so the entry
+    /// waits for it at most `skills.landing_wait` (1 s) and lands at 2 s. Where the damage lines come from `TargetHp`
+    /// (a hit's line on the result's arrival), the `miss` is at 1 s, the arrival, and the landing writes no second
+    /// one; where they come from the results (a hit's line at its landing), it is at the landing.
+    #[test]
+    fn tst_051a_q_2386_an_instant_skill_s_unprinted_miss_comes_with_its_result_under_target_hp_lines() {
+        use cs_formats::table::{NoResolver, RowInput, Table, TableBuilder};
+
+        for (damage_lines, landed_at) in [("target_hp", 1.0), ("attack_result", 2.0)] {
+            let mut front = hud_front(&format!(
+                "combat.damage_lines = '{damage_lines}'\ncombat.missed_skills = false\n"
+            ));
+            let schemas = cs_profile::engine::engine_tables().unwrap();
+            let mut skills = TableBuilder::new(schemas.get("skills").unwrap());
+            assert!(
+                skills.push_row(
+                    RowInput::new(())
+                        .with("id", 30u32)
+                        .with("name", "skills.fixture")
+                        .with("cast_action", "fixture_swing")
+                )
+            );
+            front.content.tables.insert(
+                "skills".into(),
+                Table::from_bytes(skills.finish(&NoResolver).unwrap().bytes()).unwrap(),
+            );
+            front.trace_own_blows();
+            let mut recorder = EventRecorder::new(&front, []);
+            front.time.now = 1.0;
+            front.observe_skills(&ServerMessage::SkillFire {
+                caster: OWN,
+                cast: 40,
+                skill: 30,
+                target: Some(WOLF),
+                point: None,
+                item: None,
+                landing: 0.0,
+                seq: Some(3),
+                cooldown: None,
+            });
+            front.observe_skills(&ServerMessage::SkillEffect {
+                cast: 40,
+                skill: 30,
+                caster: Some(OWN),
+                point: None,
+                blocked: false,
+                entries: vec![entry(WOLF, SkillHitResult::Miss, 0)],
+            });
+            for at in [1.0, 1.5, 2.0, 2.5] {
+                front.time.now = at;
+                front.advance_skill_casts();
+                front.advance_skill_landings();
+                recorder.read_lines(at, lines(&front));
+                let blows = front.take_own_blows();
+                recorder.own_blows(at, &blows);
+            }
+            assert_eq!(kinds(&recorder.events()), [(landed_at, "miss")], "{damage_lines}");
         }
     }
 

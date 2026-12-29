@@ -398,3 +398,54 @@ async fn sks_039_q_2565_only_a_holdable_skill_is_held() {
     );
     a.server.shutdown().await.unwrap();
 }
+
+/// SKS-039, SKS-050 (Q-2565, Q-2570): a ground skill held behind the shot keeps the point it was
+/// accepted with: sent at (9.7, 0, 5.6) during the draw (267 ms), instant skill 404 fires when the
+/// shot's action ends (817 ms) at (9, 0, 5) under `skills.whole_point`, and at the sent point by
+/// default. Old code fired it at the sent point with the key on too.
+#[tokio::test]
+async fn sks_050_q_2570_a_held_ground_skill_fires_at_the_whole_point() {
+    let _timed = Timed::start("sks_050_q_2570_held");
+    let skills = format!(
+        "{HELD_SKILLS}\n[[row]]\nid = 404\nname = \"test.held_ground\"\naim = \"ground\"\n\
+         affects = \"enemies\"\nrange_mode = \"unlimited\"\n"
+    );
+    for whole in [false, true] {
+        let settings = format!("busy_through_action = true\nqueue_classes = [1]\nwhole_point = {whole}\n");
+        let shots = Shots {
+            settings: &settings,
+            rules: HELD_RULES,
+            attack_speed: None,
+            skills: &skills,
+        };
+        let mut a = timing_arena_with("cast_time = 0.5\n", shots).await;
+        wield(&a, 4, 14, 96);
+        item_ok(&mut a.caster, 96).await;
+        a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+            .await;
+        shoot(&mut a).await;
+        let mut clock = Clock::default();
+        let sent = [9.7, 0.0, 5.6];
+        let request = SkillCast {
+            point: Some(sent),
+            ..cast(404, 60, None)
+        };
+        assert!(clock.send(&mut a, 267, request).await.is_empty(), "held");
+        assert_eq!(clock.after(&mut a, 517).await, [Cast::Fire(34, None)]);
+        assert!(clock.before(&mut a, 817).await.is_empty());
+        a.command(Command::FireDue(Duration::from_millis(817 % TICK_MS) + MARGIN))
+            .await;
+        let barrier = a.passive;
+        let fired: Vec<_> = drain(&mut a.caster, barrier)
+            .await
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::SkillFire(fire) if fire.skill == 404 => Some((fire.seq, fire.point)),
+                _ => None,
+            })
+            .collect();
+        let used = if whole { [9.0, 0.0, 5.0] } else { sent };
+        assert_eq!(fired, [(Some(60), Some(used))], "whole {whole}");
+        a.server.shutdown().await.unwrap();
+    }
+}

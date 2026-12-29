@@ -2845,6 +2845,40 @@ impl FrontRuntime {
         self.cursor.set_auto_attack(self.world_auto_attack());
     }
 
+    /// HUD-050, ENT-072, ENT-060 (Q-1606, Q-2379): the frame's selection after its entities were animated, which is
+    /// where a dying character whose death clip has ended becomes a corpse (ENT-072). A selection that became a corpse
+    /// (`hud.target.clear_dead = corpse`), vanished or turned hidden in that animation is cleared on this frame, not
+    /// the next, and when that loss switched auto-attack off it is finished on this frame too: the playing own swing
+    /// is cut, with a repeat this animation started as the last one ended (a corpse isn't attackable, so no swing
+    /// goes on against it), and the `attack_stop` line of `controls.attack_stop_on_loss` prints. A loss the own skill
+    /// action holds back (SKC-057) waits for it as before. Returns whether the selection was cleared.
+    pub fn finish_entity_frame(&mut self) -> bool {
+        let Some(entities) = &mut self.world_entities else {
+            return false;
+        };
+        let profile = &self.content.profile;
+        if !(entities.prune_selection(profile) | entities.prune_corpse_selection(profile)) {
+            return false;
+        }
+        if let Some(controls) = &mut self.world_controls {
+            controls.stop_chase();
+        }
+        if entities.targeting.take_swing_cut() {
+            entities.update_own_swing(
+                self.time.now,
+                OwnSwingFrame {
+                    cut: true,
+                    ..OwnSwingFrame::default()
+                },
+            );
+        }
+        if entities.targeting.take_loss_line() {
+            self.target_lines(vec![("attack_stop", None)]);
+        }
+        self.cursor.set_auto_attack(self.world_auto_attack());
+        true
+    }
+
     fn send_input(&mut self, message: ClientMessage) {
         if let Err(error) = self.send_world(message) {
             tracing::warn!(%error, "world input send failed");
