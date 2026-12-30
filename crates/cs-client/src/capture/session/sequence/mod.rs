@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use self::{
     compare::{
-        BRIEF_REST, DEFAULT_RECORDING_DELAY, DRAW_LATENESS, Difference, HIT_SIDE, MAX_ORDERS,
+        BRIEF_REST, DEFAULT_RECORDING_DELAY, DRAW_LATENESS, Difference, EdgePair, HIT_SIDE, MAX_ORDERS,
         MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome, PROJECTILE_EARLINESS, SERVER_ANSWER, SHORT_REST,
         SPAN_CLOSE_TOLERANCE, START_LATENESS, STEP_LIMIT, SWING_CLIPS,
     },
@@ -1091,6 +1091,23 @@ fn difference_line(difference: &Difference) -> String {
     line
 }
 
+/// TST-051A item 5 (Q-2576): the summary's line for a pair made across a window's edge: the edge and its time, the
+/// kind, and each side's time, the one outside the window named so.
+fn edge_line(pair: &EdgePair) -> String {
+    let side = |outside: bool| if outside { "outside" } else { "inside" };
+    format!(
+        "paired across the window's {} at {:.3} s (Q-2576): {} (reference run {}): CS {:.3} s {}, reference {:.3} s {}",
+        pair.edge,
+        pair.at,
+        pair.event,
+        pair.run,
+        pair.cs_t,
+        side(pair.outside == "cs"),
+        pair.reference_t,
+        side(pair.outside == "reference")
+    )
+}
+
 /// TST-051 (Q-2562): the summary's line for a row played with orders of the clips: which order passed, or which play
 /// is shown, how many plays were tried of how many orders, and, past 16, which orders those are.
 /// TST-051 (Q-2562): `moving` swings while moving of a row played with each order of the clips.
@@ -1181,7 +1198,11 @@ fn summary(report: &Report) -> String {
          line (Q-2561).\n\
          Windows: an event that names a step is compared in the row whose window holds its step's key, on both \
          sides and whatever its own time; any other event, or one whose key lies in no row's window, in the row \
-         whose window holds its time.\n\
+         whose window holds its time. At a window's end or start, an event inside it with no partner there is \
+         paired with one of its kind on the other side that lies outside the window and belongs to no row's window, \
+         when the two are within their limit of each other (a start's lateness, a periodic tick's or a projectile's \
+         earliness and an end's blend included); both then count as inside, for the takes' groups too. Without such \
+         a partner the event is extra or missing, however near the edge it lies (Q-2576).\n\
          Pairing (TST-051A item 4): events are paired within their kind, first with first (damage and miss are one \
          kind, a skill_used is paired by its skill's line and a refusal by its text where the reference run gives \
          them), and each pair is held to its limit, so two kinds may come the other way round only within their \
@@ -1310,6 +1331,10 @@ fn summary(report: &Report) -> String {
                     "a group whose count of every kind is CS's"
                 }
             );
+        }
+        // TST-051A item 5 (Q-2576): the pairs made across the window's edges.
+        for pair in &outcome.edge_pairs {
+            let _ = writeln!(text, "  {}", edge_line(pair));
         }
         for difference in &outcome.differences {
             let _ = writeln!(text, "  {}", difference_line(difference));
@@ -1576,6 +1601,90 @@ mod tests {
         assert_eq!(report["rows"][0]["outcome"]["compared"], 1, "{report}");
         assert_eq!(report["rows"][1]["outcome"]["compared"], 1, "{report}");
         assert!(compare_again(&root, &earlier, &out, Some("one")).unwrap());
+    }
+
+    /// TST-051A item 5 (Q-2576): CS's fifth damage line at 5.367 s lies inside the window [1, 5.4), the take's at
+    /// 5.470 s, 5.403 s less the delay, just outside: they are paired across the window's end and the row passes.
+    /// `report.json` names the pair and `summary.txt` says so on the row. With the take's fifth at 5.667 s, past the
+    /// limit, the row fails and names none.
+    #[test]
+    fn tst_051a_q_2576_the_report_names_a_pair_across_the_window_s_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let folder = root.join("mage/swing");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            root.join("matrix.toml"),
+            "[matrix]\nversion = 1\nrecording_delay = 0.067\n\
+             [[row]]\nid = 'one'\nline = 'mage'\nsequence = 'swing'\nwindow = [1, 5.4]\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("start.toml"),
+            "[session.start.character]\nrace = 1\nclass = 1\nlevel = 2\nzone = 1\nposition = [5, 0, 5]\nheading = 0\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("steps.toml"),
+            "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+        )
+        .unwrap();
+        let take = |fifth: f64| {
+            let hits: String = [1.467, 2.467, 3.467, 4.467, fifth]
+                .iter()
+                .map(|t| format!("  {{ t = {t}, kind = 'damage' }},\n"))
+                .collect();
+            fs::write(
+                folder.join("events.toml"),
+                format!(
+                    "version = 1\n[[run]]\nevents = [\n  {{ t = 1.067, kind = 'attack_on', step = 0 }},\n{hits}]\n"
+                ),
+            )
+            .unwrap();
+        };
+        let earlier = dir.path().join("earlier");
+        let mut line = vec![Event::new(1.0, "attack_on").with_step(0)];
+        line.extend([1.4, 2.4, 3.4, 4.4, 5.367].map(|t| Event::new(t, "damage")));
+        write_events(&earlier.join("mage/swing/events.toml"), &line).unwrap();
+        let out = dir.path().join("again");
+        take(5.47);
+        assert!(compare_again(&root, &earlier, &out, None).unwrap());
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+        let row = &report["rows"][0];
+        assert_eq!(row["status"], "pass", "{report}");
+        let pair = &row["outcome"]["edge_pairs"][0];
+        assert_eq!(pair["run"], 1, "{report}");
+        assert_eq!(pair["event"], "damage");
+        assert_eq!(pair["edge"], "end");
+        assert_eq!(pair["outside"], "reference");
+        assert_eq!(pair["at"], 5.4);
+        assert_eq!(pair["cs_t"], 5.367);
+        assert!(
+            (pair["reference_t"].as_f64().unwrap() - 5.403).abs() < 1e-9,
+            "{report}"
+        );
+        let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+        assert!(
+            summary.contains(
+                "  paired across the window's end at 5.400 s (Q-2576): damage (reference run 1): CS 5.367 s inside, \
+                 reference 5.403 s outside"
+            ),
+            "{summary}"
+        );
+        take(5.667);
+        assert!(!compare_again(&root, &earlier, &out, None).unwrap());
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+        assert!(
+            report["rows"][0]["outcome"].get("edge_pairs").is_none(),
+            "{report}"
+        );
+        assert!(
+            !fs::read_to_string(out.join("summary.txt"))
+                .unwrap()
+                .contains("paired across the window's")
+        );
     }
 
     #[test]

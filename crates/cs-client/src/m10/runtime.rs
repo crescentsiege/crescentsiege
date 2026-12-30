@@ -371,18 +371,19 @@ impl FrontRuntime {
                     }
                     // NQP-053 (engine#75): a performed service's outcome picks the pool by its
                     // animation; a refusal, a preview or an outcome without animation says nothing.
+                    // IWN-089A (Q-2577): an outcome a run holds speaks when it comes, after the run.
                     ServerMessage::ServiceResult {
                         service,
                         action: crate::session::messages::ServiceAction::Perform,
                         code: crate::session::messages::ItemCode::Ok,
                         outcome,
                         ..
-                    } if self.nqp_item_service_tip(*service) => {
-                        if let Some(key) =
-                            crate::items::service::helper_key(&self.content.tables, *service, *outcome)
-                        {
-                            self.enqueue_helper_event("item_service", Some(key));
-                        }
+                    } if !self
+                        .hud
+                        .as_ref()
+                        .is_some_and(|hud| hud.items.service.holds_outcome(*service)) =>
+                    {
+                        self.raise_item_service_tip(*service, *outcome);
                     }
                     ServerMessage::SelfStats { hp, hp_max, .. } => {
                         self.observe_helper_hp(*hp, *hp_max);
@@ -390,6 +391,17 @@ impl FrontRuntime {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// NQP-053: the helper's `item_service` event for a performed `ok` reply to `service` with `outcome`, for the
+    /// services `nqp.helper.item_services` lists, keyed by the outcome's animation. With a run it is raised when the
+    /// outcome comes (IWN-089A, Q-2577).
+    pub(crate) fn raise_item_service_tip(&mut self, service: u16, outcome: u8) {
+        if self.nqp_item_service_tip(service)
+            && let Some(key) = crate::items::service::helper_key(&self.content.tables, service, outcome)
+        {
+            self.enqueue_helper_event("item_service", Some(key));
         }
     }
 

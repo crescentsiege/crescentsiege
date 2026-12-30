@@ -10,6 +10,8 @@
 //! TST-051A item 6 (Q-2559): takes of equal counts part where an action's start or end lies on different sides of an
 //! own hit. Item 9 (Q-2561): a rest under 0.2 s that one side alone shows, and a bow's draw cut before it shows, need
 //! no pair.
+//! TST-051A item 5 (Q-2576): an event inside a window with no partner there is paired with one of its kind on the
+//! other side just outside the window, within their limit of each other, when that one belongs to no compared window.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -163,6 +165,10 @@ pub struct Outcome {
     /// the row's swings that the runner plays it with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orders: Option<ClipOrders>,
+    /// TST-051A item 5 (Q-2576): the pairs the takes compared make across the window's end or start, an event inside
+    /// it with one of its kind on the other side just outside it; both count as inside.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub edge_pairs: Vec<EdgePair>,
 }
 
 /// TST-051 (Q-2552): a play of the sequence with a take's swing clips: the take (from 1), and the clips its swings
@@ -269,6 +275,11 @@ struct Take {
     unmatched: BTreeSet<usize>,
     /// CS's events of the joins left over against it (item 7).
     left_over: BTreeSet<usize>,
+    /// TST-051A item 5 (Q-2576): CS's events outside the window that another take pairs across its edge and this one
+    /// does not: they are not in its comparison.
+    absent: BTreeSet<usize>,
+    /// Its pairs across the window's edges.
+    edge_pairs: Vec<EdgePair>,
 }
 
 /// TST-051A item 6 (Q-2550): CS's comparison with one group of takes.
@@ -283,25 +294,30 @@ struct Judged {
     /// CS's events not covered: every take compared leaves them out, as a swing's whose clip its same swing does not
     /// play or as a join left over, and one as the former.
     uncovered: BTreeSet<usize>,
+    /// The number of CS's events in the window for these takes: its events inside it, and those outside it that one
+    /// of them pairs across its edge (item 5, Q-2576).
+    line: usize,
+    /// The takes' pairs across the window's edges.
+    edge_pairs: Vec<EdgePair>,
 }
 
 impl Judged {
-    /// The group's verdict on CS's line of `events` events.
-    fn status(&self, events: usize) -> Status {
+    /// The group's verdict on CS's line in the window.
+    fn status(&self) -> Status {
         if !self.differences.is_empty() {
             Status::Fail
-        } else if !self.uncovered.is_empty() && self.uncovered.len() == events {
+        } else if !self.uncovered.is_empty() && self.uncovered.len() == self.line {
             Status::NotCovered
         } else {
             Status::Pass
         }
     }
 
-    /// How near CS the group is beside `other` (`Less` is nearer), CS's line holding `events` events: a pass before a
-    /// row not covered before a failure, and of two failures the one with fewer differences per take compared, so
-    /// that a group of more takes is not charged for each of them showing the same difference.
-    fn nearer(&self, other: &Self, events: usize) -> std::cmp::Ordering {
-        let rank = |group: &Self| match group.status(events) {
+    /// How near CS the group is beside `other` (`Less` is nearer): a pass before a row not covered before a failure,
+    /// and of two failures the one with fewer differences per take compared, so that a group of more takes is not
+    /// charged for each of them showing the same difference.
+    fn nearer(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |group: &Self| match group.status() {
             Status::Pass => 0,
             Status::NotCovered => 1,
             Status::Fail => 2,
@@ -339,6 +355,227 @@ fn within(events: &[Event], window: [f64; 2], windows: &[[f64; 2]], steps: &[f64
         .collect();
     canonical(&mut kept, Event::key);
     kept
+}
+
+/// TST-051A item 5 (Q-2576): the compared events of `events` that belong to no compared window, neither to `window`
+/// nor to any of `windows` ([`belongs`]), in the event line's order: the ones that may partner an event across
+/// `window`'s edge. Each lies before the window's start or at or after its end by its own time.
+fn beyond(events: &[Event], window: [f64; 2], windows: &[[f64; 2]], steps: &[f64]) -> Vec<Event> {
+    let mut kept: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.compared()
+                && std::iter::once(&window)
+                    .chain(windows)
+                    .all(|&other| !belongs(event, other, windows, steps))
+        })
+        .cloned()
+        .collect();
+    canonical(&mut kept, Event::key);
+    kept
+}
+
+/// TST-051A item 5 (Q-2576): a pair made across a window's edge, which the report names: the reference run (from 1),
+/// CS's event's kind, the edge (`end` or `start`) and its time, both sides' times, and the side whose event lies
+/// outside the window (`cs` or `reference`). Both events count as inside for that run, for item 6 too.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EdgePair {
+    pub run: usize,
+    pub event: String,
+    pub edge: &'static str,
+    pub at: f64,
+    pub cs_t: f64,
+    pub reference_t: f64,
+    pub outside: &'static str,
+}
+
+/// TST-051A item 5 (Q-2576): one take's pairs across the window's edges: the events outside the window it takes in,
+/// CS's by their places in CS's line beyond the window and the take's by theirs in its own ([`beyond`]), and the
+/// pairs for the report.
+#[derive(Default)]
+struct Crossings {
+    cs: BTreeSet<usize>,
+    reference: BTreeSet<usize>,
+    pairs: Vec<EdgePair>,
+}
+
+/// TST-051A item 5 (Q-2576): how far the reference run's `theirs` lies from CS's `ours`, one inside the window and
+/// the other outside it, and whether "the two are within their limit of each other (items 3, 10 and 12 included)":
+/// the reference's time inside CS's span ([`cs_span`]: an end's blend, item 2; a start's lateness, item 3; a periodic
+/// tick's earliness, item 10; a projectile's hit's, item 12) or outside it by no more than the limit, 2 frames for an
+/// event caused by input and [`OTHER_LIMIT`] for any other or for what the server's answer brings, as [`Measure::of`]
+/// gives them.
+fn edge_off(ours: &Event, theirs: &Event) -> (f64, bool) {
+    let base = if theirs.step.is_some() && !SERVER_ANSWER.contains(&theirs.kind.as_str()) {
+        STEP_LIMIT
+    } else {
+        OTHER_LIMIT
+    };
+    let span = cs_span(ours, base);
+    let off = (ours.t - theirs.t).max(theirs.t - (ours.t + span)).max(0.0);
+    (off, off <= base + ROUNDING)
+}
+
+/// TST-051A item 5 (Q-2576): one way to share a pairing's events without a partner between the window's two edges:
+/// how many are paired at the start and at the end, and how many of the pairs in the window then lie outside their
+/// limit ([`edge_off`]), and by how much time all the pairs do.
+struct Split {
+    start: usize,
+    end: usize,
+    outside: usize,
+    off: f64,
+}
+
+impl Split {
+    /// More pairs across the edges than `other`, or as many and fewer pairs outside their limits, or as many and less
+    /// time outside them.
+    fn better(&self, other: &Self) -> bool {
+        let (pairs, other_pairs) = (self.start + self.end, other.start + other.end);
+        pairs > other_pairs
+            || (pairs == other_pairs
+                && (self.outside < other.outside || (self.outside == other.outside && self.off < other.off)))
+    }
+}
+
+/// TST-051A item 5 (Q-2576): "At a window's end or start, an event inside it that has no partner there is paired with
+/// one of its kind on the other side that lies outside the window, when the two are within their limit of each other
+/// (items 3, 10 and 12 included) and that partner belongs to no compared window." Run `run`'s pairs across the edges
+/// of `window`, from CS's and the take's events in the window (`inside`, CS's first) and of no compared window
+/// (`outside`, [`beyond`]). Within each [`Pairing`] (item 4, by the take's events in the window) the side with more
+/// events in the window has as many without a partner there as it has more, and the other side's events of the
+/// pairing outside the window partner them, first with first: at the start the nearest before it with the side's
+/// first events, at the end the first after it with its last. Each such pair must lie within its limit. Where the
+/// events without a partner can be shared between the two edges in more than one way, the comparison takes the way
+/// that pairs the most, then the one whose pairs in the window (first with first, after those at the start) lie
+/// outside their limits the fewest times, then by the least time, and of equals the end before the start: the spec
+/// does not say which event lacks a partner where both edges offer one. "Without such a partner the event is extra or
+/// missing as before, however near the edge it lies."
+fn across<'a>(
+    run: usize,
+    window: [f64; 2],
+    inside: [&'a [Event]; 2],
+    outside: [&'a [Event]; 2],
+) -> Crossings {
+    let [from, to] = window;
+    let [cs_in, reference_in]: [Entries<'a>; 2] = inside.map(|events| events.iter().enumerate().collect());
+    let pairing = pairing_rule(&reference_in);
+    let mut crossings = Crossings::default();
+    for (key, [cs_side, reference_side]) in by_pairing(&cs_in, &reference_in) {
+        // The side with more events in the window (`long`) and the other, whose events outside it may partner them.
+        let (long, longer, shorter, others) = match cs_side.len().cmp(&reference_side.len()) {
+            std::cmp::Ordering::Greater => (Side::Cs, cs_side, reference_side, outside[1]),
+            std::cmp::Ordering::Less => (Side::Reference, reference_side, cs_side, outside[0]),
+            std::cmp::Ordering::Equal => continue,
+        };
+        let excess = longer.len() - shorter.len();
+        let partners = others
+            .iter()
+            .enumerate()
+            .filter(|&(_, event)| pairing(event) == key);
+        let mut after: Entries<'a> = partners.clone().filter(|(_, event)| event.t >= to).collect();
+        after.sort_by(|a, b| a.1.t.total_cmp(&b.1.t));
+        // Nearest the start first.
+        let mut before: Entries<'a> = partners.filter(|(_, event)| event.t < from).collect();
+        before.sort_by(|a, b| b.1.t.total_cmp(&a.1.t));
+        // A pair of the long side's `mine` and the other side's `other`, held as CS's event with the take's.
+        let off = |mine: &Event, other: &Event| match long {
+            Side::Cs => edge_off(mine, other),
+            Side::Reference => edge_off(other, mine),
+        };
+        // The pairs across the edges of a split: the long side's first `start` with the `start` events nearest before
+        // the start, in time order, and its events after its pairs in the window with the first `end` after the end.
+        let edges = |start: usize, end: usize| {
+            let starting = (0..start).filter_map(|at| {
+                Some((
+                    longer.get(at)?.1,
+                    *before.get(start.checked_sub(at + 1)?)?,
+                    "start",
+                ))
+            });
+            let ending = (0..end)
+                .filter_map(|at| Some((longer.get(start + shorter.len() + at)?.1, *after.get(at)?, "end")));
+            starting.chain(ending).collect::<Vec<_>>()
+        };
+        let mut best: Option<Split> = None;
+        for start in 0..=excess.min(before.len()) {
+            for end in 0..=(excess - start).min(after.len()) {
+                let crossing = edges(start, end);
+                if crossing.iter().any(|&(mine, (_, other), _)| !off(mine, other).1) {
+                    continue;
+                }
+                let mut split = Split {
+                    start,
+                    end,
+                    outside: 0,
+                    off: crossing
+                        .iter()
+                        .map(|&(mine, (_, other), _)| off(mine, other).0)
+                        .sum(),
+                };
+                for (&(_, mine), &(_, other)) in longer.iter().skip(start).zip(&shorter) {
+                    let (time, held) = off(mine, other);
+                    split.outside += usize::from(!held);
+                    split.off += time;
+                }
+                if best.as_ref().is_none_or(|known| split.better(known)) {
+                    best = Some(split);
+                }
+            }
+        }
+        let Some(Split { start, end, .. }) = best else {
+            continue;
+        };
+        for (mine, (at, other), edge) in edges(start, end) {
+            let (ours, theirs) = match long {
+                Side::Cs => (mine, other),
+                Side::Reference => (other, mine),
+            };
+            let taken = match long {
+                Side::Cs => &mut crossings.reference,
+                Side::Reference => &mut crossings.cs,
+            };
+            taken.insert(at);
+            crossings.pairs.push(EdgePair {
+                run: run + 1,
+                event: ours.kind.clone(),
+                edge,
+                at: if edge == "end" { to } else { from },
+                cs_t: ours.t,
+                reference_t: theirs.t,
+                outside: match long {
+                    Side::Cs => "reference",
+                    Side::Reference => "cs",
+                },
+            });
+        }
+    }
+    crossings.pairs.sort_by(|a, b| a.cs_t.total_cmp(&b.cs_t));
+    crossings
+}
+
+/// TST-051A item 5 (Q-2576): CS's line in the window `inside` with its events `beyond` it at `taken` (their places
+/// there) merged in, in the line's order ([`canonical`]), and the place in the result of each one taken, by its place
+/// beyond.
+fn merged(
+    inside: Vec<Event>,
+    beyond: &[Event],
+    taken: &BTreeSet<usize>,
+) -> (Vec<Event>, BTreeMap<usize, usize>) {
+    let mut line = inside;
+    line.extend(taken.iter().filter_map(|&at| beyond.get(at).cloned()));
+    canonical(&mut line, Event::key);
+    let mut places = BTreeMap::new();
+    for &at in taken {
+        let Some(event) = beyond.get(at) else {
+            continue;
+        };
+        if let Some(place) = (0..line.len())
+            .find(|place| line.get(*place) == Some(event) && !places.values().any(|known| known == place))
+        {
+            places.insert(at, place);
+        }
+    }
+    (line, places)
 }
 
 /// A swing: an `action_start` that names its clip, with what only its clip's length decides ([`chanced`]), by their
@@ -435,12 +672,10 @@ type Counts<'a> = Vec<(Pairing<'a>, usize)>;
 /// (TST-051A item 11, Q-2542).
 type Paired<'a> = (usize, &'a Event, &'a Event, Option<(&'a Event, &'a Event)>);
 
-/// CS's events `ours` and a reference run's `theirs` by their [`Pairing`], each side's in the line's order.
-fn by_pairing<'a>(
-    ours: &[(usize, &'a Event)],
-    theirs: &[(usize, &'a Event)],
-) -> BTreeMap<Pairing<'a>, [Entries<'a>; 2]> {
-    let by_text: BTreeSet<&str> = WITH_MESSAGE
+/// The [`Pairing`] of an event where a reference run's events in the window are `theirs`: the kinds of
+/// [`WITH_MESSAGE`] are paired by their text where the run gives the line on each of its events of the kind.
+fn pairing_rule<'a>(theirs: &[(usize, &'a Event)]) -> impl Fn(&'a Event) -> Pairing<'a> + use<'a> {
+    let by_text: BTreeSet<&'static str> = WITH_MESSAGE
         .iter()
         .copied()
         .filter(|&kind| {
@@ -450,12 +685,20 @@ fn by_pairing<'a>(
                 .all(|(_, event)| event.message.is_some())
         })
         .collect();
-    let pairing = |event: &'a Event| Pairing {
+    move |event: &'a Event| Pairing {
         kind: event.key(),
         text: by_text
             .contains(event.key())
             .then(|| words(event.message.as_deref().unwrap_or_default())),
-    };
+    }
+}
+
+/// CS's events `ours` and a reference run's `theirs` by their [`Pairing`], each side's in the line's order.
+fn by_pairing<'a>(
+    ours: &[(usize, &'a Event)],
+    theirs: &[(usize, &'a Event)],
+) -> BTreeMap<Pairing<'a>, [Entries<'a>; 2]> {
+    let pairing = pairing_rule(theirs);
     let mut groups: BTreeMap<Pairing<'a>, [Entries<'a>; 2]> = BTreeMap::new();
     for (side, entries) in [ours, theirs].into_iter().enumerate() {
         for &(index, event) in entries {
@@ -1213,6 +1456,9 @@ fn clip_orders(
 /// CS's line ([`without_cut_draws`]), and a rest under 0.2 s that one side alone shows is left over ([`left_over`]).
 /// Q-2560: CS's time lies within the range of the group's takes, or outside by no more than the limit ([`judge`]).
 /// Q-2562: a row that fails where no take names its swing clips names the orders to play it in ([`clip_orders`]).
+/// Item 5 (Q-2576): after the window's cut, an event inside it with no partner there is paired with one of its kind
+/// on the other side outside the window that belongs to no compared window, within their limit of each other
+/// ([`across`]); both then count as inside for that take, for item 6's groups and counts too.
 pub fn compare_delayed(
     cs: &[Event],
     reference: &[Run],
@@ -1238,16 +1484,54 @@ pub fn compare_delayed(
     // Q-2561: in CS a bow's draw cut before it shows needs no pair. Q-2535: and a start inside the last end's span, the
     // blend into the stance, is no rest.
     let cs = without_short_rests(&without_cut_draws(cs), true);
+    // TST-051A item 5 (Q-2576): the events of no compared window, which may partner an event across the window's edge.
+    let cs_beyond = beyond(&cs, window, windows, steps);
     let cs = within(&cs, window, windows, steps);
-    let runs: Vec<Vec<Event>> = reference
+    // Item 5 (Q-2576): each take's line in the window holds its events outside it that partner one of CS's across
+    // an edge, for its item 6 counts too.
+    let mut crossed: Vec<Crossings> = Vec::new();
+    let mut runs: Vec<Vec<Event>> = Vec::new();
+    for (run, events) in reference.iter().enumerate() {
+        let inside = within(&events.events, window, windows, steps);
+        let outside = beyond(&events.events, window, windows, steps);
+        let crossings = across(
+            run,
+            window,
+            [cs.as_slice(), inside.as_slice()],
+            [cs_beyond.as_slice(), outside.as_slice()],
+        );
+        let mut line = inside;
+        line.extend(
+            crossings
+                .reference
+                .iter()
+                .filter_map(|&at| outside.get(at).cloned()),
+        );
+        canonical(&mut line, Event::key);
+        runs.push(line);
+        crossed.push(crossings);
+    }
+    // CS's events outside the window that a take pairs across an edge join CS's line; each take's comparison holds
+    // only those it pairs.
+    let taken: BTreeSet<usize> = crossed
         .iter()
-        .map(|run| within(&run.events, window, windows, steps))
+        .flat_map(|crossings| crossings.cs.iter().copied())
         .collect();
-    let every: Vec<(usize, &Event)> = cs.iter().enumerate().collect();
-    // TST-051A items 7 and 9: CS's joins, and its rests under 0.2 s from the close of the span (Q-2561).
-    let cs_groups = cs_optional(&every);
+    let (cs, places) = merged(cs, &cs_beyond, &taken);
     let mut takes: Vec<Take> = Vec::new();
-    for (run, events) in runs.iter().enumerate() {
+    for (run, (events, crossings)) in runs.iter().zip(&crossed).enumerate() {
+        let absent: BTreeSet<usize> = places
+            .iter()
+            .filter(|(at, _)| !crossings.cs.contains(*at))
+            .map(|(_, &place)| place)
+            .collect();
+        let every: Vec<(usize, &Event)> = cs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !absent.contains(index))
+            .collect();
+        // TST-051A items 7 and 9: CS's joins, and its rests under 0.2 s from the close of the span (Q-2561).
+        let cs_groups = cs_optional(&every);
         let theirs: Vec<(usize, &Event)> = events.iter().enumerate().collect();
         // TST-051A item 7 (Q-2369, Q-2392): CS's joins are first paired with the take's ends and starts like any other
         // end and start; only the ones left over are no difference, and they are left out of its comparison and item 6
@@ -1310,6 +1594,8 @@ pub fn compare_delayed(
             measures: Vec::new(),
             unmatched: dropped_cs,
             left_over: kept_out,
+            absent,
+            edge_pairs: crossings.pairs.clone(),
         };
         let found = &mut take.found;
         for (pairing, sides) in &groups {
@@ -1440,7 +1726,7 @@ pub fn compare_delayed(
         .filter(|(_, group)| {
             !fitting || (group.counted == 0 && Some(group.uncovered.len()) == fewest_uncovered)
         })
-        .min_by(|(_, a), (_, b)| a.nearer(b, cs.len()))
+        .min_by(|(_, a), (_, b)| a.nearer(b))
         .map(|(index, _)| index);
     let report: Vec<TakeGroup> = judged
         .iter()
@@ -1453,7 +1739,10 @@ pub fn compare_delayed(
     let shown = shown
         .filter(|&index| index < judged.len())
         .map(|index| judged.swap_remove(index))
-        .unwrap_or_default();
+        .unwrap_or_else(|| Judged {
+            line: cs.len(),
+            ..Judged::default()
+        });
     let nearest = shown.takes.first().filter(|_| !fitting).map(|&run| Nearest {
         run: run + 1,
         counted: shown.counted,
@@ -1475,7 +1764,7 @@ pub fn compare_delayed(
             events: events.clone(),
         })
         .collect();
-    let status = shown.status(cs.len());
+    let status = shown.status();
     // TST-051 (Q-2562): a row that fails where no take names its swing clips asks for plays with each order of them.
     let names = |event: &Event| event.kind == "action_start" && event.clip.is_some();
     let orders = if status == Status::Fail && replay.is_none() && !runs.iter().flatten().any(names) {
@@ -1487,11 +1776,13 @@ pub fn compare_delayed(
         takes: chosen,
         differences,
         uncovered,
+        line,
+        edge_pairs,
         ..
     } = shown;
     Outcome {
         status,
-        compared: cs.len() - uncovered.len(),
+        compared: line.saturating_sub(uncovered.len()),
         differences,
         not_covered: cs
             .iter()
@@ -1506,6 +1797,7 @@ pub fn compare_delayed(
         groups: report,
         replay,
         orders,
+        edge_pairs,
     }
 }
 
@@ -1534,13 +1826,25 @@ fn judge(cs: &[Event], takes: &[Take], group: &[usize]) -> Judged {
     let compared: Vec<&Take> = chosen.iter().filter_map(|&run| takes.get(run)).collect();
     // A CS event is not covered where every take compared leaves it out, as a swing's whose clip the take's same swing
     // does not play or as a join left over, and one take as the former.
+    // Item 5 (Q-2576): one outside the window that a take compared does not pair across its edge is not in that take's
+    // comparison either.
     let uncovered: BTreeSet<usize> = (0..cs.len())
         .filter(|index| {
             compared.iter().any(|take| take.unmatched.contains(index))
-                && compared
-                    .iter()
-                    .all(|take| take.unmatched.contains(index) || take.left_over.contains(index))
+                && compared.iter().all(|take| {
+                    take.unmatched.contains(index)
+                        || take.left_over.contains(index)
+                        || take.absent.contains(index)
+                })
         })
+        .collect();
+    // CS's events in the window for these takes: those every take compared leaves out as outside it are not.
+    let line = (0..cs.len())
+        .filter(|index| compared.iter().any(|take| !take.absent.contains(index)))
+        .count();
+    let edge_pairs = compared
+        .iter()
+        .flat_map(|take| take.edge_pairs.iter().cloned())
         .collect();
     let mut differences = Vec::new();
     let mut measures: Vec<Vec<&Measure>> = cs.iter().map(|_| Vec::new()).collect();
@@ -1591,6 +1895,8 @@ fn judge(cs: &[Event], takes: &[Take], group: &[usize]) -> Judged {
         counted,
         differences,
         uncovered,
+        line,
+        edge_pairs,
     }
 }
 
@@ -1956,8 +2262,9 @@ mod tests {
             compare_delayed(&cs, &reference, [0.0, 10.0], &[], &STEPS, 0.0).status,
             Status::Fail
         );
-        // A reference event recorded just after the window's end is inside it on CS's clock.
-        let reference = [run(vec![Event::new(4.52, "damage")])];
+        // A reference event recorded just after the window's end is inside it on CS's clock. Without the delay it lies
+        // outside, 0.11 s after CS's, too far to be paired across the end (Q-2576).
+        let reference = [run(vec![Event::new(4.56, "damage")])];
         let cs = [Event::new(4.45, "damage")];
         assert_eq!(
             compare_delayed(&cs, &reference, [0.0, 4.5], &[], &STEPS, delay).status,
@@ -1967,7 +2274,7 @@ mod tests {
             compare_delayed(&cs, &reference, [0.0, 4.5], &[], &STEPS, 0.0).status,
             Status::Fail
         );
-        assert!((delayed(&reference, delay, &STEPS)[0].events[0].t - (4.52 - delay)).abs() < 1e-9);
+        assert!((delayed(&reference, delay, &STEPS)[0].events[0].t - (4.56 - delay)).abs() < 1e-9);
     }
 
     /// TST-051A: CS's `action_end` is a span from the frame the action ends to the end of its blend (`until`); a
@@ -2499,6 +2806,162 @@ mod tests {
         assert_eq!(result.status, Status::Pass, "{result:?}");
         let result = in_row(&[], vec![Event::new(1.1, "attack_on").with_step(0)], 0, &keys);
         assert_eq!(kinds_of(&result), [("missing", "attack_on")]);
+    }
+
+    /// TST-051A item 5 (Q-2576): a row's window, [1, 5.4) with its key at 1 s.
+    const EDGE: [f64; 2] = [1.0, 5.4];
+
+    /// TST-051A item 5 (Q-2576): the row of [`EDGE`] among the rows' `windows`, the takes less the recording's delay.
+    fn at_edge(cs: &[Event], takes: &[Run], windows: &[[f64; 2]]) -> Outcome {
+        compare_delayed(cs, takes, EDGE, windows, &[1.0], DEFAULT_RECORDING_DELAY)
+    }
+
+    /// TST-051A item 5 (Q-2576): auto-attack on the key at 1 s and a damage line at each of `hits`, on CS's clock; a
+    /// take's line is recorded the delay later.
+    fn hitting(hits: &[f64], recorded: bool) -> Vec<Event> {
+        let later = if recorded { DEFAULT_RECORDING_DELAY } else { 0.0 };
+        let mut line = vec![Event::new(1.0 + later, "attack_on").with_step(0)];
+        line.extend(hits.iter().map(|&t| Event::new(t + later, "damage")));
+        line
+    }
+
+    /// TST-051A item 5 (Q-2576): a pair across a window's edge: run, edge, the edge's time, CS's time, the
+    /// reference's, the side outside.
+    type Crossed = (usize, &'static str, f64, f64, f64, &'static str);
+
+    /// TST-051A item 5 (Q-2576): the pairs across the window's edges in `result` ([`Crossed`]), the times to the
+    /// millisecond.
+    fn edges_of(result: &Outcome) -> Vec<Crossed> {
+        let ms = |t: f64| (t * 1000.0).round() / 1000.0;
+        result
+            .edge_pairs
+            .iter()
+            .map(|pair| {
+                (
+                    pair.run,
+                    pair.edge,
+                    pair.at,
+                    ms(pair.cs_t),
+                    ms(pair.reference_t),
+                    pair.outside,
+                )
+            })
+            .collect()
+    }
+
+    /// TST-051A item 5 (Q-2576): "At a window's end or start, an event inside it that has no partner there is paired
+    /// with one of its kind on the other side that lies outside the window, when the two are within their limit of
+    /// each other". CS's fifth damage line lands at 5.367 s, inside [1, 5.4); the take's at 5.403 s less the delay,
+    /// just outside: they are paired, the counts match and the row passes, the pair named. The other way round, CS's
+    /// fifth just outside and the take's inside, alike, CS's counted among the compared events. "They then count as
+    /// inside on both sides, for item 6 too": a take whose fifth lands inside (5.38 s) is in one group with the first.
+    #[test]
+    fn tst_051a_q_2576_a_partner_just_outside_the_window_s_end_is_paired() {
+        let four = [1.4, 2.4, 3.4, 4.4];
+        let with = |fifth: f64, recorded: bool| {
+            let mut hits = four.to_vec();
+            hits.push(fifth);
+            hitting(&hits, recorded)
+        };
+        let result = at_edge(&with(5.367, false), &[run(with(5.403, true))], &[EDGE]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.compared, 6);
+        assert_eq!(edges_of(&result), [(1, "end", 5.4, 5.367, 5.403, "reference")]);
+        assert_eq!(result.edge_pairs[0].event, "damage");
+        let result = at_edge(&with(5.403, false), &[run(with(5.367, true))], &[EDGE]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.compared, 6);
+        assert_eq!(edges_of(&result), [(1, "end", 5.4, 5.403, 5.367, "cs")]);
+        let takes = [run(with(5.403, true)), run(with(5.38, true))];
+        let result = at_edge(&with(5.367, false), &takes, &[EDGE]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.groups, [group(&[1, 2], 0, 0)]);
+        assert_eq!(result.takes, [1, 2]);
+        assert_eq!(edges_of(&result), [(1, "end", 5.4, 5.367, 5.403, "reference")]);
+    }
+
+    /// TST-051A item 5 (Q-2576): "Without such a partner the event is extra or missing as before, however near the edge
+    /// it lies." CS's fifth damage line at 5.367 s, the take with four and nothing near it: the counts differ and the
+    /// row fails, with no pair across the edge.
+    #[test]
+    fn tst_051a_q_2576_an_event_at_the_edge_with_no_partner_still_fails() {
+        let four = [1.4, 2.4, 3.4, 4.4];
+        let mut five = four.to_vec();
+        five.push(5.367);
+        let result = at_edge(&hitting(&five, false), &[run(hitting(&four, true))], &[EDGE]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(kinds_of(&result), [("count", "damage")]);
+        assert!(result.edge_pairs.is_empty(), "{result:?}");
+        // A line whose one damage line lies just inside, against a take with none: extra.
+        let result = at_edge(&hitting(&[5.367], false), &[run(hitting(&[], true))], &[EDGE]);
+        assert_eq!(kinds_of(&result), [("extra", "damage")]);
+    }
+
+    /// TST-051A item 5 (Q-2576): the two must lie "within their limit of each other": the take's fifth damage line at
+    /// 5.60 s is 0.233 s after CS's at 5.367 s, past a server answer's 0.1 s, and is not paired; the row fails. At
+    /// 5.46 s it is within the limit and paired, at 5.48 s past it and not.
+    #[test]
+    fn tst_051a_q_2576_a_partner_past_the_limit_is_not_paired() {
+        let four = [1.4, 2.4, 3.4, 4.4];
+        let with = |fifth: f64, recorded: bool| {
+            let mut hits = four.to_vec();
+            hits.push(fifth);
+            hitting(&hits, recorded)
+        };
+        let cs = with(5.367, false);
+        for (fifth, status) in [(5.6, Status::Fail), (5.46, Status::Pass), (5.48, Status::Fail)] {
+            let result = at_edge(&cs, &[run(with(fifth, true))], &[EDGE]);
+            assert_eq!(result.status, status, "{fifth}: {result:?}");
+            assert_eq!(result.edge_pairs.is_empty(), status == Status::Fail, "{fifth}");
+            if status == Status::Fail {
+                assert_eq!(kinds_of(&result), [("count", "damage")]);
+            }
+        }
+    }
+
+    /// TST-051A item 5 (Q-2576): at the window's start alike, either way round: CS's damage line at 1.02 s, inside
+    /// [1, 5.4), and the take's at 0.98 s less the delay, just before the start, are paired, and so are CS's at 0.98 s
+    /// and the take's at 1.02 s. One at 0.85 s is past the limit of CS's at 1.02 s, and the row fails.
+    #[test]
+    fn tst_051a_q_2576_a_partner_just_before_the_window_s_start_is_paired_either_way() {
+        let line = |first: f64, recorded: bool| {
+            let later = if recorded { DEFAULT_RECORDING_DELAY } else { 0.0 };
+            vec![
+                Event::new(first + later, "damage"),
+                Event::new(2.4 + later, "damage"),
+            ]
+        };
+        let result = at_edge(&line(1.02, false), &[run(line(0.98, true))], &[EDGE]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(edges_of(&result), [(1, "start", 1.0, 1.02, 0.98, "reference")]);
+        let result = at_edge(&line(0.98, false), &[run(line(1.02, true))], &[EDGE]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.compared, 2);
+        assert_eq!(edges_of(&result), [(1, "start", 1.0, 0.98, 1.02, "cs")]);
+        let result = at_edge(&line(1.02, false), &[run(line(0.85, true))], &[EDGE]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert!(result.edge_pairs.is_empty(), "{result:?}");
+    }
+
+    /// TST-051A item 5 (Q-2576): the partner must belong "to no compared window". The take's fifth damage line at
+    /// 5.403 s less the delay lies in the next row's window [5.4, 9): it is that row's and is not taken, so the row of
+    /// [1, 5.4) fails with CS's fifth; and in the next row CS's fifth, the first row's, is not taken for its take's
+    /// either. With the next row's window from 6 s the take's fifth belongs to none and is paired.
+    #[test]
+    fn tst_051a_q_2576_a_partner_of_another_compared_window_is_not_taken() {
+        let five = |fifth: f64, recorded: bool| hitting(&[1.4, 2.4, 3.4, 4.4, fifth], recorded);
+        let (cs, takes) = (five(5.367, false), [run(five(5.403, true))]);
+        let next = [5.4, 9.0];
+        let result = at_edge(&cs, &takes, &[EDGE, next]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        assert_eq!(kinds_of(&result), [("count", "damage")]);
+        assert!(result.edge_pairs.is_empty(), "{result:?}");
+        let later = compare_delayed(&cs, &takes, next, &[EDGE, next], &[1.0], DEFAULT_RECORDING_DELAY);
+        assert_eq!(kinds_of(&later), [("missing", "damage")]);
+        assert!(later.edge_pairs.is_empty(), "{later:?}");
+        let result = at_edge(&cs, &takes, &[EDGE, [6.0, 9.0]]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(edges_of(&result), [(1, "end", 5.4, 5.367, 5.403, "reference")]);
     }
 
     /// TST-051 (Q-2366): what the server's answer brings has the 100 ms limit also when a key asked for it, measured

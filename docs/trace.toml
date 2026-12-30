@@ -14719,6 +14719,8 @@ implemented = [
     "crates/cs-client/src/items/service/playback.rs::alpha", # Q-2544, Q-2547: the cover's fade
     "crates/cs-client/src/items/service.rs::request", # Q-2547: a fading run starts with the request
     "crates/cs-profile/src/engine/items_ui/rows.rs::MAX_RUN_FADE", # Q-2544
+    "crates/cs-client/src/items/service.rs::holds_outcome", # Q-2577: a held outcome's helper event waits for the run
+    "crates/cs-client/src/items/service.rs::take_ended_runs", # Q-2577: the helper event comes with the outcome
 ]
 tested = [
     "cs-client::items::service::playback::tests::iwn_089a_q2414_a_run_ends_with_its_last_frame", # Q-2414
@@ -14738,6 +14740,8 @@ tested = [
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2547_a_late_reply_keeps_the_first_frame_and_brings_the_second", # Q-2547
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2547_a_reply_without_an_animation_ends_the_fade_in_at_once", # Q-2547
     "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2544_without_a_fade_the_cover_is_full_and_gone_with_the_last_frame", # Q-2544
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2577_with_a_run_the_helper_speaks_on_the_frame_the_text_prints", # Q-2577
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2577_closing_during_a_run_raises_the_helper_event_at_once", # Q-2577
 ]
 
 [id."IWN-090"]
@@ -16194,12 +16198,21 @@ tested = [
 
 [id."NQP-053"]
 file = "2E-npc-quest-party.md"
-implemented = ["crates/cs-profile/src/engine/ui_bindings/foundation.rs", "crates/cs-client/src/items/service.rs::helper_key"]
+implemented = [
+    "crates/cs-profile/src/engine/ui_bindings/foundation.rs",
+    "crates/cs-client/src/items/service.rs::helper_key",
+    "crates/cs-client/src/m10/runtime.rs::raise_item_service_tip", # Q-2577: with a run, raised when the outcome comes
+    "crates/cs-client/src/items/runtime.rs::item_notices", # Q-2577: on the frame the outcome's text prints
+    "crates/cs-client/src/items/service.rs::holds_outcome", # Q-2577
+]
 tested = [
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_053_milestones_remember_all_passed_rows_until_zone_clear",
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_053_item_service_tips_filter_keys_and_dedupe_across_outcomes",
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2577_with_a_run_the_helper_speaks_on_the_frame_the_text_prints", # Q-2577
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::iwn_089a_q2577_closing_during_a_run_raises_the_helper_event_at_once", # Q-2577
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::nqp_053_q2577_without_a_run_the_helper_speaks_when_the_reply_arrives", # Q-2577
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::nqp_053_q2577_a_refused_reply_never_speaks", # Q-2577
 ]
-source = "auto"
 
 [id."NQP-060"]
 file = "2E-npc-quest-party.md"
@@ -23420,7 +23433,7 @@ tested = ["cs-server::t_css_11_symbol_normalization_payment_distribution_and_cle
 [id."CSS-090"]
 file = "49-clans-social-server.md"
 implemented = ["crates/cs-profile/src/engine/c6/rankings.toml", "crates/cs-profile/src/engine/c6.rs", "crates/cs-server/src/clans/rankings.rs::compute_ranking"]
-tested = ["cs-storage::sqlite::ranking_tests::css_090_clan_and_clan_member_rankings", "cs-storage::sqlite::ranking_tests::css_090_091_character_rankings_order_filter_partition_and_report_change", "cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_css_12_rankings_use_live_and_stored_war_standing", "cs-server::t_css_12_ranking_pages_places_changes_and_marks", "cs-storage::sqlite::ranking_tests::css_090_war_072_rankings_score_the_latest_result_of_their_war"]
+tested = ["cs-storage::sqlite::ranking_tests::css_090_clan_and_clan_member_rankings", "cs-storage::sqlite::ranking_tests::css_090_091_character_rankings_order_filter_partition_and_report_change", "cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_css_12_rankings_use_live_and_stored_war_standing", "cs-server::t_css_12_ranking_pages_places_changes_and_marks", "cs-storage::sqlite::ranking_tests::css_090_war_072_rankings_score_the_latest_result_of_their_war", "cs-storage::sqlite::ranking_tests::css_090_monthly_points_ranking_leaves_out_gms_and_characters_without_monthly_points", "cs-server/tests/unit_server/war_fights.rs::css_090_war_075_the_ladder_and_board_leave_out_gms_and_scores_below_min_score", "cs-client::capture::session::server::rank_mark_tests::css_090_a_start_rank_mark_lists_no_gm_without_monthly_points"]
 
 [id."CSS-091"]
 file = "49-clans-social-server.md"
@@ -23442,7 +23455,7 @@ tested = ["cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_cs
 [id."CSS-095"]
 file = "49-clans-social-server.md"
 implemented = ["crates/cs-server/src/clans/rankings.rs::rank_mark", "crates/cs-server/src/clans/settings.rs::load_with_diagnostics"]
-tested = ["cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_css_12_rankings_use_live_and_stored_war_standing", "cs-server::t_css_12_ranking_pages_places_changes_and_marks"]
+tested = ["cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_css_12_rankings_use_live_and_stored_war_standing", "cs-server::t_css_12_ranking_pages_places_changes_and_marks", "cs-server/tests/unit_server/war_fights.rs::ref_030_a_seeded_rank_mark_tags_without_a_place_until_its_ranking_computes"]
 
 [id."CSS-100"]
 file = "49-clans-social-server.md"
@@ -23852,7 +23865,7 @@ tested = ["cs-server::t_css_07_national_points_donate_share_and_refund", "cs-ser
 [id."WAR-075"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/board.rs::refresh_war_board", "crates/cs-server/src/war/board.rs::war_board_history", "crates/cs-server/src/war/zone_hooks.rs::open_war_board"]
-tested = ["cs-server::t_war_09_finished_tallies_rank_and_refresh_the_npc_board", "cs-server/tests/unit_server/war_fights.rs::war_072_075_war_scores_rank_and_the_board_fills_and_refreshes"]
+tested = ["cs-server::t_war_09_finished_tallies_rank_and_refresh_the_npc_board", "cs-server/tests/unit_server/war_fights.rs::war_072_075_war_scores_rank_and_the_board_fills_and_refreshes", "cs-server/tests/unit_server/war_fights.rs::css_090_war_075_the_ladder_and_board_leave_out_gms_and_scores_below_min_score", "cs-server/tests/unit_server/war_fights.rs::ref_030_a_seeded_rank_mark_tags_without_a_place_until_its_ranking_computes"]
 
 # Q-2335: `gather` places each player at the first war zone's arrival point for its nation, as GM `zone` does.
 # Q-2335: a player still loading keeps the rule deferred and arrives in its own row once its zone is ready.
@@ -25730,6 +25743,17 @@ file = "60-testing.md"
 # Item 5, windows (Q-2365): an event that names a step is compared in the row whose window holds its step's key, on both sides, as a
 # reference time less the delay may come just before the key; an event without a step, or whose key lies in no row's
 # window over the sequence, in the row whose window holds its time.
+# Q-2576: item 5, after the window's cut and per take, within each pairing key the side with more events in the window
+# has as many without a partner there as it has more; they are paired, first with first, with the other side's events
+# of the key that lie outside the window and belong to no row's window over the sequence (the nearest before the start
+# with its first, the first after the end with its last), when the two lie within their limit of each other: the
+# reference's time in CS's span (an end's blend, a start's lateness, a periodic tick's or a projectile's hit's
+# earliness) or outside it by no more than 2 frames for an input event, else 0.1 s. Both then count as inside for that
+# take, in its comparison and its item 6 counts and groups; a CS event outside the window is in the comparison of the
+# takes that pair it only. Where the events without a partner can be shared between the edges in more than one way, the
+# way that pairs the most is taken, then the one whose pairs in the window lie outside their limits the fewest times
+# and by the least time, the end before the start of equals. `report.json` lists the pairs of the takes compared
+# (`edge_pairs`: run, kind, edge and its time, both times, the side outside) and `summary.txt` gives a line for each.
 # Item 6 (Q-2368): CS is compared with the takes whose count of every pairing key in the window is its own, by their
 # times (Q-2560: CS's time between the earliest and latest of them, or outside by no more than the limit); with none, the row fails with the differences of the nearest
 # take (its counts differ by the fewest events, the first of equals), named in the report and summary.
@@ -25860,6 +25884,11 @@ implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::count",
     "crates/cs-client/src/capture/session/sequence/mod.rs::difference_line",
     "crates/cs-client/src/capture/session/sequence/compare.rs::belongs",
+    "crates/cs-client/src/capture/session/sequence/compare.rs::across", # Q-2576: item 5, pairs across a window's edge
+    "crates/cs-client/src/capture/session/sequence/compare.rs::beyond", # Q-2576: item 5, of no compared window
+    "crates/cs-client/src/capture/session/sequence/compare.rs::edge_off", # Q-2576: item 5, within their limit
+    "crates/cs-client/src/capture/session/sequence/compare.rs::merged", # Q-2576: item 5, CS's events taken in
+    "crates/cs-client/src/capture/session/sequence/mod.rs::edge_line", # Q-2576: item 5, the summary's line
     "crates/cs-client/src/capture/session/sequence/compare.rs::left_over", # item 7, Q-2392; item 9, Q-2561
     "crates/cs-client/src/capture/session/sequence/compare.rs::parted", # Q-2559: item 6
     "crates/cs-client/src/capture/session/sequence/compare.rs::HIT_SIDE", # Q-2559: item 6
@@ -25909,6 +25938,18 @@ tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051a_an_input_event_at_a_row_boundary_is_the_later_row_s",
     "cs-client::capture::session::sequence::compare::tests::tst_051a_an_event_without_a_step_before_the_window_start_stays_out",
     "cs-client::capture::session::sequence::tests::tst_051a_an_input_event_is_compared_in_the_row_of_its_key",
+    # Q-2576: item 5, a partner just outside the window's end is paired, either way round, for item 6 too.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2576_a_partner_just_outside_the_window_s_end_is_paired",
+    # Q-2576: item 5, an event at the edge with no partner still fails.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2576_an_event_at_the_edge_with_no_partner_still_fails",
+    # Q-2576: item 5, a partner past the limit is not paired.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2576_a_partner_past_the_limit_is_not_paired",
+    # Q-2576: item 5, at the window's start alike, either way round.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2576_a_partner_just_before_the_window_s_start_is_paired_either_way",
+    # Q-2576: item 5, a partner of another compared window is not taken.
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2576_a_partner_of_another_compared_window_is_not_taken",
+    # Q-2576: item 5, the report and the summary name the pair.
+    "cs-client::capture::session::sequence::tests::tst_051a_q_2576_the_report_names_a_pair_across_the_window_s_end",
     "cs-client::capture::session::sequence::compare::tests::tst_051a_cs_is_compared_with_the_takes_holding_its_counts",
     # Q-2550: item 6, CS passes by the group of takes it is like; against the resting take alone it fails.
     "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2550_cs_passes_by_the_group_of_takes_it_is_like",
@@ -26945,6 +26986,8 @@ implemented = [
     "crates/cs-server/src/zone/respawn.rs::zone_arrival", # REF-030 nation arrival: the zone's table source for the nation, else its start (WLD-097's redirect rule)
     "crates/cs-client/src/capture/session/model.rs::loading_after", # Q-2327: every mark after the zone change shows the loading window
     "crates/cs-client/src/capture/session/model.rs::arrive_loading", # Q-2574: an `arrive` step's `loading`, before its `t` and after the previous arrival's
+    "crates/cs-client/src/capture/session/rankings.rs::seed", # Q-1035, Q-1987: a start's rank_mark picks its marks row and places the character in no stored list (CSS-090)
+    "crates/cs-server/src/clans/rankings.rs::seed_rank_mark_for_test", # Q-1035, Q-1987: the tag mark until the ranking's next computation
 ]
 tested = [
     "cs-server/tests/unit_server/story.rs::ref_030_q2224_skip_login_story_scenes_drops_only_that_logins_own_scenes", # Q-2224
@@ -26958,6 +27001,8 @@ tested = [
     "cs-client::capture::session::server::setup_tests::ref_030_q2212_q2224_embedded_server_sends_no_entry_story_scene_without_a_first_session", # Q-2212, Q-2224
     "cs-client::capture::session::model::tests::ref_030_session_viewport_must_be_1024_by_768", # play sessions only, not REF-020A setups
     "cs-client::capture::session::server::rank_mark_tests::q1987_seeded_midnight_ranking_mark_survives_the_start_date", # Q-1987, Q-1988: the seeded mark survives the start date
+    "cs-client::capture::session::server::rank_mark_tests::css_090_a_start_rank_mark_lists_no_gm_without_monthly_points", # Q-1987, CSS-090: the start's mark, no listing
+    "cs-server/tests/unit_server/war_fights.rs::ref_030_a_seeded_rank_mark_tags_without_a_place_until_its_ranking_computes", # Q-1035, Q-1987
     "cs-client::capture::session::model::tests::q1931_menu_server_is_accepted_on_a_click_naming_an_npc_placement", # Q-1931
     "cs-client::capture::session::live::tests::q1931_server_menu_click_presses_nothing", # Q-1931
     "cs-client/tests/net_session/reference.rs::q1931_server_menu_click_step_opens_the_npc_menu_without_a_selection", # Q-1931

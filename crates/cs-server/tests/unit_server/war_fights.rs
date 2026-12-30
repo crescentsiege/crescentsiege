@@ -2127,6 +2127,193 @@ closing = [{at = 0, action = "end"}]
     world.end().await;
 }
 
+/// A nation ladder like a package's board ranking: monthly points, then the total, under the
+/// CSS-090 defaults (`min_score` 1, `exclude_gm` true).
+const LADDER: &str = r#"
+[[row]]
+id = 2
+subject = "character"
+score = "stat.national_points_month"
+tiebreak = "stat.national_points"
+partition = "nation"
+every = 0
+"#;
+
+/// A world whose board (template 7 at (4, 5) of zone 1) shows ranking 2's first ten rows of the
+/// viewer's nation as section 2, with `social` as the social part.
+fn ladder_content(social: &str) -> Content {
+    Content::new()
+        .part(
+            "war",
+            "[board]\nsections = [{section = 2, source = \"ranking:2\", rows = 10}]\n",
+        )
+        .part("social", social)
+        .file("tables/stats.toml", STANDING_STATS)
+        .file("tables/rankings.toml", LADDER)
+        .templates("[[row]]\nid = 7\nkind = 'npc'\n")
+        .file("tables/npc_combat.csv", "id,hp_max,feature,menu\n7,20,board,\n")
+        .zone("[[spawn]]\ntemplate = 7\nposition = [4.0, 0.0, 5.0]\n")
+}
+
+/// Characters as `(name, GM level, monthly points, total points)`.
+type Ladder = [(&'static str, GmLevel, i64, i64)];
+
+/// Nation-1 characters at (4, 4) of `rows`, with their points outside the month stored;
+/// [`grant_monthly`] adds the monthly ones.
+async fn ladder_characters(world: &World, rows: &Ladder) -> BTreeMap<&'static str, CharId> {
+    let mut ids = BTreeMap::new();
+    for &(name, gm, month, total) in rows {
+        let id = world.player(Seed::new(name).gm(gm).at(4.0, 4.0)).await;
+        let mut state = world.saved(id).await;
+        state.standing.points = total - month;
+        state.standing.points_month = 0;
+        world
+            .storage()
+            .save_character_state(id, state)
+            .unwrap()
+            .await
+            .unwrap();
+        ids.insert(name, id);
+    }
+    ids
+}
+
+/// The monthly points of `rows`, granted by `gm`'s `points` (WAR-042), which counts them in the
+/// current month (WAR-071) and in the total.
+async fn grant_monthly(gm: &mut Bot, rows: &Ladder) {
+    for &(name, _, month, _) in rows.iter().filter(|row| row.2 > 0) {
+        let granted = gm_reply(gm, &format!("points {name} {month}")).await;
+        assert!(granted.ok, "{granted:?}");
+    }
+}
+
+/// Ranking 2's page for nation 1 and the board's section, each as `(name, score)`, as `bot` sees them.
+async fn ladder_seen(bot: &mut Bot, board: EntityId) -> (p::RankingPage, Vec<(String, Option<i64>)>) {
+    bot.ranking_request(p::RankingRequest {
+        ranking: 2,
+        nation: 1,
+        page: 0,
+    })
+    .unwrap();
+    let S::RankingPage(page) = next(bot, |m| matches!(m, S::RankingPage(page) if page.ranking == 2)).await
+    else {
+        unreachable!()
+    };
+    bot.interact(board).unwrap();
+    let S::Board(shown) = next(bot, |m| matches!(m, S::Board(shown) if shown.npc == board)).await else {
+        unreachable!()
+    };
+    assert_eq!(shown.sections.len(), 1);
+    let rows = shown.sections[0]
+        .rows
+        .iter()
+        .map(|row| (row.name.clone(), row.value))
+        .collect();
+    (page, rows)
+}
+
+/// CSS-090, WAR-075: the board's `ranking:` section is the computed ranking's list, which leaves
+/// out a GM (level 1) whatever its monthly points and tiebreak, and a character with no monthly
+/// points whatever its total (below the default `min_score` 1), whether their values come from
+/// storage or from the zone while they play; a character with the same monthly points as the GM,
+/// and one with a single monthly point, are listed.
+#[tokio::test]
+async fn css_090_war_075_the_ladder_and_board_leave_out_gms_and_scores_below_min_score() {
+    let _timed = Timed::start("css_090_war_075_ladder");
+    let world = World::start(ladder_content("[rankings]\nrequest_interval = 0\n")).await;
+    let ladder: &Ladder = &[
+        ("Admin", GmLevel::Administrator, 0, 0),
+        ("Helper", GmLevel::Helper, 5, 200),
+        ("Peer", GmLevel::Player, 5, 100),
+        ("Idle", GmLevel::Player, 0, 100),
+        ("Fresh", GmLevel::Player, 1, 1),
+    ];
+    let ids = ladder_characters(&world, ladder).await;
+    let (mut gm, gm_entity, entry) = world.join("Admin", ids["Admin"]).await;
+    grant_monthly(&mut gm, ladder).await;
+    let board = entry
+        .entities
+        .iter()
+        .find(|spawn| spawn.template == 7)
+        .unwrap()
+        .id;
+    let expected = vec![("Peer".to_owned(), Some(5)), ("Fresh".to_owned(), Some(1))];
+    let mut playing = Vec::new();
+    for online in [false, true] {
+        if online {
+            for name in ["Helper", "Idle"] {
+                playing.push(world.join(name, ids[name]).await.0);
+            }
+        }
+        let (computed, _) = gm_seen(&mut gm, gm_entity, "ranking compute 2").await;
+        assert!(computed.ok, "{computed:?}");
+        let (page, rows) = ladder_seen(&mut gm, board).await;
+        let listed: Vec<_> = page
+            .entries
+            .iter()
+            .map(|entry| (entry.name.clone(), Some(entry.score)))
+            .collect();
+        assert_eq!(listed, expected, "the ranking, online {online}");
+        assert_eq!(rows, expected, "the board, online {online}");
+    }
+    drop((gm, playing));
+    world.end().await;
+}
+
+/// REF-030 (Q-1035, Q-1987), CSS-090, CSS-095: a replay's seeded rank mark is the character's tag
+/// mark from its entry without a place in the ranking's list, so a GM with no monthly points is
+/// on neither the ranking's page nor the board; the ranking's next computation sets the marks by
+/// place, ending the seeded one. An undefined ranking is refused.
+#[tokio::test]
+async fn ref_030_a_seeded_rank_mark_tags_without_a_place_until_its_ranking_computes() {
+    let _timed = Timed::start("ref_030_seeded_rank_mark");
+    let world = World::start(ladder_content(
+        "[rankings]\nrequest_interval = 0\nmarks = [{ranking = 2, nation = 0, from = 1, to = 1, mark = 30}]\n",
+    ))
+    .await;
+    let ladder: &Ladder = &[
+        ("Admin", GmLevel::Administrator, 0, 0),
+        ("Plate", GmLevel::Helper, 0, 100),
+        ("Peer", GmLevel::Player, 5, 100),
+    ];
+    let ids = ladder_characters(&world, ladder).await;
+    let clans = world.server().clans(WORLD).unwrap();
+    assert!(clans.seed_rank_mark_for_test(ids["Plate"], 9, 30).is_err());
+    clans.seed_rank_mark_for_test(ids["Plate"], 2, 30).unwrap();
+    let (mut gm, gm_entity, _) = world.join("Admin", ids["Admin"]).await;
+    grant_monthly(&mut gm, ladder).await;
+    let (mut plate, _) = world.world_session("Plate").await;
+    let entered = plate.select_character(ids["Plate"].0).await.unwrap();
+    let entry = plate.zone_ready(entered.zone).await.unwrap();
+    assert_eq!(entered.self_state.social.as_ref().map(|tag| tag.mark), Some(30));
+    let board = entry
+        .entities
+        .iter()
+        .find(|spawn| spawn.template == 7)
+        .unwrap()
+        .id;
+    let (page, rows) = ladder_seen(&mut plate, board).await;
+    assert!(page.entries.is_empty() && page.own.is_none(), "{page:?}");
+    assert_eq!(page.computed, 0, "never computed");
+    assert!(rows.is_empty(), "{rows:?}");
+
+    let (computed, _) = gm_seen(&mut gm, gm_entity, "ranking compute 2").await;
+    assert!(computed.ok, "{computed:?}");
+    world.tick(1).await.unwrap();
+    next(
+        &mut plate,
+        |m| matches!(m, S::EntitySocial(update) if update.id == entered.entity && update.social.mark == 0),
+    )
+    .await;
+    let (page, rows) = ladder_seen(&mut plate, board).await;
+    let listed: Vec<_> = page.entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(listed, ["Peer"]);
+    assert!(page.own.is_none(), "{page:?}");
+    assert_eq!(rows, [("Peer".to_owned(), Some(5))]);
+    drop((gm, plate));
+    world.end().await;
+}
+
 /// WAR-054: only a closed gate's `block` refuses a move, and only a move across the block's
 /// boundary. While gate 400 is closed a walk beside its block is accepted; once its own nation's
 /// lever opens it, the walk across the block that the closed gate refuses is accepted.

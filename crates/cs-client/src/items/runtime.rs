@@ -1375,6 +1375,15 @@ impl FrontRuntime {
                 }
             }
         }
+        // NQP-053, IWN-089A (Q-2577): an outcome a run held raises the helper's event as its text prints.
+        let ended = self
+            .hud
+            .as_mut()
+            .map(|hud| hud.items.service.take_ended_runs())
+            .unwrap_or_default();
+        for (service, outcome) in ended {
+            self.raise_item_service_tip(service, outcome);
+        }
     }
 
     /// Active shop, currency, tax rate and published entry for an authored shop cell.

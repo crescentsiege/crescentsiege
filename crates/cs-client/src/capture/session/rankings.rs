@@ -1,4 +1,4 @@
-//! REF-030 replay placement in the server's saved ranking snapshots.
+//! REF-030 replay start rank marks (Q-1035, Q-1987) and the ranking snapshots stored for them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,7 +9,7 @@ use cs_server::content::ContentBundle;
 use cs_storage::{
     Character, SqliteStorage, Storage,
     clans::{Clan, Request, Response},
-    rankings::{Entry, Snapshot},
+    rankings::Snapshot,
     world::{WorldRequest, WorldResponse},
 };
 
@@ -38,6 +38,18 @@ impl MarkRule {
     }
 }
 
+/// The start's `rank_mark` and the ranking whose `rankings.marks` row gives it, which the running server takes as
+/// the character's tag mark (`seed_rank_mark_for_test`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SeededMark {
+    pub(super) ranking: u8,
+    pub(super) mark: u16,
+}
+
+/// REF-030 (Q-1035, Q-1987): checks the start's `rank_mark` against the profile and picks the first
+/// `rankings.marks` row that gives it for the character's nation and clan membership. No stored list places the
+/// character: a GM or a character below the ranking's `min_score` is never listed (CSS-090), so the ranking's
+/// pages and the board (WAR-075) show only what the server computes; the server holds the mark itself.
 pub(super) fn seed(
     storage: &SqliteStorage,
     content: &ContentBundle,
@@ -45,7 +57,7 @@ pub(super) fn seed(
     clan: Option<&Clan>,
     mark: u16,
     now: i64,
-) -> Result<()> {
+) -> Result<SeededMark> {
     let profile = &content.profile;
     if !records(profile, "rankings.mark_textures")
         .any(|row| uint_field(Some(row), "mark") == Some(u32::from(mark)))
@@ -69,48 +81,26 @@ pub(super) fn seed(
         .filter(|(_, rule)| rule.mark == mark)
         .find_map(|(index, rule)| {
             let definition = definition(rule.ranking)?;
-            let text = |key| match definition.get(key) {
+            let subject = match definition.get("subject") {
                 Some(Value::Str(name) | Value::Enum { name, .. }) => name,
                 _ => "",
             };
-            let (subject, name) = match text("subject") {
-                "clan" => {
-                    let clan = clan?;
-                    (u64::from(clan.id), &clan.name)
-                }
-                "clan_member" if clan.is_none() => return None,
-                _ => (player.id.0, &player.name),
-            };
+            if matches!(subject, "clan" | "clan_member") && clan.is_none() {
+                return None;
+            }
             let size = match definition.get("size") {
                 Some(Value::UInt(value)) => value as u16,
                 _ => 100,
             };
-            let place = (rule.from..=rule.to.min(size)).find(|place| {
+            // A place of the row that no earlier row of the same ranking claims.
+            let free = (rule.from..=rule.to.min(size)).any(|place| {
                 rules.iter().take(index).all(|earlier| {
-                    earlier.ranking != rule.ranking || !(earlier.from..=earlier.to).contains(place)
+                    earlier.ranking != rule.ranking || !(earlier.from..=earlier.to).contains(&place)
                 })
-            })?;
-            let partition = if text("partition") == "nation" {
-                player.nation
-            } else {
-                0
-            };
-            let score = match definition.get("min_score") {
-                Some(Value::Int(value)) => value,
-                _ => 1,
-            };
-            let entry = Entry {
-                subject,
-                name: name.clone(),
-                nation: player.nation,
-                clan: clan.map_or(0, |clan| clan.id),
-                place,
-                score,
-                change: 0,
-            };
-            Some((index, rule.ranking, partition, entry))
+            });
+            free.then_some((index, rule.ranking))
         });
-    let Some((index, ranking, partition, entry)) = placement else {
+    let Some((index, ranking)) = placement else {
         return Err(format!(
             "session.start.character.rank_mark {mark}: no rankings.marks row can produce it for nation {} with the session's clan membership",
             player.nation
@@ -118,43 +108,37 @@ pub(super) fn seed(
         .into());
     };
 
-    // An earlier rule can win if the server computes its ranking at startup. Seed those
-    // rankings with empty lists so the chosen placement supplies the initial tag.
-    let competing: BTreeSet<_> = rules
+    // The rankings of the chosen row and of earlier rows that the server computes at start-up are stored empty,
+    // computed now: a start-up computation of the chosen one would end the seeded mark (CSS-095), and the earlier
+    // ones list no one before entry, as with the list seed this replaces.
+    let at_start: BTreeSet<_> = rules
         .iter()
         .take(index)
         .filter(|rule| rule.ranking != ranking && rule.mark != mark)
-        .filter_map(|rule| {
-            let definition = definition(rule.ranking)?;
-            let computes_at_start = definition.get("every") != Some(Value::UInt(0))
-                && definition.get("at_midnight") != Some(Value::Bool(true));
-            computes_at_start.then_some(rule.ranking)
+        .map(|rule| rule.ranking)
+        .chain([ranking])
+        .filter(|&ranking| {
+            definition(ranking).is_some_and(|definition| {
+                definition.get("every") != Some(Value::UInt(0))
+                    && definition.get("at_midnight") != Some(Value::Bool(true))
+            })
         })
         .collect();
-    for other in competing {
-        commit(storage, player.world, other, now, BTreeMap::new())?;
+    for other in at_start {
+        commit(storage, player.world, other, now)?;
     }
-    commit(
-        storage,
-        player.world,
-        ranking,
-        now,
-        BTreeMap::from([(partition, vec![entry])]),
-    )
+    Ok(SeededMark { ranking, mark })
 }
 
-fn commit(
-    storage: &SqliteStorage,
-    world: u16,
-    ranking: u8,
-    now: i64,
-    lists: BTreeMap<u8, Vec<Entry>>,
-) -> Result<()> {
-    // The server restores this snapshot before world entry and derives the tag from its place.
+fn commit(storage: &SqliteStorage, world: u16, ranking: u8, now: i64) -> Result<()> {
+    // The server restores this empty snapshot before world entry, so its first computation is `every` s later.
     let response = storage.world_request(&WorldRequest::Clan(Box::new(Request::CommitRanking {
         world,
         ranking,
-        snapshot: Snapshot { computed: now, lists },
+        snapshot: Snapshot {
+            computed: now,
+            lists: BTreeMap::new(),
+        },
         clan_changes: Vec::new(),
     })))?;
     if !matches!(response, WorldResponse::Clan(Response::Done)) {

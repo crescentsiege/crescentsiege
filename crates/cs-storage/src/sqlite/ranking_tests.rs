@@ -270,6 +270,59 @@ fn css_090_091_character_rankings_order_filter_partition_and_report_change() {
     );
 }
 
+/// CSS-090: a ranking by the monthly national points (tiebreak the total) leaves out a GM
+/// account's character (level 1) whatever its score and tiebreak, and a character with no monthly
+/// points whatever its total (below `min_score` 1); a player with the GM's score and one with a
+/// single monthly point are listed. The same holds with the values from the zone (online).
+#[test]
+fn css_090_monthly_points_ranking_leaves_out_gms_and_characters_without_monthly_points() {
+    let db =
+        SqliteStorage::open_in_memory(StorageConfig::default(), Arc::new(ManualClock::new(NOW))).unwrap();
+    let player = account(&db, "player");
+    let helper = account(&db, "helper");
+    db.set_gm_level(helper, GmLevel::Helper).unwrap();
+    let standing = |month, total| WarStanding {
+        points: total,
+        points_month: month,
+        ..WarStanding::default()
+    };
+    let mut ids = BTreeMap::new();
+    for (account_id, slot, name, month, total) in [
+        (helper, 0, "Gil", 5, 200),
+        (player, 0, "Ann", 5, 100),
+        (player, 1, "Ben", 0, 100),
+        (player, 2, "Cid", 1, 1),
+    ] {
+        let id = character(&db, account_id, slot, name, 1, 10, 0);
+        let mut state = db.load_character(id).unwrap().unwrap().state;
+        state.standing = standing(month, total);
+        db.save_character_state(id, &state).unwrap();
+        ids.insert(name, id);
+    }
+    let monthly = Definition {
+        tiebreak: Some(Metric::NationalPoints),
+        by_nation: true,
+        ..definition(Subject::Character, Metric::NationalPointsMonth)
+    };
+    let expected = BTreeMap::from([(1, named(&[("Ann", 1, 5, 0), ("Cid", 2, 1, 0)]))]);
+    assert_eq!(
+        rows(&compute(&db, monthly.clone(), BTreeMap::new(), BTreeMap::new())),
+        expected
+    );
+    let online = |gm, month, total| OnlineValues {
+        level: 10,
+        experience: 0,
+        stats: Vec::new(),
+        standing: standing(month, total),
+        gm,
+    };
+    let values = BTreeMap::from([
+        (ids["Gil"], online(true, 5, 200)),
+        (ids["Ben"], online(false, 0, 100)),
+    ]);
+    assert_eq!(rows(&compute(&db, monthly, values, BTreeMap::new())), expected);
+}
+
 /// CSS-090: clan rankings count only clans not disbanded, by points, members or grade (grade
 /// ascending); `clan_member` ranks only characters in a clan, with their clan.
 #[test]

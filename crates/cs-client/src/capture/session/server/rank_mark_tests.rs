@@ -191,15 +191,13 @@ heading = 0
     .unwrap();
 }
 
-/// REF-030 `[session.start]` (Q-1986, Q-1987): a start's `rank_mark` from a nation ranking computed at game-clock
-/// midnight (no month points, so a computation leaves the character out) stays on the character's tag after the
-/// replay sets the start's game date with the GM `clock` line, as it does after entry.
-#[test]
-fn q1987_seeded_midnight_ranking_mark_survives_the_start_date() {
+/// A release whose ranking 2 ranks characters per nation by monthly national points, computed only at game-clock
+/// midnight, and whose rank mark 30 is that ranking's first place (mark 20, a clan ranking's, comes first); with the
+/// session files of a one-step recording in `dir`.
+fn midnight_ladder_release(dir: &Path) -> std::path::PathBuf {
     const TEXTURE: &str = "textures/fixture-rank.ktx2";
-    let temp = tempfile::tempdir().unwrap();
     fixture::release_with_roles(
-        temp.path(),
+        dir,
         |files| {
             let manifest = files.get_mut(cs_profile::MANIFEST_ID).unwrap();
             *manifest = std::str::from_utf8(manifest)
@@ -233,6 +231,7 @@ score = "points"
 id = 2
 subject = "character"
 score = "stat.national_points_month"
+tiebreak = "stat.national_points"
 partition = "nation"
 size = 100
 at_midnight = true
@@ -249,8 +248,6 @@ at_midnight = true
         },
         &BTreeMap::from([("tables/rankings.cstbl", cs_pack_core::Role::Server)]),
     );
-    let release = temp.path().join("channels/live.release");
-    let source = Content::open(&release).unwrap();
     for (name, text) in [
         ("steps.toml", "[[step]]\nt=0\naction='mark'\nname='arrival'\n"),
         (
@@ -260,34 +257,52 @@ at_midnight = true
         ("frames.csv", "file,t\nframes/frame-00000.png,0\n"),
         ("traffic.csv", "t,direction,message,fields,bundled\n"),
     ] {
-        fs::write(temp.path().join(name), text).unwrap();
+        fs::write(dir.join(name), text).unwrap();
     }
+    dir.join("channels/live.release")
+}
+
+/// The replay character's world connection after its zone entry, and its entry.
+async fn enter_replay(local: &Embedded) -> (cs_bot::Bot, cs_proto::EnterWorld) {
+    let (character, _) = local.replay.unwrap();
+    let endpoint = &local.endpoint;
+    let pin = STANDARD.encode(endpoint.pin.unwrap());
+    let tls = cs_bot::BotTls::pinned(&[&pin]).unwrap();
+    let realm = endpoint.realm.as_deref().unwrap();
+    let hello = |role| cs_bot::Bot::hello_request("capture", cs_proto::Platform::Other, realm, role);
+    let mut login = cs_bot::Bot::connect(local.server.login_addr().unwrap(), "127.0.0.1", tls.clone())
+        .await
+        .unwrap();
+    login.hello(hello(cs_proto::Role::Login)).await.unwrap().unwrap();
+    login
+        .login(&local.account_name, endpoint.password.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let ticket = login.select_server(local.world).await.unwrap();
+    let world_addr = local.server.world_addr(local.world).unwrap();
+    let mut bot = cs_bot::Bot::connect(world_addr, "127.0.0.1", tls).await.unwrap();
+    bot.hello(hello(cs_proto::Role::World)).await.unwrap().unwrap();
+    bot.ticket(&ticket.ticket).await.unwrap();
+    let enter = bot.select_character(character.0).await.unwrap();
+    bot.zone_ready(enter.zone).await.unwrap();
+    (bot, enter)
+}
+
+/// REF-030 `[session.start]` (Q-1986, Q-1987): a start's `rank_mark` from a nation ranking computed at game-clock
+/// midnight (no month points, so a computation leaves the character out) stays on the character's tag after the
+/// replay sets the start's game date with the GM `clock` line, as it does after entry.
+#[test]
+fn q1987_seeded_midnight_ranking_mark_survives_the_start_date() {
+    let temp = tempfile::tempdir().unwrap();
+    let release = midnight_ladder_release(temp.path());
+    let source = Content::open(&release).unwrap();
     write_rank_manifest(&temp.path().join("capture.toml"), "rank_mark=30", 1);
     let recording = Recording::read(temp.path(), false).unwrap();
     let local = Embedded::start(&recording, &source, &release, temp.path()).unwrap();
     let (character, _) = local.replay.unwrap();
     let marks = local.runtime.block_on(async {
-        let endpoint = &local.endpoint;
-        let pin = STANDARD.encode(endpoint.pin.unwrap());
-        let tls = cs_bot::BotTls::pinned(&[&pin]).unwrap();
-        let realm = endpoint.realm.as_deref().unwrap();
-        let hello = |role| cs_bot::Bot::hello_request("capture", cs_proto::Platform::Other, realm, role);
-        let mut login = cs_bot::Bot::connect(local.server.login_addr().unwrap(), "127.0.0.1", tls.clone())
-            .await
-            .unwrap();
-        login.hello(hello(cs_proto::Role::Login)).await.unwrap().unwrap();
-        login
-            .login(&local.account_name, endpoint.password.as_deref().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        let ticket = login.select_server(local.world).await.unwrap();
-        let world_addr = local.server.world_addr(local.world).unwrap();
-        let mut bot = cs_bot::Bot::connect(world_addr, "127.0.0.1", tls).await.unwrap();
-        bot.hello(hello(cs_proto::Role::World)).await.unwrap().unwrap();
-        bot.ticket(&ticket.ticket).await.unwrap();
-        let enter = bot.select_character(character.0).await.unwrap();
-        bot.zone_ready(enter.zone).await.unwrap();
+        let (mut bot, enter) = enter_replay(&local).await;
         let mut marks = vec![enter.self_state.social.as_ref().map_or(0, |tag| tag.mark)];
         // As the replay sets a start's `date` (and its hour): the character briefly a GM, the GM `clock` line.
         assert!(
@@ -324,4 +339,49 @@ at_midnight = true
         Some(&30),
         "own tag marks after the start date: {marks:?}"
     );
+}
+
+/// CSS-090, WAR-075 (REF-030, Q-1987): a GM start with a `rank_mark` and national points but no monthly points keeps
+/// its mark, yet the ranking that gives the mark does not list it on its pages (nor, as the server builds it from the
+/// same list, on the board's `ranking:` section): the replay seeds the tag mark, not a place in the stored list.
+#[test]
+fn css_090_a_start_rank_mark_lists_no_gm_without_monthly_points() {
+    let temp = tempfile::tempdir().unwrap();
+    let release = midnight_ladder_release(temp.path());
+    let source = Content::open(&release).unwrap();
+    write_rank_manifest(
+        &temp.path().join("capture.toml"),
+        "rank_mark=30\ngm=true\nnational_points=100",
+        1,
+    );
+    let recording = Recording::read(temp.path(), false).unwrap();
+    let local = Embedded::start(&recording, &source, &release, temp.path()).unwrap();
+    let (mark, page) = local.runtime.block_on(async {
+        let (mut bot, enter) = enter_replay(&local).await;
+        let mark = enter.self_state.social.as_ref().map_or(0, |tag| tag.mark);
+        // Nation 0 answers every partition's page at once (CSS-093).
+        bot.send(cs_proto::ClientMessage::RankingRequest(
+            cs_proto::RankingRequest {
+                ranking: 2,
+                nation: 0,
+                page: 0,
+            },
+        ))
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let page = loop {
+            let message = tokio::time::timeout_at(deadline, bot.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let cs_proto::ServerMessage::RankingPage(page) = message {
+                break page;
+            }
+        };
+        (mark, page)
+    });
+    local.shutdown().unwrap();
+    assert_eq!(mark, 30, "the entry tag carries the start's mark");
+    assert!(page.entries.is_empty(), "the ladder lists no one: {page:?}");
+    assert!(page.own.is_none(), "{page:?}");
 }

@@ -66,6 +66,9 @@ struct RoleCell {
 pub struct Service {
     session: Option<Session>,
     pending_open: Option<(EntityId, u16)>,
+    /// NQP-053, IWN-089A (Q-2577): the `(service, outcome)` of each performed reply whose outcome a run held, once
+    /// the run is over or the window closed during it; the helper's `item_service` event comes with the outcome.
+    ended_runs: Vec<(u16, u8)>,
 }
 
 #[derive(Debug)]
@@ -135,6 +138,8 @@ impl Outcome {
 struct Held {
     slots: Places,
     outcome: Outcome,
+    /// NQP-053 (Q-2577): the reply's service and outcome, for the helper's event when the outcome comes.
+    reply: (u16, u8),
 }
 
 impl Request {
@@ -174,6 +179,19 @@ impl Service {
             }),
             _ => true,
         }
+    }
+
+    /// NQP-053, IWN-089A (Q-2577): whether a run holds the outcome of the reply to `service`, so that the helper's
+    /// `item_service` event waits for the run's end too.
+    pub(crate) fn holds_outcome(&self, service: u16) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.id == service && session.held.is_some())
+    }
+
+    /// NQP-053 (Q-2577): the `(service, outcome)` of the replies whose held outcome came since the last call.
+    pub(crate) fn take_ended_runs(&mut self) -> Vec<(u16, u8)> {
+        mem::take(&mut self.ended_runs)
     }
 
     pub(crate) fn observe(
@@ -231,6 +249,7 @@ impl Service {
                     return Vec::new();
                 };
                 session.now = now;
+                let reply = (*service, *outcome);
                 if *code != ItemCode::Ok {
                     session.rolling_prompt = false;
                     let row = matching_failure(&session.rules.failures, &request.failure_matches, *code);
@@ -326,6 +345,7 @@ impl Service {
                     session.held = Some(Held {
                         slots: request.slots.unwrap_or_else(|| core.copy.slots.clone()),
                         outcome: effects,
+                        reply,
                     });
                 } else {
                     session.settle(core, effects);
@@ -388,9 +408,11 @@ impl Service {
         let Some(session) = self.session.take() else {
             return Vec::new();
         };
-        // IWN-089A (Q-2544): closing the window during a run ends it; its outcome's text and sound come at once.
+        // IWN-089A (Q-2544, Q-2577): closing the window during a run ends it; its outcome's text and sound, and the
+        // helper's event, come at once.
         if let Some(mut held) = session.held {
             held.outcome.notify(core);
+            self.ended_runs.push(held.reply);
         }
         controls::close(core, ui, session.window, false);
         ui.set_keep_entry_focus(session.window, false);
@@ -473,6 +495,8 @@ impl Service {
             && let Some(held) = session.held.take()
         {
             session.settle(core, held.outcome);
+            // NQP-053 (Q-2577): the helper's event comes with the outcome's text.
+            self.ended_runs.push(held.reply);
         }
         if session.request.is_none() && session.held.is_none() && session.revision != core.copy.revision {
             session.rebuild(core, data);

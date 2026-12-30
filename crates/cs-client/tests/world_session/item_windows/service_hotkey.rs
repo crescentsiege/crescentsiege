@@ -12,6 +12,8 @@ const CONFIRM_ID: u16 = 5;
 /// Nation 2's message-box layout (IWN-088, Q-2021).
 const NATION_BOX: &str = "ui/message-nation-two.cslayout";
 const SOUND: &str = "audio/service-fixture.ogg";
+/// The helper popup's layout (NQP-053, Q-2577).
+const POPUP: &str = "ui/quest_popup-test.cslayout";
 const SETTINGS: &str = r#"
 [iwn.services.fixture]
 cells = [{role=0,controls=['target']}, {role=1,controls=['first','second']}, {role='result',controls=['result']}]
@@ -31,6 +33,17 @@ pub(super) fn register(source: &mut cs_profile::MemorySource, registry: &mut Str
         *registry += &format!("[{name}]\nlayout='{asset}'\nplace={{anchor={{edge='{place}'}}}}\n");
         source.insert(asset, layout::write(&layout_source("[0,0,160,170]", "")).unwrap());
     }
+    // NQP-053 (Q-2577): the helper's popup, away from the service window, to show when its `item_service` event comes.
+    // Without `helper_messages` rows (`helper_rows`) it never shows.
+    *registry += &format!("[quest_popup]\nlayout='{POPUP}'\nplace={{anchor={{edge='top-right'}}}}\n");
+    source.insert(
+        POPUP,
+        layout::write(&layout_source(
+            "[0,0,200,40]",
+            &node("root.children", "txt_talk", "[5,5,195,35]", TEXT),
+        ))
+        .unwrap(),
+    );
     // IWN-088 (Q-2021): nation 2 has a message-box layout of its own, larger, with an entry authored shown; nations 0
     // and 1 keep the shared fixture's.
     let shared = "[message_box]\nlayout = \"ui/message.cslayout\"\n";
@@ -2585,6 +2598,224 @@ fn iwn_089a_q2544_closing_during_a_run_gives_the_text_and_the_sound_at_once() {
         assert_eq!(probe.outcome_lines(), 1, "after the close, step {step}");
         assert_eq!(played(&probe), 1, "after the close, step {step}");
         clock.run(&mut probe);
+    }
+}
+
+/// NQP-053 (Q-2577): what the helper says for the fixture service's `item_service` event, by key: 1 a success, 2 a
+/// failure.
+const HELPER_SUCCESS: &str = "Browse wares";
+const HELPER_FAILURE: &str = "Choose a service";
+
+/// NQP-053 (Q-2577): the helper's `item_service` rows, one for each key, shown long enough to be seen.
+fn helper_rows(content: &mut FrontContent) {
+    use cs_formats::table::{KeyRef, Lookup, Table, source};
+    let engine = engine_tables().unwrap();
+    let schema = engine.get("helper_messages").unwrap();
+    let rows = "
+[[row]]
+id=1
+event='item_service'
+key=1
+speaker='popup'
+text='items.test.choice'
+time=30.0
+priority=1
+[[row]]
+id=2
+event='item_service'
+key=2
+speaker='popup'
+text='items.test.menu'
+time=30.0
+priority=1
+";
+    let compiled = source::compile_with_schema(
+        schema,
+        "tables/helper_messages.toml",
+        rows.as_bytes(),
+        &|_: &str, _: KeyRef<'_>| Lookup::Found,
+        &Default::default(),
+    )
+    .unwrap();
+    content.tables.insert(
+        "helper_messages".into(),
+        Table::from_bytes_expecting(&compiled.bytes, schema).unwrap(),
+    );
+}
+
+/// NQP-053 (Q-2577): what the helper's popup says while it shows.
+fn helper_says(front: &FrontRuntime) -> Option<String> {
+    front
+        .quest_popup_open()
+        .then(|| count_text(front, "quest_popup", &["txt_talk"]))
+}
+
+// NQP-053, IWN-089A (Q-2577): with a run the helper's `item_service` event comes with the outcome. Through the frames
+// neither the outcome's text nor the helper's line shows; on the frame after the last the text prints and the helper
+// speaks, keyed by the outcome's animation, for a success (outcome 4) and a failure (outcome 5) alike.
+#[test]
+fn iwn_089a_q2577_with_a_run_the_helper_speaks_on_the_frame_the_text_prints() {
+    for (outcome, text, said, what) in [
+        (4, "Service complete", HELPER_SUCCESS, "success"),
+        (5, "Move refused", HELPER_FAILURE, "failure"),
+    ] {
+        let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, outcome);
+        let (mut front, mut clock, log) = start_run_with(run_script(vec![(0, reply)]), RUN, helper_rows);
+        stage(&mut front, &mut clock);
+        assert_eq!(helper_says(&front), None, "{what}: before sending");
+        click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+        assert_eq!(
+            item_messages(&log),
+            vec![service_request(0, ServiceAction::Perform)],
+            "{what}"
+        );
+        wait_for_reply(&mut front, &mut clock, what);
+        for step in 0..RUN_FRAMES.len() * 6 {
+            assert_eq!(run_frames_shown(&front), [step / 6], "{what} step {step}");
+            assert_eq!(lines(&front, text), 0, "{what} step {step}: no text yet");
+            assert_eq!(
+                helper_says(&front),
+                None,
+                "{what} step {step}: the helper waits for the run"
+            );
+            clock.run(&mut front);
+        }
+        assert!(run_frames_shown(&front).is_empty(), "{what}: the run is over");
+        assert_eq!(
+            lines(&front, text),
+            1,
+            "{what}: the text prints after the last frame"
+        );
+        assert_eq!(
+            helper_says(&front).as_deref(),
+            Some(said),
+            "{what}: the helper speaks on the same frame"
+        );
+        for step in 0..12 {
+            clock.run(&mut front);
+            assert_eq!(lines(&front, text), 1, "{what} after the run, step {step}");
+            assert_eq!(
+                helper_says(&front).as_deref(),
+                Some(said),
+                "{what} after the run, step {step}"
+            );
+        }
+    }
+}
+
+// NQP-053, IWN-089A (Q-2577): closing the window during a run ends it: the server's close lands a few frames into the
+// run, and the helper speaks at once, on the frame the outcome's text prints.
+#[test]
+fn iwn_089a_q2577_closing_during_a_run_raises_the_helper_event_at_once() {
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, 4);
+    let close = ServerMessage::NpcWindowClose {
+        npc: NPC,
+        window: NpcWindow::Service,
+        code: None,
+        detail: None,
+    };
+    let (mut front, mut clock, _log) =
+        start_run_with(run_script(vec![(0, reply), (3, close)]), RUN, helper_rows);
+    stage(&mut front, &mut clock);
+    click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+    wait_for_reply(&mut front, &mut clock, "close");
+    let mut steps = 0;
+    while service_open(&front) {
+        assert!(
+            !run_frames_shown(&front).is_empty(),
+            "step {steps}: the run plays"
+        );
+        assert_eq!(lines(&front, "Service complete"), 0, "step {steps}");
+        assert_eq!(helper_says(&front), None, "step {steps}: the helper waits");
+        steps += 1;
+        assert!(steps < RUN_FRAMES.len() * 6, "the window closes during the run");
+        clock.run(&mut front);
+    }
+    assert!(steps > 0, "the run had begun");
+    assert_eq!(
+        lines(&front, "Service complete"),
+        1,
+        "the text prints at the close"
+    );
+    assert_eq!(
+        helper_says(&front).as_deref(),
+        Some(HELPER_SUCCESS),
+        "the helper speaks at the close"
+    );
+    for step in 0..30 {
+        clock.run(&mut front);
+        assert_eq!(
+            helper_says(&front).as_deref(),
+            Some(HELPER_SUCCESS),
+            "after the close, step {step}"
+        );
+    }
+}
+
+// NQP-053 (Q-2577): without a run nothing changes: the helper speaks when the reply arrives, on the frame its outcome's
+// text prints, while IWN-089's frames for it still show.
+#[test]
+fn nqp_053_q2577_without_a_run_the_helper_speaks_when_the_reply_arrives() {
+    let reply = service_result(0, ServiceAction::Perform, ItemCode::Ok, 4);
+    // Without a roulette or a run, `btn_ok` performs and IWN-089's covers and frames play.
+    let settings = SETTINGS.replace("roulette = { '100' = [100, 501, 502] }", "");
+    assert_ne!(settings, SETTINGS);
+    let (mut front, mut clock, log) = start_shaped(
+        run_script(vec![(0, reply)]),
+        false,
+        &settings,
+        "0.016666667",
+        helper_rows,
+    );
+    run_until(&mut front, &mut clock, service_open);
+    stage(&mut front, &mut clock);
+    click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+    assert_eq!(
+        item_messages(&log),
+        vec![service_request(0, ServiceAction::Perform)]
+    );
+    let mut waited = 0;
+    while lines(&front, "Service complete") == 0 {
+        assert_eq!(helper_says(&front), None, "frame {waited}: before the reply");
+        waited += 1;
+        assert!(waited < 30, "no reply");
+        clock.run(&mut front);
+    }
+    assert_eq!(
+        helper_says(&front).as_deref(),
+        Some(HELPER_SUCCESS),
+        "the helper speaks with the reply"
+    );
+    assert!(legacy_shown(&front), "before the reply's frames are over");
+}
+
+// NQP-053 (Q-2577): a refused reply never raises the helper's event, with a run or without one, though its outcome
+// byte names an outcome with an animation.
+#[test]
+fn nqp_053_q2577_a_refused_reply_never_speaks() {
+    let refusal = service_result(0, ServiceAction::Perform, ItemCode::Failed, 4);
+    let plain = SETTINGS.replace("roulette = { '100' = [100, 501, 502] }", "");
+    for (run, what) in [(true, "run"), (false, "no run")] {
+        let script = run_script(vec![(0, refusal.clone())]);
+        let (mut front, mut clock, log) = if run {
+            start_run_with(script, RUN, helper_rows)
+        } else {
+            start_shaped(script, false, &plain, "0.016666667", helper_rows)
+        };
+        run_until(&mut front, &mut clock, service_open);
+        stage(&mut front, &mut clock);
+        click_at(&mut front, &mut clock, SERVICE, "btn_ok", MouseButton::Left);
+        assert_eq!(
+            item_messages(&log),
+            vec![service_request(0, ServiceAction::Perform)],
+            "{what}"
+        );
+        for step in 0..60 {
+            assert_eq!(helper_says(&front), None, "{what} step {step}");
+            clock.run(&mut front);
+        }
+        assert!(enabled(&front, "btn_cancel"), "{what}: the refusal was handled");
+        assert_eq!(lines(&front, "Service complete"), 0, "{what}");
     }
 }
 

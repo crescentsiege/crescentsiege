@@ -71,6 +71,10 @@ pub(super) struct State {
     rank_days: BTreeMap<u8, cs_world::environment::Date>,
     /// The world clock's `clock` set count `rank_days` was last based on (Q-1988).
     rank_clock_sets: Option<u64>,
+    /// REF-030 (Q-1035, Q-1987): a capture start's tag rank mark per character, with the ranking whose next
+    /// computation ends it.
+    #[cfg(feature = "test-hooks")]
+    seeded_marks: BTreeMap<CharId, (u8, u16)>,
     reservations: BTreeMap<CharId, u32>,
     invites: BTreeMap<u32, Invite>,
     invite_counts: BTreeMap<u32, usize>,

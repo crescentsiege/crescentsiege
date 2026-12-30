@@ -191,6 +191,22 @@ impl ClanService {
             .map(|snapshot| snapshot.computed)
     }
 
+    /// REF-030 (Q-1035, Q-1987): a capture start's `rank_mark` becomes the character's tag rank mark (CSS-095)
+    /// without a place in any list, so the ranking's pages and the board's `ranking:` section show only what a
+    /// computation listed (CSS-090, CSS-093, WAR-075). The next computation of `ranking` ends it, as a
+    /// computation sets every mark. Held in memory only; set it before the character enters.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn seed_rank_mark_for_test(&self, character: CharId, ranking: u8, mark: u16) -> Result<(), String> {
+        if !self.0.settings.ranks.rows.contains_key(&ranking) {
+            return Err(format!("ranking {ranking} is not defined"));
+        }
+        let mut state = self.0.lock();
+        state.seeded_marks.insert(character, (ranking, mark));
+        state.revision = state.revision.wrapping_add(1);
+        Ok(())
+    }
+
     pub(crate) fn has_rankings(&self) -> bool {
         !self.0.settings.ranks.rows.is_empty()
     }
@@ -358,6 +374,8 @@ impl ClanService {
         state.rank_places.insert(id, places);
         self.war_ranking(&state, id, &snapshot);
         state.rank_lists.insert(id, snapshot);
+        #[cfg(feature = "test-hooks")]
+        state.seeded_marks.retain(|_, &mut (ranking, _)| ranking != id);
         state.revision = state.revision.wrapping_add(1);
         let mut alliances = BTreeSet::new();
         for change in changes {
@@ -531,6 +549,10 @@ impl State {
     }
 
     pub(super) fn rank_mark(&self, settings: &super::Settings, id: CharId) -> u16 {
+        #[cfg(feature = "test-hooks")]
+        if let Some(&(_, mark)) = self.seeded_marks.get(&id) {
+            return mark;
+        }
         let mut matching = settings.ranks.marks.iter().filter_map(|mark| {
             let row = settings.ranks.rows.get(&mark.ranking)?;
             let place = self.rank_place(

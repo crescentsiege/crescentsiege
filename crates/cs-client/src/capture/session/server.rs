@@ -416,6 +416,8 @@ impl Embedded {
         for account in accounts {
             storage.create_account(account, &hash)?;
         }
+        // REF-030 (Q-1987): the start's `rank_mark`, which the running server takes as the character's tag mark.
+        let mut rank_mark = None;
         let (replay, zone_ground, seeded, gm) = if let Some((recording, reference)) = replay {
             let start = &recording.manifest.session.start;
             let character = seed(
@@ -474,14 +476,14 @@ impl Embedded {
             super::tax::seed_castles(&storage, character.world, &taxes)?;
             notes.extend(taxes.notes);
             if let Some(mark) = start.character.rank_mark {
-                super::rankings::seed(
+                rank_mark = Some(super::rankings::seed(
                     &storage,
                     &content,
                     &character,
                     clan.as_ref(),
                     mark,
                     clock.now_unix_secs(),
-                )?;
+                )?);
             }
             // Q-1897, Q-1899: last, so the copies' names avoid every name seeded before them.
             seed_sealed(
@@ -547,6 +549,17 @@ impl Embedded {
         {
             let _ = stop(&runtime, server);
             return Err(format!("mail_capacity {capacity}: {error}").into());
+        }
+        // REF-030 (Q-1035, Q-1987): the start's `rank_mark` is the character's tag mark from its entry on, with no
+        // place in a ranking list (CSS-090): the ranking's next computation sets it as the server's own.
+        if let (Some(seeded), Some((character, _))) = (rank_mark, replay)
+            && let Err(error) = server
+                .clans(world)
+                .ok_or_else(|| "the embedded server has no clan service".to_owned())
+                .and_then(|clans| clans.seed_rank_mark_for_test(character, seeded.ranking, seeded.mark))
+        {
+            let _ = stop(&runtime, server);
+            return Err(format!("session.start.character.rank_mark {}: {error}", seeded.mark).into());
         }
         // Q-1733: the start's war opens before anyone enters, so the server sends its state on entry and admits the
         // character to the zones it holds.
