@@ -2138,6 +2138,184 @@ fn t_wkc_110_cloak_grid_palette_opens_without_tint_points_and_yes_refuses_the_co
     assert_eq!(requests(&recording), [buy]);
 }
 
+/// A left press as a capture replays it (REF-018): the cursor moves and the button goes down in one frame, and the
+/// button comes up in the next.
+fn replay_click(front: &mut FrontRuntime, clock: &mut FrameLoop, position: CursorPosition) {
+    let button = |state| InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state,
+        position,
+        synthetic: false,
+    };
+    front.queue_input(InputEvent::CursorMoved(position));
+    front.queue_input(button(ButtonState::Pressed));
+    clock.run(front);
+    front.queue_input(button(ButtonState::Released));
+    clock.run(front);
+    clock.run(front);
+}
+
+/// [`replay_click`] at the centre of a control.
+fn replay_control(front: &mut FrontRuntime, clock: &mut FrameLoop, name: &str, control: &str) {
+    let [l, t, r, b] = node(window(front, name), control).rect;
+    replay_click(
+        front,
+        clock,
+        CursorPosition {
+            x: f64::from(l + r) / 2.0,
+            y: f64::from(t + b) / 2.0,
+        },
+    );
+}
+
+/// A press at `from` held while the cursor moves by `by`, then released, each step a frame.
+fn replay_drag(front: &mut FrontRuntime, clock: &mut FrameLoop, from: CursorPosition, [dx, dy]: [f64; 2]) {
+    let to = CursorPosition {
+        x: from.x + dx,
+        y: from.y + dy,
+    };
+    let button = |state, position| InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state,
+        position,
+        synthetic: false,
+    };
+    front.queue_input(InputEvent::CursorMoved(from));
+    front.queue_input(button(ButtonState::Pressed, from));
+    clock.run(front);
+    front.queue_input(InputEvent::CursorMoved(to));
+    clock.run(front);
+    front.queue_input(button(ButtonState::Released, to));
+    clock.run(front);
+    clock.run(front);
+}
+
+/// A capture's `move` step (REF-018) to the centre of a control: one frame with the cursor's move alone.
+fn replay_move(front: &mut FrontRuntime, clock: &mut FrameLoop, name: &str, control: &str) {
+    let [l, t, r, b] = node(window(front, name), control).rect;
+    front.queue_input(InputEvent::CursorMoved(CursorPosition {
+        x: f64::from(l + r) / 2.0,
+        y: f64::from(t + b) / 2.0,
+    }));
+    clock.run(front);
+}
+
+/// The palette layout as a package brings it: a root window holding frame images and `img_palette`, then an unnamed
+/// area over the picture, drawn after it, and an unnamed text below it; the strip at the bottom is the drag area.
+fn packaged_palette() -> String {
+    let mut layout = String::from(
+        "format=1\ndesign_size=[800,600]\n[root]\nid='root'\nkind='window'\nrect=[0,0,278,309]\n\
+         drag=[0,270,278,309]\n",
+    );
+    for (name, rect, extra) in [
+        ("", "[0,0,278,309]", "kind='image'"),
+        (
+            "img_palette",
+            "[11,11,266,266]",
+            "kind='image'\ntexture='texture/picker.ktx2'\nuv=[0,0,2,1]",
+        ),
+        ("", "[0,0,278,11]", "kind='image'"),
+        ("", "[11,11,267,267]", "kind='area'\narea_kind='group'"),
+        ("", "[11,280,267,294]", "kind='text'\nfont={role='ui',size=12}"),
+    ] {
+        writeln!(
+            &mut layout,
+            "[[root.children]]\nid='{name}'\nrect={rect}\n{extra}"
+        )
+        .unwrap();
+    }
+    layout
+}
+
+// WKC-108 (Q-2149, Q-2497): the shop's own opening shows `cloak_palette` beside it, and a press on `img_palette`
+// takes the texel under the pointer, although the package's layout draws an unnamed area over the picture after it.
+// The presses come as a capture replays them, the cursor moving in the press's own frame, after presses on the
+// shop's base and pattern cells. A second press takes the texel under it, and the palette's drag strip still moves
+// the palette and takes no colour. Without `tint_points`, Buy and Yes then show `wkc.cloak.tint_refused`, send
+// nothing, reset the colour and keep the shop and its palette.
+#[test]
+fn wkc_108_a_press_on_the_packaged_picker_takes_its_texel_and_yes_refuses_it() {
+    let case = "an unnamed area over the picture";
+    let fixture = source("", None, true)
+        .with("texture/picker.ktx2", picker())
+        .with("ui/war_test/cloak_palette.cslayout", packaged_palette());
+    let script = WorldScript::new(OWN).on_send(
+        World::Emote { action: 77 },
+        [(0, grid_clan(1)), (0, grid_offers(None))],
+    );
+    let (mut front, mut clock, recording) = movement_session_from(script, &fixture, add_grid_designs);
+    let colour = |front: &FrontRuntime| worn(front).map(|(.., colour)| colour);
+    push(&mut front, &mut clock, 77);
+    replay_control(&mut front, &mut clock, "cloak_list", "btn_mantle");
+    assert!(shown(&front, CLOAK_SHOP), "{case}");
+    assert!(shown(&front, CLOAK_PALETTE), "{case}");
+    let [_, shop_top, shop_right, _] = window(&front, CLOAK_SHOP).rect();
+    let [left, top, right, bottom] = window(&front, CLOAK_PALETTE).rect();
+    assert_eq!(
+        [left, top],
+        [shop_right, shop_top],
+        "{case}: the palette opens beside the shop"
+    );
+    replay_control(&mut front, &mut clock, CLOAK_SHOP, "area_base0");
+    replay_control(&mut front, &mut clock, CLOAK_SHOP, "area_pattern0");
+    assert_eq!(text(&front, CLOAK_SHOP, "text_price"), "10.000 coins", "{case}");
+    assert_eq!(colour(&front), Some(0), "{case}");
+    let [l, t, r, b] = node(window(&front, CLOAK_PALETTE), "img_palette").rect;
+    let at = |fraction: f64| CursorPosition {
+        x: f64::from(l) + f64::from(r - l) * fraction,
+        y: f64::from(t + b) / 2.0,
+    };
+    replay_click(&mut front, &mut clock, at(0.75));
+    assert_eq!(
+        colour(&front),
+        Some(0x12_34_56),
+        "{case}: the press takes the texel"
+    );
+    replay_click(&mut front, &mut clock, at(0.25));
+    assert_eq!(
+        colour(&front),
+        Some(0x91_82_73),
+        "{case}: a second press takes its own"
+    );
+    replay_click(&mut front, &mut clock, at(0.75));
+    assert_eq!(colour(&front), Some(0x12_34_56), "{case}");
+    let strip = CursorPosition {
+        x: f64::from(left + right) / 2.0,
+        y: f64::from(bottom) - 5.0,
+    };
+    replay_drag(&mut front, &mut clock, strip, [12.0, 7.0]);
+    assert_eq!(
+        window(&front, CLOAK_PALETTE).rect(),
+        [left + 12, top + 7, right + 12, bottom + 7],
+        "{case}: the drag strip moves the palette"
+    );
+    assert_eq!(
+        colour(&front),
+        Some(0x12_34_56),
+        "{case}: the drag takes no colour"
+    );
+    // UIS-020: the window the cursor held last frame uses the mouse, so the cursor reaches the shop first.
+    replay_move(&mut front, &mut clock, CLOAK_SHOP, "btn_buy");
+    replay_control(&mut front, &mut clock, CLOAK_SHOP, "btn_buy");
+    assert_eq!(
+        front.ui.messages.focused().unwrap().request().text,
+        "Buy Scout for 10.000 coins and  points",
+        "{case}"
+    );
+    box_answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert_eq!(
+        front.ui.messages.focused().unwrap().request().text,
+        "Tint refused",
+        "{case}"
+    );
+    assert!(requests(&recording).is_empty(), "{case}");
+    assert_eq!(colour(&front), Some(0), "{case}: the refusal resets the colour");
+    box_answer(&mut front, &mut clock, BoxAnswer::Ok);
+    assert!(requests(&recording).is_empty(), "{case}");
+    assert!(shown(&front, CLOAK_SHOP), "{case}");
+    assert!(shown(&front, CLOAK_PALETTE), "{case}");
+}
+
 /// WKC-108A (Q-2422): with `edit_r`, `edit_g`, `edit_b` and `apply`, the entries take digits only, at most three;
 /// `apply` takes them as the colour (more than 255 as 255, empty as 0), and a click on `img_palette` fills them.
 #[test]

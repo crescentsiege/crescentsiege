@@ -276,6 +276,10 @@ pub(super) enum Action {
     /// after a zone change's loading; REF-033 aligns the replay on the run's own.
     Arrive {
         what: ArrivalKind,
+        /// REF-030 (Q-2574): the recording's first loading frame before the arrival, in seconds from the session
+        /// start: REF-033 compares a motion checkpoint's frames before it on the script's own clock.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        loading: Option<f64>,
     },
 }
 
@@ -1201,7 +1205,7 @@ fn missing_arrivals(steps: &[Step], start: &Start, traffic: &[Traffic]) -> Vec<(
         steps
             .iter()
             .enumerate()
-            .filter(move |(_, step)| matches!(step.action, Action::Arrive { what: kind } if kind == what))
+            .filter(move |(_, step)| matches!(step.action, Action::Arrive { what: kind, .. } if kind == what))
     };
     if starts_at_select(start, steps, traffic)
         && let Some((press, step)) = steps
@@ -1296,6 +1300,8 @@ fn acts_at_a_pixel(action: &Action) -> bool {
 fn validate_steps(steps: &[Step], rate: f64, viewport: [u32; 2]) -> Result<BTreeMap<&str, Mark>> {
     let mut previous = 0.0;
     let mut cause = None;
+    // Q-2574: the previous `arrive` step's time; a later one's loading comes after it.
+    let mut arrived: Option<f64> = None;
     let mut marks = BTreeMap::new();
     let [width, height] = viewport;
     let point = |x: i32, y: i32| -> Result<()> {
@@ -1427,12 +1433,19 @@ fn validate_steps(steps: &[Step], rate: f64, viewport: [u32; 2]) -> Result<BTree
                     identifier(name, "checkpoint name")?;
                     mark_state(*state, *kind)?;
                 }
+                Action::Arrive {
+                    loading: Some(loading),
+                    ..
+                } => arrive_loading(*loading, step.t, arrived, rate)?,
                 _ => {}
             }
             Ok(())
         };
         validate().map_err(|error| format!("steps.toml step {}: {error}", index + 1))?;
         previous = step.t;
+        if matches!(step.action, Action::Arrive { .. }) {
+            arrived = Some(step.t);
+        }
         match &step.action {
             Action::Mark {
                 name,
@@ -1457,6 +1470,34 @@ fn validate_steps(steps: &[Step], rate: f64, viewport: [u32; 2]) -> Result<BTree
         }
     }
     Ok(marks)
+}
+
+/// REF-030 (Q-2574): an `arrive` step's `loading` is the recording's first loading frame before the arrival at `t`:
+/// a time on the session's clock, before `t` and after the previous `arrive` step's time (`arrived`), whose arrival
+/// that loading cannot precede.
+fn arrive_loading(loading: f64, t: f64, arrived: Option<f64>, rate: f64) -> Result<()> {
+    if tick(loading, rate).is_none() {
+        return Err(format!(
+            "arrive step loading = {loading} must be finite, nonnegative and within {MAX_TICKS} ticks at {rate} per \
+             second (Q-2574)"
+        )
+        .into());
+    }
+    if loading >= t {
+        return Err(format!(
+            "arrive step loading = {loading} must come before the arrival's t = {t}: it is the recording's first \
+             loading frame before the arrival (Q-2574)"
+        )
+        .into());
+    }
+    if let Some(arrived) = arrived.filter(|&arrived| loading <= arrived) {
+        return Err(format!(
+            "arrive step loading = {loading} must come after the previous arrive step's t = {arrived}: the loading \
+             before an arrival follows the arrival before it (Q-2574)"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(super) fn action_name(action: &Action) -> &'static str {
@@ -3082,7 +3123,7 @@ national_points = 1234
             .steps
             .iter()
             .filter_map(|step| match step.action {
-                Action::Arrive { what } => Some((step.t, what.name())),
+                Action::Arrive { what, .. } => Some((step.t, what.name())),
                 _ => None,
             })
             .collect();
@@ -3108,6 +3149,103 @@ national_points = 1234
                 .unwrap()
                 .to_string();
             assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// REF-030 (Q-2574): an `arrive` step may carry `loading`, the recording's first loading frame before it; the
+    /// step loads with it, and keeps it when serialized for the report. Any other action refuses the key, and a
+    /// `loading` that is not a time before the arrival, or not after the previous arrival, is refused by name.
+    #[test]
+    fn q2574_arrive_loading_loads_and_is_refused_off_arrive_or_out_of_order() {
+        let script = "[[step]]\nt = 2.0\naction = 'key'\nname = 'Return'\n\
+            [[step]]\nt = 2.0\naction = 'mark'\nname = 'entry'\nkind = 'motion'\nsettle = 11.0\n\
+            [[step]]\nt = 11.6\naction = 'arrive'\nwhat = 'world'\nloading = 6.2\n\
+            [[step]]\nt = 20.0\naction = 'arrive'\nwhat = 'zone'\nloading = 17.5\n\
+            [[step]]\nt = 30.0\naction = 'arrive'\nwhat = 'zone'\n";
+        let decoded: Script = parse_toml(script.as_bytes()).unwrap();
+        let loading: Vec<_> = decoded
+            .steps
+            .iter()
+            .filter_map(|step| match step.action {
+                Action::Arrive { what, loading } => Some((step.t, what.name(), loading)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            loading,
+            [
+                (11.6, "world", Some(6.2)),
+                (20.0, "zone", Some(17.5)),
+                (30.0, "zone", None)
+            ]
+        );
+        validate_steps(&decoded.steps, 20.0, VIEWPORT).unwrap();
+        let json = |index: usize| serde_json::to_value(&decoded.steps[index].action).unwrap();
+        assert_eq!(
+            json(2),
+            serde_json::json!({ "action": "arrive", "what": "world", "loading": 6.2 })
+        );
+        assert_eq!(json(4), serde_json::json!({ "action": "arrive", "what": "zone" }));
+
+        // Only an `arrive` step takes `loading`.
+        for step in [
+            "action = 'key'\nname = 'Return'",
+            "action = 'mark'\nname = 'm'",
+            "action = 'wait'",
+            "action = 'click'\nx = 1\ny = 1",
+        ] {
+            let error = parse_toml::<Script>(format!("[[step]]\nt = 5\n{step}\nloading = 4.0\n").as_bytes())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("unknown field `loading`"), "{step}: {error}");
+        }
+        assert!(
+            parse_toml::<Script>(b"[[step]]\nt = 5\naction = 'arrive'\nwhat = 'world'\nloading = 'early'\n")
+                .is_err()
+        );
+
+        // A `loading` that is no time before the arrival, or not after the previous arrival, is refused.
+        let refused = |steps: &str| {
+            let decoded: Script = parse_toml(steps.as_bytes()).unwrap();
+            validate_steps(&decoded.steps, 20.0, VIEWPORT)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        };
+        let arrive = |t: f64, loading: &str| {
+            format!("[[step]]\nt = {t}\naction = 'arrive'\nwhat = 'world'\nloading = {loading}\n")
+        };
+        for (steps, expected) in [
+            (
+                arrive(5.0, "5.0"),
+                "steps.toml step 1: arrive step loading = 5 must come before the arrival's t = 5",
+            ),
+            (arrive(5.0, "6.0"), "must come before the arrival's t = 5"),
+            (
+                arrive(5.0, "-0.5"),
+                "arrive step loading = -0.5 must be finite, nonnegative",
+            ),
+            (arrive(5.0, "nan"), "must be finite, nonnegative"),
+            (arrive(5.0, "inf"), "must be finite, nonnegative"),
+            (
+                format!("{}{}", arrive(5.0, "1.0"), arrive(9.0, "5.0")),
+                "steps.toml step 2: arrive step loading = 5 must come after the previous arrive step's t = 5",
+            ),
+            (
+                format!("{}{}", arrive(5.0, "1.0"), arrive(9.0, "3.0")),
+                "must come after the previous arrive step's t = 5",
+            ),
+        ] {
+            let error = refused(&steps);
+            assert!(error.contains(expected), "{steps}: {error:?}");
+        }
+        // At the session start, and just after the previous arrival, are times before the arrival.
+        for steps in [
+            arrive(5.0, "0.0"),
+            format!("{}{}", arrive(5.0, "1.0"), arrive(9.0, "5.05")),
+        ] {
+            assert_eq!(refused(&steps), "", "{steps}");
         }
     }
 

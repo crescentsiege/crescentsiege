@@ -895,3 +895,212 @@ fn uis_050a_q2532_a_click_into_the_letters_to_takes_the_typing_from_a_box_entry(
     assert_eq!(text(&front, MAIL, TO), "Win");
     assert_eq!(actions, Vec::<String>::new(), "no key binding ran");
 }
+
+/// The helper's popup and the line it says for a letter, with its one reply (NQP-025, NQP-052).
+const POPUP: &str = "quest_popup";
+const HELPER_LINE: &str = "A letter waits for you.";
+const HELPER_REPLY: &str = "Who could have written?";
+
+/// The letters fixture with the helper: its popup, a journal that speaks once quest 500 is done (NQP-052), and zone
+/// 15, whose entry clears the helper's queue (HLP-090).
+fn helper_source() -> MemorySource {
+    let mut source = letters_source();
+    source.insert(
+        cs_profile::MANIFEST_ID,
+        "name='test-social-helper'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\n\
+         values=['hud','effects','social','helper_ui','quests_party_ui']",
+    );
+    source.insert(
+        "profile/ui/quests_party.toml",
+        "[nqp.helper]\nrequires = { quest = 500, status = 'done' }\n",
+    );
+    source.insert(
+        "profile/ui/helper.toml",
+        "[hlp.events]\nzones = [{ zones = [15], event = 'fixture_war_zone', clear = true }]\n",
+    );
+    let hud = source
+        .read("strings/en/hud.toml", cs_profile::MAX_FILE_BYTES)
+        .unwrap();
+    let mut hud: toml::Table = std::str::from_utf8(&hud).unwrap().parse().unwrap();
+    hud.insert("hud.money.bonus".into(), "Coin multiplier {times}".into());
+    source.insert("strings/en/hud.toml", toml::to_string(&hud).unwrap());
+    source.insert(
+        "strings/en/helper.toml",
+        format!("\"helper.test.mail\" = {HELPER_LINE:?}\n\"helper.test.reply\" = {HELPER_REPLY:?}\n"),
+    );
+    let asset = "ui/social-test/quest_popup.cslayout";
+    source.insert(
+        asset,
+        layout::write(&layout::Layout {
+            format: layout::FORMAT_VERSION,
+            design_size: [800, 600],
+            root: pane(
+                "root",
+                [0, 0, 320, 90],
+                vec![
+                    field("txt_talk", 8, 5, 300),
+                    field("txt_talk_ext", 8, 30, 300),
+                    button("btn_0", 8, 60),
+                    button("btn_1", 60, 60),
+                ],
+            ),
+        })
+        .unwrap(),
+    );
+    let registry = cs_formats::layout::registry::ASSET_ID;
+    let bytes = source.read(registry, cs_profile::MAX_FILE_BYTES).unwrap();
+    let mut entries: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+    entries.insert(
+        POPUP.into(),
+        toml::Value::Table(toml::Table::from_iter([(
+            "layout".into(),
+            toml::Value::String(asset.into()),
+        )])),
+    );
+    source.insert(registry, toml::to_string(&entries).unwrap());
+    source
+}
+
+/// One `mail` helper row, 2 s long, with one reply.
+fn helper_rows(content: &mut cs_client::front::roles::FrontContent) {
+    use cs_formats::table::{KeyRef, Lookup, Table, source};
+    let engine = cs_profile::engine::engine_tables().unwrap();
+    let schema = engine.get("helper_messages").unwrap();
+    let rows = "[[row]]\nid=1\nevent='mail'\nspeaker='popup'\ntext='helper.test.mail'\n\
+                answers=[{label='helper.test.reply',next=0}]\ntime=2.0\npriority=1\n";
+    let compiled = source::compile_with_schema(
+        schema,
+        "tables/helper_messages.toml",
+        rows.as_bytes(),
+        &|_: &str, _: KeyRef<'_>| Lookup::Found,
+        &Default::default(),
+    )
+    .unwrap();
+    content.tables.insert(
+        "helper_messages".to_owned(),
+        Table::from_bytes_expecting(&compiled.bytes, schema).unwrap(),
+    );
+}
+
+/// The helper's line and reply while its popup shows.
+fn helper_says(front: &FrontRuntime) -> Option<(String, String)> {
+    let window = front
+        .ui
+        .windows
+        .named_window(POPUP)
+        .and_then(|id| front.ui.windows.window(id))?;
+    window
+        .visible()
+        .then(|| (text(front, POPUP, "txt_talk_ext"), text(front, POPUP, "btn_1")))
+}
+
+/// CSC-131 (Q-2572): the mail alarm shows once a session, but the helper speaks for unread letters on the notice after
+/// every `ZoneEntered`, the login's and each zone change's, after HLP-090's `clear`. The notice after reading a letter
+/// (through the mailbox's line), and one after a zone change with none unread, raise nothing. In a capture's shape:
+/// quest 500 done, three unread letters at entry, a war opening, then a zone change into a zone whose entry clears the
+/// helper's queue; the notice comes while the zone loads.
+#[test]
+fn csc_131_q2572_the_helper_speaks_for_unread_letters_after_each_zone_entry() {
+    use cs_client::{
+        front::Screen,
+        session::{
+            npc::{QuestRecord, QuestStatus},
+            war::WarPhase,
+        },
+    };
+    let said = Some((HELPER_LINE.to_owned(), HELPER_REPLY.to_owned()));
+    for unread in [2u16, 0] {
+        let notice = |count, arrived| Reply::MailNotify {
+            unread: count,
+            letters: 3,
+            capacity: 10,
+            arrived,
+        };
+        let done = QuestRecord {
+            quest: 500,
+            status: QuestStatus::Done,
+            step: 1,
+            variant: 0,
+            counters: vec![],
+            completions: 0,
+            completed_at: None,
+        };
+        let letters = (1..=3)
+            .map(|id| head(id, "Sender", &format!("Letter {id}"), SENT + id))
+            .collect();
+        let script = WorldScript::new(OWN)
+            .at(
+                0,
+                Reply::QuestList {
+                    part: 0,
+                    parts: 1,
+                    records: vec![done],
+                },
+            )
+            .at(30, notice(3, false))
+            .at(
+                240,
+                Reply::WarState {
+                    war: 9,
+                    state: WarPhase::Open,
+                    zones: vec![15],
+                    seconds: None,
+                    winner: None,
+                    last_winner: None,
+                },
+            )
+            .at(
+                250,
+                Reply::ZoneChange {
+                    zone: 15,
+                    position: [0.0; 3],
+                    heading: 0.0,
+                },
+            )
+            .at(251, notice(unread, false))
+            .on_send(M11::MailListRequest {}, [(0, list(letters))])
+            .on_send(
+                M11::MailRead { id: 3 },
+                [(0, body(3, None)), (0, notice(2, false))],
+            );
+        let (mut front, mut clock, _) = movement_session_from(script, &helper_source(), helper_rows);
+        front.resize_ui([800, 600], cs_ui::placement::UiScale::default());
+
+        crate::run_until(&mut front, &mut clock, |front| helper_says(front).is_some());
+        assert_eq!(helper_says(&front), said, "the notice at entry");
+        crate::run_until(&mut front, &mut clock, |front| shown(front, "mail_alarm"));
+        click(&mut front, &mut clock, "mail_alarm", "btn_ok");
+        crate::run_until(&mut front, &mut clock, |front| helper_says(front).is_none());
+
+        open(&mut front, &mut clock);
+        press(
+            &mut front,
+            &mut clock,
+            "group_receive_item/group_mail00/area_mail",
+        );
+        assert!(shown(&front, READ), "the letter opened");
+        for _ in 0..20 {
+            clock.run(&mut front);
+            assert_eq!(helper_says(&front), None, "the notice after reading");
+        }
+        assert_ne!(
+            front.world_player().unwrap().zone,
+            15,
+            "the read comes before the zone change"
+        );
+
+        crate::run_until(&mut front, &mut clock, |front| {
+            front.screen() == Screen::World && front.world_player().is_some_and(|player| player.zone == 15)
+        });
+        let mut heard = None;
+        for _ in 0..60 {
+            clock.run(&mut front);
+            heard = heard.or_else(|| helper_says(&front));
+        }
+        assert_eq!(
+            heard,
+            said.clone().filter(|_| unread > 0),
+            "after the zone change with {unread} unread"
+        );
+    }
+}

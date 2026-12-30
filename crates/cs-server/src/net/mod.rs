@@ -770,6 +770,30 @@ impl Network {
         .await
     }
 
+    /// Opens `war` in `world` as the GM command `war open <war> [minutes]` does (WAR-011, §12),
+    /// with `max_minutes` in place of the war's own when given: the command's result, or its
+    /// refusal (`not_found`, `busy`, `failed`, an unknown world).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn open_war_for_test(
+        &self,
+        world: WorldId,
+        war: u16,
+        max_minutes: Option<u32>,
+    ) -> Result<String, String> {
+        let simulation = &self.service.world_data.simulation;
+        let ctx = crate::war::Context {
+            world,
+            storage: &self.service.storage,
+            simulation,
+            maps: &self.service.world_data.maps,
+        };
+        let (ok, result) = simulation
+            .wars
+            .change_command(&ctx, "open", war, max_minutes)
+            .await;
+        if ok { Ok(result) } else { Err(result) }
+    }
+
     #[cfg(feature = "test-hooks")]
     fn test_zone(&self, world: WorldId, zone: ZoneId) -> Option<&ZoneHandle> {
         self.service

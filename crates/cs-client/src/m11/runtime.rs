@@ -104,6 +104,7 @@ impl FrontRuntime {
                 self.social = State::default();
             }
             ZoneChange { .. } => {
+                self.social.letters.arm_entry_notice(false);
                 self.close_social_room();
                 if self
                     .content
@@ -114,6 +115,8 @@ impl FrontRuntime {
                     self.clear_social_whispers();
                 }
             }
+            // CSC-131 (Q-2572): the `MailNotify` after this raises the helper event `mail` when letters are unread.
+            ZoneEntered { .. } => self.social.letters.arm_entry_notice(true),
             ClanInfo { clan, .. } => {
                 self.social.alliance_leader = clan.as_ref().is_some_and(|clan| clan.alliance_leader)
             }

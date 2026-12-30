@@ -430,7 +430,11 @@ impl Command {
                 for warning in warnings {
                     eprintln!("WARNING {warning}");
                 }
-                run
+                // A failing report is a run that did not match, not an error of the command.
+                match run {
+                    Err(error) if error.is::<session::Exceeded>() => Ok(false),
+                    run => run,
+                }
             }
         }
     }
@@ -716,32 +720,8 @@ fn run_captures(
                 selection.fit,
             )
         })();
-        match result {
-            Ok(()) => {
-                entry.status = "passed";
-                report.passed += 1;
-            }
-            Err(error) if error.is::<Replayed>() => {
-                entry.status = "replayed";
-                report.replayed += 1;
-                entry.reason = Some(error.to_string());
-            }
-            Err(error) => {
-                if missing(error.as_ref()) {
-                    entry.status = "skipped";
-                    report.skipped += 1;
-                } else {
-                    entry.status = "failed";
-                    report.failed += 1;
-                }
-                entry.reason = Some(error.to_string());
-            }
-        }
-        if let Some(reason) = &entry.reason {
-            println!("{} {} ({reason})", entry.status.to_uppercase(), entry.id);
-        } else {
-            println!("PASS {}", entry.id);
-        }
+        report.settle(&mut entry, result);
+        println!("{}", entry.line());
         report.captures.push(entry);
     }
     write_report(report_dir, &report)?;
@@ -795,9 +775,44 @@ struct Report {
     skipped: usize,
     /// REF-017 (Q-2100): larger captures whose replay ran with every listed window open.
     replayed: usize,
+    /// REF-034 (#67 19825): of the `failed` captures, those whose only failures are text-edge regions.
+    text_edges_only: usize,
     captures: Vec<EntryReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_skip_reason: Option<&'static str>,
+}
+
+impl Report {
+    /// Counts the capture `entry` by the `result` of its run.
+    fn settle(&mut self, entry: &mut EntryReport, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                entry.status = "passed";
+                self.passed += 1;
+            }
+            Err(error) if error.is::<Replayed>() => {
+                entry.status = "replayed";
+                self.replayed += 1;
+                entry.reason = Some(error.to_string());
+            }
+            Err(error) => {
+                if missing(error.as_ref()) {
+                    entry.status = "skipped";
+                    self.skipped += 1;
+                } else {
+                    entry.status = "failed";
+                    self.failed += 1;
+                }
+                // #67 19825: a session report's text-edge regions, counted apart.
+                if let Some(exceeded) = error.downcast_ref::<session::Exceeded>() {
+                    entry.text_edge_regions = exceeded.text_edge_regions;
+                    entry.only_text_edges.clone_from(&exceeded.only_text_edges);
+                    self.text_edges_only += usize::from(!exceeded.only_text_edges.is_empty());
+                }
+                entry.reason = Some(error.to_string());
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -813,6 +828,11 @@ struct EntryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     route: Option<Route>,
     frames: Vec<FrameReport>,
+    /// REF-034 (#67 19825): the session report's failing regions marked as text edges.
+    text_edge_regions: usize,
+    /// REF-034 (#67 19825): for a capture whose only failures are text-edge regions, their names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    only_text_edges: Vec<String>,
 }
 
 impl EntryReport {
@@ -828,7 +848,25 @@ impl EntryReport {
             appearance: BTreeMap::new(),
             route: None,
             frames: Vec::new(),
+            text_edge_regions: 0,
+            only_text_edges: Vec::new(),
         }
+    }
+
+    /// The capture's console line: `PASS <id>`, or its status and reason; a failure whose only failing regions are
+    /// text edges says so, naming them (#67 19825).
+    fn line(&self) -> String {
+        let Some(reason) = &self.reason else {
+            return format!("PASS {}", self.id);
+        };
+        let mut line = format!("{} {} ({reason})", self.status.to_uppercase(), self.id);
+        if !self.only_text_edges.is_empty() {
+            line.push_str(&format!(
+                " (only text edges: {})",
+                self.only_text_edges.join(", ")
+            ));
+        }
+        line
     }
 }
 
@@ -1958,6 +1996,69 @@ mod tests {
             runs(None) && runs(Some("walk")) && runs(Some("session/walk")) && runs(Some("v2/session/walk"))
         );
         assert!(!runs(Some("session")) && !runs(Some("wal")) && !runs(Some("session/other")));
+    }
+
+    /// REF-034 (#67 19825): a capture whose session report failed counts its text-edge regions in `report.json`;
+    /// one whose only failures are text edges is counted apart there, and its `FAILED` console line names them. A
+    /// capture with another failure, or failing otherwise, is not.
+    #[test]
+    fn ref_034_console_line_and_report_count_captures_failing_only_on_text_edges() {
+        let mut report = Report::default();
+        let mut only = EntryReport::new("session/only".into());
+        report.settle(
+            &mut only,
+            Err(session::Exceeded {
+                text_edge_regions: 2,
+                only_text_edges: vec!["bar".into(), "strip".into()],
+            }
+            .into()),
+        );
+        assert_eq!(
+            only.line(),
+            "FAILED session/only (checkpoint exceeded tolerance; see session summary) (only text edges: bar, strip)"
+        );
+        let mut mixed = EntryReport::new("session/mixed".into());
+        report.settle(
+            &mut mixed,
+            Err(session::Exceeded {
+                text_edge_regions: 1,
+                only_text_edges: vec![],
+            }
+            .into()),
+        );
+        assert_eq!(
+            mixed.line(),
+            "FAILED session/mixed (checkpoint exceeded tolerance; see session summary)"
+        );
+        let mut other = EntryReport::new("session/other".into());
+        report.settle(&mut other, Err("the replay stopped".into()));
+        assert_eq!(other.line(), "FAILED session/other (the replay stopped)");
+        let mut passed = EntryReport::new("session/passed".into());
+        report.settle(&mut passed, Ok(()));
+        assert_eq!(passed.line(), "PASS session/passed");
+        assert_eq!((report.failed, report.passed, report.text_edges_only), (3, 1, 1));
+        report.captures = vec![only, mixed, other];
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["text_edges_only"], 1, "{json}");
+        let captures = &json["captures"];
+        assert_eq!(
+            (
+                &captures[0]["text_edge_regions"],
+                &captures[1]["text_edge_regions"],
+                &captures[2]["text_edge_regions"]
+            ),
+            (
+                &serde_json::json!(2),
+                &serde_json::json!(1),
+                &serde_json::json!(0)
+            ),
+            "{json}"
+        );
+        assert_eq!(
+            captures[0]["only_text_edges"],
+            serde_json::json!(["bar", "strip"])
+        );
+        assert!(captures[1].get("only_text_edges").is_none(), "{json}");
     }
 
     /// TST-051A: `--run-sequences <root> --compare <report>` compares an earlier report's CS lines again in place of

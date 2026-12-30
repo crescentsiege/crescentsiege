@@ -1622,7 +1622,6 @@ fn ref_020a_q2309_war_timer_sends_the_only_timed_war_or_the_named_one() {
     assert_eq!(local.war_timers, BTreeMap::from([(1, sent_timer)]));
     assert_eq!(war_phase(&local, 5), "Closed", "the timer opens no war");
     let opened = Opened {
-        war: None,
         timer: Some(sent_timer),
     };
     let war_timer = Event::WarTimer {
@@ -1705,11 +1704,7 @@ fn timed(t: f64, event: Event) -> TimedEvent {
 }
 
 fn war_open(war: Option<u16>) -> Event {
-    Event::WarOpen {
-        war,
-        zones: None,
-        seconds: None,
-    }
+    Event::WarOpen { war, minutes: None }
 }
 
 fn zone_change(zone: u16) -> Event {
@@ -1778,7 +1773,7 @@ fn ref_030_q_nation_arrival_zone_change_lands_in_the_nations_area() {
 }
 
 /// Q-1731: a `war_open` without `war` opens the profile's war holding the next `zone_change` zone, else the profile's
-/// only nation war; it opens the war's own zones.
+/// only nation war.
 #[test]
 fn q1731_war_open_takes_the_next_zone_war_or_the_only_nation_war() {
     let temp = tempfile::tempdir().unwrap();
@@ -1799,23 +1794,6 @@ fn q1731_war_open_takes_the_next_zone_war_or_the_only_nation_war() {
         war_opens(content, &events).unwrap(),
         BTreeMap::from([(0, 5), (2, 3), (5, 3)])
     );
-    let ServerMessage::WarState(state) = presentation(
-        &events[0].event,
-        &content.profile,
-        1,
-        (
-            None,
-            Opened {
-                war: Some(5),
-                timer: None,
-            },
-            None,
-        ),
-    )
-    .unwrap() else {
-        panic!("not a war state")
-    };
-    assert_eq!((state.war, state.zones), (5, vec![2]));
     let unknown = [timed(0.0, war_open(Some(9)))];
     assert_eq!(
         war_opens(content, &unknown).err().unwrap().to_string(),
@@ -1860,6 +1838,82 @@ fn q1731_war_open_without_a_war_to_open_is_refused() {
         "server_events entry 1 at t=0.5: war_open names no war, and the profile has neither a war holding zone 2 \
          (the next zone_change's) nor a single nation war"
     );
+}
+
+/// Profile war 5, the only war (a nation war), over zone 2: its timer is kind 1 in slot 3, shown in zones 1 and 2, its
+/// `opened` notice has its own kind, and it has no `max_minutes`.
+const OPENED_WAR: [(&str, &str); 1] = [(
+    "profile/war.toml",
+    "[[war]]\nid = 5\nname = 'war.nation'\nzones = [2]\ntimer = { kind = 1, slot = 3, zones = [1, 2] }\n\
+     notices = { opened = { text = 'war.test.opened', kind = 'war_line' } }\n",
+)];
+
+/// REF-020A (Q-2575, WAR-011): a `war_open` with `minutes = 120` runs the server's own opening of the war it chooses
+/// (here the profile's only nation war): the character's client gets `WarState` open over the war's zones with 7,200 s
+/// left, the war's `opened` notice in its kind and the war's timer with about 120 minutes left, and the server holds
+/// the war open. The loader refuses `minutes` on another event.
+#[test]
+fn ref_020a_q2575_war_open_runs_the_server_opening_with_its_minutes() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = "[[session.start.server_events]]\nt = 0.5\nevent = 'war_open'\nminutes = 120\n";
+    let local = replay_files(
+        &temp.path().join("open"),
+        &format!("{}{events}", war_start("")),
+        (None, "per_level"),
+        &OPENED_WAR,
+    )
+    .unwrap();
+    assert_eq!(local.war_opens, BTreeMap::from([(0, 5)]));
+    assert_eq!(war_phase(&local, 5), "Closed");
+    let mut own = Own::enter(&local);
+    own.fire(
+        &local,
+        Event::WarOpen {
+            war: None,
+            minutes: Some(120),
+        },
+    )
+    .unwrap();
+    let state = own.receives(&local, "the war's WarState", |message| match message {
+        ServerMessage::WarState(state) => Some(state.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        (state.war, state.state, state.zones.as_slice(), state.seconds),
+        (5, cs_proto::WarPhase::Open, &[2][..], Some(7200))
+    );
+    let notice = own.receives(&local, "the opened notice", |message| match message {
+        ServerMessage::Notice(notice) if notice.text.as_deref() == Some("war.test.opened") => {
+            Some(notice.clone())
+        }
+        _ => None,
+    });
+    assert_eq!((notice.kind.as_str(), notice.literal), ("war_line", None));
+    let timer = own.receives(&local, "the war's timer", |message| match message {
+        ServerMessage::Timer(timer) => Some(timer.clone()),
+        _ => None,
+    });
+    assert_eq!((timer.slot, timer.kind, timer.value), (3, 1, None));
+    assert!(
+        timer
+            .seconds
+            .is_some_and(|seconds| (7140..=7200).contains(&seconds)),
+        "{timer:?}"
+    );
+    assert_eq!(war_phase(&local, 5), "Open");
+    local.shutdown().unwrap();
+    // `minutes` belongs to `war_open` alone.
+    let refused =
+        "[[session.start.server_events]]\nt = 0.5\nevent = 'war_timer'\nseconds = 90\nminutes = 120\n";
+    let error = replay_files(
+        &temp.path().join("refused"),
+        &format!("{}{refused}", war_start("")),
+        (None, "per_level"),
+        &OPENED_WAR,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("unknown field `minutes`"), "{error}");
 }
 
 /// A start in zone 1 with `root` (such as a `war`) at the start's root.

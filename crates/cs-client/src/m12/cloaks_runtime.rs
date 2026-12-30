@@ -2,7 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use cs_formats::{layout::NodeKind, strings::format::Value, table::Value as Column};
+use cs_formats::{
+    layout::{NodeKind, Rect},
+    strings::format::Value,
+    table::Value as Column,
+};
 use cs_profile::{
     ProfileValue,
     engine::{
@@ -15,6 +19,7 @@ use cs_ui::{
     controls::ControlState,
     draw::{UiFilter, UiQuad, UiTexture},
     input::NamedKey,
+    tree::UiTree,
     windows::WindowId,
 };
 use cs_world::items::outfit::{BackOverride, CloakMaterial};
@@ -42,6 +47,24 @@ const PALETTE_ENTRIES: [&str; 3] = ["edit_r", "edit_g", "edit_b"];
 fn palette_component(text: &str) -> u8 {
     text.parse::<u32>()
         .map_or(0, |value| u8::try_from(value.min(255)).unwrap_or(u8::MAX))
+}
+
+/// The tree's nodes in drawing order, back to front (UIS-021 asks them in the reverse order).
+fn drawing_order(tree: &UiTree) -> Vec<NodeId> {
+    let mut order = Vec::new();
+    let mut pending: Vec<NodeId> = tree.root().into_iter().collect();
+    while let Some(id) = pending.pop() {
+        order.push(id);
+        if let Some(node) = tree.node(id) {
+            pending.extend(node.children().iter().rev().copied());
+        }
+    }
+    order
+}
+
+/// Whether two rectangles share any area.
+fn overlaps([l, t, r, b]: Rect, [other_l, other_t, other_r, other_b]: Rect) -> bool {
+    l < other_r && other_l < r && t < other_b && other_t < b
 }
 
 #[derive(Default)]
@@ -318,6 +341,7 @@ impl FrontRuntime {
             if let Some(node) = self.war_node_mut(PALETTE, "img_palette") {
                 node.click_on_press = true;
             }
+            self.palette_image_takes_presses();
             self.open_palette_entries();
             if let (Some(shop), Some(id)) = (
                 self.war_window(SHOP).and_then(|id| self.ui.windows.window(id)),
@@ -328,6 +352,49 @@ impl FrontRuntime {
             }
         }
         self.render_cloak_shop();
+    }
+
+    /// WKC-108: a press on `img_palette` takes the texel under the pointer, so it must reach the image. A package's
+    /// palette layout may draw an unnamed control over the picture after it (an area as large as the picture;
+    /// MAP-198F leaves such an area out of the look it names, Q-2497), and the pointer walk asks the front control
+    /// first (UIS-021), so that control would take the press and the image would never see it. Every control drawn in
+    /// front of the image over its rectangle that has no name and that no binding names (`img_palette`, the entries
+    /// and `apply` of WKC-108A) takes no pointer input and keeps its look. Named and bound controls keep taking
+    /// presses, even over the picture; only leaves are touched, so no group's children change.
+    fn palette_image_takes_presses(&mut self) {
+        let bound: Vec<NodeId> = PALETTE_ENTRIES
+            .iter()
+            .chain(&["apply", "img_palette"])
+            .filter_map(|path| self.war_control(PALETTE, path))
+            .collect();
+        let Some(id) = self.war_window(PALETTE) else {
+            return;
+        };
+        let Some(image) = self.war_control(PALETTE, "img_palette") else {
+            return;
+        };
+        let Some(tree) = self.ui.windows.window_mut(id).map(|window| &mut window.tree) else {
+            return;
+        };
+        let Some(picture) = tree.node(image).map(|node| node.rect) else {
+            return;
+        };
+        let over: Vec<NodeId> = drawing_order(tree)
+            .into_iter()
+            .skip_while(|&node| node != image)
+            .skip(1)
+            .filter(|node| !bound.contains(node))
+            .filter(|&node| {
+                tree.node(node).is_some_and(|node| {
+                    node.control_id.is_empty() && node.children().is_empty() && overlaps(node.rect, picture)
+                })
+            })
+            .collect();
+        for control in over {
+            if let Some(node) = tree.node_mut(control) {
+                node.ignores_input = true;
+            }
+        }
     }
 
     fn close_cloak_shop(&mut self) {

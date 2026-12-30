@@ -200,7 +200,8 @@ at the same time follow file order. Select the event with `event = "<name>"`.
 | `experience` | Applies the signed `amount` through the server's experience and level rules. |
 | `zone_change` | Places the replay character in the package's `zone` using `position = [x, y, z]` in metres and optional `heading` in degrees. With no position, the replay uses the destination's authored start. |
 | `notice_top`, `logos_shout`, `whisper` | Delivers `text` through a notice or chat message. `logos_shout` accepts `from` and `whisper` requires it. |
-| `war_open`, `warmap_flags`, `warmap_score`, `warmap_flag_change` | Sends the war state, `owners` list, `nation1` and `nation2` scores, or `flag` and `owner` change. Optional `war` overrides the profile war for the current zone. |
+| `war_open` | Runs the server's own war opening (WAR-011, Q-2575): the war state to every player, the war's `opened` notice and, when the war has an end, its timer. Optional `minutes` (a positive integer) is the war's `max_minutes` for this opening. Optional `war` names the war; without it the replay opens the profile war holding the next `zone_change` zone, else the profile's only nation war. |
+| `warmap_flags`, `warmap_score`, `warmap_flag_change` | Sends the `owners` list, `nation1` and `nation2` scores, or `flag` and `owner` change. Optional `war` overrides the profile war for the current zone. |
 | `release_npc` | Releases the held placement named by `entity`. |
 | `remote_move`, `remote_turn`, `remote_emote`, `remote_attack` | Drive the named `entity` through the NPC hooks or real bot requests. Use `x`, `z`, optional `speed` in metres per second and `kind` of `move` or `stop` for movement, `heading` in degrees for turns, `emote` for actions and `target` for attacks. |
 | `durability` | Applies `value` to the equipped `slot` through the GM durability command. `max` must match the item's release data. |

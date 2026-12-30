@@ -816,10 +816,10 @@ pub(super) enum Event {
         text: String,
     },
     /// Q-1731: without `war`, the profile's war holding the next `zone_change` zone, else its only nation war.
+    /// Q-2575: the server's own opening of that war (WAR-011), with `minutes`, when given, as its `max_minutes`.
     WarOpen {
         war: Option<u16>,
-        zones: Option<Vec<u16>>,
-        seconds: Option<u32>,
+        minutes: Option<u32>,
     },
     /// Q-2305: the war timer alone, `seconds` left, opening no war; Q-2309: the timer of `war`, else of the profile's
     /// only war that has one.
@@ -1216,13 +1216,9 @@ impl Event {
             Self::Provisions { nation, .. } if !nation.is_valid() => {
                 return Err("provisions.nation must be a positive ID or a name".into());
             }
-            Self::WarOpen { zones, seconds, .. }
-                if zones
-                    .as_ref()
-                    .is_some_and(|zones| zones.len() > 16 || zones.contains(&0))
-                    || seconds.is_some_and(|seconds| seconds > 604800) =>
-            {
-                return Err("war_open needs at most 16 valid zones and up to 604800 seconds".into());
+            // Q-2575: the war's `max_minutes` for this opening, a positive number of minutes.
+            Self::WarOpen { minutes: Some(0), .. } => {
+                return Err("war_open.minutes must be a positive number of minutes".into());
             }
             Self::WarTimer { seconds, .. } if *seconds > 604800 => {
                 return Err("war_timer.seconds must be at most 604800 (Timer.seconds)".into());
@@ -2265,6 +2261,49 @@ entity = "guard"
         ] {
             let message = refusal(&event(body));
             assert!(message.contains(error), "{body}: {message}");
+        }
+    }
+
+    /// Q-2575: `war_open` takes an optional `minutes`, a positive integer (the opened war's `max_minutes`), beside its
+    /// optional `war`; no other event takes `minutes`.
+    #[test]
+    fn ref_020a_q2575_war_open_takes_positive_minutes() {
+        let event = |name: &str, body: &str| {
+            format!("{SCENARIO}\n[[server_events]]\nt = 4\nevent = '{name}'\n{body}\n")
+        };
+        for (body, war, minutes) in [
+            ("", None, None),
+            ("minutes = 120", None, Some(120)),
+            ("war = 1\nminutes = 1", Some(1), Some(1)),
+        ] {
+            let start = parse(&event("war_open", body)).unwrap();
+            assert!(
+                matches!(
+                    start.server_events.last().unwrap().event,
+                    Event::WarOpen { war: w, minutes: m } if w == war && m == minutes
+                ),
+                "{body}"
+            );
+        }
+        for (name, body, error) in [
+            (
+                "war_open",
+                "minutes = 0",
+                "war_open.minutes must be a positive number of minutes",
+            ),
+            ("war_open", "minutes = -5", "expected u32"),
+            ("war_open", "minutes = 1.5", "expected u32"),
+            ("war_open", "seconds = 60", "seconds"),
+            ("war_timer", "seconds = 5\nminutes = 120", "minutes"),
+            (
+                "warmap_score",
+                "nation1 = 1\nnation2 = 2\nminutes = 120",
+                "minutes",
+            ),
+            ("notice_top", "text = 'x'\nminutes = 120", "minutes"),
+        ] {
+            let message = refusal(&event(name, body));
+            assert!(message.contains(error), "{name} {body}: {message}");
         }
     }
 

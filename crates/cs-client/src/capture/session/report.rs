@@ -64,26 +64,86 @@ struct Score {
     /// the world's and scored with its categories.
     #[serde(skip_serializing_if = "Option::is_none")]
     world_pixels: Option<u64>,
+    /// REF-034 (#67 19825): a failing window region whose failure is the letter edges of the text its window drew
+    /// ([`Differences::text_edges`]). It still fails, and is counted apart from the other failures.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_edges: bool,
 }
 
 /// REF-034 (Q-1980): the failure of a window the recorded frame lists that the run does not have open, with or
 /// without a rectangle in the list.
 const WINDOW_NOT_OPEN: &str = "WINDOW_NOT_OPEN";
 
+/// REF-034 (#67 19825): the largest score at which a failing window region can be text edges.
+const TEXT_EDGE_MAX: f64 = 0.02;
+
+/// REF-034 (#67 19825): how many pixels from a glyph the run drew in its window a letter-edge pixel may lie.
+const TEXT_EDGE_PX: i32 = 1;
+
 #[derive(Clone, Default)]
 struct Differences {
     pixels: u64,
     within: u64,
     sums: [u64; 4],
+    /// REF-034 (#67 19825): of `pixels`, those past the channel threshold within [`TEXT_EDGE_PX`] of a glyph their
+    /// window drew, and their summed differences.
+    edge_pixels: u64,
+    edge_sums: [u64; 4],
 }
 
 impl Differences {
-    fn add_pixel(&mut self, difference: [u8; 4], channel: u8) {
+    /// Counts one pixel's `difference`, which matches when no channel is past `channel`; `near_text` says whether
+    /// it lies within [`TEXT_EDGE_PX`] of a glyph its window drew.
+    fn add_pixel(&mut self, difference: [u8; 4], channel: u8, near_text: bool) {
+        let matches = difference.iter().all(|&d| d <= channel);
         self.pixels += 1;
-        self.within += u64::from(difference.iter().all(|&d| d <= channel));
+        self.within += u64::from(matches);
         for (sum, delta) in self.sums.iter_mut().zip(difference) {
             *sum += u64::from(delta);
         }
+        if near_text && !matches {
+            self.edge_pixels += 1;
+            for (sum, delta) in self.edge_sums.iter_mut().zip(difference) {
+                *sum += u64::from(delta);
+            }
+        }
+    }
+
+    /// Adds `other`'s pixels to these.
+    fn add(&mut self, other: &Self) {
+        self.pixels += other.pixels;
+        self.within += other.within;
+        self.edge_pixels += other.edge_pixels;
+        for (sum, delta) in self.sums.iter_mut().zip(other.sums) {
+            *sum += delta;
+        }
+        for (sum, delta) in self.edge_sums.iter_mut().zip(other.edge_sums) {
+            *sum += delta;
+        }
+    }
+
+    /// REF-034 (#67 19825): whether a window region scored `score` from these pixels under `tolerance` fails on the
+    /// letter edges of its window's text alone: it fails, by at most [`TEXT_EDGE_MAX`], every pixel past the channel
+    /// threshold lies within [`TEXT_EDGE_PX`] of a glyph its window drew, and the region without those pixels
+    /// passes (so a tint over the whole window, inside the channel threshold but past the mean, is no text edge).
+    fn text_edges(&self, score: &Score, tolerance: &Tolerance) -> bool {
+        let mut sums = self.sums;
+        for (sum, edge) in sums.iter_mut().zip(self.edge_sums) {
+            *sum -= edge;
+        }
+        let rest = Self {
+            pixels: self.pixels - self.edge_pixels,
+            within: self.within,
+            sums,
+            edge_pixels: 0,
+            edge_sums: [0; 4],
+        };
+        !score.passed
+            && score.failure.is_none()
+            && score.score <= TEXT_EDGE_MAX
+            && self.edge_pixels > 0
+            && rest.within == rest.pixels
+            && rest.score(tolerance).passed
     }
 
     fn score(&self, tolerance: &Tolerance) -> Score {
@@ -107,6 +167,7 @@ impl Differences {
             rest: None,
             rect_pixels: None,
             world_pixels: None,
+            text_edges: false,
         }
     }
 }
@@ -120,6 +181,66 @@ struct Stack<'a> {
     /// report's window pass. A window without them (one the run does not have open, or one drawn outside the window
     /// stack) holds its whole rectangle.
     drawn: Vec<Option<&'a DrawnWindow>>,
+    /// REF-034 (#67 19825): for each of `windows` the run drew, the pixels of its rectangle within [`TEXT_EDGE_PX`]
+    /// of a glyph it drew.
+    near_text: Vec<Option<NearText>>,
+}
+
+/// REF-034 (#67 19825): the frame pixels within [`TEXT_EDGE_PX`] of a window's glyphs, inside its rectangle.
+struct NearText {
+    /// Left, top, right, bottom of the area `near` covers, in frame pixels.
+    area: [usize; 4],
+    /// Row-major over `area`.
+    near: Vec<bool>,
+}
+
+impl NearText {
+    /// The pixels of `rect` within [`TEXT_EDGE_PX`] of `glyphs`; `None` for a window that drew no glyph there.
+    fn new(
+        [window_left, window_top, window_right, window_bottom]: [i32; 4],
+        glyphs: &[[i32; 4]],
+    ) -> Option<Self> {
+        let to = |value: i32| usize::try_from(value.max(0)).unwrap_or_default();
+        let grown: Vec<_> = glyphs
+            .iter()
+            .filter_map(|&[left, top, right, bottom]| {
+                let left = to(left.saturating_sub(TEXT_EDGE_PX).max(window_left));
+                let top = to(top.saturating_sub(TEXT_EDGE_PX).max(window_top));
+                let right = to(right.saturating_add(TEXT_EDGE_PX).min(window_right));
+                let bottom = to(bottom.saturating_add(TEXT_EDGE_PX).min(window_bottom));
+                (left < right && top < bottom).then_some([left, top, right, bottom])
+            })
+            .collect();
+        let area = grown
+            .iter()
+            .copied()
+            .reduce(|[l, t, r, b], [left, top, right, bottom]| {
+                [l.min(left), t.min(top), r.max(right), b.max(bottom)]
+            })?;
+        let [area_left, area_top, area_right, area_bottom] = area;
+        let width = area_right - area_left;
+        let mut near = vec![false; width * (area_bottom - area_top)];
+        for [left, top, right, bottom] in grown {
+            for y in top..bottom {
+                let row = (y - area_top) * width;
+                if let Some(span) = near.get_mut(row + left - area_left..row + right - area_left) {
+                    span.fill(true);
+                }
+            }
+        }
+        Some(Self { area, near })
+    }
+
+    fn contains(&self, x: usize, y: usize) -> bool {
+        let [left, top, right, bottom] = self.area;
+        (left..right).contains(&x)
+            && (top..bottom).contains(&y)
+            && self
+                .near
+                .get((y - top) * (right - left) + (x - left))
+                .copied()
+                .unwrap_or(false)
+    }
 }
 
 impl<'a> Stack<'a> {
@@ -133,8 +254,26 @@ impl<'a> Stack<'a> {
                     .filter(|_| index < open)
                     .and_then(|drawn| drawn.window(&window.name, window.rect))
             })
+            .collect::<Vec<_>>();
+        let near_text = windows
+            .iter()
+            .zip(&drawn)
+            .map(|(window, drawn)| drawn.and_then(|drawn| NearText::new(window.rect, &drawn.glyphs)))
             .collect();
-        Self { windows, drawn }
+        Self {
+            windows,
+            drawn,
+            near_text,
+        }
+    }
+
+    /// REF-034 (#67 19825): whether the frame pixel `(x, y)` lies within [`TEXT_EDGE_PX`] of a glyph window
+    /// `index` drew.
+    fn near_text(&self, index: usize, x: usize, y: usize) -> bool {
+        self.near_text
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|near| near.contains(x, y))
     }
 
     /// The frame columns of window `index`'s rectangle in row `y`, or `None` where the row misses it.
@@ -263,30 +402,41 @@ fn score(
                 *world += span.iter().filter(|&&label| label < WORLD_REGIONS).count() as u64;
             }
         }
-        for ((&a, &b), &region) in reference
+        for (x, ((&a, &b), &region)) in reference
             .as_chunks::<4>()
             .0
             .iter()
             .zip(actual.as_chunks::<4>().0)
             .zip(&labels)
+            .enumerate()
         {
             let ([ar, ag, ab, aa], [br, bg, bb, ba]) = (a, b);
             let difference = [ar.abs_diff(br), ag.abs_diff(bg), ab.abs_diff(bb), aa.abs_diff(ba)];
+            // #67 19825: the same pixels past the threshold as `within`, marked where they are letter edges.
+            let near_text = region
+                .checked_sub(WORLD_REGIONS)
+                .is_some_and(|index| stack.near_text(index, x, y));
             if let (Some(area), Some(&channel)) = (areas.get_mut(region), channels.get(region)) {
-                area.add_pixel(difference, channel);
+                area.add_pixel(difference, channel, near_text);
             }
-            total.add_pixel(difference, tolerance.channel);
+            total.add_pixel(difference, tolerance.channel, near_text);
             if overrides.get(region).is_none_or(Option::is_none) {
-                rest.add_pixel(difference, tolerance.channel);
+                rest.add_pixel(difference, tolerance.channel, near_text);
             }
         }
     }
-    let mut total = total.score(tolerance);
+    // #67 19825: a frame whose total fails on the letter edges of the windows' text alone is marked as a region
+    // is.
+    let mut total_score = total.score(tolerance);
+    total_score.text_edges = total.text_edges(&total_score, tolerance);
     if !tolerance.regions.is_empty() {
-        let rest = rest.score(tolerance);
-        total.passed = rest.passed;
-        total.rest = Some(Box::new(rest));
+        let mut rest_score = rest.score(tolerance);
+        rest_score.text_edges = rest.text_edges(&rest_score, tolerance);
+        total_score.passed = rest_score.passed;
+        total_score.text_edges = rest_score.text_edges;
+        total_score.rest = Some(Box::new(rest_score));
     }
+    let total = total_score;
     let mut regions = BTreeMap::<String, Region>::new();
     let names = WorldCategory::ALL
         .map(|category| (category.name().to_owned(), None, None))
@@ -308,11 +458,7 @@ fn score(
             own,
             ..Region::default()
         });
-        region.differences.pixels += area.pixels;
-        region.differences.within += area.within;
-        for (sum, delta) in region.differences.sums.iter_mut().zip(area.sums) {
-            *sum += delta;
-        }
+        region.differences.add(&area);
         if let Some((rect, world)) = pixels {
             *region.rect.get_or_insert(0) += rect;
             if let Some(world) = world {
@@ -332,16 +478,19 @@ fn score(
                     rect,
                     world,
                 } = region;
-                let mut score = differences.score(own.as_ref().unwrap_or(tolerance));
-                score.open = open;
-                score.tolerance = own;
-                score.rect_pixels = rect;
-                score.world_pixels = world;
+                let thresholds = own.as_ref().unwrap_or(tolerance);
+                let mut score = differences.score(thresholds);
                 // Q-1980: a listed window the run does not have open fails, whatever its pixels.
                 if open == Some(false) {
                     score.passed = false;
                     score.failure = Some(WINDOW_NOT_OPEN);
                 }
+                // #67 19825: only a window region the run has open can fail on its text's letter edges.
+                score.text_edges = open == Some(true) && differences.text_edges(&score, thresholds);
+                score.open = open;
+                score.tolerance = own;
+                score.rect_pixels = rect;
+                score.world_pixels = world;
                 (name, score)
             })
             .collect(),
@@ -443,6 +592,10 @@ struct Sample<'a> {
     /// REF-034 (Q-1746): the `arrive` step a motion frame before it waits for; it is compared with the run's last
     /// frame before its own arrival.
     waiting: Option<usize>,
+    /// REF-033 (Q-2574): the `arrive` step whose `loading` this motion frame comes before: it is compared with the
+    /// run's frame at its own time on the clock before that arrival, or, when the run has arrived by then, with the
+    /// run's last frame before its arrival.
+    early: Option<usize>,
 }
 
 /// The run's last frame while it waits for an arrival a motion checkpoint spans (Q-1746).
@@ -490,6 +643,8 @@ struct CheckpointReport<'a> {
         serialize_with = "model::serialize_state"
     )]
     state: Option<State>,
+    /// REF-034 (#67 19825): the checkpoint's failing regions marked as text edges (each region's worst frame).
+    text_edge_regions: usize,
 }
 
 #[derive(Serialize)]
@@ -500,6 +655,28 @@ struct Ranked<'a> {
     step: Option<Step<'a>>,
     #[serde(flatten)]
     score: Score,
+}
+
+/// REF-034 (#67 19825): whether `score` is a worse frame for its region than `than`: a failure ahead of a pass, a
+/// failure that is not text edges ahead of one that is (so a real fault in the region stands out), then the
+/// larger score.
+fn worse(score: &Score, than: &Score) -> bool {
+    let rank = |score: &Score| (!score.passed, !score.text_edges);
+    rank(score)
+        .cmp(&rank(than))
+        .then(score.score.total_cmp(&than.score))
+        .is_gt()
+}
+
+/// What a finished session report found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Outcome {
+    pub passed: bool,
+    /// REF-034 (#67 19825): the failing regions marked as text edges, one per checkpoint and region.
+    pub text_edge_regions: usize,
+    /// REF-034 (#67 19825): for a failing report whose every failure is a text-edge region, those regions' names;
+    /// empty otherwise.
+    pub only_text_edges: Vec<String>,
 }
 
 fn rank(entries: &mut [Ranked<'_>]) {
@@ -637,6 +814,7 @@ impl<'a> Report<'a> {
                 reason: None,
                 waiting: None,
                 state: checkpoint.state.map(State::Loading),
+                text_edge_regions: 0,
             });
             for frame in model::reference_frames(&recording.frames, checkpoint)? {
                 if let Some(milestone) = recording
@@ -659,12 +837,18 @@ impl<'a> Report<'a> {
                     )
                     .into());
                 }
-                let (anchor, waiting) = if align.is_none_or(|align| align.event == Event::Action) {
+                let Clocked {
+                    anchor,
+                    waiting,
+                    early,
+                } = if align.is_none_or(|align| align.event == Event::Action) {
                     arrival_clock(recording, checkpoint, frame)
                 } else {
-                    (None, None)
+                    Clocked::default()
                 };
-                if let Some(step) = waiting {
+                // The run's frames are held for both: an early frame the run's arrival overtakes is compared with
+                // the last one too (Q-2574).
+                if let Some(step) = waiting.or(early) {
                     report.spans.insert((step, index));
                 }
                 report.pending.insert(report.samples.len());
@@ -677,6 +861,7 @@ impl<'a> Report<'a> {
                     best: None,
                     anchor,
                     waiting,
+                    early,
                 });
             }
         }
@@ -776,7 +961,8 @@ impl<'a> Report<'a> {
     /// REF-033 (Q-1746): the run drew its own first world or zone frame for the `arrive` step `step` at `tick`. The
     /// frames timed after the step now count from `tick`; the motion frames that wait for it are compared with the
     /// run's last frame before it (or, when the run drew none while waiting, with this one), and each such checkpoint
-    /// notes the span.
+    /// notes the span. Q-2574: with the step's `loading`, only the frames from it on wait; a frame before it that
+    /// the run has not reached on its own clock by now is compared with that last frame too, and noted.
     pub fn arrive(&mut self, step: usize, tick: u64) -> Result<()> {
         self.arrivals.insert(step, tick);
         let t = self.recording.steps.get(step).map_or(0.0, |step| step.t);
@@ -791,17 +977,30 @@ impl<'a> Report<'a> {
                     .is_some_and(|sample| sample.waiting == Some(step))
             })
             .collect();
+        let overtaken = self.overtaken(step, tick);
         let mut spans = BTreeMap::<usize, (f64, f64)>::new();
-        for id in waiting {
+        let mut early = BTreeMap::<usize, (f64, f64)>::new();
+        for id in waiting.into_iter().chain(overtaken.iter().copied()) {
             self.pending.remove(&id);
+            self.active.remove(&id);
             let sample = self.samples.get_mut(id).ok_or("missing waiting report sample")?;
+            let spans = if sample.early == Some(step) {
+                &mut early
+            } else {
+                &mut spans
+            };
             let span = spans
                 .entry(sample.checkpoint)
                 .or_insert((sample.frame.t, sample.frame.t));
             *span = (span.0.min(sample.frame.t), span.1.max(sample.frame.t));
             match &held {
                 Some(held) => {
-                    sample.range = Some(held.tick..=held.tick);
+                    // An overtaken frame already compared with run frames before the arrival keeps its best of them.
+                    let start = sample
+                        .range
+                        .as_ref()
+                        .map_or(held.tick, |range| (*range.start()).min(held.tick));
+                    sample.range = Some(start..=held.tick);
                     self.compare(
                         id,
                         held.tick,
@@ -819,16 +1018,45 @@ impl<'a> Report<'a> {
                 }
             }
         }
-        let what = match self.recording.steps.get(step).map(|step| &step.action) {
-            Some(model::Action::Arrive { what }) => what.name(),
-            _ => "world",
+        let (what, loading) = match self.recording.steps.get(step).map(|step| &step.action) {
+            Some(model::Action::Arrive { what, loading }) => (what.name(), *loading),
+            _ => ("world", None),
         };
-        for (checkpoint, (from, to)) in spans {
-            let (run_tick, compared) = match &held {
-                Some(held) => (held.tick, "the run's last frame before its own arrival"),
-                None => (tick, "the run's arrival frame, as it drew none while waiting"),
+        let (run_tick, compared) = match &held {
+            Some(held) => (held.tick, "the run's last frame before its own arrival"),
+            None => (tick, "the run's arrival frame, as it drew none while waiting"),
+        };
+        let run_time = run_tick as f64 / self.rate;
+        for checkpoint in spans.keys().chain(early.keys()).copied().collect::<BTreeSet<_>>() {
+            // Q-2574: the frames before the loading the run's arrival overtook, noted after the waiting ones.
+            let overtaken = early.get(&checkpoint).map(|(from, to)| {
+                format!(
+                    "recorded frames from {from} s to {to} s, before the loading at {} s, come after the run's own \
+                     arrival on the script's clock; compared with {compared}, at {run_time} s (Q-2574)",
+                    loading.unwrap_or(t)
+                )
+            });
+            let (from, to, note) = match spans.get(&checkpoint) {
+                Some(&(from, to)) => {
+                    let from_loading = loading.map_or_else(String::new, |loading| {
+                        format!(" from its loading at {loading} s (Q-2574)")
+                    });
+                    let note = format!(
+                        "recorded frames from {from} s to {to} s wait for the {what} arrival at {t} s (step {})\
+                         {from_loading}; compared with {compared}, at {run_time} s (Q-1746)",
+                        step + 1
+                    );
+                    let note = match overtaken {
+                        Some(overtaken) => format!("{note}; {overtaken}"),
+                        None => note,
+                    };
+                    (from, to, note)
+                }
+                None => {
+                    let &(from, to) = early.get(&checkpoint).ok_or("missing overtaken span")?;
+                    (from, to, overtaken.unwrap_or_default())
+                }
             };
-            let run_time = run_tick as f64 / self.rate;
             let entry = self
                 .checkpoints
                 .get_mut(checkpoint)
@@ -837,11 +1065,7 @@ impl<'a> Report<'a> {
                 recorded_from: from,
                 recorded_to: to,
                 run_time,
-                note: format!(
-                    "recorded frames from {from} s to {to} s wait for the {what} arrival at {t} s (step {}); \
-                     compared with {compared}, at {run_time} s (Q-1746)",
-                    step + 1
-                ),
+                note,
             });
         }
         // The run frames written for motion checkpoints follow the arrival too.
@@ -863,6 +1087,42 @@ impl<'a> Report<'a> {
             *range = start..=((shifted(end) + 1e-6).floor() as u64).max(start);
         }
         Ok(())
+    }
+
+    /// REF-033 (Q-2574): the frames before the `loading` of the `arrive` step `step` that the run, arriving at
+    /// `tick`, has not finished comparing on its own clock: not yet scheduled, due at or after `tick`, or compared
+    /// over a range that reaches it. Each is taken out of the schedule, to be compared with the run's last frame
+    /// before its arrival.
+    fn overtaken(&mut self, step: usize, tick: u64) -> BTreeSet<usize> {
+        let early = |id: usize| {
+            self.samples
+                .get(id)
+                .is_some_and(|sample| sample.early == Some(step))
+        };
+        let reaches = |id: usize| {
+            self.samples
+                .get(id)
+                .and_then(|sample| sample.range.as_ref())
+                .is_some_and(|range| *range.end() >= tick)
+        };
+        let mut overtaken: BTreeSet<usize> = self
+            .pending
+            .iter()
+            .copied()
+            .chain(self.active.iter().copied().filter(|&id| reaches(id)))
+            .filter(|&id| early(id))
+            .collect();
+        for (_, ids) in self.due.range_mut(tick..) {
+            ids.retain(|&id| {
+                if early(id) {
+                    overtaken.insert(id);
+                    return false;
+                }
+                true
+            });
+        }
+        self.due.retain(|_, ids| !ids.is_empty());
+        overtaken
     }
 
     /// REF-014 (Q-1920): the run shows the loading screen the mark of `checkpoint` holds its state on: its frames
@@ -1097,9 +1357,14 @@ impl<'a> Report<'a> {
         Ok(false)
     }
 
-    pub fn finish(mut self, notes: &[String], interruption: Option<&str>) -> Result<bool> {
+    /// Writes each checkpoint's `scores.json` and the `summary.json`, prints each failing region, and returns what
+    /// the report found. REF-034 (#67 19825): a region failing on its text's letter edges stays failing, marked and
+    /// counted apart.
+    pub fn finish(mut self, notes: &[String], interruption: Option<&str>) -> Result<Outcome> {
         let mut largest = vec![];
         let mut passed = self.pending.is_empty() && !self.has_scheduled_frames() && interruption.is_none();
+        // #67 19825: whether anything but a text-edge region fails the report.
+        let mut other_failure = !passed;
         for checkpoint in &mut self.checkpoints {
             checkpoint
                 .frames
@@ -1116,17 +1381,21 @@ impl<'a> Report<'a> {
             for frame in &checkpoint.frames {
                 compared |= frame.total.pixels > 0;
                 failed |= !frame.total.passed || frame.regions.values().any(|score| !score.passed);
+                other_failure |= !frame.total.passed && !frame.total.text_edges;
                 for (region, score) in &frame.regions {
                     let entry = worst
                         .entry(region.clone())
                         .or_insert((&frame.file, score.clone()));
-                    if (entry.1.passed && !score.passed)
-                        || (entry.1.passed == score.passed && score.score > entry.1.score)
-                    {
+                    if worse(score, &entry.1) {
                         *entry = (&frame.file, score.clone());
                     }
                 }
             }
+            other_failure |= unresolved
+                || worst
+                    .values()
+                    .any(|(_, score)| !score.passed && !score.text_edges);
+            checkpoint.text_edge_regions = worst.values().filter(|(_, score)| score.text_edges).count();
             checkpoint.reason = if unresolved {
                 Some("replay ended before all aligned frames were compared")
             } else if !compared && checkpoint.frames.is_empty() && !checkpoint.skipped_frames.is_empty() {
@@ -1163,6 +1432,11 @@ impl<'a> Report<'a> {
                 .score
                 .failure
                 .map_or_else(String::new, |failure| format!(" {failure}"));
+            let failure = if entry.score.text_edges {
+                format!("{failure} (text edges)")
+            } else {
+                failure
+            };
             println!(
                 "FAIL {} / {} / {}{failure} score {:.6} after {step}",
                 self.recording.manifest.name(),
@@ -1171,6 +1445,22 @@ impl<'a> Report<'a> {
                 entry.score.score
             );
         }
+        let text_edges: Vec<_> = largest.iter().filter(|entry| entry.score.text_edges).collect();
+        let only_text_edges = !passed && !other_failure && !text_edges.is_empty();
+        let outcome = Outcome {
+            passed,
+            text_edge_regions: text_edges.len(),
+            only_text_edges: if only_text_edges {
+                text_edges
+                    .iter()
+                    .map(|entry| entry.region.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            } else {
+                vec![]
+            },
+        };
         json(
             &self.out.join("summary.json"),
             &serde_json::json!({
@@ -1180,20 +1470,31 @@ impl<'a> Report<'a> {
                 "tolerance": self.tolerance,
                 "checkpoints": self.checkpoints,
                 "largest_differences": largest,
+                "text_edge_regions": outcome.text_edge_regions,
+                "only_text_edges": only_text_edges,
             }),
         )?;
-        Ok(passed)
+        Ok(outcome)
     }
+}
+
+/// REF-033 and REF-034 (Q-1746, Q-2574): where a recorded frame's run frame is found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Clocked {
+    /// The `arrive` step the frame's time counts from.
+    anchor: Option<usize>,
+    /// The `arrive` step a motion frame waits for.
+    waiting: Option<usize>,
+    /// The `arrive` step whose `loading` a motion frame comes before (Q-2574).
+    early: Option<usize>,
 }
 
 /// REF-033 and REF-034 (Q-1746): for a frame on the session's clock, the `arrive` step its time counts from (the
 /// last one after its checkpoint's step and at or before its time), or, for a motion frame before an arrival its
-/// checkpoint spans, the `arrive` step it waits for.
-fn arrival_clock(
-    recording: &Recording,
-    checkpoint: &Checkpoint,
-    frame: &Frame,
-) -> (Option<usize>, Option<usize>) {
+/// checkpoint spans, the `arrive` step it waits for. Q-2574: a motion frame before that step's `loading` waits for
+/// nothing: its time counts as a frame's before the arrival does, on the script's clock, and the step is its
+/// `early` one.
+fn arrival_clock(recording: &Recording, checkpoint: &Checkpoint, frame: &Frame) -> Clocked {
     // REF-030 (Q-1847): a still is sampled at its row's `t`; its `settle` adds no delay.
     let time = match checkpoint.kind {
         Kind::Still => checkpoint.t,
@@ -1205,18 +1506,34 @@ fn arrival_clock(
         .enumerate()
         .filter(|(_, step)| matches!(step.action, model::Action::Arrive { .. }));
     let end = checkpoint.t + checkpoint.settle;
+    let mut early = None;
     if checkpoint.kind == Kind::Motion
-        && let Some((step, _)) = arrives
+        && let Some((step, arrive)) = arrives
             .clone()
             .find(|(_, step)| time < step.t && checkpoint.t < step.t && step.t <= end)
     {
-        return (None, Some(step));
+        match arrive.action {
+            model::Action::Arrive {
+                loading: Some(loading),
+                ..
+            } if time < loading => early = Some(step),
+            _ => {
+                return Clocked {
+                    waiting: Some(step),
+                    ..Clocked::default()
+                };
+            }
+        }
     }
     let anchor = arrives
         .rev()
         .find(|&(index, step)| checkpoint.cause.is_none_or(|cause| index > cause) && step.t <= time)
         .map(|(index, _)| index);
-    (anchor, None)
+    Clocked {
+        anchor,
+        waiting: None,
+        early,
+    }
 }
 
 fn alignment(
@@ -1466,7 +1783,10 @@ mod tests {
         let reference = model::reference_frames(&recording.frames, checkpoint).unwrap();
         assert_eq!(reference.len(), 1);
         assert_eq!(reference[0].file, "frames/frame-00010.png");
-        assert_eq!(arrival_clock(&recording, checkpoint, &reference[0]), (None, None));
+        assert_eq!(
+            arrival_clock(&recording, checkpoint, &reference[0]),
+            Clocked::default()
+        );
         assert_eq!(
             alignment(checkpoint, &reference[0], None, 0, 0.0, 20.0).unwrap(),
             10..=10
@@ -1699,7 +2019,7 @@ mod tests {
                     report.frame(tick, run).unwrap();
                 }
             }
-            assert!(report.finish(&[], None).unwrap());
+            assert!(report.finish(&[], None).unwrap().passed);
             let summary: serde_json::Value =
                 serde_json::from_slice(&fs::read(out.path().join("summary.json")).unwrap()).unwrap();
             let checkpoints = summary["checkpoints"].as_array().unwrap().clone();
@@ -1752,6 +2072,190 @@ mod tests {
         assert!(note.contains("the run's arrival frame"), "{note}");
     }
 
+    /// Q-2574: a synthetic session whose motion checkpoint runs from a Start press at 1 s across a world arrival at
+    /// 3 s, with the frames the recording shows of it (every one black), and the arrival's `loading` at 2 s when
+    /// `loading`. Replayed with the press played at tick 21 and the run's own arrival at tick `arrival`, it gives
+    /// each checkpoint's summary and its (recorded time, run time) pairs.
+    fn q2574_replay(loading: bool, arrival: u64) -> (Vec<serde_json::Value>, Vec<Vec<(f64, f64)>>) {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        fs::create_dir_all(dir.join("frames")).unwrap();
+        fs::write(
+            dir.join("capture.toml"),
+            "id = \"synthetic\"\nkind = \"session\"\n[session]\nrate = 20\nsteps = \"steps.toml\"\n\
+             video = \"frames/frame-%05d.png\"\n[session.start]\n\
+             character = { race = 1, class = 1, level = 1, zone = 1, position = [5, 0, 5], heading = 0 }\n",
+        )
+        .unwrap();
+        let loading = if loading { "loading = 2.0\n" } else { "" };
+        fs::write(
+            dir.join("steps.toml"),
+            format!(
+                "[[step]]\nt = 1.0\naction = 'key'\nname = 'Return'\n\
+                 [[step]]\nt = 1.0\naction = 'mark'\nname = 'entry'\nkind = 'motion'\nsettle = 3.0\n\
+                 [[step]]\nt = 3.0\naction = 'arrive'\nwhat = 'world'\n{loading}\
+                 [[step]]\nt = 4.5\naction = 'mark'\nname = 'after'\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("checkpoints.csv"),
+            "name,t,frame,kind,settle,draw_rate\nentry,1.0,20,motion,3.0,20\nafter,4.5,90,still,0,20\n",
+        )
+        .unwrap();
+        let mut csv = String::from("file,t\n");
+        // The frames fed in: the motion checkpoint's from 1 s to 4 s, then the still's at 4.5 s.
+        let fed: [&[f64]; 2] = [&[1.0, 1.5, 1.9, 2.0, 2.5, 3.0, 3.5, 4.0], &[4.5]];
+        for &t in fed.iter().copied().flatten() {
+            let file = format!("frames/frame-{:05}.png", (t * 20.0_f64).round() as u32);
+            csv += &format!("{file},{t}\n");
+            image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 0, 255]))
+                .save(dir.join(file))
+                .unwrap();
+        }
+        fs::write(dir.join("frames.csv"), csv).unwrap();
+        fs::write(dir.join("traffic.csv"), "t,direction,message,fields,bundled\n").unwrap();
+        let recording = Recording::read(dir, false).unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let mut report = Report::new(&recording, out.path()).unwrap();
+        for tick in 0..120 {
+            if tick == 21 {
+                report.action(0, tick);
+            }
+            if tick == arrival {
+                report.arrive(2, tick).unwrap();
+            }
+            if report.observe("world", &[], tick).unwrap() {
+                let image = RgbaImage {
+                    width: 4,
+                    height: 2,
+                    rgba: [0, 0, 0, 255].repeat(8),
+                };
+                let run = Run {
+                    image: &image,
+                    categories: None,
+                    windows: &[],
+                    drawn: None,
+                };
+                report.frame(tick, run).unwrap();
+            }
+        }
+        assert!(report.finish(&[], None).unwrap().passed);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.path().join("summary.json")).unwrap()).unwrap();
+        let checkpoints = summary["checkpoints"].as_array().unwrap().clone();
+        // Each compared frame's run time, in frame order, paired with the recorded time fed in for it.
+        let times = checkpoints
+            .iter()
+            .zip(fed)
+            .map(|(checkpoint, recorded)| {
+                let frames = checkpoint["frames"].as_array().unwrap();
+                assert_eq!(frames.len(), recorded.len(), "{checkpoint}");
+                recorded
+                    .iter()
+                    .zip(frames)
+                    .map(|(&t, frame)| (t, (frame["run_time"].as_f64().unwrap() * 1e6).round() / 1e6))
+                    .collect()
+            })
+            .collect();
+        (checkpoints, times)
+    }
+
+    /// REF-033 (Q-2574): in a motion checkpoint across an `arrive` step with `loading`, the recorded frames before the
+    /// loading are compared with the run's frames at the same time on the script's clock (the press's tick on), those
+    /// from the loading to the arrival with the run's last frame before its own arrival, and those after it on the
+    /// aligned clock, as before. Without `loading` every frame before the arrival waits (Q-1746).
+    #[test]
+    fn q2574_motion_frames_before_the_loading_follow_the_scripts_clock() {
+        // The run arrives late, at tick 70 (3.5 s): its last frame before that is tick 69.
+        let (checkpoints, times) = q2574_replay(true, 70);
+        assert_eq!(
+            times[0],
+            [
+                (1.0, 1.05),
+                (1.5, 1.55),
+                (1.9, 1.95),
+                (2.0, 3.45),
+                (2.5, 3.45),
+                (3.0, 3.5),
+                (3.5, 4.0),
+                (4.0, 4.5)
+            ]
+        );
+        assert_eq!(times[1], [(4.5, 5.0)]);
+        let waiting = &checkpoints[0]["waiting"];
+        assert_eq!(
+            (waiting["recorded_from"].as_f64(), waiting["recorded_to"].as_f64()),
+            (Some(2.0), Some(2.5)),
+            "{waiting}"
+        );
+        assert_eq!(waiting["run_time"].as_f64(), Some(3.45));
+        let note = waiting["note"].as_str().unwrap();
+        assert!(
+            note.contains(
+                "from 2 s to 2.5 s wait for the world arrival at 3 s (step 3) from its loading at 2 s (Q-2574)"
+            ),
+            "{note}"
+        );
+        assert!(!note.contains("before the loading"), "{note}");
+
+        // Without `loading`, the same run compares every frame before the arrival with its last one (Q-1746).
+        let (checkpoints, times) = q2574_replay(false, 70);
+        assert_eq!(
+            times[0],
+            [
+                (1.0, 3.45),
+                (1.5, 3.45),
+                (1.9, 3.45),
+                (2.0, 3.45),
+                (2.5, 3.45),
+                (3.0, 3.5),
+                (3.5, 4.0),
+                (4.0, 4.5)
+            ]
+        );
+        assert_eq!(checkpoints[0]["waiting"]["recorded_from"].as_f64(), Some(1.0));
+    }
+
+    /// REF-033 (Q-2574): a run that arrives before the recording's loading compares the frames before the loading it
+    /// had not reached on the script's clock, like the waiting ones, with its last frame before its arrival, and
+    /// notes them; a frame it had reached keeps its own time.
+    #[test]
+    fn q2574_frames_before_the_loading_are_held_at_an_earlier_run_arrival() {
+        // The run arrives at tick 30 (1.5 s): its last frame before that is tick 29.
+        let (checkpoints, times) = q2574_replay(true, 30);
+        assert_eq!(
+            times[0],
+            [
+                (1.0, 1.05),
+                (1.5, 1.45),
+                (1.9, 1.45),
+                (2.0, 1.45),
+                (2.5, 1.45),
+                (3.0, 1.5),
+                (3.5, 2.0),
+                (4.0, 2.5)
+            ]
+        );
+        assert_eq!(times[1], [(4.5, 3.0)]);
+        let waiting = &checkpoints[0]["waiting"];
+        assert_eq!(
+            (waiting["recorded_from"].as_f64(), waiting["recorded_to"].as_f64()),
+            (Some(2.0), Some(2.5)),
+            "{waiting}"
+        );
+        let note = waiting["note"].as_str().unwrap();
+        assert!(
+            note.contains(
+                "recorded frames from 1.5 s to 1.9 s, before the loading at 2 s, come after the run's own arrival \
+                 on the script's clock; compared with the run's last frame before its own arrival, at 1.45 s \
+                 (Q-2574)"
+            ),
+            "{note}"
+        );
+    }
+
     fn q1767_window() -> Vec<Window> {
         vec![Window {
             name: "panel".into(),
@@ -1798,7 +2302,7 @@ mod tests {
                 report.frame(tick, run)?;
             }
         }
-        let passed = report.finish(&[], None)?;
+        let passed = report.finish(&[], None)?.passed;
         Ok((
             passed,
             serde_json::from_slice(&fs::read(out.path().join("rest/scores.json"))?)?,
@@ -2281,7 +2785,7 @@ mod tests {
                     report.frame(tick, run)?;
                 }
             }
-            report.finish(&[], None)
+            Ok(report.finish(&[], None)?.passed)
         };
         assert!(replay()?);
         let mut reference = image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 0, 255]));
@@ -2449,6 +2953,253 @@ mod tests {
         let (passed, scores) = replay_rest(&recording, &q1767_black(), &bag)?;
         assert!(passed, "{scores}");
         check(&scores);
+        Ok(())
+    }
+
+    /// The text-edge tests' 200 by 10 frame, one colour.
+    fn text_edge_frame() -> RgbaImage {
+        q2044_frame(200, 10)
+    }
+
+    /// Two windows side by side, each drawn over all of its 1000 pixels: `strip`, [0, 0, 100, 10], with one glyph
+    /// over [10, 2, 15, 8], and `bar`, [100, 0, 200, 10], with no text.
+    fn text_edge_windows() -> (Vec<Window>, DrawnWindows) {
+        let windows = vec![
+            Window {
+                name: "strip".into(),
+                rect: [0, 0, 100, 10],
+            },
+            Window {
+                name: "bar".into(),
+                rect: [100, 0, 200, 10],
+            },
+        ];
+        let drawn = DrawnWindows {
+            windows: vec![
+                DrawnWindow::from_mask("strip", [0, 0, 100, 10], (200, 10), |_, _| true)
+                    .with_glyphs(vec![[10, 2, 15, 8]]),
+                DrawnWindow::from_mask("bar", [100, 0, 200, 10], (200, 10), |_, _| true),
+            ],
+        };
+        (windows, drawn)
+    }
+
+    /// The 11 pixels just outside the glyph's left and right edges, one pixel from it: 0.011 of `strip`.
+    fn letter_edges() -> Vec<(usize, usize)> {
+        (2..8).map(|y| (9, y)).chain((2..7).map(|y| (15, y))).collect()
+    }
+
+    /// `image` with the red channel of each pixel of `at` raised by 20, past TST-010's channel threshold of 8.
+    fn text_edge_changed(image: &RgbaImage, at: &[(usize, usize)]) -> RgbaImage {
+        let mut changed = image.clone();
+        for &(x, y) in at {
+            changed.rgba[(y * image.width as usize + x) * 4] += 20;
+        }
+        changed
+    }
+
+    /// The run's frame `run` scored against [`text_edge_frame`] with [`text_edge_windows`] open.
+    fn text_edge_score(run: &RgbaImage, drawn: &DrawnWindows) -> (Score, BTreeMap<String, Score>) {
+        let (windows, _) = text_edge_windows();
+        score(
+            &text_edge_frame(),
+            run,
+            None,
+            &windows,
+            2,
+            Some(drawn),
+            &Tolerance::default(),
+        )
+        .unwrap()
+    }
+
+    /// REF-034 (#67 19825): a window region whose every failing pixel lies one pixel from a glyph its window drew,
+    /// at a score of 0.011, stays failing and is marked `text_edges`; the same failure without the glyphs is not.
+    #[test]
+    fn ref_034_a_window_failing_on_its_glyph_edges_is_marked_text_edges() {
+        let (_, drawn) = text_edge_windows();
+        let run = text_edge_changed(&text_edge_frame(), &letter_edges());
+        let (total, regions) = text_edge_score(&run, &drawn);
+        let strip = &regions["strip"];
+        assert!((strip.score - 0.011).abs() < 1e-9, "{}", strip.score);
+        assert!(!strip.passed);
+        assert!(strip.text_edges);
+        assert_eq!(serde_json::to_value(strip).unwrap()["text_edges"], true);
+        let bar = &regions["bar"];
+        assert!(bar.passed && !bar.text_edges);
+        assert!(serde_json::to_value(bar).unwrap().get("text_edges").is_none());
+        // The whole frame passes: 11 of its 2000 pixels.
+        assert!(total.passed && !total.text_edges);
+
+        let mut plain = drawn.clone();
+        plain.windows[0].glyphs.clear();
+        let (_, regions) = text_edge_score(&run, &plain);
+        assert!(!regions["strip"].passed && !regions["strip"].text_edges);
+    }
+
+    /// REF-034 (#67 19825): the same letter-edge failure with one failing pixel away from the text is not marked.
+    #[test]
+    fn ref_034_one_failing_pixel_away_from_text_leaves_the_region_unmarked() {
+        let (_, drawn) = text_edge_windows();
+        let mut at = letter_edges();
+        at.push((60, 5));
+        let (_, regions) = text_edge_score(&text_edge_changed(&text_edge_frame(), &at), &drawn);
+        let strip = &regions["strip"];
+        assert!((strip.score - 0.012).abs() < 1e-9, "{}", strip.score);
+        assert!(!strip.passed && !strip.text_edges);
+    }
+
+    /// REF-034 (#67 19825): a failure on the glyph's edges alone above `TEXT_EDGE_MAX` (0.026 of the region) is not
+    /// marked.
+    #[test]
+    fn ref_034_a_letter_edge_failure_above_text_edge_max_is_not_marked() {
+        let (_, drawn) = text_edge_windows();
+        let ring: Vec<_> = (9..16)
+            .flat_map(|x| [(x, 1), (x, 8)])
+            .chain((2..8).flat_map(|y| [(9, y), (15, y)]))
+            .collect();
+        assert_eq!(ring.len(), 26);
+        let (_, regions) = text_edge_score(&text_edge_changed(&text_edge_frame(), &ring), &drawn);
+        let strip = &regions["strip"];
+        assert!((strip.score - 0.026).abs() < 1e-9, "{}", strip.score);
+        assert!(strip.score > TEXT_EDGE_MAX);
+        assert!(!strip.passed && !strip.text_edges);
+    }
+
+    /// REF-034 (#67 19825): a passing region is never marked, though its few failing pixels are all letter edges.
+    #[test]
+    fn ref_034_a_passing_region_is_never_marked_text_edges() {
+        let (_, drawn) = text_edge_windows();
+        let edges = letter_edges();
+        let (total, regions) = text_edge_score(&text_edge_changed(&text_edge_frame(), &edges[..5]), &drawn);
+        assert!(regions["strip"].passed && !regions["strip"].text_edges);
+        assert!(total.passed && !total.text_edges);
+        let (_, regions) = text_edge_score(&text_edge_frame(), &drawn);
+        assert!(regions.values().all(|region| region.passed && !region.text_edges));
+    }
+
+    /// REF-034 (#67 19825): a tint over the whole window, inside the channel threshold but past the mean, with the
+    /// letter-edge failure on top, is a real fault: the region without the letter-edge pixels still fails, so it is
+    /// not marked.
+    #[test]
+    fn ref_034_a_tint_past_the_mean_with_letter_edges_is_not_marked() {
+        let (_, drawn) = text_edge_windows();
+        let mut run = text_edge_frame();
+        for (index, pixel) in run.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if index % 200 < 100 {
+                pixel[1] += 3;
+            }
+        }
+        let (_, regions) = text_edge_score(&text_edge_changed(&run, &letter_edges()), &drawn);
+        let strip = &regions["strip"];
+        assert!(
+            strip.score <= TEXT_EDGE_MAX && strip.mean[1] > 2.0,
+            "{:?}",
+            strip.mean
+        );
+        assert!(!strip.passed && !strip.text_edges);
+    }
+
+    /// Replays the `rest` still of `recording` with the run showing `image` and [`text_edge_windows`] at every
+    /// tick, and returns what the report found, the checkpoint's `scores.json` and the `summary.json`.
+    fn replay_text_edges(
+        recording: &Recording,
+        image: &RgbaImage,
+    ) -> Result<(Outcome, serde_json::Value, serde_json::Value)> {
+        let (windows, drawn) = text_edge_windows();
+        let out = tempfile::tempdir()?;
+        let mut report = Report::new(recording, out.path())?;
+        for tick in 0..12 {
+            if report.observe("world", &windows, tick)? {
+                let run = Run {
+                    image,
+                    categories: None,
+                    windows: &windows,
+                    drawn: Some(&drawn),
+                };
+                report.frame(tick, run)?;
+            }
+        }
+        let outcome = report.finish(&[], None)?;
+        let read = |file: &str| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&fs::read(out.path().join(file))?)?)
+        };
+        Ok((outcome, read("rest/scores.json")?, read("summary.json")?))
+    }
+
+    /// REF-034 (#67 19825): through the report, a letter-edge failure keeps its region and the checkpoint failing,
+    /// marks the region `text_edges` in `scores.json` and the summary, and is counted apart: the summary counts the
+    /// text-edge regions and says when they are the only failures. A real fault in another window is not counted
+    /// with them, and ends "only text edges".
+    #[test]
+    fn ref_034_report_marks_text_edge_regions_and_counts_them_apart() -> Result<()> {
+        let (folder, recording) = q1767_session("")?;
+        let reference = text_edge_frame();
+        image::RgbaImage::from_raw(200, 10, reference.rgba.clone())
+            .ok_or("synthetic frame")?
+            .save(folder.path().join("frames/frame-00010.png"))?;
+
+        let (outcome, scores, summary) =
+            replay_text_edges(&recording, &text_edge_changed(&reference, &letter_edges()))?;
+        assert_eq!(
+            outcome,
+            Outcome {
+                passed: false,
+                text_edge_regions: 1,
+                only_text_edges: vec!["strip".into()],
+            }
+        );
+        assert_eq!(scores["status"], "failed", "{scores}");
+        assert_eq!(scores["text_edge_regions"], 1, "{scores}");
+        let strip = &scores["frames"][0]["regions"]["strip"];
+        assert_eq!(strip["passed"], false, "{scores}");
+        assert_eq!(strip["text_edges"], true, "{scores}");
+        assert!(
+            scores["frames"][0]["regions"]["bar"].get("text_edges").is_none(),
+            "{scores}"
+        );
+        assert_eq!(summary["passed"], false, "{summary}");
+        assert_eq!(summary["text_edge_regions"], 1, "{summary}");
+        assert_eq!(summary["only_text_edges"], true, "{summary}");
+        let largest = summary["largest_differences"].as_array().unwrap();
+        let entry = largest.iter().find(|entry| entry["region"] == "strip").unwrap();
+        assert_eq!(entry["passed"], false, "{summary}");
+        assert_eq!(entry["text_edges"], true, "{summary}");
+
+        // A real fault in `bar`: a green tint of 3 over it, inside the channel threshold but past the mean, which
+        // leaves the frame's total passing, so only the region tells the report it is not text edges alone.
+        let mut tinted = reference.clone();
+        for (index, pixel) in tinted.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if index % 200 >= 100 {
+                pixel[1] += 3;
+            }
+        }
+        let (outcome, scores, summary) =
+            replay_text_edges(&recording, &text_edge_changed(&tinted, &letter_edges()))?;
+        assert_eq!(scores["frames"][0]["total"]["passed"], true, "{scores}");
+        assert_eq!(
+            outcome,
+            Outcome {
+                passed: false,
+                text_edge_regions: 1,
+                only_text_edges: vec![],
+            }
+        );
+        assert_eq!(scores["frames"][0]["regions"]["bar"]["passed"], false, "{scores}");
+        assert_eq!(scores["text_edge_regions"], 1, "{scores}");
+        assert_eq!(summary["text_edge_regions"], 1, "{summary}");
+        assert_eq!(summary["only_text_edges"], false, "{summary}");
+
+        let (outcome, _, summary) = replay_text_edges(&recording, &reference)?;
+        assert_eq!(
+            outcome,
+            Outcome {
+                passed: true,
+                ..Outcome::default()
+            }
+        );
+        assert_eq!(summary["text_edge_regions"], 0, "{summary}");
+        assert_eq!(summary["only_text_edges"], false, "{summary}");
         Ok(())
     }
 }

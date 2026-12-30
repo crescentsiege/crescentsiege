@@ -3107,7 +3107,7 @@ fn due_inputs<'s>(
 ) -> Result<Vec<Due<'s>>> {
     let mut due = Vec::new();
     while let Some(&(index, step)) = steps.peek() {
-        if let Action::Arrive { what } = step.action {
+        if let Action::Arrive { what, .. } = step.action {
             // REF-033 (Q-1746): what follows waits for the run's own arrival, for at most the bound.
             if clock.settled(index) {
                 steps.next();

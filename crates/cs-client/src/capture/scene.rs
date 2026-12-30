@@ -892,6 +892,10 @@ impl Scene {
         // ENG-012 (Q-1655): the scene's update (F6); the draw only draws.
         scene.update(self.size, assets, step, self.video)?;
         self.select_undrawn += step;
+        // GST-141: this host steps the chosen clip and reports it every frame the scene shows, so a hand-over started
+        // from here on waits for the clip to end (ANI-005) instead of taking it as ended. Every host of this scene, the
+        // app and a replay as well as a capture, follows it.
+        front.follow_chosen_clip(true);
         front.report_chosen_clip(clip_ended);
         Ok(true)
     }

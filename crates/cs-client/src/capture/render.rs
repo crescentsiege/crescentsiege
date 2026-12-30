@@ -21,7 +21,7 @@ use cs_render::{
 };
 use cs_ui::{
     controls::DrawnTextLine,
-    draw::{UiDrawList, UiQuad},
+    draw::{UiDrawList, UiQuad, UiTexture},
 };
 
 use toml::Value;
@@ -84,6 +84,9 @@ pub(super) struct DrawnWindow {
     clip: [usize; 4],
     /// Row-major over `clip`: whether the window drew the pixel.
     drawn: Vec<bool>,
+    /// The frame pixels each text glyph quad among the window's own quads covers: left, top, right, bottom, the
+    /// quad's rectangle rounded out to whole pixels ([`glyph_rects`]). A session report tells letter edges by them.
+    pub glyphs: Vec<[i32; 4]>,
 }
 
 impl DrawnWindow {
@@ -116,7 +119,15 @@ impl DrawnWindow {
             rect,
             clip,
             drawn,
+            glyphs: Vec::new(),
         }
+    }
+
+    /// The window with the text glyphs it drew, as [`glyph_rects`] gives them.
+    #[must_use]
+    pub fn with_glyphs(mut self, glyphs: Vec<[i32; 4]>) -> Self {
+        self.glyphs = glyphs;
+        self
     }
 
     /// Q-2044: a window drawn from a mask over its rectangle (for synthetic frames).
@@ -463,18 +474,31 @@ impl Renderer {
                 drawn.push(DrawnWindow::from_renders(name, rect, size, None));
                 continue;
             }
+            let glyphs = glyph_rects(&quads);
             let (black, white) = draw_alone(&mut self.ui, &mut self.output, self.size, quads, |id| {
                 ui_texture(&self.scene, &self.textures, preview, animation_time, id)
             })?;
-            drawn.push(DrawnWindow::from_renders(
-                name,
-                rect,
-                size,
-                Some((&black, &white)),
-            ));
+            drawn.push(
+                DrawnWindow::from_renders(name, rect, size, Some((&black, &white))).with_glyphs(glyphs),
+            );
         }
         Ok(DrawnWindows { windows: drawn })
     }
+}
+
+/// The frame pixels each glyph-atlas quad of `quads` covers (the text a window drew): its rectangle rounded out to
+/// whole pixels, left, top, right, bottom. Quads of any other texture, and empty ones, give none.
+fn glyph_rects(quads: &[UiQuad]) -> Vec<[i32; 4]> {
+    quads
+        .iter()
+        .filter(|quad| matches!(quad.texture, UiTexture::GlyphAtlas(_)))
+        .filter_map(|quad| {
+            let [left, top, right, bottom] = quad.rect;
+            let [left, top] = [left.floor() as i32, top.floor() as i32];
+            let [right, bottom] = [right.ceil() as i32, bottom.ceil() as i32];
+            (left < right && top < bottom).then_some([left, top, right, bottom])
+        })
+        .collect()
 }
 
 /// Q-2044: `quads` drawn alone, over black and then over white, read back.
@@ -635,7 +659,7 @@ fn splash(
 
 #[cfg(test)]
 mod tests {
-    use cs_ui::draw::{UiFilter, UiTexture};
+    use cs_ui::draw::UiFilter;
 
     use super::*;
 
@@ -700,6 +724,28 @@ mod tests {
         let window = DrawnWindow::from_renders("bag".into(), [0, 0, 8, 2], (8, 2), Some((&black, &white)));
         let row: Vec<_> = (0..8).map(|x| window.drew(x, 1)).collect();
         assert_eq!(row, [false, false, false, false, true, true, true, true]);
+    }
+
+    /// REF-034 (#67 19825): a window's text glyphs are its glyph-atlas quads, each rounded out to the whole pixels it
+    /// touches; images, solid quads and empty glyphs are not text.
+    #[test]
+    fn ref_034_a_windows_glyphs_are_its_glyph_atlas_quads_in_whole_pixels() {
+        let glyph = |rect| UiQuad {
+            texture: UiTexture::GlyphAtlas(cs_ui::draw::GlyphAtlasId(1)),
+            ..solid(rect, 0xff_ff_ff_ff)
+        };
+        let image = UiQuad {
+            texture: UiTexture::Asset("ui/panel.dxt".into()),
+            ..solid([0.0, 0.0, 20.0, 20.0], 0xff_ff_ff_ff)
+        };
+        let quads = [
+            solid([0.0, 0.0, 40.0, 20.0], 0xff_20_20_20),
+            image,
+            glyph([10.25, 2.0, 15.5, 8.75]),
+            glyph([16.0, 2.0, 16.0, 8.0]),
+            glyph([-1.5, 3.0, 2.0, 4.0]),
+        ];
+        assert_eq!(glyph_rects(&quads), [[10, 2, 16, 9], [-2, 3, 2, 4]]);
     }
 
     /// Q-2046: the opacity is taken in the least opaque channel, and exactly 0.5 counts as the window's.

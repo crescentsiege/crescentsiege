@@ -7,7 +7,7 @@ use cs_storage::moderation as m;
 use cs_storage::world::WorldRequest;
 
 use super::war_command::seed_clan;
-use super::war_life::{WARS, admin, gm_seen, in_zone, next, stored, war_content};
+use super::war_life::{WARS, admin, gm_seen, in_zone, is_notice, next, stored, war_content};
 use super::*;
 
 const COMMAND_WARS: &str = r#"
@@ -404,5 +404,100 @@ async fn war_115_051_an_objective_owner_set_twice_sends_both_changes() {
         let crossings = stored(&world, 7).await.progress.crossings;
         assert_eq!(crossings.get(&3), (owner != 0).then_some(&owner), "{crossings:?}");
     }
+    world.end().await;
+}
+
+/// The war of the replay opening hook's tests: zone 2, a timer in slot 3 shown in zones 1 and 2,
+/// the `opened` notice, zone 1 cleared on opening, and no `max_minutes` of its own.
+const UNTIMED_WAR: &str = r#"
+[[war]]
+id = 7
+name = "war.example"
+zones = [2]
+clear_on_open = [1]
+timer = { kind = 1, slot = 3, zones = [1, 2] }
+notices = { opened = "war.test.opened" }
+"#;
+
+/// REF-020A (Q-2575), WAR-011: `open_war_for_test` with a `max_minutes` of 120 runs the server's
+/// own opening of a war with no `max_minutes`: the player in the `clear_on_open` zone is sent
+/// home, and every player gets `WarState` open with 7,200 s left, the `opened` notice and the
+/// timer with the same time left; the stored instance ends 120 minutes after it opened.
+#[tokio::test]
+async fn ref_020a_q2575_the_open_war_hook_opens_with_the_given_max_minutes() {
+    let _timed = Timed::start("ref_020a_q2575_hook_minutes");
+    let world = World::start(war_content(UNTIMED_WAR)).await;
+    let homebound = world.player(in_zone("Homebound", 1, 19.0, 4.0)).await;
+    let scout = world
+        .player(Seed {
+            nation: 2,
+            ..Seed::new("Scout")
+        })
+        .await;
+    let (mut home, _, _) = world.join("Homebound", homebound).await;
+    let (mut other, _, _) = world.join("Scout", scout).await;
+    world
+        .server()
+        .open_war_for_test(WORLD, 7, Some(120))
+        .await
+        .unwrap();
+    // WAR-005: the nation-1 player in zone 1 goes to its nation's home before the state arrives.
+    let teleport = next(&mut home, |m| matches!(m, S::Teleport(_))).await;
+    assert!(
+        matches!(&teleport, S::Teleport(t) if t.position[0] == 20.0 && t.position[2] == 4.0),
+        "{teleport:?}"
+    );
+    for bot in [&mut home, &mut other] {
+        let S::WarState(state) = next(bot, |m| matches!(m, S::WarState(_))).await else {
+            unreachable!()
+        };
+        assert_eq!(
+            (state.war, state.state, state.zones.as_slice(), state.seconds),
+            (7, p::WarPhase::Open, &[2][..], Some(7200))
+        );
+        next(bot, |m| is_notice(m, "war.test.opened")).await;
+        let S::Timer(timer) = next(bot, |m| matches!(m, S::Timer(_))).await else {
+            unreachable!()
+        };
+        assert_eq!((timer.slot, timer.kind, timer.seconds), (3, 1, Some(7200)));
+    }
+    let row = stored(&world, 7).await;
+    assert_eq!(row.state, cs_storage::WarPhase::Open);
+    assert_eq!(row.scheduled_end, Some(row.opened + 7200));
+    // WAR-010: the open war holds its zone, so a second opening is refused.
+    assert_eq!(
+        world.server().open_war_for_test(WORLD, 7, None).await,
+        Err("busy".into())
+    );
+    assert_eq!(
+        world.server().open_war_for_test(WORLD, 4, None).await,
+        Err("not_found".into())
+    );
+    drop((home, other));
+    world.end().await;
+}
+
+/// REF-020A (Q-2575), WAR-011: `open_war_for_test` without a `max_minutes`, on a war with none of
+/// its own, opens a war without an end: `WarState` open with no time left and the `opened` notice,
+/// and no timer.
+#[tokio::test]
+async fn ref_020a_q2575_the_open_war_hook_without_minutes_sends_no_timer() {
+    let _timed = Timed::start("ref_020a_q2575_hook_no_minutes");
+    let world = World::start(war_content(UNTIMED_WAR)).await;
+    let visitor = world.player(in_zone("Visitor", 1, 5.0, 5.0)).await;
+    let (mut bot, entity, _) = world.join("Visitor", visitor).await;
+    world.server().open_war_for_test(WORLD, 7, None).await.unwrap();
+    let S::WarState(state) = next(&mut bot, |m| matches!(m, S::WarState(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        (state.war, state.state, state.seconds),
+        (7, p::WarPhase::Open, None)
+    );
+    next(&mut bot, |m| is_notice(m, "war.test.opened")).await;
+    let after = zone_barrier(&mut bot, entity).await;
+    assert!(!after.iter().any(|m| matches!(m, S::Timer(_))), "{after:?}");
+    assert_eq!(stored(&world, 7).await.scheduled_end, None);
+    drop(bot);
     world.end().await;
 }

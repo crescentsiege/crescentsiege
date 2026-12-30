@@ -2449,6 +2449,124 @@ zone = 1
     assert_eq!(right(1), None);
 }
 
+/// The select scene's `chosen_blend` for [`with_long_chosen_clip_scene`].
+const CHOSEN_BLEND: f64 = 0.6;
+/// The seconds [`with_long_chosen_clip`]'s `select_chosen` plays: frames 40 to 112 at 25 per second.
+const CHOSEN_SECONDS: f64 = 2.88;
+
+/// The in-view clip [`with_long_chosen_clip`] gives the synthetic hero.
+const IN_VIEW: &str = "select_in_view";
+/// The chosen clip [`with_long_chosen_clip`] gives the synthetic hero.
+const CHOSEN: &str = "select_chosen";
+
+/// [`with_select_race`], with the synthetic hero given two more clips that wrap: [`IN_VIEW`], frames 0 to 120 at 30
+/// per second, and [`CHOSEN`], frames 40 to 112 at 25 per second ([`CHOSEN_SECONDS`]), whose frames lie inside the
+/// other's.
+fn with_long_chosen_clip(root: &std::path::Path) {
+    use cs_formats::character::clips::{self, Clip, ClipTable, LoopMode};
+
+    with_select_race(root);
+    let path = root.join("characters/hero/hero.csclips");
+    let table = clips::parse(&std::fs::read(&path).unwrap()).unwrap();
+    let mut list = table.clips().to_vec();
+    for (name, start, end, rate) in [(IN_VIEW, 0.0, 120.0, 30.0), (CHOSEN, 40.0, 112.0, 25.0)] {
+        let mut clip = Clip::new(name, start, end);
+        clip.rate = rate;
+        clip.blend_time = 0.25;
+        clip.loop_mode = LoopMode::Wrap;
+        list.push(clip);
+    }
+    std::fs::write(&path, ClipTable::new(list).unwrap().to_toml()).unwrap();
+}
+
+/// The front fixture's select scene, playing [`with_long_chosen_clip`]'s clips in view and when chosen, blended in
+/// over [`CHOSEN_BLEND`].
+fn with_long_chosen_clip_scene(source: &mut cs_profile::MemorySource) {
+    let mut scene = format!(
+        "chosen_blend = {CHOSEN_BLEND}\nfade_per_second = 0.258824\n\
+         clips = {{ waiting = 'idle', in_view = '{IN_VIEW}', chosen = '{CHOSEN}' }}\n"
+    );
+    for index in 0..3 {
+        scene.push_str(&format!(
+            "[[slots]]\nindex = {index}\nposition = [{index}, 0, 0]\nheading = 0\ncreate_heading = 0\n\
+             spot_from = [0, 1, 0]\n"
+        ));
+    }
+    source.insert(SELECT_SCENE, scene);
+}
+
+// GST-140, GST-141, GST-093, ANI-004, ANI-005: with this host's select scene, as the app and a replay draw it, the
+// hand-over waits for the chosen clip. The chosen character plays `chosen` once from its start, whatever frame and
+// loop count its `in_view` clip had reached; the clip's frame stands still while it blends in over `chosen_blend`,
+// then plays its 2.88 s, so it has not ended, and the loading screen has not come, before `chosen_blend` + 2.88 s
+// after `EnterWorld`. It has ended within two frames of then, the fade near its full alpha, and the loading screen
+// comes a frame or two later.
+#[test]
+fn gst_141_ani_005_the_hand_over_waits_for_the_chosen_clip_played_once_after_its_blend() {
+    let mut session = Session::start_at_select(
+        with_long_chosen_clip,
+        with_long_chosen_clip_scene,
+        None,
+        false,
+        CHARACTERS,
+    );
+    let playing = |scene: &Scene| {
+        let character = scene.select.as_ref()?.character(0)?;
+        let clip = character.clips().get(character.main())?.name.clone();
+        Some((clip, character.main_frame()))
+    };
+    // The in-view clip has wrapped once and stands past where the chosen clip's frames end.
+    session.until("the in-view clip played for a while", |_, scene| {
+        let (clip, (frame, loops)) = playing(scene).unwrap_or_default();
+        clip == IN_VIEW && loops >= 1 && frame > 112.0
+    });
+
+    session.front.queue_action(ScreenAction::SelectStart);
+    session.until("EnterWorld", |front, _| front.handover_alpha().is_some());
+    let began = session.front.front_time().now;
+    assert_eq!(
+        playing(&session.scene),
+        Some((CHOSEN.to_owned(), (40.0, 0))),
+        "the chosen clip starts at its own start, its loop counter at 0"
+    );
+    assert!(!session.scene.select.as_ref().unwrap().chosen_clip_ended());
+
+    let played = CHOSEN_BLEND + CHOSEN_SECONDS;
+    let step = f64::from(session.front.front_time().dt);
+    let mut ended_at = None;
+    let mut handed_at = None;
+    let mut alpha = 0.0;
+    for _ in 0..200 {
+        session.frame();
+        let elapsed = session.front.front_time().now - began;
+        if session.front.screen() != Screen::CharacterSelect {
+            handed_at = Some(elapsed);
+            break;
+        }
+        alpha = session.front.handover_alpha().unwrap();
+        let ended = session.scene.select.as_ref().unwrap().chosen_clip_ended();
+        assert!(
+            !ended || elapsed >= played - 1e-9,
+            "the chosen clip counts as ended {elapsed} s after EnterWorld, before {played} s"
+        );
+        if ended && ended_at.is_none() {
+            ended_at = Some(elapsed);
+        }
+    }
+    let ended_at = ended_at.expect("the chosen clip never counted as ended");
+    assert!(
+        ended_at <= played + 2.0 * step + 1e-9,
+        "the chosen clip counts as ended only {ended_at} s after EnterWorld"
+    );
+    let handed_at = handed_at.expect("the loading screen never came");
+    assert!(
+        handed_at > ended_at && handed_at <= ended_at + 2.0 * step + 1e-9,
+        "the loading screen came {handed_at} s after EnterWorld, the chosen clip ended at {ended_at} s"
+    );
+    assert_eq!(session.front.screen(), Screen::Loading);
+    assert!(alpha > 0.85, "the fade had risen to {alpha}");
+}
+
 /// REF-035 (Q-1993): the developer facing fit finds, to within its 5° step, the heading an NPC is drawn at. An NPC of
 /// [`MERCHANT_TEMPLATE`] stands in view 4 m ahead of the player and 1.5 m to its side, spawned at 68.75° (1.2 CS
 /// radians); the frame drawn with it at its own heading is the recording. The fit picks it by its template and place,

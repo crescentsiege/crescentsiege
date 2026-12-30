@@ -66,7 +66,7 @@ impl Clock {
             .iter()
             .enumerate()
             .filter_map(|(step, entry)| match entry.action {
-                Action::Arrive { what } => Some(Arrive {
+                Action::Arrive { what, .. } => Some(Arrive {
                     step,
                     what,
                     t: entry.t,

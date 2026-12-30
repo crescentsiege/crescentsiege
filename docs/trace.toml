@@ -7207,7 +7207,10 @@ tested = ["cs-world/tests/animation.rs::t_ani_01_main_clip_script"]
 [id."ANI-005"]
 file = "23-animation-runtime.md"
 implemented = ["crates/cs-world/src/animation/controller.rs::has_ended"]
-tested = ["cs-world/tests/animation.rs::t_ani_01_main_clip_script"]
+tested = [
+    "cs-world/tests/animation.rs::t_ani_01_main_clip_script",
+    "cs-client::capture::scene::tests::gst_141_ani_005_the_hand_over_waits_for_the_chosen_clip_played_once_after_its_blend", # a wrapping clip played once and held
+]
 
 [id."ANI-010"]
 file = "23-animation-runtime.md"
@@ -11077,6 +11080,7 @@ implemented = [
 tested = [
     "cs-client/tests/front_handover.rs::t_gst_14_chosen_handover_modes_and_enter_skip",
     "cs-engine::front_scene::tests::gst_093_gst_140_q2250_a_chosen_character_without_the_chosen_clip_does_not_hold_the_handover", # Q-2250
+    "cs-client::capture::scene::tests::gst_141_ani_005_the_hand_over_waits_for_the_chosen_clip_played_once_after_its_blend", # the chosen clip from its start, the fade rising
 ]
 
 [id."GST-141"]
@@ -11084,8 +11088,12 @@ file = "28-game-states.md"
 implemented = [
     "crates/cs-client/src/front/actions.rs",
     "crates/cs-client/src/front/screens/handover.rs",
+    "crates/cs-client/src/capture/scene.rs", # the select scene's host follows the chosen clip in the app and a replay
 ]
-tested = ["cs-client/tests/front_handover.rs::t_gst_14_chosen_handover_modes_and_enter_skip"]
+tested = [
+    "cs-client/tests/front_handover.rs::t_gst_14_chosen_handover_modes_and_enter_skip",
+    "cs-client::capture::scene::tests::gst_141_ani_005_the_hand_over_waits_for_the_chosen_clip_played_once_after_its_blend", # clip_end waits for chosen_blend + the clip's length
+]
 
 [id."GST-142"]
 file = "28-game-states.md"
@@ -17027,7 +17035,7 @@ tested = [
 
 [id."CSC-131"]
 file = "2F-clans-social.md"
-implemented = ["crates/cs-client/src/m11/letters_runtime.rs"]
+implemented = ["crates/cs-client/src/m11/letters_runtime.rs", "crates/cs-client/src/m11/runtime.rs"]
 tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_131_unread_indicator_tracks_count_and_alarm_appears_once",
     "cs-client::m11::letters_runtime::tests::t_csc_131_alarm_keeps_its_text_when_its_layout_is_rebuilt", # Q-1818
@@ -17035,6 +17043,7 @@ tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_131_alarm_closes_on_ok_enter_and_escape_not_on_opening_mail", # Q-1818
     "cs-client::m11::letters_runtime::tests::csc_131_q2486_the_arrived_group_and_the_result_text_never_show_together", # Q-2486
     "cs-client::m11::letters_runtime::tests::csc_131_q2486_without_the_group_the_alarm_is_unchanged", # Q-2486
+    "cs-client/tests/world_session/m11/letters_ui.rs::csc_131_q2572_the_helper_speaks_for_unread_letters_after_each_zone_entry", # Q-2572
 ]
 
 [id."CSC-132"]
@@ -17705,6 +17714,7 @@ implemented = [
     "crates/cs-client/src/m12/cloaks_runtime.rs",
     "crates/cs-client/src/m12/cloak_palette.rs",
     "crates/cs-client/src/session/war_fixture.rs::validate_message", # Q-2524: a fixture's `CloakList` holds 1,024 rows
+    "crates/cs-client/src/m12/cloaks_runtime.rs::palette_image_takes_presses", # Q-2497: an unnamed control drawn over the picture leaves the press to it
 ]
 tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_cloak_row_swatches_toggle_and_absent_tint_sends_zero",
@@ -17712,6 +17722,7 @@ tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_cloak_grid_samples_the_picker_and_collapses_duplicate_designs",
     "cs-client/tests/world_session/m12_wave_c.rs::t_blc_07_cloak_confirmations_use_selection_colour_and_clan_authority",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_grid_palette_opens_without_tint_points_and_yes_refuses_the_colour",
+    "cs-client/tests/world_session/m12_wave_c.rs::wkc_108_a_press_on_the_packaged_picker_takes_its_texel_and_yes_refuses_it", # Q-2497: an unnamed area over the picture, replayed presses
 ]
 
 [id."WKC-108A"]
@@ -23656,7 +23667,7 @@ tested = ["cs-server::t_war_03_live_open_overlap_broadcast_info_and_restart", "c
 [id."WAR-011"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/state.rs::open", "crates/cs-server/src/war/state.rs::opening_steps", "crates/cs-server/src/war/state.rs::on_arrival", "crates/cs-server/src/war/state.rs::timer"]
-tested = ["cs-server::t_war_03_live_open_overlap_broadcast_info_and_restart", "cs-server::t_war_03_open_rule_receives_war_and_realm_time", "cs-server::t_war_03_starts_inside_configured_realm_window", "cs-server::t_war_14_scripted_war_replays_identically", "cs-server/tests/unit_server/war_life.rs::war_010_to_015_open_overlap_counts_closing_sequence_banish_and_result", "cs-server/tests/unit_server/war_life.rs::war_011_120_the_open_war_rule_reads_realm_time", "cs-server/tests/unit_server/war_ops.rs::war_115_open_for_0_minutes_has_no_end_and_list_counts_the_players_in_the_zones", "cs-server/tests/unit_server/war_life.rs::war_011_120_the_open_war_rule_reopens_a_closed_war", "cs-server/tests/unit_server/war_life.rs::war_115_a_siege_opens_for_the_given_minutes_or_its_maximum", "cs-server::war::tests::war_011_leaving_the_zones_of_a_war_without_an_end_clears_no_timer", "cs-server/tests/unit_server/world_sessions.rs::war_011_a_zone_change_out_of_the_timer_zones_clears_the_timer"]
+tested = ["cs-server::t_war_03_live_open_overlap_broadcast_info_and_restart", "cs-server::t_war_03_open_rule_receives_war_and_realm_time", "cs-server::t_war_03_starts_inside_configured_realm_window", "cs-server::t_war_14_scripted_war_replays_identically", "cs-server/tests/unit_server/war_life.rs::war_010_to_015_open_overlap_counts_closing_sequence_banish_and_result", "cs-server/tests/unit_server/war_life.rs::war_011_120_the_open_war_rule_reads_realm_time", "cs-server/tests/unit_server/war_ops.rs::war_115_open_for_0_minutes_has_no_end_and_list_counts_the_players_in_the_zones", "cs-server/tests/unit_server/war_life.rs::war_011_120_the_open_war_rule_reopens_a_closed_war", "cs-server/tests/unit_server/war_life.rs::war_115_a_siege_opens_for_the_given_minutes_or_its_maximum", "cs-server::war::tests::war_011_leaving_the_zones_of_a_war_without_an_end_clears_no_timer", "cs-server/tests/unit_server/world_sessions.rs::war_011_a_zone_change_out_of_the_timer_zones_clears_the_timer", "cs-server/tests/unit_server/war_ops.rs::ref_020a_q2575_the_open_war_hook_opens_with_the_given_max_minutes", "cs-server/tests/unit_server/war_ops.rs::ref_020a_q2575_the_open_war_hook_without_minutes_sends_no_timer"]
 
 [id."WAR-012"]
 file = "4A-war-server.md"
@@ -26519,6 +26530,8 @@ implemented = [
     "crates/cs-client/src/capture/session/server.rs::event_war", # Q-1733: the war of a warmap event, shared by its message and its war state
     "crates/cs-server/src/server/replay.rs::set_replay_war_state_for_test", # Q-1926: owners replaced, scores set by nation
     "crates/cs-server/src/server/replay.rs::set_replay_war_owner_for_test", # Q-1926: one owner, from the replayed or the instance's owners
+    "crates/cs-server/src/server/replay.rs::open_war_for_test", # Q-2575: war_open runs the server's own opening (WAR-011), minutes as max_minutes
+    "crates/cs-server/src/net/mod.rs::open_war_for_test", # Q-2575: the GM command's opening on the world's maps and storage
     "crates/cs-server/src/war/replay_hooks.rs::ReplayWar", # Q-1926: the replay override in the world's war state
     "crates/cs-server/src/war/state.rs::info", # Q-1926: WarInfoRequest answered from the override, with or without a war instance
     "crates/cs-server/src/war/objectives.rs::calculate_scores", # Q-1926: the recalculation keeps the replayed scores
@@ -26795,6 +26808,10 @@ tested = [
     "cs-client::capture::session::traffic::tests::ref_020a_q2305_a_kept_death_keeps_the_hp_the_client_was_told", # Q-2305
     "cs-client::capture::session::setup::tests::ref_020a_q2305_war_timer_takes_seconds", # Q-2305
     "cs-client::capture::session::server::setup_tests::ref_020a_q2309_war_timer_sends_the_only_timed_war_or_the_named_one", # Q-2309
+    "cs-client::capture::session::setup::tests::ref_020a_q2575_war_open_takes_positive_minutes", # Q-2575
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2575_war_open_runs_the_server_opening_with_its_minutes", # Q-2575
+    "cs-server/tests/unit_server/war_ops.rs::ref_020a_q2575_the_open_war_hook_opens_with_the_given_max_minutes", # Q-2575
+    "cs-server/tests/unit_server/war_ops.rs::ref_020a_q2575_the_open_war_hook_without_minutes_sends_no_timer", # Q-2575
     "cs-client::capture::session::traffic::tests::ref_020a_q2312_a_positionless_player_is_never_shown_to_the_client", # Q-2312
     "cs-client::capture::session::traffic::tests::ref_020a_q2312_a_hidden_players_lines_reach_the_client", # Q-2312
     "cs-client::capture::session::server::setup_tests::ref_020a_q2312_a_positionless_player_on_the_start_point_is_hidden_and_a_placed_one_shown", # Q-2312
@@ -26927,6 +26944,7 @@ implemented = [
     "crates/cs-server/src/server/replay.rs::arrive_character_for_test", # REF-030 nation arrival
     "crates/cs-server/src/zone/respawn.rs::zone_arrival", # REF-030 nation arrival: the zone's table source for the nation, else its start (WLD-097's redirect rule)
     "crates/cs-client/src/capture/session/model.rs::loading_after", # Q-2327: every mark after the zone change shows the loading window
+    "crates/cs-client/src/capture/session/model.rs::arrive_loading", # Q-2574: an `arrive` step's `loading`, before its `t` and after the previous arrival's
 ]
 tested = [
     "cs-server/tests/unit_server/story.rs::ref_030_q2224_skip_login_story_scenes_drops_only_that_logins_own_scenes", # Q-2224
@@ -26971,6 +26989,7 @@ tested = [
     "cs-client::capture::session::start::tests::q1726_validates_new_start_fields",
     "cs-client::capture::session::model::tests::q1726_ignores_notes_and_names_the_file_and_unknown_key",
     "cs-client::capture::session::model::tests::q1746_parses_arrive_steps_and_refuses_an_unknown_what",
+    "cs-client::capture::session::model::tests::q2574_arrive_loading_loads_and_is_refused_off_arrive_or_out_of_order", # Q-2574
     "cs-client::capture::session::start::tests::q1871_camera_view_parses_with_optional_yaw_and_distance", # Q-1871
     "cs-client::capture::session::start::tests::camera_apply::q1871_behind_without_distance_keeps_the_default_zoom", # Q-1871
     "cs-client::capture::session::start::tests::camera_apply::q1871_distance_sets_the_zoom_that_gives_it", # Q-1871
@@ -27077,6 +27096,13 @@ implemented = [
     "crates/cs-client/src/capture/session/arrive.rs::warning", # Q-1996: an older capture's run entry without an awaited arrive is a warning, unaligned, once
     "crates/cs-client/src/capture/session/arrive.rs::Entered", # Q-1996
     "crates/cs-client/src/capture/session/mod.rs::execute_recording", # Q-1996: NO_ARRIVE warnings to the capture's report entry
+    # Q-2574: in a motion checkpoint across an `arrive` step with `loading`, the recorded frames before the loading
+    # are compared with the run's frames at the same time on the script's clock, and only those from the loading to
+    # the arrival with the run's last frame before its own arrival; one the run's earlier arrival overtakes is compared
+    # with that last frame too, and noted.
+    "crates/cs-client/src/capture/session/report.rs::arrival_clock", # Q-2574: a frame before the loading is early, not waiting
+    "crates/cs-client/src/capture/session/report.rs::overtaken", # Q-2574: the early frames the run's arrival comes before
+    "crates/cs-client/src/capture/session/report.rs::arrive", # Q-2574: early frames overtaken held as the waiting ones, and noted
     # Q-2029: a start's `[[npc_pose]]` entries: the setup finds each one's placement or spawn row, and the replay's
     # client plays that NPC's idle as the entry's clip alone, with no draws, phased to show its frame in the frame the
     # report compares at the checkpoint.
@@ -27161,6 +27187,8 @@ tested = [
     "cs-client/tests/net_session/reference.rs::q1994_a_zone_change_without_an_arrive_step_fails_the_run_as_no_arrive", # Q-1994, Q-1996: an older capture warns
     "cs-client::capture::session::arrive::tests::q1996_an_unawaited_entry_of_an_older_capture_is_a_warning", # Q-1996
     "cs-client::capture::session::model::tests::q1996_no_arrive_refuses_only_a_shared_setup_capture", # Q-1996
+    "cs-client::capture::session::report::tests::q2574_motion_frames_before_the_loading_follow_the_scripts_clock", # Q-2574
+    "cs-client::capture::session::report::tests::q2574_frames_before_the_loading_are_held_at_an_earlier_run_arrival", # Q-2574
     "cs-client/tests/net_session/reference.rs::q1746_world_arrive_aligns_the_frames_after_it_on_the_runs_own_arrival",
     "cs-client/tests/net_session/reference.rs::q1746_zone_arrive_aligns_on_the_runs_first_frame_of_the_new_zone",
     "cs-client/tests/net_session/reference.rs::ref_020a_setup_party_of_eight_forms_before_the_capture",
@@ -27230,6 +27258,21 @@ implemented = [
     "crates/cs-client/src/capture/render.rs::DrawnWindows", # Q-2044
     "crates/cs-ui/src/lib.rs::window_drawn", # Q-2044: each window's own quads, reported to the host
     "crates/cs-ui/src/controls/mod.rs::record_windows", # Q-2044
+    # #67 19825, the spec author's ruling: a window region failing by at most TEXT_EDGE_MAX (0.02) whose every pixel
+    # past the channel threshold lies within TEXT_EDGE_PX (1) of a glyph its window drew (the window's glyph-atlas
+    # quads), and which passes without those pixels, stays failing but is marked `text_edges` in scores.json and the
+    # summary and counted apart (per checkpoint, per capture, and in report.json the captures failing on text edges
+    # alone, whose console line names them). No looser limit.
+    "crates/cs-client/src/capture/session/report.rs::TEXT_EDGE_MAX", # #67 19825
+    "crates/cs-client/src/capture/session/report.rs::TEXT_EDGE_PX", # #67 19825
+    "crates/cs-client/src/capture/session/report.rs::text_edges", # #67 19825
+    "crates/cs-client/src/capture/session/report.rs::NearText", # #67 19825
+    "crates/cs-client/src/capture/session/report.rs::worse", # #67 19825: a real fault outranks text edges
+    "crates/cs-client/src/capture/session/report.rs::Outcome", # #67 19825
+    "crates/cs-client/src/capture/render.rs::glyph_rects", # #67 19825: the glyphs each window drew
+    "crates/cs-client/src/capture/session/mod.rs::Exceeded", # #67 19825
+    "crates/cs-client/src/capture/runner.rs::settle", # #67 19825: report.json's counts
+    "crates/cs-client/src/capture/runner.rs::line", # #67 19825: the console line
 ]
 tested = [
     "cs-client::capture::session::report::tests::t_ref_02_slow_motion_uses_a_forward_alignment_window",
@@ -27252,6 +27295,15 @@ tested = [
     "cs-client::capture::session::report::tests::q2044_categories_image_shows_the_world_through_the_hole", # Q-2044
     "cs-client::capture::render::tests::q2044_a_windows_own_quads_mark_only_the_pixels_they_draw", # Q-2044
     "cs-ui/tests/core_windows.rs::q2044_each_window_reports_the_quads_it_painted", # Q-2044
+    # #67 19825, the spec author's ruling: letter-edge failures are marked `text_edges` and counted apart.
+    "cs-client::capture::session::report::tests::ref_034_a_window_failing_on_its_glyph_edges_is_marked_text_edges", # #67 19825
+    "cs-client::capture::session::report::tests::ref_034_one_failing_pixel_away_from_text_leaves_the_region_unmarked", # #67 19825
+    "cs-client::capture::session::report::tests::ref_034_a_letter_edge_failure_above_text_edge_max_is_not_marked", # #67 19825
+    "cs-client::capture::session::report::tests::ref_034_a_passing_region_is_never_marked_text_edges", # #67 19825
+    "cs-client::capture::session::report::tests::ref_034_a_tint_past_the_mean_with_letter_edges_is_not_marked", # #67 19825
+    "cs-client::capture::session::report::tests::ref_034_report_marks_text_edge_regions_and_counts_them_apart", # #67 19825
+    "cs-client::capture::runner::tests::ref_034_console_line_and_report_count_captures_failing_only_on_text_edges", # #67 19825
+    "cs-client::capture::render::tests::ref_034_a_windows_glyphs_are_its_glyph_atlas_quads_in_whole_pixels", # #67 19825
 ]
 
 [id."REF-035"]

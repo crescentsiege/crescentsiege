@@ -86,6 +86,9 @@ pub(super) struct Letters {
     attachment: Option<(MailAttachment, ItemInst)>,
     was_open: bool,
     notified: bool,
+    /// CSC-131 (Q-2572): a `ZoneEntered` (the login's or a zone change's) came after the last `MailNotify`, so the
+    /// next one raises the helper event `mail` when letters are unread.
+    entered: bool,
     icon_dismissed: bool,
     drop_handled: bool,
 }
@@ -103,6 +106,12 @@ impl Letters {
     /// CSC-131 (Q-1818): Escape closes the raised alarm while it has the focus.
     pub(super) fn owns_escape(&self, id: cs_ui::windows::WindowId) -> bool {
         self.alarm.is_some() && self.alarm_window == Some(id)
+    }
+
+    /// CSC-131 (Q-2572): a `ZoneEntered` arms the helper event `mail` for the next `MailNotify`; a zone change
+    /// disarms it until its own `ZoneEntered`.
+    pub(super) fn arm_entry_notice(&mut self, armed: bool) {
+        self.entered = armed;
     }
 }
 
@@ -156,6 +165,7 @@ impl FrontRuntime {
             } => {
                 let mail = &mut self.social.letters;
                 let first = !mail.notified;
+                let entered = std::mem::take(&mut mail.entered);
                 mail.notified = true;
                 mail.count = Some((usize::from(*letters), *capacity));
                 mail.unread = *unread;
@@ -170,6 +180,13 @@ impl FrontRuntime {
                         self.social_format("mail.alarm_name", &[("name", Value::Text(self.social_name()))]);
                     self.mail_alarm("mail.alarm_text", name, true);
                     self.social_sound("mail.alarm_sound", false);
+                }
+                // CSC-131 (Q-2572): the alarm shows once a session, the helper speaks oftener: for every new letter,
+                // and for unread letters on the notice after each `ZoneEntered` (the login's and each zone
+                // change's); never with none unread, nor for the notices that follow reading, taking or deleting.
+                // A notice that comes during loading is applied when the world shows, after HLP-090's zone event
+                // (`enter_nqp` runs before `enter_social`), so a `clear` there does not drop it.
+                if *unread != 0 && (*arrived || entered) {
                     self.enqueue_helper_event("mail", None);
                 }
             }

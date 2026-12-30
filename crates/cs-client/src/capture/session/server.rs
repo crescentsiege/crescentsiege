@@ -1313,6 +1313,20 @@ impl Embedded {
                 _ => self.send_item_extra_window(event, player).await?,
             },
             Event::ShowIcon { .. } => self.send_item_extra_window(event, player).await?,
+            // Q-2575 (WAR-011): the server's own opening of the war, with the setup's `minutes` as its `max_minutes`:
+            // its state, `opened` notice and timer reach the character as the server sends them.
+            Event::WarOpen { war, minutes } => {
+                let war = event_war(
+                    &server.content().profile,
+                    player_zone,
+                    war.or_else(|| self.war_opens.get(&index).copied()),
+                    self.war,
+                )?;
+                server
+                    .open_war_for_test(world, war, *minutes)
+                    .await
+                    .map_err(|error| format!("war_open: the server did not open war {war}: {error}"))?;
+            }
             event => {
                 let sender = match event {
                     Event::NoticeTop { from: Some(from), .. } => self.sender(from),
@@ -1320,7 +1334,6 @@ impl Embedded {
                 };
                 self.replay_war_state(event, player_zone)?;
                 let opened = Opened {
-                    war: self.war_opens.get(&index).copied(),
                     timer: self.war_timers.get(&index).copied(),
                 };
                 let message = presentation(
@@ -2145,8 +2158,9 @@ fn shout_notice(profile: &cs_profile::Profile, from: Option<&str>, text: &str) -
     Ok((kind, line))
 }
 
-/// The message a presentation event sends. `sender` is a `notice_top` sender's name; `opened` the war a `war_open`
-/// without `war` opens (Q-1731), or the timer a `war_timer` sends (Q-2305); `started` the start's `war` (Q-1733).
+/// The message a presentation event sends. `sender` is a `notice_top` sender's name; `opened` the timer a `war_timer`
+/// sends (Q-2305); `started` the start's `war` (Q-1733). A `war_open` sends none: the server's own opening sends
+/// its messages (Q-2575).
 fn presentation(
     event: &Event,
     profile: &cs_profile::Profile,
@@ -2182,26 +2196,6 @@ fn presentation(
             sender: None,
             to: None,
         }),
-        Event::WarOpen { war, zones, seconds } => {
-            let war = war_id(war.or(opened.war))?;
-            ServerMessage::WarState(WarState {
-                war,
-                // Q-1731: the opened war's own zones, as the profile defines them.
-                zones: zones
-                    .clone()
-                    .or_else(|| {
-                        profile_wars(profile)
-                            .find(|row| row.id == war)
-                            .map(|row| row.zones)
-                    })
-                    .filter(|zones| !zones.is_empty())
-                    .unwrap_or_else(|| vec![zone]),
-                state: WarPhase::Open,
-                seconds: *seconds,
-                winner: None,
-                last_winner: None,
-            })
-        }
         // Q-2305: the war's WKC-020 timer slot alone, as the war's own opening sends it (WAR-001 `timer`); no war
         // opens, on the client or the server.
         Event::WarTimer { seconds, .. } => {
@@ -2444,11 +2438,9 @@ pub(super) struct WarTimer {
     pub kind: u16,
 }
 
-/// What [`presentation`] sends for an event beyond its fields: the war a `war_open` without `war` opens (Q-1731) and
-/// the timer a `war_timer` sends (Q-2305).
+/// What [`presentation`] sends for an event beyond its fields: the timer a `war_timer` sends (Q-2305).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Opened {
-    pub war: Option<u16>,
     pub timer: Option<WarTimer>,
 }
 

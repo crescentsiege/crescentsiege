@@ -92,6 +92,15 @@ impl Endpoint {
     }
 }
 
+/// REF-034: a replay whose session report failed, with the report's text-edge regions (#67 19825): how many of its
+/// failing regions are marked as text edges, and, when they are its only failures, their names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, thiserror::Error)]
+#[error("checkpoint exceeded tolerance; see session summary")]
+pub(super) struct Exceeded {
+    pub text_edge_regions: usize,
+    pub only_text_edges: Vec<String>,
+}
+
 pub(super) fn validate(folder: &Path) -> Result<()> {
     model::Recording::read(folder, false)?;
     Ok(())
@@ -171,6 +180,7 @@ pub(super) fn execute_reference(
     }
 }
 
+/// Replays the session at `folder` against `server`; a failing report is an [`Exceeded`] error.
 pub(super) fn execute(
     folder: &Path,
     source: Arc<Content>,
@@ -194,7 +204,8 @@ pub(super) fn execute(
     )
 }
 
-/// Replays `recording`; the run's own `NO_ARRIVE` warnings (Q-1996) go to `warnings`, whether it passes or not.
+/// Replays `recording`; the run's own `NO_ARRIVE` warnings (Q-1996) go to `warnings`, whether it passes or not. A
+/// failing report is an [`Exceeded`] error, after any error of the run itself.
 #[allow(
     clippy::too_many_arguments,
     reason = "a replay's recording, target and outputs, its warnings and the developer facing fit"
@@ -254,8 +265,17 @@ fn execute_recording(
         return fit.finish();
     }
     let interruption = run.as_ref().err().map(ToString::to_string);
-    let passed = report.finish(&live.notes, interruption.as_deref())?;
-    run.map(|()| passed)
+    let outcome = report.finish(&live.notes, interruption.as_deref())?;
+    run?;
+    if outcome.passed {
+        Ok(true)
+    } else {
+        Err(Exceeded {
+            text_edge_regions: outcome.text_edge_regions,
+            only_text_edges: outcome.only_text_edges,
+        }
+        .into())
+    }
 }
 
 struct Recorder<'a> {

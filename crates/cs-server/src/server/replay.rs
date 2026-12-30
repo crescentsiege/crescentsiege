@@ -597,6 +597,26 @@ impl Server {
         Ok(simulation.wars.set_replay_war_owner(world, war, index, owner)?)
     }
 
+    /// REF-020A (Q-2575): a capture setup's `war_open` runs the server's own opening of `war`
+    /// (WAR-011) in `world`, as the GM command `war open <war> [minutes]` does: the war's instance,
+    /// spawns and `clear_on_open` send-home, `WarState` to every player in the world, the `opened`
+    /// notice and, when the war has an end, its timer. `max_minutes` replaces the war's own
+    /// `max_minutes` for this opening; `None` keeps it.
+    ///
+    /// Fails with the command's refusal: `not_found` for a war the profile does not define, `busy`
+    /// when an open war already holds one of its zones (the war itself included), `failed` when
+    /// the instance could not be stored, or an unknown world or a server that is not serving.
+    #[doc(hidden)]
+    pub async fn open_war_for_test(
+        &self,
+        world: WorldId,
+        war: u16,
+        max_minutes: Option<u32>,
+    ) -> Result<(), String> {
+        let network = self.network.as_ref().ok_or("the server is not serving")?;
+        network.open_war_for_test(world, war, max_minutes).await.map(drop)
+    }
+
     /// REF-020A (Q-1824): the mailbox capacity (1 – 200) the character's `MailList` and `MailNotify` show, in place
     /// of the `mail_capacity` rule; `None` restores the rule. It may be set before the character logs in.
     pub fn set_mail_capacity_for_test(

@@ -12,12 +12,14 @@ pub(in crate::front) struct Handover {
 }
 
 impl FrontRuntime {
-    /// A scene host reports the result of stepping the chosen clip on this frame.
+    /// Whether a scene host steps the chosen clip and reports it with [`Self::report_chosen_clip`]; a hand-over started
+    /// while it is not set has no clip to wait for. The select scene's host sets it on each frame it reports.
     /// With no scene host or no model, there is no clip to wait for.
     pub fn follow_chosen_clip(&mut self, follow: bool) {
         self.follow_chosen_clip = follow;
     }
 
+    /// A scene host reports the result of stepping the chosen clip on this frame (GST-141, ANI-005).
     pub fn report_chosen_clip(&mut self, ended: bool) {
         if let Some(handover) = &mut self.handover {
             handover.clip_ended |= ended;
