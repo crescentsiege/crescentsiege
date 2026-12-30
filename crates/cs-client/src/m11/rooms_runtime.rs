@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use cs_formats::{
-    layout::NodeKind,
+    layout::{NodeKind, WindowStyle},
     strings::{format::Value, player::fold_case},
     table::Value as Column,
 };
@@ -29,6 +29,8 @@ pub(super) struct Rooms {
     titles: BTreeMap<EntityId, WindowId>,
     no_move_at: Option<f64>,
     leaving: bool,
+    /// CSC-151 (Q-2581): the `hides_others` window that hid the room window while the player stayed in the room.
+    hidden_by: Option<WindowId>,
 }
 
 struct Room {
@@ -245,6 +247,7 @@ impl FrontRuntime {
         self.social.rooms.current = None;
         self.social.rooms.enter = None;
         self.social.rooms.leaving = false;
+        self.social.rooms.hidden_by = None;
         for name in [ROOM, ENTER, MENU, CREATE] {
             self.social_hide(name);
         }
@@ -260,6 +263,63 @@ impl FrontRuntime {
             && self.social_send(ClientMessage::RoomLeave {})
         {
             self.social.rooms.leaving = true;
+        }
+    }
+
+    /// CSC-151 (Q-2581): the room window while the player is in the room. Escape there, where the registry does not
+    /// give it `ignores_escape` (INP-025), is the room's: [Self::rooms_escape] leaves as `btn_cancel` does.
+    pub(in crate::front) fn social_room_window(&self) -> Option<WindowId> {
+        self.social_window(ROOM).filter(|_| self.in_social_room())
+    }
+
+    /// CSC-151 (Q-2581): Escape on the room window acts as its `btn_cancel` and so leaves the room; the window stays
+    /// until the room is left.
+    pub(super) fn rooms_escape(&mut self, escape: Option<WindowId>) {
+        if escape.is_some() && escape == self.social_room_window() {
+            self.leave_social_room();
+        }
+    }
+
+    /// CSC-151 (Q-2581): the player is never left in a room without its window. When another window's `hides_others`
+    /// hid it, it shows again as soon as that window closes, if the player is still in the room. While another shown
+    /// window has `hides_others`, the room stays hidden behind it. A room hidden by hide-all, or by anything that is
+    /// not a `hides_others` window, is left alone.
+    pub(super) fn keep_room_window(&mut self) {
+        let Some(id) = self.social_window(ROOM) else {
+            return;
+        };
+        let windows = &self.ui.windows;
+        let Some(window) = windows.window(id) else {
+            return;
+        };
+        if !self.in_social_room() || window.accepts_input() || window.hidden_by_hide_all() {
+            self.social.rooms.hidden_by = None;
+            return;
+        }
+        let hides = |other: WindowId| {
+            other != id
+                && windows.window(other).is_some_and(|window| {
+                    window.accepts_input() && window.has_style(WindowStyle::HidesOthers)
+                })
+        };
+        let hider = self
+            .social
+            .rooms
+            .hidden_by
+            .filter(|&other| hides(other))
+            .or_else(|| {
+                windows
+                    .visible()
+                    .map(|(other, _)| other)
+                    .find(|&other| hides(other))
+            });
+        match hider {
+            Some(other) => self.social.rooms.hidden_by = Some(other),
+            None => {
+                if self.social.rooms.hidden_by.take().is_some() {
+                    self.ui.windows.show_by_engine(id, true);
+                }
+            }
         }
     }
 

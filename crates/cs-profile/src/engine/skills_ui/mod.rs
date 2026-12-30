@@ -52,6 +52,7 @@ pub(crate) fn contains_key(key: &str) -> bool {
                 | "aim.marker_effect"
                 | "aim.marker_effects"
                 | "aim.retrigger"
+                | "aim.follow"
                 | "aim.ordinary_press"
                 | "aim.cast_clears_target"
         )
@@ -94,6 +95,11 @@ scalar_settings!(Settings, register_scalars, {
 
 pub fn icon_uv(profile: &Profile) -> [f32; 4] {
     read(profile, "skills.icon_uv").unwrap_or([0.0, 0.0, 1.0, 1.0])
+}
+
+/// INP-066 (Q-2580): `aim.follow`, read alone, for the frame's ground aim.
+pub fn aim_follow(profile: &Profile) -> AimFollow {
+    read(profile, "aim.follow").unwrap_or(AimFollow::Frame)
 }
 
 fn seconds() -> V {
@@ -247,6 +253,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
         AimRetrigger::Cancel.name(),
         "What a skill trigger does while a ground aim waits for its point (SKC-044).",
     ))?;
+    schema.register(Entry::switch(
+        "aim.follow",
+        AimFollow::value_type(),
+        AimFollow::Frame.name(),
+        "When the ground-aim point is picked: every frame, or only when the cursor moves (INP-066).",
+    ))?;
     Ok(())
 }
 
@@ -276,6 +288,8 @@ pub struct Options {
     pub aim_marker_effects: Vec<AimMarkerEffect>,
     /// SKC-044 (Q-2396).
     pub aim_retrigger: AimRetrigger,
+    /// INP-066 (Q-2580).
+    pub aim_follow: AimFollow,
 }
 
 impl Options {
@@ -304,6 +318,7 @@ impl Options {
             aim_marker_effect: read(profile, "aim.marker_effect"),
             aim_marker_effects: read(profile, "aim.marker_effects").unwrap_or_default(),
             aim_retrigger: read(profile, "aim.retrigger").unwrap_or(AimRetrigger::Cancel),
+            aim_follow: aim_follow(profile),
         }
     }
 }

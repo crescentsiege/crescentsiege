@@ -20,12 +20,26 @@ const FOLDED: &str = "whisper_folded";
 pub(super) struct Whispers {
     pairs: Vec<Pair>,
     suppressed: bool,
+    /// NQP-075, CSC-126 (Q-2589): the party request's bar while it stands in the folded stack.
+    ask: Option<StackedBar>,
+    /// The last place in the order bars joined the stack: each new pair and each showing of the party request's bar
+    /// takes the next one.
+    joined: u64,
+}
+
+/// A bar of the folded stack that is not a whisper pair's: the party request's bar (NQP-075, Q-2589).
+struct StackedBar {
+    window: WindowId,
+    joined: u64,
+    dragged: bool,
 }
 
 struct Pair {
     name: String,
     open: WindowId,
     bar: WindowId,
+    /// When the pair joined the folded stack, in the order `Whispers::joined` counts.
+    joined: u64,
     expanded: bool,
     flashing: Option<f64>,
     dragged: bool,
@@ -42,6 +56,11 @@ impl Whispers {
     }
     pub(super) fn owns(&self, id: WindowId) -> bool {
         self.pairs.iter().any(|pair| pair.open == id)
+    }
+
+    fn next_joined(&mut self) -> u64 {
+        self.joined = self.joined.saturating_add(1);
+        self.joined
     }
 }
 
@@ -208,10 +227,12 @@ impl FrontRuntime {
         let anchor = self.whisper_origin();
         self.social_place(open, anchor);
         let index = self.social.whispers.pairs.len();
+        let joined = self.social.whispers.next_joined();
         self.social.whispers.pairs.push(Pair {
             name: name.to_owned(),
             open,
             bar,
+            joined,
             expanded,
             flashing: (!expanded).then_some(self.time.now),
             dragged: false,
@@ -297,10 +318,6 @@ impl FrontRuntime {
     }
 
     pub(super) fn advance_whispers(&mut self) {
-        let [mut x, anchor] = self.whisper_origin();
-        // The top of the bar placed last in the current column.
-        let mut above: Option<i32> = None;
-        let mut column_width = 0;
         let hidden = self.input.hud_hidden()
             || self
                 .ui
@@ -333,7 +350,6 @@ impl FrontRuntime {
             let name = pair.name.clone();
             let flashing = pair.flashing;
             let expanded = pair.expanded;
-            let dragged = pair.dragged;
             for (id, colour) in [
                 (
                     open,
@@ -410,18 +426,69 @@ impl FrontRuntime {
                     }
                 });
             }
-            if !dragged && let Some(window) = self.ui.windows.window(bar) {
-                let [l, t, r, b] = window.rect();
-                let mut top = above.map_or(anchor, |above| above - (b - t));
-                if top < 0 && column_width > 0 {
-                    x = x.saturating_add(column_width);
-                    top = anchor;
-                    column_width = 0;
-                }
-                column_width = column_width.max(r - l);
-                above = Some(top);
-                self.social_place(bar, [x, top]);
+        }
+        if let Some(ask) = &mut self.social.whispers.ask {
+            ask.dragged |= dragged == Some(ask.window);
+        }
+        self.stack_whisper_bars();
+    }
+
+    /// NQP-075, CSC-126 (Q-2589): the party request's bar, just shown, joins the folded stack as its newest bar.
+    pub(in crate::front) fn stack_party_ask_bar(&mut self, window: WindowId) {
+        let joined = self.social.whispers.next_joined();
+        self.social.whispers.ask = Some(StackedBar {
+            window,
+            joined,
+            dragged: false,
+        });
+        self.stack_whisper_bars();
+    }
+
+    /// NQP-075, CSC-126 (Q-2589): the party request's bar, hidden, leaves the folded stack; the others close up.
+    pub(in crate::front) fn unstack_party_ask_bar(&mut self) {
+        if self.social.whispers.ask.take().is_some() {
+            self.stack_whisper_bars();
+        }
+    }
+
+    /// CSC-126: places the shown folded bars, the newest at the bottom (Q-1826): each pair's bar and the party
+    /// request's bar (Q-2589), in the order they joined the stack. A bar the player dragged keeps its place and
+    /// stands out of the stack.
+    fn stack_whisper_bars(&mut self) {
+        let whispers = &self.social.whispers;
+        let mut bars: Vec<_> = whispers
+            .pairs
+            .iter()
+            .filter(|pair| !pair.expanded && !pair.dragged)
+            .map(|pair| (pair.joined, pair.bar))
+            .chain(
+                whispers
+                    .ask
+                    .iter()
+                    .filter(|ask| !ask.dragged)
+                    .map(|ask| (ask.joined, ask.window)),
+            )
+            .filter(|&(_, bar)| self.ui.windows.window(bar).is_some_and(|window| window.visible()))
+            .collect();
+        bars.sort_unstable_by_key(|&(joined, _)| std::cmp::Reverse(joined));
+        let [mut x, anchor] = self.whisper_origin();
+        // The top of the bar placed last in the current column.
+        let mut above: Option<i32> = None;
+        let mut column_width = 0;
+        for (_, bar) in bars {
+            let Some(window) = self.ui.windows.window(bar) else {
+                continue;
+            };
+            let [l, t, r, b] = window.rect();
+            let mut top = above.map_or(anchor, |above| above - (b - t));
+            if top < 0 && column_width > 0 {
+                x = x.saturating_add(column_width);
+                top = anchor;
+                column_width = 0;
             }
+            column_width = column_width.max(r - l);
+            above = Some(top);
+            self.social_place(bar, [x, top]);
         }
     }
 

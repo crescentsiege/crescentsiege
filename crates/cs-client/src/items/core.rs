@@ -901,13 +901,14 @@ impl Core {
             if matches!(cell.source, Source::LootMoney(_)) {
                 return self.copy.loot.as_ref().map(|loot| data.money(loot.money));
             }
-            data.count(
-                &self.item(cell.source)?,
-                window.name(),
-                cell.role,
-                self.as_opened(cell.window, cell.source),
-            )
-            .map(|count| count.to_string())
+            // IWN-063A (Q-2583): a shop basket cell counts by the rule of the shop's bag cells (`inv`). The window's
+            // opening never fills the basket, so `opening` rows never match it.
+            let (role, opened) = match cell.source {
+                Source::Basket(_) => (CellRole::Inv, false),
+                _ => (cell.role, self.as_opened(cell.window, cell.source)),
+            };
+            data.count(&self.item(cell.source)?, window.name(), role, opened)
+                .map(|count| count.to_string())
         });
         if let Some(count) = cell.count
             && let Some(window) = ui.window_mut(cell.window)

@@ -215,12 +215,15 @@ pub struct ListRow {
 }
 
 /// UIS-035A (Q-2408): a list binding bound to rows of ready controls instead of a list node, with `select`, an
-/// image shown on the selected entry's row.
+/// image shown on the selected entry's row. `below` (Q-2578), a control of the window that follows the rows: each
+/// fill moves it, with all it holds, to the left and the bottom of the last shown row.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ListRows {
     pub rows: Vec<ListRow>,
     #[serde(default)]
     pub select: Option<String>,
+    #[serde(default)]
+    pub below: Option<String>,
 }
 
 fn row_lists_key(window: &str) -> String {
@@ -228,7 +231,7 @@ fn row_lists_key(window: &str) -> String {
 }
 
 /// UIS-035A (Q-2408): `hud.windows.<window>.rows.<list>`, when the window binds that list to rows. An empty `button`,
-/// `group` or `select` is none, and a mark with an empty path is no mark (Q-2482).
+/// `group`, `select` or `below` (Q-2578) is none, and a mark with an empty path is no mark (Q-2482).
 pub fn list_rows(profile: &Profile, window: &str, list: &str) -> Option<ListRows> {
     let mut rows: BTreeMap<String, ListRows> = read(profile, &row_lists_key(window))?;
     let mut binding = rows.remove(list)?;
@@ -243,6 +246,7 @@ pub fn list_rows(profile: &Profile, window: &str, list: &str) -> Option<ListRows
         row.marks.retain(|_, path| !path.is_empty());
     }
     none_if_empty(&mut binding.select);
+    none_if_empty(&mut binding.below);
     Some(binding)
 }
 
@@ -259,7 +263,7 @@ fn row_lists_type(lists: usize) -> V {
         V::string(255),
         record(
             &[("rows", V::list(row, 1, MAX_LIST_ROWS))],
-            &[("select", V::string(255))],
+            &[("select", V::string(255)), ("below", V::string(255))],
         ),
         lists as u32,
     )
@@ -294,7 +298,7 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
             &row_lists_key(window),
             row_lists_type(lists.len()),
             ProfileValue::Record(BTreeMap::new()),
-            "List bindings made of ready row controls: each row's label, button and group, and the selection image.",
+            "List bindings made of ready row controls: rows of label, button and group, the selection image, below.",
         ))?;
     }
     Ok(())
@@ -350,7 +354,8 @@ pub(super) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Pro
 
 /// UIS-035A (Q-2408): a window's rows bind only its own list bindings, by control paths; every row has a label. A
 /// list binding not yet shown in rows ([`ROW_LISTS`]) is refused by name. A row's marks (Q-2482) are named states
-/// with paths inside the row's `group`, so a row with marks needs one.
+/// with paths inside the row's `group`, so a row with marks needs one. `below` (Q-2578) is a control path too; whether
+/// the rows make one column is a matter of the layout, which the client checks.
 fn validate_row_lists(profile: &Profile, problems: &mut Vec<Problem>) {
     for (window, lists) in crate::engine::ui_bindings::list_bindings() {
         let Some(ProfileValue::Record(bindings)) = profile.get(&row_lists_key(window)) else {
@@ -402,12 +407,10 @@ fn validate_row_lists(profile: &Profile, problems: &mut Vec<Problem>) {
                     }
                 }
             }
-            if binding
-                .select
-                .as_deref()
-                .is_some_and(|path| !valid_control_path(path))
-            {
-                problems.push(invalid(".select", "invalid control path"));
+            for (field, path) in [(".select", &binding.select), (".below", &binding.below)] {
+                if path.as_deref().is_some_and(|path| !valid_control_path(path)) {
+                    problems.push(invalid(field, "invalid control path"));
+                }
             }
         }
     }

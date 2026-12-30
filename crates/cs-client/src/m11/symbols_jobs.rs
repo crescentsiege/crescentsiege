@@ -16,6 +16,28 @@ use super::cache::{Cache, Pixels};
 /// The owner of the symbol jobs (ENG-043); they are `normal` work (ENG-044).
 const OWNER: Owner = Owner("clan symbols");
 
+/// CSC-083 (Q-2586): the registration source file named `file` in `folder`. The name is matched without regard to
+/// case, an exact match first: the file of exactly that name, else a file whose name equals it once both are
+/// lowercased. Of several such files the first in byte order of their names is taken (`SYMBOL.png` before
+/// `Symbol.png`), so the choice never depends on the order the folder lists them in. Names that are not UTF-8 never
+/// match without the exact name.
+pub(super) fn source_file(folder: &Path, file: &str) -> Option<PathBuf> {
+    let exact = folder.join(file);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let wanted = file.to_lowercase();
+    std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (name.to_lowercase() == wanted && entry.path().is_file()).then_some(name)
+        })
+        .min()
+        .map(|name| folder.join(name))
+}
+
 /// What a job hands back to the frame thread.
 #[derive(Debug)]
 pub(super) enum Done {
@@ -146,11 +168,22 @@ impl Jobs {
         });
     }
 
-    /// Reads and decodes a registration source file, normalising it when asked; [`Done::Read`] answers with `ticket`.
-    pub fn read(&self, ticket: u64, path: PathBuf, size: [u8; 2], normalise: bool) {
+    /// Makes the registration source folder, so a player finds it before any file is there (CSC-083, Q-2586).
+    pub fn make_folder(&self, folder: PathBuf) {
         self.serial.push(move |disk: &mut Disk| {
             disk.ran();
-            let mut pixels = Pixels::read(&path, None, size);
+            if let Err(error) = std::fs::create_dir_all(&folder) {
+                tracing::warn!(%error, "could not make the clan symbol folder");
+            }
+        });
+    }
+
+    /// Reads and decodes the registration source file `file` of `folder` (found by [`source_file`]), normalising it
+    /// when asked; [`Done::Read`] answers with `ticket`.
+    pub fn read(&self, ticket: u64, folder: PathBuf, file: String, size: [u8; 2], normalise: bool) {
+        self.serial.push(move |disk: &mut Disk| {
+            disk.ran();
+            let mut pixels = source_file(&folder, &file).and_then(|path| Pixels::read(&path, None, size));
             if normalise && let Some(pixels) = &mut pixels {
                 pixels.normalise();
             }

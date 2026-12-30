@@ -848,6 +848,69 @@ async fn nqs_061_an_invitation_names_the_player_by_its_current_name() {
     world.end().await;
 }
 
+/// CSS-142 (Q-2592): after a rename `EntityName` reaches the renamed player and the member in its
+/// interest area, and `PartyMember` with the new name goes to the member it does not reach (here
+/// in another zone), a replacement of a known row; none to the others.
+#[tokio::test]
+async fn css_142_q_2592_a_rename_reaches_party_members_out_of_view_by_party_member() {
+    let _timed = Timed::start("css_142_party_rename");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = [
+        Player {
+            gm: true,
+            ..Player::at("Chief", 1)
+        },
+        Player::at("Near", 1),
+        Player {
+            gm: true,
+            ..Player::at("Far", 1)
+        },
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, chief_entity, _) = world.join("Chief", ids[0]).await;
+    let (mut near, near_entity, _) = world.join("Near", ids[1]).await;
+    let (mut far, far_entity, _) = world.join("Far", ids[2]).await;
+    form(&mut chief, &mut near, [ids[0], ids[1]], "Near").await;
+    join(&mut chief, &mut far, ids[0], &ids, "Far").await;
+    move_zone(&mut far, 2).await;
+    zone_barrier(&mut near, near_entity).await;
+
+    let renamed = |message: &ServerMessage| {
+        matches!(message, ServerMessage::PartyMember(row)
+            if row.member.id == ids[0].0 && row.member.name == "Chieftain")
+    };
+    let named = |message: &ServerMessage| {
+        matches!(message, ServerMessage::EntityName(name)
+            if name.id == chief_entity && name.name == "Chieftain")
+    };
+    chief.gm_command("rename Chief Chieftain").unwrap();
+    let seen = until(&mut chief, |message| {
+        matches!(message, ServerMessage::GmResult(_))
+    })
+    .await;
+    assert!(
+        matches!(seen.last(), Some(ServerMessage::GmResult(reply)) if reply.ok),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(named), "{seen:?}");
+    assert!(!seen.iter().any(renamed), "{seen:?}");
+
+    // In view: `EntityName` only.
+    let mut seen = until(&mut near, named).await;
+    seen.extend(zone_barrier(&mut near, near_entity).await);
+    assert!(!seen.iter().any(renamed), "{seen:?}");
+    // In another zone: the party row with the new name, and no `EntityName`.
+    let seen = until(&mut far, renamed).await;
+    assert!(!seen.iter().any(named), "{seen:?}");
+    let row = match seen.last() {
+        Some(ServerMessage::PartyMember(row)) => row.member.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((row.leader, row.zone, row.entity), (true, 1, None));
+    assert!(!zone_barrier(&mut far, far_entity).await.iter().any(renamed));
+    world.end().await;
+}
+
 /// NQS-064, NQS-069: with the default `zone_change` a member entering a zone gets `PartyMemberInfo` of
 /// every other member as seen from there: back in the zone of the others, with their entities;
 /// NQS-069: there its spawn carries `in_party`.

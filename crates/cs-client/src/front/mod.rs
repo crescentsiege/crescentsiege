@@ -1648,6 +1648,9 @@ impl FrontRuntime {
         let ruler_pointer = self.block_ruler_pointer();
         let text = SettingsStrings::new(&self.content, &self.options.language);
         let mut social_escape = None;
+        let room_window = self.social_room_window();
+        let lobby_front = self.arena_lobby_front();
+        let mut lobby_escape = false;
         let mut war_key = self.war_navigation_keys();
         let merchant_keys = self.hud.as_ref().map(|hud| {
             hud.items
@@ -1702,7 +1705,10 @@ impl FrontRuntime {
                     }
                     return true;
                 }
-                if let Some(id) = front.window.filter(|&id| self.social.owns_escape(id)) {
+                if let Some(id) = front
+                    .window
+                    .filter(|&id| self.social.owns_escape(id) || Some(id) == room_window)
+                {
                     social_escape = Some(id);
                     return true;
                 }
@@ -1760,6 +1766,17 @@ impl FrontRuntime {
                 frame.input.keyboard.clear();
                 frame.key_routes.clear();
             } else if frame.key_routes.contains(&cs_ui::KeyRoute::Suppressed) {
+                // WKC-002 (Q-2581): an Escape the focused lobby's styles stopped is still the lobby's, whatever
+                // those styles are.
+                lobby_escape = lobby_front.is_some()
+                    && frame
+                        .input
+                        .keyboard
+                        .iter()
+                        .zip(&frame.key_routes)
+                        .any(|(key, route)| {
+                            *route == cs_ui::KeyRoute::Suppressed && crate::input::routing::escape_press(key)
+                        });
                 let keyboard = std::mem::take(&mut frame.input.keyboard);
                 for (key, route) in keyboard.into_iter().zip(std::mem::take(&mut frame.key_routes)) {
                     if route != cs_ui::KeyRoute::Suppressed {
@@ -1779,6 +1796,9 @@ impl FrontRuntime {
             }
             frame
         };
+        if lobby_escape {
+            war_escape = lobby_front;
+        }
         self.cancel_inactive_skill_pick();
         for (id, previous) in obscured {
             self.ui.windows.suspend_pointer(id, previous);

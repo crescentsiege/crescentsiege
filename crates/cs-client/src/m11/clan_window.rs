@@ -235,6 +235,7 @@ impl FrontRuntime {
                 })
                 .collect(),
             select: None,
+            below: None,
         };
         let tree = &self.ui.windows.window(self.clan_window(CLAN_WINDOW)?)?.tree;
         RowControls::resolve(&binding, tree, |path| self.clan_node(CLAN_WINDOW, path))

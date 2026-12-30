@@ -959,6 +959,10 @@ impl Zone {
                 #[cfg(feature = "test-hooks")]
                 anywhere: false,
             });
+            if matches!(window, Window::Shop(_) | Window::Repair(_)) {
+                // ISV-041 (Q-2590): exact durability first, then `ShopOpen` or `RepairOpen`.
+                player.send_exact_wear(&self.simulation.inventory);
+            }
             player.output.send(Role::World, message);
         }
     }

@@ -2069,6 +2069,73 @@ fn t_wkc_08_arena_lobby_buttons_bets_and_missing_count_confirm() {
     }
 }
 
+#[test]
+fn wkc_002_q_2581_lobby_escape_hides_the_inventory_and_never_leaves() {
+    use super::{ArenaOp::Join, LobbyAction::*, WkcCode::Ok};
+    let join = C::ArenaJoin {
+        room: 9,
+        npc: NPC,
+        spectate: false,
+        password: None,
+    };
+    let script = push(
+        WorldScript::new(OWN).at(0, bag()),
+        1,
+        [arena_list(0, vec![room(9, false)])],
+    )
+    .on_send(join, [(0, arena_result(Join, Ok)), (0, lobby(false))])
+    .on_send(
+        C::LobbyAction { action: Enter },
+        [(0, lobby_result(Enter, Ok)), (0, members(false))],
+    );
+    // The lobby's Escape is the same whatever its styles, also with the registry's `ignores_escape` (MAP-122).
+    for ignores in [false, true] {
+        let mut source = fixture(false);
+        if ignores {
+            let path = cs_formats::layout::registry::ASSET_ID;
+            let bytes = source.read(path, cs_profile::MAX_FILE_BYTES).unwrap();
+            let mut registry: toml::Table = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            registry
+                .get_mut("arena_lobby")
+                .unwrap()
+                .as_table_mut()
+                .unwrap()
+                .insert("styles".into(), toml::Value::Array(vec!["ignores_escape".into()]));
+            source.insert(path, toml::to_string(&registry).unwrap());
+        }
+        let mut walk = Walk::start(script.clone(), &source);
+        walk.inject(1);
+        walk.click("arena_list", "btn_join");
+        walk.step();
+        assert!(walk.front.arena_lobby_active());
+        assert!(!walk.node("arena_lobby", "Inventory").hidden);
+        let before = walk.requests();
+
+        walk.escape();
+        assert!(
+            walk.node("arena_lobby", "Inventory").hidden,
+            "ignores_escape = {ignores}"
+        );
+        assert!(walk.front.arena_lobby_active(), "ignores_escape = {ignores}");
+        assert!(walk.visible("arena_lobby"), "ignores_escape = {ignores}");
+        assert_eq!(walk.requests(), before, "ignores_escape = {ignores}");
+
+        // Nothing is left to hide: Escape does nothing, and the lobby stays.
+        walk.escape();
+        assert!(walk.node("arena_lobby", "Inventory").hidden);
+        assert!(walk.front.arena_lobby_active(), "ignores_escape = {ignores}");
+        assert!(walk.visible("arena_lobby"), "ignores_escape = {ignores}");
+        assert_eq!(walk.requests(), before, "ignores_escape = {ignores}");
+
+        walk.click("arena_lobby", "btn_exit");
+        assert_eq!(
+            walk.requests().last(),
+            Some(&C::LobbyAction { action: Leave }),
+            "ignores_escape = {ignores}"
+        );
+    }
+}
+
 fn report_list(page: u16, rows: Vec<super::ReportRow>, code: super::WkcCode) -> S {
     S::ReportList {
         page,

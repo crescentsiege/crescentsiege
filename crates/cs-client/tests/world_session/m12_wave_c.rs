@@ -668,7 +668,11 @@ fn t_wkc_08_treasury_distinguishes_fund_from_balance_and_edits_are_guarded() {
     let intro = treasury(TreasuryOp::Introduction, None, None);
     let write = treasury(TreasuryOp::WriteIntroduction, None, Some("Greeting"));
     let collect = treasury(TreasuryOp::Collect, None, None);
-    let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN))
+    // The tax rate and the introduction hide the treasury (WKC-098, WKC-099), so the NPC opens it again after each.
+    let script = (0..3)
+        .fold(WorldScript::new(OWN), |script, _| {
+            open(ruler(RulerWindow::Treasury, true), script)
+        })
         .on_send(
             rate.clone(),
             [(
@@ -718,6 +722,9 @@ fn t_wkc_08_treasury_distinguishes_fund_from_balance_and_edits_are_guarded() {
     click(&mut front, &mut clock, "tax_rate", "btn_up");
     assert_eq!(text(&front, "tax_rate", "text_money"), "10");
     click(&mut front, &mut clock, "tax_rate", "btn_ok");
+    clock.run(&mut front);
+    assert!(!shown(&front, "tax_rate"));
+    push(&mut front, &mut clock, 77);
     click(&mut front, &mut clock, "treasury", "btn_introduce");
     assert_eq!(text(&front, "introduction", "edit_nation"), "Greeting");
     named(&mut front, &mut clock, KeyCode::Enter, NamedKey::Enter);
@@ -732,6 +739,8 @@ fn t_wkc_08_treasury_distinguishes_fund_from_balance_and_edits_are_guarded() {
             .any(|line| line.text == "Saved")
     );
     click(&mut front, &mut clock, "introduction", "btn_cancel");
+    assert!(!shown(&front, "introduction"));
+    push(&mut front, &mut clock, 77);
     click(&mut front, &mut clock, "treasury", "btn_taxcollection");
     assert_eq!(text(&front, "ruler_choice", "text_msg"), "Collect 1.234.567");
     click(&mut front, &mut clock, "ruler_choice", "btn_ok");
@@ -783,92 +792,176 @@ fn siege_open(window: SiegeWindow, tax: Option<u64>) -> S {
     }
 }
 
-// UIS-023 (Q-2473), WKC-002, WKC-097, WKC-098: the tax dialog is a child dialog of the treasury (`hides_others`):
-// it opens in front of it with focus while the treasury stays open; hiding the treasury hides the dialog too, and it
-// answers nothing (no rate change goes out).
-#[test]
-fn uis_023_q2473_the_tax_dialog_keeps_the_treasury_and_hides_with_it() {
-    let rate = treasury(TreasuryOp::Rate, None, None);
-    let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN)).on_send(
-        rate.clone(),
-        [(
-            0,
-            treasury_reply(TreasuryOp::Rate, WkcCode::Ok, None, Some(9), None),
-        )],
-    );
+/// The `NpcWindowClose { npc, war }` requests sent for the test's NPC (WKC-002).
+fn npc_closes(record: &WorldRecording) -> usize {
+    record
+        .requests()
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.request,
+                WorldRequest::World(World::NpcWindowClose {
+                    npc: NPC,
+                    window: cs_client::session::messages::NpcWindow::War,
+                    ..
+                })
+            )
+        })
+        .count()
+}
+
+/// Opens the ruler's treasury with another window, `election`, shown behind it without an opening, so the test can
+/// see what the next opening hides.
+fn treasury_with_another_window(script: WorldScript) -> (FrontRuntime, FrameLoop, WorldRecording) {
     let (mut front, mut clock, record) = movement_session_from(script, &source("", None, false), |_| {});
     push(&mut front, &mut clock, 77);
+    let other = front.ui.windows.named_window("election").unwrap();
+    assert!(front.ui.windows.show_without_opening(other, true));
+    clock.run(&mut front);
+    assert!(shown(&front, "treasury") && shown(&front, "election"));
+    (front, clock, record)
+}
+
+// WKC-098, UIS-023 (Q-2584): the tax rate opens as an ordinary `hides_others` window, not as the treasury's child:
+// it hides the treasury and every other window, and takes focus. The conversation goes on: no `NpcWindowClose` goes out
+// while the treasury is hidden, the rate the tax rate sends still names the NPC, and closing the tax rate sends one
+// `NpcWindowClose` for the NPC.
+#[test]
+fn wkc_098_q2584_the_tax_rate_hides_the_treasury_and_every_other_window_and_keeps_the_npc() {
+    let rate = treasury(TreasuryOp::Rate, None, None);
+    let change = treasury(TreasuryOp::SetRate, Some(10), None);
+    let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN))
+        .on_send(
+            rate.clone(),
+            [(
+                0,
+                treasury_reply(TreasuryOp::Rate, WkcCode::Ok, None, Some(9), None),
+            )],
+        )
+        .on_send(
+            change.clone(),
+            [(
+                0,
+                treasury_reply(TreasuryOp::SetRate, WkcCode::Ok, None, Some(10), None),
+            )],
+        );
+    let (mut front, mut clock, record) = treasury_with_another_window(script);
     click(&mut front, &mut clock, "treasury", "btn_taxchange");
+    assert!(shown(&front, "tax_rate"));
     assert_eq!(text(&front, "tax_rate", "text_money"), "9");
+    assert!(!shown(&front, "treasury"), "the tax rate hides the treasury");
     assert!(
-        shown(&front, "treasury"),
-        "the treasury stays under the tax dialog"
+        !shown(&front, "election"),
+        "the tax rate hides every other window"
     );
     let ui = &front.ui.windows;
-    let [treasury, tax] = ["treasury", "tax_rate"].map(|name| ui.named_window(name).unwrap());
+    let tax = ui.named_window("tax_rate").unwrap();
     assert!(
-        ui.window(treasury)
+        ui.window(tax)
             .unwrap()
             .has_style(cs_formats::layout::WindowStyle::HidesOthers)
     );
-    let order: Vec<_> = ui.visible().map(|(id, _)| id).collect();
-    let at = |id| order.iter().position(|&shown| shown == id);
-    assert!(at(tax).is_some() && at(tax) < at(treasury));
     assert_eq!(ui.focused(), Some(tax));
+    for _ in 0..3 {
+        clock.run(&mut front);
+    }
+    assert_eq!(npc_closes(&record), 0, "the conversation goes on");
     click(&mut front, &mut clock, "tax_rate", "btn_up");
-    front.ui.windows.hide(treasury);
+    click(&mut front, &mut clock, "tax_rate", "btn_ok");
+    assert_eq!(requests(&record), [rate, change]);
     clock.run(&mut front);
     assert!(!shown(&front, "tax_rate"));
-    named(&mut front, &mut clock, KeyCode::Enter, NamedKey::Enter);
-    assert_eq!(requests(&record), [rate]);
+    assert!(!shown(&front, "treasury"));
+    assert_eq!(
+        npc_closes(&record),
+        1,
+        "closing the tax rate ends the conversation"
+    );
 }
 
-// T-UIS-07 (UIS-023, Q-2484), WKC-002, WKC-097, WKC-098: the tax dialog and the introduction are the treasury's
-// attached popups: clicks on the treasury leave the dialog in front with focus and send nothing, typed text goes
-// into the introduction's entry and no key binding runs, Cancel closes the dialog and changes nothing, and the
-// treasury's close button works afterwards. Both layouts have the treasury's rectangle, so the dialog is moved off
-// half of it first.
+// WKC-099, UIS-023 (Q-2584): the introduction opens as an ordinary window too: the treasury, a `hides_others`
+// window, hides, while a window without that style stays. The introduction takes focus with `edit_nation` focused,
+// Enter sends nothing, and the NPC stays its owner: OK sends the text for the NPC and closing it sends one
+// `NpcWindowClose`.
 #[test]
-fn t_uis_07_q2484_the_treasury_dialogs_take_its_clicks_and_keys() {
-    let rate = treasury(TreasuryOp::Rate, None, None);
+fn wkc_099_q2584_the_introduction_hides_the_treasury_and_keeps_the_npc() {
     let intro = treasury(TreasuryOp::Introduction, None, None);
-    for (dialog, opener, entry) in [
-        ("tax_rate", "btn_taxchange", None),
-        ("introduction", "btn_introduce", Some("edit_nation")),
-    ] {
-        let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN))
-            .on_send(
-                rate.clone(),
-                [(
-                    0,
-                    treasury_reply(TreasuryOp::Rate, WkcCode::Ok, None, Some(9), None),
-                )],
-            )
-            .on_send(
-                intro.clone(),
-                [(
-                    0,
-                    treasury_reply(TreasuryOp::Introduction, WkcCode::Ok, None, None, Some("")),
-                )],
-            );
+    let write = treasury(TreasuryOp::WriteIntroduction, None, Some("Greeting"));
+    let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN))
+        .on_send(
+            intro.clone(),
+            [(
+                0,
+                treasury_reply(TreasuryOp::Introduction, WkcCode::Ok, None, None, Some("")),
+            )],
+        )
+        .on_send(
+            write.clone(),
+            [(
+                0,
+                treasury_reply(TreasuryOp::WriteIntroduction, WkcCode::Ok, None, None, None),
+            )],
+        );
+    let (mut front, mut clock, record) = treasury_with_another_window(script);
+    click(&mut front, &mut clock, "treasury", "btn_introduce");
+    assert!(shown(&front, "introduction"));
+    assert_eq!(text(&front, "introduction", "edit_nation"), "Greeting");
+    assert!(!shown(&front, "treasury"), "the introduction hides the treasury");
+    assert!(shown(&front, "election"), "a window without hides_others stays");
+    let introduction = front.ui.windows.named_window("introduction").unwrap();
+    assert_eq!(front.ui.windows.focused(), Some(introduction));
+    let entry = window(&front, "introduction").tree.find(["edit_nation"]).unwrap();
+    assert_eq!(window(&front, "introduction").tree.focused_entry(), Some(entry));
+    named(&mut front, &mut clock, KeyCode::Enter, NamedKey::Enter);
+    assert!(shown(&front, "introduction"));
+    assert_eq!(requests(&record), std::slice::from_ref(&intro));
+    assert_eq!(npc_closes(&record), 0, "the conversation goes on");
+    click(&mut front, &mut clock, "introduction", "btn_ok");
+    clock.run(&mut front);
+    assert!(!shown(&front, "introduction"));
+    assert_eq!(requests(&record), [intro, write]);
+    assert!(
+        front
+            .hud()
+            .unwrap()
+            .chat_lines(true)
+            .any(|line| line.text == "Saved")
+    );
+    assert_eq!(
+        npc_closes(&record),
+        1,
+        "closing the introduction ends the conversation"
+    );
+}
+
+// WKC-002, WKC-098 (Q-2584): Escape is the tax rate's negative button. Like `btn_cancel` it closes the tax rate
+// after a changed rate and sends no rate; closing it ends the conversation with one `NpcWindowClose` for the NPC.
+#[test]
+fn wkc_002_q2584_escape_is_the_tax_rates_negative_button() {
+    let rate = treasury(TreasuryOp::Rate, None, None);
+    for negative in ["escape", "btn_cancel"] {
+        let script = open(ruler(RulerWindow::Treasury, true), WorldScript::new(OWN)).on_send(
+            rate.clone(),
+            [(
+                0,
+                treasury_reply(TreasuryOp::Rate, WkcCode::Ok, None, Some(9), None),
+            )],
+        );
         let (mut front, mut clock, record) = movement_session_from(script, &source("", None, false), |_| {});
         push(&mut front, &mut clock, 77);
-        click(&mut front, &mut clock, "treasury", opener);
-        assert!(shown(&front, dialog), "{dialog}");
-        crate::child_dialogs::uncover_owner(&mut front, dialog, "treasury");
-        let find = |front: &FrontRuntime, name: &str, control: &str| {
-            window(front, name).tree.find([control]).unwrap()
-        };
-        let child = crate::child_dialogs::ChildDialog {
-            dialog,
-            owner: "treasury",
-            entry: entry.map(|entry| (find(&front, dialog, entry), "hi")),
-            cancel: find(&front, dialog, "btn_cancel"),
-            close: Some(find(&front, "treasury", "btn_close")),
-        };
-        crate::child_dialogs::check(&mut front, &mut clock, &child);
-        let asked = if dialog == "tax_rate" { &rate } else { &intro };
-        assert_eq!(requests(&record), std::slice::from_ref(asked), "{dialog}");
+        click(&mut front, &mut clock, "treasury", "btn_taxchange");
+        click(&mut front, &mut clock, "tax_rate", "btn_down");
+        assert_eq!(text(&front, "tax_rate", "text_money"), "8", "{negative}");
+        if negative == "escape" {
+            named(&mut front, &mut clock, KeyCode::Escape, NamedKey::Escape);
+        } else {
+            click(&mut front, &mut clock, "tax_rate", negative);
+        }
+        clock.run(&mut front);
+        assert!(!shown(&front, "tax_rate"), "{negative}");
+        assert!(!shown(&front, "treasury"), "{negative}");
+        assert_eq!(requests(&record), std::slice::from_ref(&rate), "{negative}");
+        assert_eq!(npc_closes(&record), 1, "{negative}");
     }
 }
 

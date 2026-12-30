@@ -156,10 +156,14 @@ impl FrontRuntime {
                 };
                 let key = format!("party.board.result.{action_key}");
                 let mut line = self.party_text(&key, &[("code", Value::Text(code))]);
-                if !code.is_empty() && !line.contains(code) {
-                    line.push_str(&format!(" ({code})"));
+                // NQP-075 (Q-2588): a result whose text is empty prints nothing, also not the code. The package's
+                // empty text wins over the built-in English one, which only a key the package lacks uses.
+                if !line.is_empty() {
+                    if !code.is_empty() && !line.contains(code) {
+                        line.push_str(&format!(" ({code})"));
+                    }
+                    self.party_line_resolved(line);
                 }
-                self.party_line_resolved(line);
                 if *action != BoardAction::Removed {
                     self.board_unfiltered();
                 }
@@ -334,7 +338,7 @@ impl FrontRuntime {
         self.nqp.board.asks.clear();
         self.nqp.board.ask_open = false;
         self.hide_board_window(ASK);
-        self.hide_board_window(ASK_BAR);
+        self.hide_board_ask_bar();
     }
 
     pub(super) fn board_party_cleared(&mut self) {
@@ -368,6 +372,12 @@ impl FrontRuntime {
         }
     }
 
+    /// NQP-075 (Q-2589): the party request's bar hides and leaves the folded whisper stack (CSC-126).
+    fn hide_board_ask_bar(&mut self) {
+        self.hide_board_window(ASK_BAR);
+        self.unstack_party_ask_bar();
+    }
+
     fn board_visible(&self, name: &str) -> bool {
         self.nqp_window(name)
             .and_then(|id| self.ui.windows.window(id))
@@ -378,12 +388,22 @@ impl FrontRuntime {
         self.content.profile.list("board.class_lines").unwrap_or_default()
     }
 
+    /// NQS-080 (#233): the groups of `board.class_lines` a character of `class` fits, bit i for group i: those that
+    /// list its class or its class's `line` (the `classes` table).
     pub(super) fn board_groups(&self, class: u16) -> u32 {
-        self.board_class_lines().iter().take(32).enumerate().fold(0, |bits, (i, group)| {
-            if matches!(group, ProfileValue::List(classes) if classes.contains(&ProfileValue::Int(i64::from(class)))) {
-                bits | (1 << i)
-            } else { bits }
-        })
+        let line = self
+            .nqp_class_line(class)
+            .and_then(|line| i64::try_from(line).ok());
+        let listed = |id: &ProfileValue| match id {
+            ProfileValue::Int(value) => *value == i64::from(class) || Some(*value) == line,
+            _ => false,
+        };
+        self.board_class_lines()
+            .iter()
+            .take(32)
+            .enumerate()
+            .filter(|(_, group)| matches!(group, ProfileValue::List(ids) if ids.iter().any(listed)))
+            .fold(0, |bits, (i, _)| bits | (1 << i))
     }
 
     fn board_auto_match(&self) -> Option<String> {
@@ -1116,6 +1136,8 @@ impl FrontRuntime {
             if let Some(window) = self.ui.windows.window_mut(window) {
                 party_label(&mut window.tree, node, Some((&name, colour)));
             }
+            // NQP-075 (Q-2589): the bar stands in the folded whisper stack as its newest bar (CSC-126).
+            self.stack_party_ask_bar(window);
             self.nqp.board.ask_started = self.time.now;
         }
     }
@@ -1142,7 +1164,7 @@ impl FrontRuntime {
                 self.nqp.board.asks.pop_front();
                 self.nqp.board.ask_open = false;
                 self.hide_board_window(ASK);
-                self.hide_board_window(ASK_BAR);
+                self.hide_board_ask_bar();
                 self.show_board_ask_bar();
             }
         } else if self.board_visible(ASK_BAR)
@@ -1152,7 +1174,7 @@ impl FrontRuntime {
                 .all(|role| self.nqp_control(ASK, role).is_some())
         {
             let text = self.party_question("party.board.asked", &ask.name, ask.level, ask.class);
-            self.hide_board_window(ASK_BAR);
+            self.hide_board_ask_bar();
             self.ui.windows.show(window, true);
             self.ui.windows.focus(window);
             self.nqp_set_text(ASK, "text_msg", text);
@@ -1307,6 +1329,83 @@ mod tests {
             .nqp_window(PARTY_DIALOG)
             .and_then(|window| front.ui.windows.window(window))
             .is_some_and(|window| window.visible())
+    }
+
+    /// The lines one board result prints, with `strings` as the package's English `party` strings (none when empty).
+    fn board_result_lines(strings: &str, action: BoardAction, code: PartyCode) -> Vec<String> {
+        let mut f = crate::front::social_test::Fixture::new("", &[], |source| {
+            if !strings.is_empty() {
+                source.insert("strings/en/party.toml", strings.to_owned());
+            }
+        });
+        let before = f.front.hud().unwrap().lines().len();
+        f.front.observe_nqp(&ServerMessage::BoardResult {
+            action,
+            kind: BoardKind::Seeker,
+            code,
+        });
+        f.front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .skip(before)
+            .map(|line| line.text.clone())
+            .collect()
+    }
+
+    /// NQP-075 (Q-2588): a result whose package text is empty prints nothing, also not the code, even though the
+    /// built-in English has a text for the key.
+    #[test]
+    fn t_nqp_075_q2588_an_empty_board_result_text_prints_nothing() {
+        let strings = "'party.board.result.register' = ''\n'party.board.result.removed' = ''";
+        for (action, code) in [
+            (BoardAction::Register, PartyCode::Ok),
+            (BoardAction::Register, PartyCode::Full),
+            (BoardAction::Removed, PartyCode::Other),
+        ] {
+            assert_eq!(
+                board_result_lines(strings, action, code),
+                Vec::<String>::new(),
+                "{action:?} {code:?}"
+            );
+        }
+    }
+
+    /// NQP-075 (Q-2588): a non-empty package text prints, with the code after it when not `ok` and not in the text.
+    #[test]
+    fn t_nqp_075_q2588_a_board_result_text_prints_with_its_code() {
+        let strings = "'party.board.result.register' = 'Fixture listing done.'\n\
+                       'party.board.result.update' = 'Fixture update {code}.'";
+        assert_eq!(
+            board_result_lines(strings, BoardAction::Register, PartyCode::Ok),
+            ["Fixture listing done."]
+        );
+        assert_eq!(
+            board_result_lines(strings, BoardAction::Register, PartyCode::Full),
+            ["Fixture listing done. (full)"]
+        );
+        assert_eq!(
+            board_result_lines(strings, BoardAction::Update, PartyCode::Level),
+            ["Fixture update level."]
+        );
+    }
+
+    /// NQP-075 (Q-2588): a key the package lacks still prints the built-in English text, and the code when not `ok`.
+    #[test]
+    fn t_nqp_075_q2588_an_absent_board_result_key_prints_the_english_text() {
+        for strings in ["", "'party.board.result.update' = ''"] {
+            assert_eq!(
+                board_result_lines(strings, BoardAction::Register, PartyCode::Ok),
+                ["Party board registration result."],
+                "{strings:?}"
+            );
+            assert_eq!(
+                board_result_lines(strings, BoardAction::Register, PartyCode::Busy),
+                ["Party board registration result. (busy)"],
+                "{strings:?}"
+            );
+        }
     }
 
     /// NQP-066 (Q-1974, Q-1976): with `nqp.party.join_recruit` false (the default), a player who joins a party as a

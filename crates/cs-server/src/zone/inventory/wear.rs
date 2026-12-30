@@ -1,9 +1,12 @@
-use cs_proto::{EntityId, InventoryReason, WearEntry};
+use cs_proto::{EntityId, InventoryReason, InventoryUpdate, Role, ServerMessage, SlotChange, WearEntry};
 use cs_script::Value;
 use cs_storage::{InventorySlot, ItemLogKind};
 use cs_world::items::{ItemValue, ItemView};
 
-use crate::inventory::{InventoryProfile, ItemError, ItemOutcome, column, durability_limit, from_slots, log};
+use crate::inventory::{
+    InventoryProfile, ItemError, ItemOutcome, column, durability_limit, from_slots, log, wire_item,
+    wire_place,
+};
 use crate::login::now;
 use crate::zone::rules::item_rule;
 
@@ -271,7 +274,17 @@ impl Resident {
                 .checked_div(u64::from(max))
                 .unwrap_or(100)
         };
-        let notify = zero || percent(slot.item.durability) / step != percent(value) / step;
+        // Q-2590: while a shop or repair session is open every loss is sent at once.
+        let notify = zero
+            || self.inventory.price_session()
+            || percent(slot.item.durability) / step != percent(value) / step;
+        if !notify && profile.visible(slot.place.area) {
+            // The owner keeps the durability it was last sent until a session asks for it.
+            self.inventory
+                .told
+                .entry(slot.item.serial)
+                .or_insert(slot.item.durability);
+        }
         let mut slots = old.to_vec();
         if broken {
             slots.retain(|entry| entry.place != slot.place);
@@ -302,5 +315,47 @@ impl Resident {
             notice,
         );
         Ok(())
+    }
+}
+
+impl Resident {
+    /// ISV-041 (Q-2590): before a shop or repair session opens, one `InventoryUpdate { reason: wear }`
+    /// with every place whose durability differs from what its owner was last told, whatever the
+    /// step, so the prices the client works out from the instance are the server's.
+    pub(in crate::zone) fn send_exact_wear(&mut self, profile: &InventoryProfile) {
+        if self.frozen || self.inventory.told.is_empty() {
+            return;
+        }
+        let told = std::mem::take(&mut self.inventory.told);
+        let changes: Vec<SlotChange> = self
+            .character
+            .state
+            .inventory
+            .iter()
+            .filter(|slot| {
+                profile.visible(slot.place.area)
+                    && told
+                        .get(&slot.item.serial)
+                        .is_some_and(|&durability| durability != slot.item.durability)
+            })
+            .map(|slot| SlotChange {
+                pos: wire_place(slot.place),
+                inst: Some(wire_item(&slot.item)),
+            })
+            .collect();
+        // At most 64 changes per update, the `InventoryUpdate` bound.
+        for changes in changes.chunks(64) {
+            self.output.send(
+                Role::World,
+                ServerMessage::InventoryUpdate(InventoryUpdate {
+                    reason: InventoryReason::Wear,
+                    changes: changes.to_vec(),
+                    money: None,
+                    weight: None,
+                    areas: None,
+                    notice: None,
+                }),
+            );
+        }
     }
 }

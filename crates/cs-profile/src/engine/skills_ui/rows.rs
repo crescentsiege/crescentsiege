@@ -33,6 +33,9 @@ names!(SlotTooltip { None => "none", NameDescription => "name_description" });
 // SKC-044 (Q-2396): what a trigger does while a ground aim waits for its point. `cancel` ends the aiming and nothing
 // else; `restart` runs the trigger's checks as if there were no aiming.
 names!(AimRetrigger { Cancel => "cancel", Restart => "restart" });
+// INP-066 (Q-2580): when the ground-aim point is picked. `frame` picks it again every frame; `cursor` only on a frame
+// whose cursor position differs from the frame before.
+names!(AimFollow { Frame => "frame", Cursor => "cursor" });
 names!(TooltipSource {
     Description => "description", MpCost => "mp_cost", HpCost => "hp_cost",
     MpNeed => "mp_need", HpNeed => "hp_need", Level => "level", Points => "points",

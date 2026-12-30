@@ -1,11 +1,13 @@
-//! ISV-023, ISV-030, ISV-061, ISV-063, ISV-064, ISV-090: shops, currencies, selling, repair and
-//! the common checks of item requests.
+//! ISV-023, ISV-030, ISV-041 (Q-2590), ISV-061, ISV-063, ISV-064, ISV-090: shops, currencies,
+//! selling, repair, the durability a shop or repair session opens with and the common checks of
+//! item requests.
 
 use std::collections::BTreeMap;
 
 use cs_bot::proto::{
-    ClientMessage, Interact, InventoryReason, MoneyMove, MoneyPlace, NpcMenuChoice, NpcWindow, Repair,
-    ShopBuy, ShopOpen, ShopSell, TradeAnswer, TradeAsk, TradeCancel, TradeOffer, TradePhase, TradeReason,
+    ClientMessage, Interact, InventoryReason, MoneyMove, MoneyPlace, NpcMenuChoice, NpcWindow,
+    NpcWindowClose, Repair, ShopBuy, ShopOpen, ShopSell, TradeAnswer, TradeAsk, TradeCancel, TradeOffer,
+    TradePhase, TradeReason,
 };
 use cs_storage::{ItemHoldings, ItemServiceEffects, ItemTransfer};
 
@@ -1457,5 +1459,307 @@ async fn isv_063_064_enabling_items_repair_areas_and_unbroken_worn_repairs() {
         fixed.inventory[0].changes[0].inst.as_ref().unwrap().durability,
         100
     );
+    world.end().await;
+}
+
+/// ISV-041 (Q-2590): strikes land on a dummy (template 6) and wear the weapon by 3; the shop rules
+/// price from the instance's durability.
+const EXACT_WEAR_RULES: &str = r#"
+return {
+    hit_chance = function() return 'normal' end,
+    damage = function()
+        return {hp=1, mp=0, attacker_hp=0, attacker_mp=0, stun=0}
+    end,
+    wear_amount = function(event, c, item, amount)
+        assert(event == 'attack' and item.id == 1001)
+        return 3
+    end,
+    repair_price = function(c, item, instance, percent)
+        return item.durability_max - instance.durability
+    end,
+    sell_price = function(c, item, instance)
+        return instance.durability
+    end,
+}
+"#;
+
+/// [`shop_world`] with a 30 percent notify step (p 90 – 100, 60 – 89, …: a loss of 3 from 89 or
+/// from 100 stays in its step), [`EXACT_WEAR_RULES`] and a dummy to strike beside the start, in
+/// both zones.
+async fn exact_wear_world() -> World {
+    let values = format!("durability_notify_step = 30\n{VALUES}");
+    let npcs = format!("{NPCS}[[row]]\nid = 6\nnation = 2\n");
+    let combat = format!("{COMBAT}[[row]]\nid = 6\naggression = 'peaceful'\nhp_max = 10000\n");
+    let spawns = format!("{SPAWNS}[[spawn]]\ntemplate = 6\nposition = [7.0, 0.0, 5.0]\nheading = 0.0\n");
+    shop_world_with(
+        Some(EXACT_WEAR_RULES),
+        &[
+            ("profile/items.toml", &values),
+            ("tables/npc_templates.toml", &npcs),
+            ("tables/npc_combat.toml", &combat),
+            ("zones/synthetic.cszsrv", &spawns),
+            ("zones/synthetic-second.cszsrv", &spawns),
+        ],
+    )
+    .await
+}
+
+/// The `InventoryUpdate`s sent before the message `pick` takes, and that message.
+async fn opening<T>(
+    bot: &mut Bot,
+    mut pick: impl FnMut(ServerMessage) -> Option<T>,
+) -> (Vec<InventoryUpdate>, T) {
+    let mut updates = Vec::new();
+    let opened = message(bot, |msg| match msg {
+        ServerMessage::InventoryUpdate(update) => {
+            updates.push(update);
+            None
+        }
+        other => pick(other),
+    })
+    .await;
+    (updates, opened)
+}
+
+fn repair_opened(msg: ServerMessage) -> Option<cs_bot::proto::RepairOpen> {
+    match msg {
+        ServerMessage::RepairOpen(open) => Some(open),
+        _ => None,
+    }
+}
+
+fn shop_opened(msg: ServerMessage) -> Option<ShopOpen> {
+    match msg {
+        ServerMessage::ShopOpen(open) => Some(open),
+        _ => None,
+    }
+}
+
+/// The reason and each place's durability that `updates` carry.
+fn durabilities(updates: &[InventoryUpdate]) -> Vec<(InventoryReason, (u8, u16), u32)> {
+    updates
+        .iter()
+        .flat_map(|update| {
+            update.changes.iter().map(|change| {
+                (
+                    update.reason,
+                    (change.pos.area, change.pos.index),
+                    change.inst.as_ref().map_or(0, |item| item.durability),
+                )
+            })
+        })
+        .collect()
+}
+
+/// One strike of `player` on the dummy; then the wear `InventoryUpdate`s it sent its owner.
+async fn strike_dummy(
+    world: &World,
+    bot: &mut Bot,
+    player: EntityId,
+    dummy: EntityId,
+) -> Vec<InventoryUpdate> {
+    world
+        .applied(CombatTestCommand::Strike {
+            attacker: player,
+            target: dummy,
+        })
+        .await;
+    let mut updates = Vec::new();
+    bot.target_hp(player).unwrap();
+    message(bot, |msg| match msg {
+        ServerMessage::InventoryUpdate(update) => {
+            updates.push(update);
+            None
+        }
+        ServerMessage::TargetHp(reply) if reply.id == player => Some(()),
+        _ => None,
+    })
+    .await;
+    updates
+}
+
+fn repair_request(npc: EntityId, seq: u16, price: u64) -> ClientMessage {
+    ClientMessage::Repair(Repair {
+        seq,
+        npc,
+        at: pos((0, 0)),
+        serial: 101,
+        price,
+    })
+}
+
+/// ISV-041 (Q-2590), ISV-064: a weapon worn by less than one notify step (89 → 86) is not sent,
+/// but the repair session opens with one `InventoryUpdate { reason: wear }` carrying the exact
+/// durability before `RepairOpen`, so the repair at the price the client works out from its copy
+/// is `ok`. While the session is open a loss within the step (100 → 97) is sent at once, and the
+/// repair at the new price is `ok` too. `price_changed` stays for real price changes.
+#[tokio::test]
+async fn isv_041_q2590_a_repair_session_opens_with_the_exact_durability_and_sends_each_loss() {
+    let _timed = Timed::start("exact_wear_repair");
+    let world = exact_wear_world().await;
+    let id = world
+        .player(
+            Seed::new(
+                "Customer",
+                vec![with_durability(instance(0, 0, 101, 1001, 1), 89)],
+            )
+            .money(100),
+        )
+        .await;
+    let (mut bot, player, npcs) = arrive(&world, "Customer", id).await;
+    let (npc, dummy) = (npcs[&1], npcs[&6]);
+    // The client's copy stays at 89: the step (2) did not change.
+    assert!(strike_dummy(&world, &mut bot, player, dummy).await.is_empty());
+
+    interact(&bot, npc);
+    menu(&mut bot, npc).await;
+    choose(&bot, npc, 1, 2);
+    let (before, open) = opening(&mut bot, repair_opened).await;
+    assert_eq!((open.npc, open.price_percent), (npc, 150));
+    assert_eq!(durabilities(&before), [(InventoryReason::Wear, (0, 0), 86)]);
+    // A price that is not the server's is still `price_changed`; the copy's, 100 − 86, is `ok`.
+    bot.send(repair_request(npc, 1, 13)).unwrap();
+    result(&mut bot, 1, ItemCode::PriceChanged).await;
+    bot.send(repair_request(npc, 2, 14)).unwrap();
+    let fixed = result(&mut bot, 2, ItemCode::Ok).await;
+    assert_eq!(fixed.inventory[0].money, Some(86));
+    assert_eq!(
+        durabilities(&fixed.inventory),
+        [(InventoryReason::Repair, (0, 0), 100)]
+    );
+
+    // 100 → 97 stays in the top step, yet the open session hears it at once.
+    let worn = strike_dummy(&world, &mut bot, player, dummy).await;
+    assert_eq!(durabilities(&worn), [(InventoryReason::Wear, (0, 0), 97)]);
+    bot.send(repair_request(npc, 3, 3)).unwrap();
+    let fixed = result(&mut bot, 3, ItemCode::Ok).await;
+    assert_eq!(fixed.inventory[0].money, Some(83));
+    world.end().await;
+}
+
+/// ISV-041 (Q-2590), ISV-063: the same for a shop session whose `sell_price` reads
+/// `instance.durability`: the exact durability comes before `ShopOpen`, a loss while the shop is
+/// open is sent at once, and the sale at the price from the client's copy is `ok`.
+#[tokio::test]
+async fn isv_041_q2590_a_shop_session_opens_with_the_exact_durability_for_sell_prices() {
+    let _timed = Timed::start("exact_wear_sell");
+    let world = exact_wear_world().await;
+    let id = world
+        .player(Seed::new(
+            "Customer",
+            vec![with_durability(instance(0, 0, 101, 1001, 1), 89)],
+        ))
+        .await;
+    let (mut bot, player, npcs) = arrive(&world, "Customer", id).await;
+    let (npc, dummy) = (npcs[&1], npcs[&6]);
+    assert!(strike_dummy(&world, &mut bot, player, dummy).await.is_empty());
+
+    interact(&bot, npc);
+    menu(&mut bot, npc).await;
+    choose(&bot, npc, 1, 1);
+    let (before, open) = opening(&mut bot, shop_opened).await;
+    assert_eq!((open.npc, open.shop), (npc, 1));
+    assert_eq!(durabilities(&before), [(InventoryReason::Wear, (0, 0), 86)]);
+    let worn = strike_dummy(&world, &mut bot, player, dummy).await;
+    assert_eq!(durabilities(&worn), [(InventoryReason::Wear, (0, 0), 83)]);
+    bot.send(ClientMessage::ShopSell(ShopSell {
+        seq: 1,
+        npc,
+        at: pos((0, 0)),
+        serial: 101,
+        count: 1,
+        price: 83,
+    }))
+    .unwrap();
+    let sold = result(&mut bot, 1, ItemCode::Ok).await;
+    assert_eq!(sold.inventory[0].money, Some(83));
+    world.end().await;
+}
+
+/// ISV-041 (Q-2590): when the client's copy is already exact the repair session opens with no
+/// update before `RepairOpen`. Once the window is closed, losses follow the notify step again
+/// (86 → 83 is not sent), and the next session opens with the exact durability.
+#[tokio::test]
+async fn isv_041_q2590_nothing_extra_when_exact_and_the_step_again_after_the_session() {
+    let _timed = Timed::start("exact_wear_closed");
+    let world = exact_wear_world().await;
+    let id = world
+        .player(
+            Seed::new(
+                "Customer",
+                vec![with_durability(instance(0, 0, 101, 1001, 1), 89)],
+            )
+            .money(100),
+        )
+        .await;
+    let (mut bot, player, npcs) = arrive(&world, "Customer", id).await;
+    let (npc, dummy) = (npcs[&1], npcs[&6]);
+    interact(&bot, npc);
+    menu(&mut bot, npc).await;
+    choose(&bot, npc, 1, 2);
+    let (before, _) = opening(&mut bot, repair_opened).await;
+    assert!(before.is_empty(), "{before:?}");
+    let worn = strike_dummy(&world, &mut bot, player, dummy).await;
+    assert_eq!(durabilities(&worn), [(InventoryReason::Wear, (0, 0), 86)]);
+
+    bot.send(ClientMessage::NpcWindowClose(NpcWindowClose {
+        npc,
+        window: NpcWindow::Repair,
+        code: None,
+        detail: None,
+    }))
+    .unwrap();
+    zone_barrier(&mut bot, player, |_| false).await;
+    assert!(strike_dummy(&world, &mut bot, player, dummy).await.is_empty());
+
+    interact(&bot, npc);
+    menu(&mut bot, npc).await;
+    choose(&bot, npc, 1, 2);
+    let (before, _) = opening(&mut bot, repair_opened).await;
+    assert_eq!(durabilities(&before), [(InventoryReason::Wear, (0, 0), 83)]);
+    bot.send(repair_request(npc, 1, 17)).unwrap();
+    result(&mut bot, 1, ItemCode::Ok).await;
+    world.end().await;
+}
+
+/// ISV-041 (Q-2590): a zone change sends no places again, so what the owner was last told goes
+/// with it: a loss withheld in zone 1 is sent when a repair session opens in zone 2.
+#[tokio::test]
+async fn isv_041_q2590_a_zone_change_keeps_what_the_owner_was_told() {
+    let _timed = Timed::start("exact_wear_zone");
+    let world = exact_wear_world().await;
+    let id = world
+        .player(
+            Seed::new(
+                "Traveller",
+                vec![with_durability(instance(0, 0, 101, 1001, 1), 89)],
+            )
+            .money(100)
+            .gm(GmLevel::GameMaster),
+        )
+        .await;
+    let (mut bot, player, npcs) = arrive(&world, "Traveller", id).await;
+    assert!(strike_dummy(&world, &mut bot, player, npcs[&6]).await.is_empty());
+
+    gm(&mut bot, "zone 2").await;
+    let warp = message(&mut bot, |msg| match msg {
+        ServerMessage::ZoneChange(change) => Some(change),
+        _ => None,
+    })
+    .await;
+    let arrival = bot.zone_ready(warp.zone).await.unwrap();
+    assert!(
+        durabilities(&arrival.inventory_updates).is_empty(),
+        "{:?}",
+        arrival.inventory_updates
+    );
+    let npc = arrival.npcs().find(|npc| npc.template == 1).unwrap().id;
+    interact(&bot, npc);
+    menu(&mut bot, npc).await;
+    choose(&bot, npc, 1, 2);
+    let (before, _) = opening(&mut bot, repair_opened).await;
+    assert_eq!(durabilities(&before), [(InventoryReason::Wear, (0, 0), 86)]);
+    bot.send(repair_request(npc, 1, 14)).unwrap();
+    result(&mut bot, 1, ItemCode::Ok).await;
     world.end().await;
 }

@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use cs_formats::{
     layout::{self, Layout, LayoutNode, NodeKind, registry},
@@ -14,7 +17,14 @@ use cs_profile::{
         profile_schema,
     },
 };
-use cs_ui::{UiEvent, UiFrame, windows::WindowManager};
+use cs_ui::{
+    CursorShape, ImePurpose, UiEvent, UiFrame, UiPlatform, UiRuntime,
+    controls::{ControlState, Controls},
+    input::{CursorPosition, InputSampler, MouseButtonState, UiInput},
+    text::TextEngine,
+    tree::ButtonVisual,
+    windows::WindowManager,
+};
 
 use crate::{
     items::{
@@ -69,6 +79,8 @@ pub(super) struct Fixture {
     retired: VecDeque<u16>,
     pub(super) tables: BTreeMap<String, Table>,
     item_profile: Option<ItemProfile>,
+    /// The controls of [`Self::pass`], kept from pass to pass as a client's are.
+    controls: Option<Controls>,
 }
 
 impl Fixture {
@@ -130,6 +142,7 @@ impl Fixture {
             retired: VecDeque::new(),
             tables: BTreeMap::new(),
             item_profile: None,
+            controls: None,
         };
         let mut codes = String::from("\"items.fortune.used\"='Already served'\n");
         for code in REFUSALS.into_iter().filter_map(ItemCode::name) {
@@ -155,6 +168,31 @@ impl Fixture {
         self.tables.insert("items".into(), table("items", rows));
         self.item_profile =
             Some(ItemProfile::from_profile(self.profile.clone(), &engine_tables().unwrap()).unwrap());
+    }
+
+    /// One frame's UI pass (UIS-020, UIS-030) with the cursor at `point` and the left button `left`, through the
+    /// control walk a client frame runs before its windows' input; returns the frame for that input.
+    pub(super) fn pass(&mut self, point: [f64; 2], left: MouseButtonState) -> UiFrame {
+        let controls = self.controls.get_or_insert_with(|| {
+            Controls::new(
+                TextEngine::new(Default::default(), |_| None).unwrap(),
+                Default::default(),
+            )
+        });
+        let idle = WindowManager::new(Default::default(), [640, 480], Default::default()).unwrap();
+        let windows = std::mem::replace(&mut self.windows, idle);
+        let mut runtime = UiRuntime::new(windows, InputSampler::new(Duration::from_millis(500), 5));
+        let input = UiInput {
+            cursor: Some(CursorPosition {
+                x: point[0],
+                y: point[1],
+            }),
+            left,
+            ..UiInput::default()
+        };
+        let frame = runtime.frame_sampled(input, Duration::ZERO, &mut Platform, controls);
+        self.windows = runtime.windows;
+        frame
     }
 
     pub(super) fn ui<R>(&mut self, now: f64, run: impl FnOnce(&mut Ui<'_, '_>) -> R) -> R {
@@ -350,6 +388,87 @@ pub(super) fn state_captions(button: &str) -> Vec<String> {
     }
     paths
 }
+
+struct Platform;
+
+impl UiPlatform for Platform {
+    fn set_ime_allowed(&mut self, _allowed: bool) {}
+    fn set_ime_purpose(&mut self, _purpose: ImePurpose) {}
+    fn set_ime_cursor_area(&mut self, _rect: cs_formats::layout::Rect) {}
+    fn clipboard_text(&mut self) -> Option<String> {
+        None
+    }
+    fn set_clipboard_text(&mut self, _text: &str) {}
+    fn set_cursor_shape(&mut self, _shape: CursorShape) {}
+}
+
+/// Makes the group `path` of `window` as large as the window, so the pointer's walk reaches what it holds (UIS-021):
+/// the fixture gives every control, a group too, its own 40 by 19 cell.
+pub(super) fn open_group(ui: &mut Ui<'_, '_>, window: &str, path: &str) {
+    let id = ui.id(window).unwrap();
+    let tree = &ui.windows.window(id).unwrap().tree;
+    let rect = tree.node(tree.root().unwrap()).unwrap().rect;
+    ui.node_mut(window, path).unwrap().rect = rect;
+}
+
+/// Makes the buttons `paths` of `window` toggles, as a layout may author them (UIS-030).
+pub(super) fn make_toggles(ui: &mut Ui<'_, '_>, window: &str, paths: &[String]) {
+    for path in paths {
+        let node = ui.node_mut(window, path).unwrap();
+        let NodeKind::Button { mode, .. } = &mut node.kind else {
+            panic!("{window}/{path} is not a button");
+        };
+        *mode = layout::ButtonMode::Toggle;
+    }
+}
+
+/// The centre of a control as placed now, and a point of `window` on none of its controls (its bottom right corner).
+pub(super) fn points(ui: &mut Ui<'_, '_>, window: &str, path: &str) -> ([f64; 2], [f64; 2]) {
+    let [l, t, r, b] = ui.node_mut(window, path).unwrap().rect;
+    let id = ui.id(window).unwrap();
+    let tree = &ui.windows.window(id).unwrap().tree;
+    let [_, _, right, bottom] = tree.node(tree.root().unwrap()).unwrap().rect;
+    (
+        [f64::from(l + r) / 2.0, f64::from(t + b) / 2.0],
+        [f64::from(right - 4), f64::from(bottom - 4)],
+    )
+}
+
+/// UIS-030A (#234): of the toggles `paths` of `window`, exactly `chosen` is checked and drawn pressed; every other one
+/// is cleared and drawn normal, the cursor being on none of them or on `chosen`.
+pub(super) fn assert_one_down(ui: &mut Ui<'_, '_>, window: &str, paths: &[String], chosen: &str, step: &str) {
+    for path in paths {
+        let node = ui.node_mut(window, path).unwrap();
+        let checked = matches!(&node.control, ControlState::Button(button) if button.checked());
+        let down = path == chosen;
+        let visual = if down {
+            ButtonVisual::Pressed
+        } else {
+            ButtonVisual::Normal
+        };
+        assert_eq!(
+            (checked, node.button_visual),
+            (down, visual),
+            "{step}: {path} with {chosen} chosen"
+        );
+    }
+}
+
+/// A left press, then a release.
+pub(super) const CLICK: [MouseButtonState; 2] = [
+    MouseButtonState {
+        press: true,
+        held: true,
+        release: false,
+        double: false,
+    },
+    MouseButtonState {
+        press: false,
+        held: false,
+        release: true,
+        double: false,
+    },
+];
 
 pub(super) fn label(ui: &Ui<'_, '_>, window: &str, path: &str) -> String {
     let id = ui.id(window).unwrap();

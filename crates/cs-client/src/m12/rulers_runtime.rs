@@ -709,6 +709,8 @@ impl FrontRuntime {
             }
             return;
         }
+        // WKC-002: Escape closes these windows; for the tax rate it is the negative button, so it closes it as
+        // `btn_cancel` does and sends no rate (WKC-098, Q-2584).
         for &name in super::dialogs::RULER_WINDOWS.iter().skip(2) {
             if escaped(name) && self.war_visible(name) {
                 if name == "election_nominate" {
@@ -1073,7 +1075,8 @@ impl FrontRuntime {
 
     fn treasury_input(&mut self, frame: &UiFrame) {
         let window = "treasury";
-        // The editor is the active treasury surface until it closes.
+        // The tax rate and the introduction hide the treasury when they open (WKC-098, WKC-099, Q-2584); while
+        // either shows, the treasury's buttons do nothing.
         if self.war_active(window) && !self.war_visible("tax_rate") && !self.war_visible("introduction") {
             let npc = self.war_npc(window);
             if self.war_pressed(frame, window, "btn_close") {

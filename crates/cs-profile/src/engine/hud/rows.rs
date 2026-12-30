@@ -2162,4 +2162,40 @@ mod tests {
             assert!(error.contains(expected), "{values}: {error}");
         }
     }
+
+    // UIS-035A (Q-2578): `below` is none by default and when empty, read as a control path, and refused when
+    // the path is not one.
+    #[test]
+    fn uis_035a_q2578_row_lists_read_below_and_refuse_a_bad_path() {
+        use super::super::list_rows;
+
+        let rows =
+            |below: &str| format!("windows.resurrection.rows.List_item={{rows=[{{label='t_0'}}]{below}}}");
+        let plain = load_hud(&rows("")).unwrap();
+        assert_eq!(
+            list_rows(&plain, "resurrection", "List_item").unwrap().below,
+            None
+        );
+        let empty = load_hud(&rows(",below=''")).unwrap();
+        assert_eq!(
+            list_rows(&empty, "resurrection", "List_item").unwrap().below,
+            None
+        );
+        let bound = load_hud(&rows(",below='base_after'")).unwrap();
+        assert_eq!(
+            list_rows(&bound, "resurrection", "List_item")
+                .unwrap()
+                .below
+                .as_deref(),
+            Some("base_after")
+        );
+        for (values, expected) in [
+            (rows(",below='base//after'"), "rows.List_item.below"),
+            (rows(",below='/base_after'"), "invalid control path"),
+            (rows(",below=3"), "windows.resurrection.rows"),
+        ] {
+            let error = load_hud(&values).unwrap_err();
+            assert!(error.contains(expected), "{values}: {error}");
+        }
+    }
 }

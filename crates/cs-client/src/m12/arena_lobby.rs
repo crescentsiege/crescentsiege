@@ -368,17 +368,32 @@ impl FrontRuntime {
         }
     }
 
+    /// WKC-002 (Q-2581): the lobby window while it has the focus. An Escape there is the lobby's whatever the
+    /// lobby's styles, also when its `ignores_escape` kept it from the window.
+    pub(in crate::front) fn arena_lobby_front(&self) -> Option<WindowId> {
+        self.war_window(LOBBY)
+            .filter(|&id| self.arena_lobby_active() && self.ui.windows.focused() == Some(id))
+    }
+
     pub(super) fn arena_lobby_input(&mut self, frame: &UiFrame, escape: Option<WindowId>) {
         if self.competition_visible(COUNT) {
             self.arena_count_input(frame, escape);
             return;
         }
         self.arena_chat_input(frame);
+        // WKC-002 (Q-2581): Escape never closes the lobby. It hides the nested `Inventory` when that is visible and
+        // otherwise does nothing; the lobby is left by `btn_exit`.
+        if self.competition_escaped(LOBBY, escape) {
+            if self.competition_node(LOBBY, BAG).is_some_and(|node| !node.hidden) {
+                self.competition_hidden(LOBBY, BAG, true);
+            }
+            return;
+        }
         let arena = &self.war.competition.arena;
         if arena.pending.is_some() {
             return;
         }
-        if self.competition_escaped(LOBBY, escape) || self.competition_click(frame, LOBBY, "btn_exit") {
+        if self.competition_click(frame, LOBBY, "btn_exit") {
             self.leave_arena();
             return;
         }

@@ -222,7 +222,7 @@ windows.minimap.search = ["root", "Group_MiniMap", "Group_Toggle"]
 windows.notice.ids = {}
 windows.notice.search = ["root"]
 windows.resurrection.ids = {}
-windows.resurrection.rows = { List_item = { rows = [{ label = "row_0/text", button = "row_0/btn", group = "row_0" }, { label = "row_1/text" }], select = "img_select" } }
+windows.resurrection.rows = { List_item = { rows = [{ label = "row_0/text", button = "row_0/btn", group = "row_0" }, { label = "row_1/text" }], select = "img_select", below = "base_below" } }
 windows.resurrection.search = ["root"]
 windows.target_bar.ids = {}
 windows.target_bar.search = ["root"]

@@ -1377,6 +1377,117 @@ fn t_csc_13_m11_room_create_checks_events_chat_and_leave() {
     );
 }
 
+/// CSC-151 (Q-2581): a session already in a room, its window shown. `room_styles` are the room's registry styles;
+/// `friends` gets `hides_others`. The emote `1` closes the room from the server's side.
+fn room_session(room_styles: &[&str]) -> (FrontRuntime, FrameLoop, Recording) {
+    use super::{RoomEventKind::Closed, SocialAction::RoomLeave, SocialCode::Ok};
+    let mut source = source();
+    let bytes = source
+        .read(registry::ASSET_ID, cs_profile::MAX_FILE_BYTES)
+        .unwrap();
+    let mut registry: toml::Table = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    for (name, styles) in [("room", room_styles), ("friends", &["hides_others"][..])] {
+        let styles = styles
+            .iter()
+            .map(|style| toml::Value::String((*style).into()))
+            .collect();
+        let window = registry.get_mut(name).unwrap().as_table_mut().unwrap();
+        window.insert("styles".into(), toml::Value::Array(styles));
+    }
+    source.insert(registry::ASSET_ID, toml::to_string(&registry).unwrap());
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            Reply::RoomState {
+                room: 1,
+                name: "Practice".into(),
+                owner: "Fixture".into(),
+                owner_id: OWN,
+                limit: 3,
+                locked: false,
+                members: vec!["Fixture".into()],
+            },
+        )
+        .on_send(M11::RoomLeave {}, [(0, push_result(RoomLeave, Ok, None, None))])
+        .on_send(
+            ClientMessage::Emote { action: 1 },
+            [(
+                0,
+                Reply::RoomEvent {
+                    kind: Closed,
+                    name: None,
+                },
+            )],
+        );
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |_| {});
+    front.resize_ui([800, 600], cs_ui::placement::UiScale::default());
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+    assert!(shown(&front, "room"));
+    (front, clock, log)
+}
+
+fn left_room(log: &Recording) -> bool {
+    requests(log).contains(&M11::RoomLeave {})
+}
+
+#[test]
+fn csc_151_q_2581_escape_in_the_room_leaves_it_unless_the_room_ignores_escape() {
+    for ignores in [false, true] {
+        let styles: &[&str] = if ignores { &["ignores_escape"] } else { &[] };
+        let (mut front, mut clock, log) = room_session(styles);
+        let room = id(&front, "room");
+        front.ui.windows.focus(room);
+        key(&mut front, &mut clock, KeyCode::Escape, NamedKey::Escape);
+        for _ in 0..4 {
+            clock.run(&mut front);
+        }
+        // Without the style Escape is the room's `btn_cancel`: the leave request goes, and the window hides only
+        // with the room. With it nothing happens: the room and its window stay.
+        assert_eq!(left_room(&log), !ignores, "ignores_escape = {ignores}");
+        assert_eq!(shown(&front, "room"), ignores, "ignores_escape = {ignores}");
+    }
+}
+
+#[test]
+fn csc_151_q_2581_a_room_hidden_by_a_hides_others_window_shows_again_when_it_closes() {
+    let (mut front, mut clock, log) = room_session(&[]);
+    let friends = id(&front, "friends");
+    front.ui.windows.show(friends, true);
+    clock.run(&mut front);
+    assert!(shown(&front, "friends"));
+    assert!(!shown(&front, "room"));
+    clock.run(&mut front);
+    assert!(
+        !shown(&front, "room"),
+        "hidden while the window that hid it is open"
+    );
+    front.ui.windows.hide(friends);
+    clock.run(&mut front);
+    assert!(shown(&front, "room"), "the player is still in the room");
+    assert!(!left_room(&log));
+}
+
+#[test]
+fn csc_151_q_2581_a_room_left_while_hidden_does_not_show_again() {
+    let (mut front, mut clock, log) = room_session(&[]);
+    let friends = id(&front, "friends");
+    front.ui.windows.show(friends, true);
+    clock.run(&mut front);
+    assert!(!shown(&front, "room"));
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+    front.ui.windows.hide(friends);
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+    assert!(!shown(&front, "room"));
+    assert!(!left_room(&log));
+}
+
 #[test]
 fn t_csc_14_m11_name_change_retries_confirms_and_updates_entity_and_hud() {
     use super::{

@@ -1202,6 +1202,7 @@ fn iwn_063a_q2413_shop_basket_loads_typed_controls_and_rejects_bad_paths() {
         ShopBasket::from_profile(&profile),
         Some(ShopBasket {
             cells: vec!["cell_a".into(), "cell_b".into()],
+            counts: None,
             buy: BasketMode {
                 group: "base_buy".into(),
                 tab: "base_sell/btn_to_buy".into(),
@@ -1238,6 +1239,38 @@ fn iwn_063a_q2413_shop_basket_loads_typed_controls_and_rejects_bad_paths() {
     ] {
         let error = load(&source(&basket(cells, tab))).unwrap_err().to_string();
         assert!(error.contains("iwn.shop.basket"), "{cells} {tab}: {error}");
+    }
+}
+
+// IWN-063A (Q-2583): `iwn.shop.basket.counts` is optional, none by default; when given it loads the text paths in
+// order, and it refuses a list longer or shorter than `cells`, a repeated text and a path with an empty part.
+#[test]
+fn iwn_063a_q2583_shop_basket_counts_load_and_match_the_cells() {
+    use items_ui::ShopBasket;
+    let basket = |counts: &str| {
+        format!(
+            "[iwn.shop.basket]\ncells = ['cell_a', 'cell_b']\n{counts}\n\
+             buy = {{ group = 'base_buy', tab = 'btn_to_buy', commit = 'btn_buy', total = 'text_total' }}\n\
+             sell = {{ group = 'base_sell', tab = 'btn_to_sell', commit = 'btn_sell', total = 'text_total' }}\n"
+        )
+    };
+    let counts = |line: &str| {
+        ShopBasket::from_profile(&load(&source(&basket(line))).unwrap()).map(|basket| basket.counts)
+    };
+    assert_eq!(counts(""), Some(None), "none by default");
+    assert_eq!(
+        counts("counts = ['count_a', 'group/count_b']"),
+        Some(Some(vec!["count_a".into(), "group/count_b".into()]))
+    );
+    for bad in [
+        "counts = ['count_a']",
+        "counts = ['count_a', 'count_b', 'count_c']",
+        "counts = []",
+        "counts = ['count_a', 'COUNT_A']",
+        "counts = ['count_a', 'group//count_b']",
+    ] {
+        let error = load(&source(&basket(bad))).unwrap_err().to_string();
+        assert!(error.contains("iwn.shop.basket"), "{bad}: {error}");
     }
 }
 

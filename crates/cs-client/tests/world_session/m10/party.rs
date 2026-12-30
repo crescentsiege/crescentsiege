@@ -949,6 +949,105 @@ fn t_nqp_08_board_pages_filters_named_invite_and_auto() {
     assert!(requests.contains(&any) && requests.contains(&next));
 }
 
+/// NQS-080 (#233): the fixture with a third class group listing only the line 103, each group with an icon
+/// `tex/fixture-line-<group>.ktx2`, and a `classes` table where class 110 is of line 103, class 1 of its own line
+/// and class 120 of line 200, which no group lists (103 and 200 are rows of their own lines).
+fn class_line_source() -> cs_profile::MemorySource {
+    use cs_profile::ProfileSource;
+    let mut source = fixture_profile();
+    let mut edit = |path: &str, from: &str, to: &str| {
+        let values = String::from_utf8(source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+        assert!(values.contains(from), "{path}: {from}");
+        source.insert(path, values.replace(from, to));
+    };
+    edit(
+        "profile/quests_party.toml",
+        "class_lines=[[1,9],[77]]",
+        "class_lines=[[1,9],[77],[103]]",
+    );
+    let icons = (0..3)
+        .map(|group| format!("{{group={group},nations=[1],image='tex/fixture-line-{group}.ktx2'}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    edit(
+        "profile/ui/quests_party.toml",
+        "class_icons=[{group=0,nations=[1],image='tex/fixture-board-class.ktx2'},{group=1,nations=[1],image='tex/fixture-board-class-b.ktx2'}]",
+        &format!("class_icons=[{icons}]"),
+    );
+    source
+}
+
+fn class_line_tables(content: &mut cs_client::front::roles::FrontContent) {
+    fixture_tables(content);
+    let rows: String = [(9, 9), (1, 1), (103, 103), (110, 103), (200, 200), (120, 200)]
+        .iter()
+        .map(|(id, line)| format!("[[row]]\nid={id}\nnation=1\nline={line}\nname='party.fixture.scout'\n"))
+        .collect();
+    add_quest_table(content, "classes", &rows);
+}
+
+/// NQS-080 (#233): a character fits a group of `board.class_lines` that lists its class or its class's `line`. A
+/// seeker of class 110 (line 103) gets the icon of the group listing 103, and a player of that class asks a party
+/// wanting that group to join; class 1, listed itself, still fits its group; class 120, whose line no group lists,
+/// gets no icon and fits no party, even one wanting every group.
+#[test]
+fn nqs_080_a_class_fits_the_board_group_that_lists_its_line() {
+    let source = class_line_source();
+    for (class, group) in [(110u16, Some(2u32)), (1, Some(0)), (120, None)] {
+        let seeker = BoardEntry {
+            class,
+            wanted: 0,
+            ..entry(SCOUT, "Outside View", BoardKind::Seeker)
+        };
+        let party = BoardEntry {
+            wanted: group.map_or(0b111, |group| 1 << group),
+            ..entry(72, "Ready Party", BoardKind::Party)
+        };
+        let script = WorldScript::new(OWN).on_send(
+            list_query(0, BoardQueryKind::All, None, 0),
+            [(0, listing(0, 1, vec![seeker, party]))],
+        );
+        let character = crate::CHARACTERS.replace("class = 1\n", &format!("class = {class}\n"));
+        let port = crate::StubConfig::parse(crate::fixture::stub(&character, "").as_bytes())
+            .unwrap()
+            .into_port(3, "|")
+            .unwrap()
+            .with_world_script(script);
+        let (mut front, mut clock, recording) =
+            crate::movement_session_with_port(port, &source, "0.05", class_line_tables);
+        assert_eq!(front.world_player().unwrap().character.summary.class, class);
+        chat(&mut front, &mut clock, "/recruit");
+        crate::run_until(&mut front, &mut clock, |front| visible(front, BOARD));
+        // Row 0 is the seeker (cell text_08); its icons sit 1 px below the cell's top.
+        let top = node(&front, BOARD, "text_08").rect[1] as f32 + 1.0;
+        let mut draw = cs_ui::draw::UiDrawList::default();
+        front.draw_ui(&mut draw);
+        let seeker_icons: Vec<String> = draw
+            .quads
+            .iter()
+            .filter_map(|quad| {
+                let asset = quad.texture.asset_id()?;
+                (asset.starts_with("tex/fixture-line-") && (quad.rect[1] - top).abs() < 0.5)
+                    .then(|| asset.to_owned())
+            })
+            .collect();
+        let expected: Vec<String> = group
+            .map(|group| format!("tex/fixture-line-{group}.ktx2"))
+            .into_iter()
+            .collect();
+        assert_eq!(seeker_icons, expected, "class {class}");
+        ui_click(&mut front, &mut clock, BOARD, "btn_auto");
+        let ask = M10::BoardJoinAsk {
+            leader: "Ready Party".into(),
+        };
+        assert_eq!(
+            m10_requests(&recording).contains(&ask),
+            group.is_some(),
+            "class {class}"
+        );
+    }
+}
+
 /// The fixture with four class groups, each with an icon `tex/fixture-icon-<group>.ktx2`, the `classes` cell of
 /// the first row (`text_08`) `height` px high and `nqp.board.class_icon_trim` set to `trim` (unset: the default).
 fn class_icon_source(trim: Option<u8>, height: i32) -> cs_profile::MemorySource {

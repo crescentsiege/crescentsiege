@@ -13,7 +13,6 @@ use cs_profile::{
 use cs_ui::{
     BoxAnswer, UiFrame,
     input::{CursorPosition, NamedKey},
-    tree::ButtonVisual,
     windows::WindowId,
 };
 
@@ -377,12 +376,10 @@ impl Seal {
         };
         for entry in &self.candidates {
             let path = format!("{}/btn_slot_{}", panel.path(), entry.slot);
+            // UIS-030A (#234): the selected slot is checked and every other one cleared, a slot authored as a toggle
+            // that a click flipped included, so exactly the selected one draws pressed.
             if let Some(node) = ui.node_mut(NAME, &path) {
-                if Some(entry.slot) == self.selected {
-                    node.button_visual = ButtonVisual::Pressed;
-                } else if node.button_visual == ButtonVisual::Pressed {
-                    node.button_visual = ButtonVisual::Normal;
-                }
+                node.set_checked(Some(entry.slot) == self.selected);
             }
         }
     }
@@ -996,11 +993,15 @@ pub(crate) fn table_label(
 #[cfg(test)]
 mod tests {
     use cs_formats::layout::NodeKind;
+    use cs_ui::{input::MouseButtonState, tree::ButtonVisual};
 
     use super::*;
     use crate::{
         front::messages::CharacterSummary,
-        m13::tests::{Fixture, REFUSALS, caption, click, detail, escape, label, state_captions},
+        m13::tests::{
+            CLICK, Fixture, REFUSALS, assert_one_down, caption, click, detail, escape, label, make_toggles,
+            open_group, points, state_captions,
+        },
         session::{items::Pos, messages::StatValue},
     };
 
@@ -1096,9 +1097,15 @@ page_labels=[{classes=[1],controls=['text_page']}]
         )
         .collect();
         let seal: Vec<&str> = seal.iter().map(String::as_str).collect();
+        fixture_layout(ui_profile.as_str(), &seal, &info)
+    }
+
+    /// The fixture with `ui_profile`, the seal window's controls `seal` and the information window's `info`.
+    fn fixture_layout(ui_profile: &str, seal: &[&str], info: &[&str]) -> Fixture {
+        let ui_profile = ui_profile.to_owned();
         let mut fixture = Fixture::new(
             &[
-                (NAME, &seal),
+                (NAME, seal),
                 (
                     ITEMS,
                     &[
@@ -1111,7 +1118,7 @@ page_labels=[{classes=[1],controls=['text_page']}]
                         "btn_cancel",
                     ],
                 ),
-                (INFO, &info),
+                (INFO, info),
             ],
             |source| {
                 source.insert(
@@ -1708,6 +1715,44 @@ page_labels=[{classes=[1],controls=['text_page']}]
             assert!(!shown(ui, NAME, "base_release/btn_slot_6"));
             assert_eq!(seal.selected, None);
         });
+    }
+
+    // UIS-030A (#234): slots authored as toggles, clicked through the pointer's walk in turn, back and forth and twice
+    // on one. After each click, on the click's frame, a frame with the cursor still on the slot and one with it away,
+    // exactly the selected slot is checked and drawn pressed; a click on the selected slot keeps it selected.
+    #[test]
+    fn uis_030a_234_toggle_slots_show_only_the_selected_one_pressed() {
+        let slots: Vec<String> = (0..4).map(|slot| format!("base_pick/btn_slot_{slot}")).collect();
+        let mut seal_paths = vec!["base_pick", "base_start", "base_code", "base_release"];
+        seal_paths.extend(slots.iter().map(String::as_str));
+        seal_paths.extend(["base_pick/btn_ok", "base_start/btn_seal", "base_start/btn_unseal"]);
+        let info = ["text_info", "text_page", "btn_close", "text_label"];
+        let mut fixture = fixture_layout(UI_PROFILE, &seal_paths, &info);
+        let mut seal = Seal::default();
+        fixture.ui(0.0, |ui| {
+            let candidates = (0..4).map(|slot| candidate(slot, true, true)).collect();
+            list(&mut seal, ui, SealMode::Seal, &item(31, 17, 0), candidates);
+            assert_eq!(seal.panel, Some(Panel::Pick));
+            open_group(ui, NAME, "base_pick");
+            make_toggles(ui, NAME, &slots);
+        });
+        for (step, slot) in [1_u8, 3, 1, 1, 0, 2, 2, 3].into_iter().enumerate() {
+            let path = &slots[usize::from(slot)];
+            let (on, away) = fixture.ui(0.0, |ui| points(ui, NAME, path));
+            let still = MouseButtonState::default();
+            let frames = [(on, CLICK[0]), (on, CLICK[1]), (on, still), (away, still)];
+            for (index, (point, left)) in frames.into_iter().enumerate() {
+                let frame = fixture.pass(point, left);
+                fixture.ui(0.0, |ui| {
+                    seal.input(ui, &frame, NAME);
+                    seal.reconcile(ui);
+                    if index > 0 {
+                        assert_eq!(seal.selected, Some(slot), "click {step}");
+                        assert_one_down(ui, NAME, &slots, path, &format!("click {step}, frame {index}"));
+                    }
+                });
+            }
+        }
     }
 
     #[test]

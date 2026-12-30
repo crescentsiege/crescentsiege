@@ -789,6 +789,7 @@ impl Zone {
             last_familiar_speech: removed.familiar.last_speech,
             class: removed.character.class,
             previous_inventory: removed.inventory.summary,
+            told_durability: removed.inventory.told,
             ended_fortunes: removed.ended_fortunes,
             item_cooldowns: removed.inventory.cooldowns,
             next_trade_ask: removed.inventory.next_trade_ask,
@@ -1142,6 +1143,17 @@ impl Zone {
         viewers: &BTreeSet<EntityId>,
         message: &ServerMessage,
     ) {
+        self.send_entity_update_to(entity, viewers, message);
+    }
+
+    /// [`Self::send_entity_update`], naming the characters it reached.
+    pub(super) fn send_entity_update_to(
+        &self,
+        entity: EntityId,
+        viewers: &BTreeSet<EntityId>,
+        message: &ServerMessage,
+    ) -> BTreeSet<CharId> {
+        let mut reached = BTreeSet::new();
         if let Some(source) = self.entity_ref(entity) {
             let mut queued = 0;
             for &viewer in viewers {
@@ -1150,11 +1162,13 @@ impl Zone {
                     && let Some(player) = self.visible_recipient(viewer, source.invisible())
                 {
                     player.output.send(Role::World, message.clone());
+                    reached.insert(player.character.id);
                     queued += 1;
                 }
             }
             self.fanout.fetch_add(queued, Ordering::Relaxed);
         }
+        reached
     }
 
     pub(super) fn set_invisible(&mut self, character: CharId, invisible: bool) -> Result<(), ZoneError> {

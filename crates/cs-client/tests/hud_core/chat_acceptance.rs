@@ -1375,6 +1375,32 @@ fn t_inp_123_free_factor_needs_the_free_camera_and_gm_commands_need_level_one() 
     );
 }
 
+#[test]
+fn t_inp_123_gm_template_sends_a_gm_line_with_other_word_counts_as_typed() {
+    // Q-2579: a `tele {x} {z}` row bound to `tele` also carries the server's `tele <name>` and
+    // `tele <zone> <x> <z>`; below GM level 1 none of them is sent.
+    let source = source(
+        r#"
+cmd.list = [
+    { word = "hud.fixture.gm", action = "gm_template", arg = "tele {x} {z}", gm_level = 1 },
+]
+"#,
+    );
+    let mut session = Session::new(&source, script([]));
+    session.front().input.world.gm_level = 0;
+    line(&mut session, "/tele Wanderer");
+    line(&mut session, "/tele 10 481 1194");
+    session.front().input.world.gm_level = 1;
+    line(&mut session, "/tele 10 20");
+    line(&mut session, "/tele Wanderer");
+    line(&mut session, "/tele 10 481 1194");
+    let gm = |line: &str| ClientMessage::GmCommand { line: line.into() };
+    assert_eq!(
+        sent(&session),
+        [gm("tele 10 20"), gm("tele Wanderer"), gm("tele 10 481 1194")]
+    );
+}
+
 // T-HUD-10 and Q-370 B: a spawned NPC shouts without a camera and stops on death.
 #[test]
 fn t_hud_10_npc_shouts_follow_spawn_and_life() {

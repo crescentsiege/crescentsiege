@@ -7,6 +7,7 @@ mod m13;
 pub mod party;
 pub mod random_play;
 pub mod reach;
+pub mod repair;
 pub mod skills;
 mod social;
 pub mod walk;

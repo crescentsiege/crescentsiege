@@ -31,6 +31,7 @@ use cs_profile::{
             COMBAT_APPROACH_MARGIN, COMBAT_PLAYER_RADIUS, COMBAT_RADIUS_SHARE, COMBAT_REACH_SLACK,
             COMBAT_STALL_INTERVALS,
         },
+        skills_ui::AimFollow,
     },
 };
 use cs_render::{shading::Mat4, world::objects::ZoneObjects};
@@ -716,6 +717,11 @@ pub(crate) struct Targeting {
     pub aim: Option<GroundAim>,
     /// How many ground aims have begun, so that each aim has its own [`GroundAim::serial`].
     aims: u32,
+    /// INP-066 (Q-2580): the cursor position of the frame before, so that a frame whose cursor moved is told apart.
+    cursor: Option<CursorPosition>,
+    /// INP-066 (Q-2580): the point the last ground aim in this zone had, whether or not it was fixed; with
+    /// `aim.follow = cursor` the next aim begins there. A zone change clears it ([`Self::change_zone`]).
+    last_aim_point: Option<Vec3>,
     /// INP-063, SKC-043 (Q-2441): the frame's sight test of the automatic skill's shot, made before its input.
     pub(crate) sight: Option<AutomaticSight>,
     /// INP-063 (Q-2441): while the automatic skill's way is blocked, the time of the next try; `AttackStart` waits.
@@ -748,6 +754,9 @@ pub struct GroundAim {
     pub serial: u32,
     pub point: Option<Vec3>,
     pub fixed_at: Option<f64>,
+    /// INP-066 (Q-2580): the aim has had its first frame's input. With `aim.follow = cursor` an aim without a point
+    /// to begin at picks on its first frame, and later only when the cursor moves.
+    pub begun: bool,
 }
 
 impl GroundAim {
@@ -1392,6 +1401,9 @@ impl WorldEntities {
         input: Input<'_>,
     ) -> Effects {
         let mut effects = Effects::default();
+        // INP-066 (Q-2580): every frame's cursor is kept, so that the next frame can tell whether it moved.
+        let cursor = input.routed.mouse.cursor;
+        let moved = std::mem::replace(&mut self.targeting.cursor, cursor) != cursor;
         if !input.routed.world_handlers {
             return effects;
         }
@@ -1399,24 +1411,38 @@ impl WorldEntities {
         if let Some(aim) = self.targeting.aim {
             effects.suppress_left = true;
             if aim.fixed_at.is_none() {
-                let player = controls.mover.position;
-                let hit = input.ray.zip(input.ground_ray).and_then(|(ray, ground_ray)| {
-                    aim_point(
-                        scene,
-                        world,
-                        rules,
-                        &self.store,
-                        &self.targeting.party,
-                        (ray, ground_ray),
-                        player + Vec3::Y * (controls.body.height * 0.5),
-                    )
-                });
-                if !controls.mover.locks.casting
-                    && let Some(id) = hit.and_then(|(_, id)| id)
-                {
-                    self.select(Some(Selection::Entity(id)), &mut effects);
+                // INP-066 (Q-2580): with `aim.follow = frame` the point is picked every frame. With `cursor` it is
+                // picked only on a frame whose cursor position differs from the frame before (or on the first frame
+                // of an aim with no point to begin at); while the cursor rests the point stays where it is in the
+                // world, however the player or the camera moves, and the target under the cursor is looked for on
+                // the picking frames only. The fixing press takes the point as it stands.
+                let follow = cs_profile::engine::skills_ui::aim_follow(&rules.content.profile);
+                let pick = follow == AimFollow::Frame || moved || (!aim.begun && aim.point.is_none());
+                let point = if pick {
+                    let player = controls.mover.position;
+                    let hit = input.ray.zip(input.ground_ray).and_then(|(ray, ground_ray)| {
+                        aim_point(
+                            scene,
+                            world,
+                            rules,
+                            &self.store,
+                            &self.targeting.party,
+                            (ray, ground_ray),
+                            player + Vec3::Y * (controls.body.height * 0.5),
+                        )
+                    });
+                    if !controls.mover.locks.casting
+                        && let Some(id) = hit.and_then(|(_, id)| id)
+                    {
+                        self.select(Some(Selection::Entity(id)), &mut effects);
+                    }
+                    hit.map(|(point, _)| point)
+                } else {
+                    aim.point
+                };
+                if point.is_some() {
+                    self.targeting.last_aim_point = point;
                 }
-                let point = hit.map(|(point, _)| point);
                 // INP-066 (Q-2397): with `aim.ordinary_press` the fixing press is also INP-060's steps 1 and 3,
                 // without the movement, and "a press INP-040 ignores for a held movement key is ignored here too,
                 // and aiming goes on". INP-040: "The left press is ignored while a key bound to `move_forward` or
@@ -1438,6 +1464,7 @@ impl WorldEntities {
                 self.targeting.aim = Some(GroundAim {
                     point,
                     fixed_at: fixed.then_some(input.time.now),
+                    begun: true,
                     ..aim
                 });
             }
@@ -2099,6 +2126,7 @@ fn skc_044_q2395_a_nations_ring_is_drawn_at_its_own_size() {
         serial: 1,
         point: None,
         fixed_at: None,
+        begun: false,
     };
     assert_eq!(aim(true).marker_scale(1.0), Some(2.0));
     assert_eq!(aim(true).marker_scale(4.0), Some(0.0));
@@ -2368,13 +2396,20 @@ impl FrontRuntime {
                 ),
             };
             entities.targeting.aims = entities.targeting.aims.wrapping_add(1);
+            // INP-066 (Q-2580): with `aim.follow = cursor` the aim begins at the point the last aim had in this zone,
+            // fixed or not; without one it picks on its first frame. With `frame` it picks on every frame anyway.
+            let point = entities
+                .targeting
+                .last_aim_point
+                .filter(|_| options.aim_follow == AimFollow::Cursor);
             entities.targeting.aim = Some(GroundAim {
                 effect,
                 radius,
                 scaled,
                 serial: entities.targeting.aims,
-                point: None,
+                point,
                 fixed_at: None,
+                begun: false,
             });
             self.input.world.ground_aiming = true;
         }

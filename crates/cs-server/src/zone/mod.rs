@@ -424,6 +424,8 @@ pub(crate) struct TransferMovement {
     pub(crate) last_familiar_speech: Option<Instant>,
     pub(crate) class: u16,
     pub(crate) previous_inventory: crate::inventory::InventorySummary,
+    /// ISV-041 (Q-2590): the durabilities the owner was last told that differ from the held ones.
+    pub(crate) told_durability: BTreeMap<u64, u32>,
     pub(crate) ended_fortunes: Vec<u16>,
     pub(crate) item_cooldowns: inventory::ItemCooldowns,
     pub(crate) next_trade_ask: Option<Instant>,
@@ -508,6 +510,8 @@ pub(crate) struct Admission {
     pub(crate) expired: Vec<cs_storage::InventorySlot>,
     pub(crate) quest_updates: Vec<cs_proto::QuestUpdate>,
     pub(crate) previous_inventory: Option<crate::inventory::InventorySummary>,
+    /// ISV-041 (Q-2590): carried over a zone change, which sends no places again.
+    pub(crate) told_durability: BTreeMap<u64, u32>,
     pub(crate) ended_fortunes: Vec<u16>,
     pub(crate) item_cooldowns: inventory::ItemCooldowns,
     pub(crate) next_trade_ask: Option<Instant>,
@@ -2864,6 +2868,7 @@ impl Zone {
             expired,
             quest_updates,
             previous_inventory,
+            told_durability,
             mut ended_fortunes,
             item_cooldowns,
             next_trade_ask,
@@ -3009,6 +3014,12 @@ impl Zone {
             entered_at,
         );
         inventory.cooldowns = item_cooldowns;
+        // A first entry sends the whole inventory below, so nothing differs then.
+        inventory.told = if previous_inventory.is_some() {
+            told_durability
+        } else {
+            BTreeMap::new()
+        };
         inventory.next_trade_ask = next_trade_ask;
         inventory.remote = session.remote_trade.clone();
         if previous_inventory.is_none() {

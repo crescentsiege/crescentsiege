@@ -273,17 +273,21 @@ impl From<InventoryPreview> for FamiliarPreview {
 /// ranges, ends included, absent = every shop.
 pub const SHOP_TITLES: &str = "iwn.shop.titles";
 
-/// IWN-063A (Q-2413): the shop's basket, `{ cells, buy, sell }`; absent, the shop buys and sells by IWN-063 alone.
+/// IWN-063A (Q-2413): the shop's basket, `{ cells, counts, buy, sell }`; absent, the shop buys and sells by IWN-063
+/// alone.
 pub const SHOP_BASKET: &str = "iwn.shop.basket";
 
 /// IWN-063A (Q-2413): the most basket cells `iwn.shop.basket.cells` lists.
 pub const SHOP_BASKET_CELLS: usize = 28;
 
-/// IWN-063A (Q-2413): `iwn.shop.basket`. `cells` are the basket's cell controls in order; `buy` and `sell` name each
-/// mode's controls.
+/// IWN-063A (Q-2413): `iwn.shop.basket`. `cells` are the basket's cell controls in order; `counts` (Q-2583,
+/// optional) the text controls that show each cell's count, as many as `cells`; `buy` and `sell` name each mode's
+/// controls.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShopBasket {
     pub cells: Vec<String>,
+    #[serde(default)]
+    pub counts: Option<Vec<String>>,
     pub buy: BasketMode,
     pub sell: BasketMode,
 }
@@ -327,26 +331,40 @@ impl ShopBasket {
         );
         optional(record(
             &[
-                ("cells", V::list(path, 1, SHOP_BASKET_CELLS as u32)),
+                ("cells", V::list(path.clone(), 1, SHOP_BASKET_CELLS as u32)),
                 ("buy", mode.clone()),
                 ("sell", mode),
             ],
-            &[],
+            // Q-2583: profiles written before the key show no counts.
+            &[("counts", V::list(path, 1, SHOP_BASKET_CELLS as u32))],
         ))
     }
 
-    /// IWN-063A: every path names a control, and no cell is listed twice.
+    /// IWN-063A: every path names a control, and no cell is listed twice; `counts` (Q-2583), when given, likewise,
+    /// and has as many entries as `cells`.
     fn validate(&self, problems: &mut Vec<Problem>) {
         let path = |value: &str| !value.trim().is_empty() && valid_control_path(value);
-        let mut seen = BTreeSet::new();
-        for (index, cell) in self.cells.iter().enumerate() {
-            if !path(cell) || !seen.insert(cell.to_ascii_lowercase()) {
-                invalid(
-                    problems,
-                    &format!("{SHOP_BASKET}.cells[{index}]"),
-                    "invalid or repeated control path",
-                );
+        let lists = [("cells", Some(&self.cells)), ("counts", self.counts.as_ref())];
+        for (name, list) in lists.into_iter().filter_map(|(name, list)| Some((name, list?))) {
+            let mut seen = BTreeSet::new();
+            for (index, entry) in list.iter().enumerate() {
+                if !path(entry) || !seen.insert(entry.to_ascii_lowercase()) {
+                    invalid(
+                        problems,
+                        &format!("{SHOP_BASKET}.{name}[{index}]"),
+                        "invalid or repeated control path",
+                    );
+                }
             }
+        }
+        if let Some(counts) = &self.counts
+            && counts.len() != self.cells.len()
+        {
+            invalid(
+                problems,
+                &format!("{SHOP_BASKET}.counts"),
+                format!("expected {} text controls, one per cell", self.cells.len()),
+            );
         }
         for (name, mode) in [("buy", &self.buy), ("sell", &self.sell)] {
             let required = [

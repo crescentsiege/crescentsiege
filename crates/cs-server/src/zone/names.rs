@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use cs_proto::{
     EntityName, InventoryReason, NameChange, NameChangeReason, Role, ServerMessage, SocialAction, SocialCode,
 };
@@ -222,6 +224,8 @@ impl Zone {
 
     fn publish_character_rename(&mut self, owner: &ZoneSession, old: &str, name: &str) {
         self.simulation.rename_session(self.world, owner, name);
+        // The characters `EntityName` reaches; the party tells its other members (CSS-142, Q-2592).
+        let mut reached = BTreeSet::from([owner.char_id]);
         if let Some(player) = self.residents.get_mut(&owner.entity) {
             player.character.name = name.to_owned();
             player.spawn.name = name.to_owned();
@@ -230,11 +234,15 @@ impl Zone {
                 name: name.to_owned(),
             });
             player.output.send(Role::World, message.clone());
-            self.send_entity_update(owner.entity, &self.neighbours(owner.entity), &message);
+            reached.extend(self.send_entity_update_to(
+                owner.entity,
+                &self.neighbours(owner.entity),
+                &message,
+            ));
         }
         self.publish_room_roster(owner.entity);
         if let Some(parties) = self.simulation.parties(self.world) {
-            parties.renamed(owner.char_id, old, name);
+            parties.renamed(owner.char_id, old, name, &reached);
         }
         self.simulation
             .publish_contact_rename(self.world, owner.char_id, name);

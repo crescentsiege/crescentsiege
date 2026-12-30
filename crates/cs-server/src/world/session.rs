@@ -1334,6 +1334,9 @@ impl WorldSession {
                 expired: loading.expired,
                 quest_updates,
                 previous_inventory: movement.map(|movement| movement.previous_inventory.clone()),
+                told_durability: movement
+                    .map(|movement| movement.told_durability.clone())
+                    .unwrap_or_default(),
                 ended_fortunes: movement
                     .map(|movement| movement.ended_fortunes.clone())
                     .unwrap_or_default(),

@@ -715,3 +715,201 @@ fn iwn_063a_q2413_every_mode_groups_btn_gold_follows_the_currency() {
         shop_text(&front, "base_buy/string_item_name")
     );
 }
+
+/// [basket_shop] with text controls added at the root after every other control: each `(id, rect)` a text cloned from
+/// `string_page`.
+fn shop_with_texts(content: &mut FrontContent, texts: &[(&str, [i32; 4])]) {
+    basket_shop(content);
+    let root = &mut content.layouts.get_mut("ui/shop-test.cslayout").unwrap().root;
+    let text = root
+        .children
+        .iter()
+        .find(|node| node.id == "string_page")
+        .unwrap()
+        .clone();
+    for &(id, rect) in texts {
+        root.children.push(cs_formats::layout::LayoutNode {
+            id: id.into(),
+            rect,
+            ..text.clone()
+        });
+    }
+}
+
+/// The shop root's child named `id` that is an area when `area`, else a text: two may share a name (IWN-002).
+fn shop_child(front: &FrontRuntime, id: &str, area: bool) -> cs_ui::NodeId {
+    use cs_formats::layout::NodeKind;
+    let tree = window_tree(front, "shop");
+    let root = tree.node(tree.root().unwrap()).unwrap();
+    let found = root.children().iter().copied().find(|&child| {
+        tree.node(child).is_some_and(|node| {
+            node.control_id == id
+                && if area {
+                    matches!(node.kind, NodeKind::Area { .. })
+                } else {
+                    matches!(node.kind, NodeKind::Text(_))
+                }
+        })
+    });
+    assert!(found.is_some(), "shop is missing {id}");
+    found.unwrap()
+}
+
+/// The text, drop effect, offsets and colour of the shop text `node`.
+fn text_look(
+    front: &FrontRuntime,
+    node: cs_ui::NodeId,
+) -> (Option<String>, bool, Option<&'static [[f32; 2]]>, u32) {
+    let node = window_tree(front, "shop").node(node).unwrap();
+    let (shadow, colour) = match &node.kind {
+        cs_formats::layout::NodeKind::Text(spec) => (spec.shadow, spec.colour),
+        _ => (false, 0),
+    };
+    let offsets = match &node.control {
+        cs_ui::controls::ControlState::Text(state) => state.effect_offsets,
+        _ => None,
+    };
+    (node.text.clone(), shadow, offsets, colour)
+}
+
+// IWN-063A (Q-2583): with `counts`, each basket cell's text shows its line's count by the rule of the shop's bag cells
+// (`inv`; the only rule here is limited to that role, so a cell judged by its own role would show nothing), in their
+// look: the drop effect and the text's own colour, as the bag cell's count text. A good the rule hides (a single item,
+// stack_max 1) shows nothing, and a cell emptied again shows an empty text.
+#[test]
+fn iwn_063a_q2583_basket_counts_show_by_the_bag_cells_rule() {
+    let script = WorldScript::new(OWN)
+        .at(0, snapshot(120, 0, 60, vec![(at(BAG, 0), ware(100, 6))]))
+        .on_send(ClientMessage::Emote { action: 0 }, [(0, wares(10, 20))]);
+    let settings = format!(
+        "[iwn]\ncount_rules = [{{ when = 'stack_max > 1', show = 'count', roles = ['inv'] }}]\n{BASKET}\
+         counts = ['cart_count_a', 'cart_count_b', 'cart_count_c']\n"
+    );
+    let (mut front, mut clock, log) = start_shaped(script, false, &settings, "0.05", |content| {
+        shop_with_texts(
+            content,
+            &[
+                ("count20", [5, 82, 25, 88]),
+                ("cart_count_a", [5, 134, 25, 140]),
+                ("cart_count_b", [35, 134, 55, 140]),
+                ("cart_count_c", [65, 134, 85, 140]),
+            ],
+        );
+    });
+    fired(&mut front, &mut clock, 0);
+    let count =
+        |front: &FrontRuntime, letter: char| shop_child(front, &format!("cart_count_{letter}"), false);
+    let bag = text_look(&front, shop_child(&front, "count20", false));
+    assert_eq!(bag.0.as_deref(), Some("6"), "the bag cell's count");
+
+    ui_click(&mut front, &mut clock, "shop", "shop0", MouseButton::Right);
+    enter(&mut front, &mut clock, "5");
+    ui_click(&mut front, &mut clock, "shop", "shop1", MouseButton::Right);
+    assert_eq!(
+        (cell(&front, 0), cell(&front, 1)),
+        (Some((100, 5)), Some((200, 1)))
+    );
+    let five = text_look(&front, count(&front, 'a'));
+    assert_eq!(
+        five,
+        (Some("5".into()), bag.1, bag.2, bag.3),
+        "the bag cells' rule and look"
+    );
+    assert!(five.1 && five.2.is_some(), "drawn with the drop effect");
+    assert_eq!(
+        text_look(&front, count(&front, 'b')).0.as_deref(),
+        Some(""),
+        "a single item's count is hidden by the rule"
+    );
+    assert_eq!(
+        text_look(&front, count(&front, 'c')).0.as_deref(),
+        Some(""),
+        "a free cell"
+    );
+
+    ui_click(&mut front, &mut clock, "shop", "cart0", MouseButton::Right);
+    assert_eq!(cell(&front, 0), None);
+    assert_eq!(
+        text_look(&front, count(&front, 'a')).0.as_deref(),
+        Some(""),
+        "a cell emptied again"
+    );
+    assert_eq!(sent(&log, false), 0);
+}
+
+// IWN-063A (Q-2583): a basket cell is the area its path names, though a text of the same name lies on its lowest strip
+// after it (IWN-002 allows the pair): a good dropped on the cell's upper part, away from that text, is taken, and its
+// icon fills the area's whole rectangle. Without `counts` the text is left as it was; with `counts` naming those texts,
+// each shows its cell's count.
+#[test]
+fn iwn_063a_q2583_a_basket_cell_is_its_area_not_a_text_of_its_name() {
+    for counts in ["", "counts = ['cart0', 'cart1', 'cart2']\n"] {
+        let script = WorldScript::new(OWN)
+            .at(0, snapshot(120, 0, 60, vec![]))
+            .on_send(ClientMessage::Emote { action: 0 }, [(0, wares(10, 20))]);
+        // The merchant cells have no count string here, so none of them takes a basket text for its own by number.
+        let settings = format!(
+            "[iwn]\narea_kinds = [\
+             {{kind='items_bag',role='inv',area='bag',count_offset=20}},\
+             {{kind='items_worn',role='inv',area='worn'}},\
+             {{kind='items_extra',role='inv',area='extra_a'}},\
+             {{kind='items_loot',role='loot'}},\
+             {{kind='items_shop',role='shop',count_offset='none'}},\
+             {{kind='items_storage',role='storage'}},\
+             {{kind='fixture_copy',role='copy',area='bag',count_offset=10,window='familiar_service'}}]\n\
+             {BASKET}{counts}"
+        );
+        let (mut front, mut clock, _log) = start_shaped(script, false, &settings, "0.05", |content| {
+            shop_with_texts(
+                content,
+                &[
+                    ("cart0", [5, 134, 25, 140]),
+                    ("cart1", [35, 134, 55, 140]),
+                    ("cart2", [65, 134, 85, 140]),
+                ],
+            );
+        });
+        fired(&mut front, &mut clock, 0);
+        let area = shop_child(&front, "cart0", true);
+        let text = shop_child(&front, "cart0", false);
+        let rect = |front: &FrontRuntime, node| window_tree(front, "shop").node(node).unwrap().rect;
+        let (cell_rect, strip) = (rect(&front, area), rect(&front, text));
+        let ([left, top, right, _], [_, strip_top, ..]) = (cell_rect, strip);
+        let before = text_look(&front, text);
+
+        let upper = CursorPosition {
+            x: f64::from(left + right) / 2.0,
+            y: f64::from(top) + 3.0,
+        };
+        assert!(
+            f64::from(strip_top) > upper.y,
+            "{counts}: the drop is away from the text"
+        );
+        drag_to(&mut front, &mut clock, "shop", "shop0", upper);
+        enter(&mut front, &mut clock, "2");
+        assert_eq!(cell(&front, 0), Some((100, 2)), "{counts}: taken");
+
+        let mut draw = UiDrawList::default();
+        front.draw_ui(&mut draw);
+        let icons: Vec<_> = draw
+            .quads
+            .iter()
+            .filter(|quad| quad.texture.asset_id() == Some(ICON))
+            .map(|quad| quad.rect)
+            .collect();
+        assert!(
+            icons.contains(&cell_rect.map(|n| n as f32)),
+            "{counts}: the icon fills the cell: {icons:?}"
+        );
+        assert!(
+            !icons.contains(&strip.map(|n| n as f32)),
+            "{counts}: no icon in the text's strip"
+        );
+        let after = text_look(&front, text);
+        if counts.is_empty() {
+            assert_eq!(after, before, "without counts the text is left alone");
+        } else {
+            assert_eq!(after.0.as_deref(), Some("2"), "the count shows in the named text");
+        }
+    }
+}

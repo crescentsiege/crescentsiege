@@ -117,6 +117,9 @@ pub(super) struct ResidentInventory {
     looks_changed: bool,
     quest_updates: Vec<cs_proto::QuestUpdate>,
     quest_write: Option<QuestInventoryWrite>,
+    /// ISV-041 (Q-2590): by serial, the durability the owner was last told of an item whose loss
+    /// was not sent (below the notify step). An item not listed was last sent as it is held.
+    pub(super) told: BTreeMap<u64, u32>,
 }
 
 struct QuestInventoryWrite {
@@ -179,7 +182,31 @@ impl ResidentInventory {
             looks_changed: false,
             quest_updates: Vec::new(),
             quest_write: None,
+            told: BTreeMap::new(),
         }
+    }
+
+    /// ISV-041 (Q-2590): the items `update` sends are known to their owner as they are held.
+    pub(super) fn forget_told(&mut self, update: &InventoryUpdate) {
+        if self.told.is_empty() {
+            return;
+        }
+        for change in &update.changes {
+            if let Some(item) = &change.inst {
+                self.told.remove(&item.serial);
+            }
+        }
+    }
+
+    /// ISV-041 (Q-2590): a shop or repair session is open (ISV-061, ISV-064), so every loss of
+    /// durability is sent at once.
+    pub(super) fn price_session(&self) -> bool {
+        self.window.as_ref().is_some_and(|session| {
+            matches!(
+                session.window,
+                windows::Window::Shop(_) | windows::Window::Repair(_)
+            )
+        })
     }
 
     pub(super) fn trading(&self) -> bool {
@@ -277,6 +304,8 @@ impl Zone {
         player
             .output
             .send(Role::World, ServerMessage::Inventory(inventory));
+        // ISV-041 (Q-2590): the owner now holds every place as it is.
+        player.inventory.told.clear();
         if self.check_storage_window(entity).is_ok()
             && let Some(player) = self.residents.get(&entity)
             && let Some(storage) = &player.inventory.storage
@@ -792,6 +821,7 @@ impl Resident {
         }
         for update in updates {
             if !self.frozen {
+                self.inventory.forget_told(&update);
                 self.output
                     .send(Role::World, ServerMessage::InventoryUpdate(update));
             }

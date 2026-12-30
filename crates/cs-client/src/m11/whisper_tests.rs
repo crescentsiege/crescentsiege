@@ -7,25 +7,25 @@ fn fixture(config: &str, hud: &str) -> Fixture {
     fixture_with(config, hud, "")
 }
 
+const OPEN_PATHS: &[&str] = &[
+    "btn_bar",
+    "btn_close",
+    "btn_hide",
+    "scroll",
+    "btn_chat",
+    "exit_id",
+    "edit_chat",
+    "exit_chat",
+];
+const FOLDED_PATHS: &[&str] = &["btn_bar", "exit_id", "btn_open"];
+
 /// As [fixture], with extra HUD strings appended to the fixture's string table.
 fn fixture_with(config: &str, hud: &str, strings: &str) -> Fixture {
     Fixture::new(
         config,
         &[
-            (
-                OPEN,
-                &[
-                    "btn_bar",
-                    "btn_close",
-                    "btn_hide",
-                    "scroll",
-                    "btn_chat",
-                    "exit_id",
-                    "edit_chat",
-                    "exit_chat",
-                ],
-            ),
-            (FOLDED, &["btn_bar", "exit_id", "btn_open"]),
+            (OPEN, OPEN_PATHS),
+            (FOLDED, FOLDED_PATHS),
             ("name_change", &["text_explanation"]),
         ],
         |source| {
@@ -235,6 +235,155 @@ fn t_csc_126_folded_bars_stack_newest_first_and_wrap_to_next_column() {
     assert_eq!(rect(2), [12, 235, 172, 355]);
     assert_eq!(rect(1), [12, 115, 172, 235]);
     assert_eq!(rect(0), [172, 355, 332, 475]);
+}
+
+/// The party request's bar and question (NQP-075).
+const ASK_BAR: &str = "party_ask_bar";
+const ASK: &str = "party_ask";
+const ASK_STACK: &str = "whisper.max=5\nwhisper.x=12\nwhisper.above_bottom=125";
+
+/// As [fixture], with the party request's bar and question as further windows.
+fn ask_fixture(hud: &str) -> Fixture {
+    Fixture::new(
+        "",
+        &[
+            (OPEN, OPEN_PATHS),
+            (FOLDED, FOLDED_PATHS),
+            (ASK_BAR, &["txt_name", "btn_bar", "btn_open"]),
+            (ASK, &["text_msg", "btn_ok", "btn_cancel"]),
+        ],
+        |source| {
+            source.insert("profile/hud.toml", format!("{DEFAULT_HUD}\n{hud}"));
+        },
+    )
+}
+
+/// The player (character 1) leads a party, and `name` asks to join it from the party board (NQP-075).
+fn party_request(f: &mut Fixture, name: &str) {
+    f.reply(Reply::PartyInfo(p::PartyInfo {
+        party: 8,
+        leader: 1,
+        loot: p::PartyLootMode::Taker,
+        max_size: 8,
+    }));
+    f.reply(Reply::BoardJoinAsked(p::BoardJoinAsked {
+        from: 74,
+        name: name.into(),
+        level: 6,
+        class: 1,
+    }));
+}
+
+fn rect(f: &Fixture, id: WindowId) -> [i32; 4] {
+    f.front.ui.windows.window(id).unwrap().rect()
+}
+
+// CSC-126, NQP-075 (Q-2589): the party request's bar is one more bar of the folded stack. Shown after two folded
+// whispers, it takes the bottom place, where the next bar would, and the whisper bars move up; a whisper folded
+// after it is newer still and takes the bottom place in turn.
+#[test]
+fn t_csc_126_q2589_the_party_request_bar_stacks_as_the_newest_bar() {
+    let mut f = ask_fixture(ASK_STACK);
+    for name in ["Mica", "Elm"] {
+        incoming(&mut f, name, "Hello");
+    }
+    let bar = f.window(ASK_BAR);
+    party_request(&mut f, "Courier");
+    assert!(visible(&f, bar));
+    assert_eq!(rect(&f, bar), [12, 355, 172, 475], "the bottom place");
+    assert_eq!(rect(&f, pair(&f, 1).bar), [12, 235, 172, 355]);
+    assert_eq!(rect(&f, pair(&f, 0).bar), [12, 115, 172, 235]);
+    f.front.advance_whispers();
+    assert_eq!(rect(&f, bar), [12, 355, 172, 475], "the stack keeps its order");
+    incoming(&mut f, "Ash", "Hello");
+    assert_eq!(rect(&f, pair(&f, 2).bar), [12, 355, 172, 475]);
+    assert_eq!(rect(&f, bar), [12, 235, 172, 355]);
+    assert_eq!(rect(&f, pair(&f, 1).bar), [12, 115, 172, 235]);
+    assert_eq!(rect(&f, pair(&f, 0).bar), [172, 355, 332, 475]);
+}
+
+// CSC-126, NQP-075 (Q-2589): the party request's bar leaves the stack when it hides (here, opened to its question),
+// and the bars above it close up at once.
+#[test]
+fn t_csc_126_q2589_the_bars_close_up_when_the_party_request_bar_hides() {
+    let mut f = ask_fixture(ASK_STACK);
+    for name in ["Mica", "Elm"] {
+        incoming(&mut f, name, "Hello");
+    }
+    party_request(&mut f, "Courier");
+    let bar = f.window(ASK_BAR);
+    assert_eq!(rect(&f, pair(&f, 1).bar), [12, 235, 172, 355]);
+    let mut frame = f.click(ASK_BAR, "btn_open");
+    f.front.nqp_input(&mut frame, None, false);
+    assert!(!visible(&f, bar));
+    assert!(visible(&f, f.window(ASK)));
+    assert_eq!(rect(&f, pair(&f, 1).bar), [12, 355, 172, 475]);
+    assert_eq!(rect(&f, pair(&f, 0).bar), [12, 235, 172, 355]);
+    f.front.advance_whispers();
+    assert_eq!(rect(&f, pair(&f, 1).bar), [12, 355, 172, 475]);
+    assert_eq!(rect(&f, pair(&f, 0).bar), [12, 235, 172, 355]);
+}
+
+// CSC-126, NQP-075 (Q-2589): a party request's bar the player dragged keeps its place and leaves the stack; the
+// whisper bars close up and later bars stack without it.
+#[test]
+fn t_csc_126_q2589_a_dragged_party_request_bar_keeps_its_place_and_leaves_the_stack() {
+    let mut f = ask_fixture(ASK_STACK);
+    for name in ["Mica", "Elm"] {
+        incoming(&mut f, name, "Hello");
+    }
+    party_request(&mut f, "Courier");
+    let bar = f.window(ASK_BAR);
+    let [l, t, ..] = rect(&f, bar);
+    assert_eq!([l, t], [12, 355]);
+    // The fixture's bar is dragged by its background, below its controls.
+    {
+        let tree = &mut f.front.ui.windows.window_mut(bar).unwrap().tree;
+        let root = tree.root().unwrap();
+        let node = tree.node_mut(root).unwrap();
+        node.drag = Some(node.rect);
+    }
+    let start = [l + 80, t + 80];
+    for (point, left) in [
+        (start, drawn::left(true, true, false)),
+        ([start[0] + 30, start[1] - 40], drawn::left(false, true, false)),
+        ([start[0] + 30, start[1] - 40], drawn::left(false, false, true)),
+    ] {
+        drawn::mouse(&mut f, point, left);
+        if left.held {
+            f.front.advance_whispers();
+        }
+    }
+    let [x, y, ..] = rect(&f, bar);
+    assert_eq!([x, y], [l + 30, t - 40]);
+    assert!(
+        f.front
+            .social
+            .whispers
+            .ask
+            .as_ref()
+            .is_some_and(|ask| ask.dragged)
+    );
+    assert_eq!(rect(&f, pair(&f, 1).bar), [12, 355, 172, 475]);
+    assert_eq!(rect(&f, pair(&f, 0).bar), [12, 235, 172, 355]);
+    incoming(&mut f, "Ash", "Hello");
+    f.front.advance_whispers();
+    let [x, y, ..] = rect(&f, bar);
+    assert_eq!([x, y], [l + 30, t - 40], "a dragged bar keeps its place");
+    assert_eq!(rect(&f, pair(&f, 2).bar), [12, 355, 172, 475]);
+    assert_eq!(rect(&f, pair(&f, 1).bar), [12, 235, 172, 355]);
+}
+
+// CSC-126, NQP-075 (Q-2589): with no folded whisper the party request's bar takes the stack's first place.
+#[test]
+fn t_csc_126_q2589_without_whispers_the_party_request_bar_takes_the_first_place() {
+    let mut f = ask_fixture(ASK_STACK);
+    let bar = f.window(ASK_BAR);
+    party_request(&mut f, "Courier");
+    assert!(visible(&f, bar));
+    assert_eq!(rect(&f, bar), [12, 355, 172, 475]);
+    f.front.advance_whispers();
+    assert_eq!(rect(&f, bar), [12, 355, 172, 475]);
 }
 
 #[test]

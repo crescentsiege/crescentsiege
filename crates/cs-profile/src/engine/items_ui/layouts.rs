@@ -327,7 +327,8 @@ impl Layouts {
         result
     }
 
-    /// IWN-063A (Q-2413): with `iwn.shop.basket`, the shop binds the basket's cells (areas) and each mode's `group`
+    /// IWN-063A (Q-2413): with `iwn.shop.basket`, the shop binds the basket's cells (areas), its `counts` (texts,
+    /// Q-2583) where given, and each mode's `group`
     /// (a window), `tab` and `commit` (buttons) and `total` (a text), all required, and its `clear` (a button),
     /// `label` and `info` (texts) where given, optional. Each path is followed from the layout root as written, as
     /// the client finds it: a mode's controls may lie under its `group`, and its `tab` in the other mode's group.
@@ -348,7 +349,14 @@ impl Layouts {
         let cells = basket
             .cells
             .iter()
-            .map(|path| (path, Kind::Area, Requirement::Required));
+            .map(|path| (path, Kind::Area, Requirement::Required))
+            .chain(
+                basket
+                    .counts
+                    .iter()
+                    .flatten()
+                    .map(|path| (path, Kind::Text, Requirement::Required)),
+            );
         let modes = [&basket.buy, &basket.sell].into_iter().flat_map(|mode| {
             [
                 (Some(&mode.group), Kind::Window, Requirement::Required),
@@ -1270,7 +1278,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use cs_formats::layout::{self, LayoutNode};
+    use cs_formats::layout::{self, LayoutNode, NodeKind};
 
     use super::{CellRole, Layouts};
     use crate::{
@@ -1662,6 +1670,55 @@ mod tests {
         assert_eq!(basket.bindings.len(), plain.bindings.len() + 13);
         let resolved = Layouts::new(&shop_profile(""), |_| None).resolve("shop", &root);
         assert!(resolved.controls.keys().all(|id| SHOP.contains(&id.as_str())));
+    }
+
+    // IWN-063A (Q-2583): `counts` binds its texts, required, apart from the cells: a count text that shares its cell's
+    // name, after the area, binds as the text while the cell stays the area; a missing count text is a missing
+    // required control.
+    #[test]
+    fn iwn_063a_q2583_counts_bind_texts_apart_from_their_cells() {
+        let profile = shop_profile(&BASKET.replace(
+            "cells = ['cart0', 'cart1']\n",
+            "cells = ['cart0', 'cart1']\ncounts = ['cart0', 'count1']\n",
+        ));
+        let with_texts = |ids: &[&str]| {
+            let mut root = shop_layout("");
+            let text = root.children[3].clone();
+            assert!(matches!(text.kind, NodeKind::Text(_)));
+            for &id in ids {
+                root.children.push(LayoutNode {
+                    id: id.into(),
+                    ..text.clone()
+                });
+            }
+            root
+        };
+        let root = with_texts(&["cart0", "count1"]);
+        let bindings = shop_bindings(&profile, &root);
+        let bound = |path: &str, kind: Kind| {
+            bindings
+                .bindings
+                .iter()
+                .find(|entry| entry.path == path && entry.kind == kind)
+                .map(|entry| (entry.requirement, entry.node.clone()))
+        };
+        assert_eq!(
+            bound("cart0", Kind::Area),
+            Some((Requirement::Required, Some(vec![7])))
+        );
+        assert_eq!(
+            bound("cart0", Kind::Text),
+            Some((Requirement::Required, Some(vec![11])))
+        );
+        assert_eq!(
+            bound("count1", Kind::Text),
+            Some((Requirement::Required, Some(vec![12])))
+        );
+        let resolved = Layouts::new(&profile, |_| None).resolve("shop", &root);
+        assert!(resolved.missing.is_empty(), "{:?}", resolved.missing);
+        assert_eq!(resolved.controls.get("cart0"), Some(&vec![vec![7], vec![11]]));
+        let resolved = Layouts::new(&profile, |_| None).resolve("shop", &with_texts(&["cart0"]));
+        assert_eq!(resolved.missing.iter().collect::<Vec<_>>(), ["count1"]);
     }
 
     /// [BASKET] with the window's search naming the root and both mode groups, so the root's lookup of a control the

@@ -1561,7 +1561,8 @@ impl FrontRuntime {
         self.nqp_tracker_input(frame);
     }
 
-    fn nqp_class_line(&self, class: u16) -> Option<u64> {
+    /// The `line` of `class` in the `classes` table; the party board's class groups read it too (NQS-080).
+    pub(super) fn nqp_class_line(&self, class: u16) -> Option<u64> {
         self.content
             .tables
             .get("classes")

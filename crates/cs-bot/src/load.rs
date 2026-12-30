@@ -545,6 +545,8 @@ pub struct LoadArgs {
     /// A bot revived outside its area walks back to it and strikes again as soon as it is inside
     /// (`--revive`). Every bot asks to respawn as soon as it dies.
     pub revive: bool,
+    /// The repair step (`--repair`, [`crate::repair`]); `None` repairs nothing.
+    pub repair: Option<crate::repair::RepairPlan>,
 }
 
 impl LoadArgs {
@@ -680,6 +682,15 @@ Parties and deaths:
                           walks back to it and strikes again as soon as it is inside.
                           Every bot asks to respawn as soon as it dies, with or without it
 
+Repairs (off by default):
+  --repair <strikes>:<template>:<choice>  after every <strikes> strikes of its own a bot
+                          walks to the nearest NPC of <template> in view, picks the choice
+                          <choice> (zero-based) of the menu it opens and repairs each item
+                          its copy shows worn, at the default repair_price worked out from
+                          that copy as a client does (a profile's own repair_price rule is
+                          not run); then it fights again. Repairs answered ok are counted,
+                          refusals count as errors. Needs --release
+
 Soak (bots keep leaving and coming back):
   --cycle                 log out or drop after each session and log in again
   --session <time>        mean time in the world per session [5m]
@@ -702,6 +713,26 @@ fn number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
     value
         .parse()
         .map_err(|_| format!("{name}: not a valid number: {value}"))
+}
+
+/// `strikes:template:choice`, strikes at least 1.
+fn repair_plan(name: &str, value: &str) -> Result<crate::repair::RepairPlan, String> {
+    let expected = || format!("{name}: expected strikes:template:choice: {value}");
+    let mut parts = value.split(':');
+    let (Some(strikes), Some(npc), Some(choice), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(expected());
+    };
+    let plan = crate::repair::RepairPlan {
+        strikes: number(name, strikes)?,
+        npc: number(name, npc)?,
+        choice: number(name, choice)?,
+    };
+    if plan.strikes == 0 {
+        return Err(format!("{name}: strikes must be at least 1: {value}"));
+    }
+    Ok(plan)
 }
 
 /// `x1,z1,x2,z2`.
@@ -803,6 +834,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         census: false,
         party: None,
         revive: false,
+        repair: None,
     };
     let mut party = false;
     let mut party_size: Option<usize> = None;
@@ -927,6 +959,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
             "--party-size" => party_size = Some(number(&arg, &value)?),
             "--party-invite" => party_invite.extend(value.split(',').map(|name| name.trim().to_owned())),
             "--party-join" => party_join = Some(value.trim().to_owned()),
+            "--repair" => parsed.repair = Some(repair_plan(&arg, &value)?),
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
@@ -975,6 +1008,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
     }
     if parsed.channel.is_empty() {
         return Err("--channel must not be empty".to_owned());
+    }
+    if parsed.repair.is_some() && parsed.release.is_none() {
+        return Err("--repair works out prices from the release's items: it needs --release".to_owned());
     }
     if party_size.is_some_and(|size| !(2..=64).contains(&size)) {
         return Err("--party-size must be between 2 and 64".to_owned());
@@ -1576,6 +1612,34 @@ mod tests {
         }
     }
 
+    /// Engine #240: `--repair strikes:template:choice` is off by default and needs `--release` for
+    /// its prices; malformed plans and a plan of 0 strikes are refused.
+    #[test]
+    fn srv_010_repair_option_parses_off_by_default_and_refuses_bad_values() {
+        let base = "--addr 127.0.0.1:15100 --realm r --pin A";
+        assert_eq!(run(base).repair, None);
+        let parsed = run(&format!("{base} --release rel --repair 5:12:2"));
+        assert_eq!(
+            parsed.repair,
+            Some(crate::repair::RepairPlan {
+                strikes: 5,
+                npc: 12,
+                choice: 2,
+            })
+        );
+        for (bad, names) in [
+            ("--repair 5:12:2", "--release"),
+            ("--release rel --repair 0:12:2", "--repair"),
+            ("--release rel --repair 5:12", "--repair"),
+            ("--release rel --repair 5:12:2:1", "--repair"),
+            ("--release rel --repair 5:x:2", "--repair"),
+            ("--release rel --repair 5:12:256", "--repair"),
+        ] {
+            let error = args(&format!("{base} {bad}")).unwrap_err();
+            assert!(error.contains(names), "{bad}: {error}");
+        }
+    }
+
     /// Engine #93: `--speed 0` and `--hold-position` make a bot that stands where it was placed;
     /// a negative or unbounded speed is refused.
     #[test]
@@ -1707,6 +1771,7 @@ mod tests {
             "--party-invite",
             "--party-join",
             "--revive",
+            "--repair",
         ] {
             assert!(USAGE.contains(option), "{option}");
         }

@@ -144,6 +144,19 @@ impl FrontRuntime {
             .any(|row| row.member.entity == Some(id))
     }
 
+    /// NQP-066 (Q-2592, #238; CSC-160): `EntityName` renames the party copy's row of that player: the player's own
+    /// row by its id when the entity is the player's own (that row may carry no entity), another's when its entity
+    /// is that id. The window draws the new name on its next frame (NQP-060). The leader mark, the selection and the
+    /// display order follow member ids, not names, and stay as they are.
+    pub(crate) fn party_rename_entity(&mut self, id: EntityId, own: bool, name: &str) {
+        let own = self.party_own_id().filter(|_| own);
+        for row in &mut self.nqp.party.members {
+            if Some(row.member.id) == own || row.member.entity == Some(id) {
+                name.clone_into(&mut row.member.name);
+            }
+        }
+    }
+
     pub(crate) fn hud_party(&self) -> (usize, bool) {
         let count = self.nqp.party.len();
         (count, count > 0 && !self.nqp.party.dismissed)
@@ -1598,5 +1611,125 @@ pub(super) fn icon_quad(id: &str, rect: [f32; 4], filter: cs_ui::draw::UiFilter)
         uv: [0.0, 0.0, 1.0, 1.0],
         colour: 0xffffffff,
         filter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::super::helper_tests::front_parts;
+    use super::*;
+
+    fn member(id: CharId, entity: Option<EntityId>, name: &str, zone: u16) -> ServerMessage {
+        ServerMessage::PartyMember {
+            member: Member {
+                id,
+                entity,
+                name: name.into(),
+                leader: id == 1,
+                level: 9,
+                class: 1,
+                race: 1,
+                nation: 1,
+                hp: 80,
+                hp_max: 100,
+                mp: 20,
+                mp_max: 40,
+                zone,
+                online: true,
+            },
+        }
+    }
+
+    /// The names the party window's occupied rows show after a frame's party pass, in display order: each
+    /// `static_name_N` is a static with a `label` text, as NQP-060 binds it.
+    fn rows(front: &mut FrontRuntime) -> Vec<String> {
+        front.advance_party();
+        let window = front.ui.windows.window(front.nqp_window(PARTY).unwrap()).unwrap();
+        (0..4)
+            .filter_map(|index| {
+                let role = format!("static_name_{index}");
+                let node = window.tree.find([role.as_str(), "label"])?;
+                window
+                    .tree
+                    .node(node)?
+                    .text
+                    .clone()
+                    .filter(|text| !text.is_empty())
+            })
+            .collect()
+    }
+
+    /// The HUD lines and message boxes shown so far.
+    fn printed(front: &FrontRuntime) -> (usize, usize) {
+        let lines = front.hud.as_ref().map_or(0, |hud| {
+            hud.lines().len() + hud.chat_lines(false).count() + hud.chat_lines(true).count()
+        });
+        (lines, front.state().boxes.len())
+    }
+
+    fn queries(sent: &Rc<RefCell<Vec<Request>>>) -> usize {
+        sent.borrow()
+            .iter()
+            .filter(|request| matches!(request, Request::BoardQuery { page: 0, .. }))
+            .count()
+    }
+
+    /// NQP-066 (Q-2592, #238; CSS-142): a member that `EntityName` does not reach, in another zone with no entity,
+    /// is renamed by a `PartyMember` for its known id. That is a replacement: its row shows the new name, the row
+    /// count stays, no line or box shows and the leader's recruit opening (`recruit_at`, one above the party's size)
+    /// is not made. A new member's join prints its line and, reaching `recruit_at`, makes the opening, so both
+    /// checks can see them.
+    #[test]
+    fn t_nqp_066_q2592_a_known_members_renamed_party_member_replaces_its_row_silently() {
+        let layout: String = (0..4)
+            .map(|index| {
+                format!(
+                    "[[root.children]]\nid='static_name_{index}'\nkind='static'\nrect=[0,{top},100,{bottom}]\n\
+                     [[root.children.children]]\nid='label'\nkind='text'\nfont={{role='ui',size=12}}\n\
+                     rect=[0,{top},100,{bottom}]\n",
+                    top = index * 20,
+                    bottom = index * 20 + 19
+                )
+            })
+            .collect();
+        let (mut front, sent) = front_parts(
+            "",
+            "[nqp.party]\nrecruit_at = 4\n",
+            &[("hud", "profile/hud.toml", crate::front::social_test::DEFAULT_HUD)],
+            &[],
+            &[(PARTY, &layout)],
+            "",
+        );
+        front.ui.windows.create(PARTY, 1).unwrap();
+        front.enter_hud();
+        front.observe_party(&ServerMessage::PartyInfo {
+            party: 3,
+            leader: 1,
+            loot: PartyLootMode::Taker,
+            max_size: 8,
+        });
+        front.observe_party(&member(1, None, "Aster", 14));
+        front.observe_party(&member(2, Some(5), "Rowan", 14));
+        let joined = printed(&front);
+        front.observe_party(&member(3, None, "Moss", 20));
+        assert!(
+            printed(&front).0 > joined.0,
+            "a new member's join prints party.joined"
+        );
+        assert_eq!(rows(&mut front), ["Aster", "Rowan", "Moss"]);
+        assert_eq!(queries(&sent), 0, "three members open nothing");
+
+        let before = printed(&front);
+        front.observe_party(&member(3, None, "Fern", 20));
+        assert_eq!(rows(&mut front), ["Aster", "Rowan", "Fern"]);
+        assert_eq!(front.hud_party().0, 3, "the row count");
+        assert_eq!(printed(&front), before, "no party.joined line and no box");
+        assert_eq!(queries(&sent), 0, "no recruit opening");
+
+        front.observe_party(&member(4, None, "Sage", 20));
+        assert_eq!(rows(&mut front), ["Aster", "Rowan", "Fern", "Sage"]);
+        assert_eq!(queries(&sent), 1, "a new member's join reaches recruit_at");
     }
 }

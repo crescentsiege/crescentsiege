@@ -247,7 +247,10 @@ impl Parties {
         }
     }
 
-    pub(crate) fn renamed(&self, id: CharId, old: &str, name: &str) {
+    /// A member's name changed (CSS-142). `reached` are the characters the zone sent its
+    /// `EntityName`: every other online member of its party gets `PartyMember` with the new name,
+    /// a replacement of a known member (Q-2592).
+    pub(crate) fn renamed(&self, id: CharId, old: &str, name: &str, reached: &BTreeSet<CharId>) {
         let mut state = self.state();
         let old = fold_name(old);
         if state.names.get(&old) == Some(&id) {
@@ -260,6 +263,20 @@ impl Parties {
         {
             state.names.insert(fold_name(name), id);
             state.member_info(id);
+        }
+        let Some((leader, peers)) = state.party(id).map(|party| {
+            let peers: Vec<CharId> = party
+                .members
+                .iter()
+                .copied()
+                .filter(|peer| *peer != id && !reached.contains(peer))
+                .collect();
+            (party.leader, peers)
+        }) else {
+            return;
+        };
+        for peer in peers {
+            state.send_member(id, peer, leader);
         }
     }
 

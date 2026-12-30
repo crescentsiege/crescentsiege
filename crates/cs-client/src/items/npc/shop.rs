@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use cs_formats::strings::format::Value as Format;
-use cs_profile::engine::items_ui::{BasketMode, CellRole, ShopBasket};
+use cs_profile::engine::{
+    items_ui::{BasketMode, CellRole, ShopBasket},
+    ui_bindings::Kind,
+};
 use cs_ui::{
     BoxAnswer, UiFrame,
     windows::{WindowId, WindowManager},
@@ -187,6 +190,19 @@ impl Basket {
             })
             .collect()
     }
+}
+
+/// IWN-063A (Q-2413, Q-2583): the shop control the window's bindings found at the basket's `path` whose kind is `kind`:
+/// a basket cell's area or a count's text, though another control shares the path's name.
+fn bound(ui: &WindowManager, windows: &Windows, path: &str, kind: Kind) -> Option<cs_ui::NodeId> {
+    let tree = &ui.window(windows.id(NAME)?)?.tree;
+    windows
+        .bindings(NAME)?
+        .controls
+        .get(path)?
+        .iter()
+        .filter_map(|found| windows.node(ui, NAME, found))
+        .find(|&node| tree.node(node).is_some_and(|node| kind.matches(&node.kind)))
 }
 
 /// IWN-063A (Q-2418): at a refresh (a `ShopOpen` for the NPC and shop already open, idle or during a commit), a line
@@ -524,14 +540,15 @@ impl Shop {
         cells
     }
 
-    /// IWN-063A (Q-2413): the basket's cells, `iwn.shop.basket.cells` in order.
+    /// IWN-063A (Q-2413): the basket's cells, `iwn.shop.basket.cells` in order, each with its `counts` text (Q-2583)
+    /// when the profile gives them. A cell is the area its path names and its count the text, as the shop's bindings
+    /// found them by kind: a text may share its cell's name (IWN-002), and the icon fills, and a drop counts in, the
+    /// area's own rectangle, never the text's.
     fn basket_cells(&self, ui: &WindowManager, windows: &Windows) -> Vec<Cell> {
         let (Some(basket), Some(id)) = (&self.basket, windows.id(NAME)) else {
             return Vec::new();
         };
-        let Some(window) = ui.window(id) else {
-            return Vec::new();
-        };
+        let counts = basket.layout.counts.as_deref().unwrap_or_default();
         basket
             .layout
             .cells
@@ -540,8 +557,10 @@ impl Shop {
             .filter_map(|(index, path)| {
                 Some(Cell {
                     window: id,
-                    node: window.tree.find(path.split('/'))?,
-                    count: None,
+                    node: bound(ui, windows, path, Kind::Area)?,
+                    count: counts
+                        .get(index)
+                        .and_then(|path| bound(ui, windows, path, Kind::Text)),
                     role: CellRole::Copy,
                     source: Source::Basket(u8::try_from(index).ok()?),
                 })

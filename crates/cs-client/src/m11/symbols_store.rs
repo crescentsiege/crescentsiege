@@ -103,13 +103,26 @@ impl Store {
         Some(ticket)
     }
 
-    /// Queues a registration file read; `None` without the jobs.
-    pub fn read(&mut self, path: std::path::PathBuf, size: [u8; 2], normalise: bool) -> Option<u64> {
+    /// Queues a read of the registration file `file` of `folder`; `None` without the jobs.
+    pub fn read(
+        &mut self,
+        folder: std::path::PathBuf,
+        file: String,
+        size: [u8; 2],
+        normalise: bool,
+    ) -> Option<u64> {
         let jobs = self.jobs.as_ref()?;
         let ticket = self.tickets;
         self.tickets += 1;
-        jobs.read(ticket, path, size, normalise);
+        jobs.read(ticket, folder, file, size, normalise);
         Some(ticket)
+    }
+
+    /// Queues the making of the registration source folder (CSC-083, Q-2586); nothing without the jobs.
+    pub fn make_folder(&self, folder: std::path::PathBuf) {
+        if let Some(jobs) = &self.jobs {
+            jobs.make_folder(folder);
+        }
     }
 
     /// Tags and own clan updates can reopen a clan cleared by an authoritative reply.
@@ -490,7 +503,9 @@ mod tests {
         store.receive(4, 2, pixels(30), 0.0);
         store.expire(100.0, 1.0);
         assert!(store.texture(4, 2, SIZE, 100.0).is_none());
-        let ticket = store.read(source, SIZE, false).unwrap();
+        let ticket = store
+            .read(dir.path().to_owned(), "source.png".into(), SIZE, false)
+            .unwrap();
         let mut reads = Vec::new();
         for _ in 0..3_000 {
             reads.extend(store.finish(100.0));

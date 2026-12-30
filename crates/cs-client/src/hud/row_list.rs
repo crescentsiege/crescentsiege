@@ -1,10 +1,10 @@
 //! A list made of ready row controls (UIS-035A, Q-2408): a window's list binding written into a run of rows, each a
 //! label, a button and a group, with a picture on the selected entry's row and the mark of each entry's state
-//! (Q-2482), instead of a list node (UIS-035).
+//! (Q-2482), and a control that follows the last shown row (Q-2578), instead of a list node (UIS-035).
 
 use std::collections::HashMap;
 
-use cs_formats::layout::{NodeKind, TextValue};
+use cs_formats::layout::{NodeKind, Rect, TextValue};
 use cs_profile::engine::hud::ListRows;
 use cs_ui::{
     NodeId, UiEvent, UiFrame,
@@ -26,17 +26,42 @@ pub(crate) struct RowNodes {
     pub marks: Vec<(String, NodeId)>,
 }
 
-/// A `hud.windows.<window>.rows` binding resolved in the window's tree (UIS-035A).
+impl RowNodes {
+    /// The row's layout rectangle (UIS-035A, Q-2578): its group's, else its label's and button's bounding one.
+    fn layout_rect(&self, tree: &UiTree) -> Option<Rect> {
+        if let Some(group) = self.group {
+            return tree.layout_rect(group);
+        }
+        let label = tree.layout_rect(self.label)?;
+        let Some(button) = self.button else {
+            return Some(label);
+        };
+        let ([l, t, r, b], [left, top, right, bottom]) = (label, tree.layout_rect(button)?);
+        Some([l.min(left), t.min(top), r.max(right), b.max(bottom)])
+    }
+
+    /// The row's own controls: its group, label, button and marks.
+    fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        [self.group, Some(self.label), self.button]
+            .into_iter()
+            .flatten()
+            .chain(self.marks.iter().map(|&(_, id)| id))
+    }
+}
+
+/// A `hud.windows.<window>.rows` binding resolved in the window's tree (UIS-035A); `below` (Q-2578), the control
+/// that follows the last shown row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowControls {
     pub rows: Vec<RowNodes>,
     pub select: Option<NodeId>,
+    pub below: Option<NodeId>,
 }
 
 impl RowControls {
     /// Resolves `binding` in `tree` with `find`. `None`, as for a missing list node, when a control it names is
     /// missing or of another kind: a label must be a text, a button a button, a group a group and `select` an image;
-    /// a mark (Q-2482) may be any control inside its row's group.
+    /// a mark (Q-2482) may be any control inside its row's group, and `below` (Q-2578) any control.
     pub(crate) fn resolve(
         binding: &ListRows,
         tree: &UiTree,
@@ -73,7 +98,11 @@ impl RowControls {
             Some(path) => Some(control(path, |kind| matches!(kind, NodeKind::Image { .. }))?),
             None => None,
         };
-        (!rows.is_empty()).then_some(Self { rows, select })
+        let below = match &binding.below {
+            Some(path) => Some(control(path, |_| true)?),
+            None => None,
+        };
+        (!rows.is_empty()).then_some(Self { rows, select, below })
     }
 
     /// The rectangle the rows take, hidden ones included: each row's group, else its label and button.
@@ -122,6 +151,8 @@ pub(crate) struct RowList {
     selected: Option<usize>,
     remainder: f32,
     authored: HashMap<NodeId, Authored>,
+    /// Whether the warning that `below` (Q-2578) is left in place was given.
+    below_warned: bool,
 }
 
 impl RowList {
@@ -231,7 +262,7 @@ impl RowList {
     /// group when given, else its label and button. The selected entry's button is held down, and `select` is
     /// shown on its row at its layout distance from row 0's label, hidden while the selected entry is not among those
     /// shown. Of a row's marks (Q-2482) only its entry's state's is shown; a row without an entry or whose entry has
-    /// no state shows none.
+    /// no state shows none. `below` (Q-2578) follows the last shown row ([`Self::place_below`]).
     pub(crate) fn sync(&mut self, tree: &mut UiTree, controls: &RowControls) {
         // f stays within 0 … entries − rows: with fewer entries left than rows from f, the rows show the last ones.
         self.first = self
@@ -285,6 +316,7 @@ impl RowList {
                 node.set_checked(shown.is_some() && self.selected == Some(entry));
             }
         }
+        self.place_below(tree, controls);
         let Some(select) = controls.select else { return };
         let origin = controls.rows.first().map(|row| row.label);
         let Some(offset) = self
@@ -304,6 +336,60 @@ impl RowList {
             }
             None => tree.set_hidden(select, true),
         }
+    }
+
+    /// UIS-035A (Q-2578): moves `below`, with all it holds, so that its left and top are the left and the bottom of
+    /// the last shown row ([`RowNodes::layout_rect`]); with no row shown, row 0's left and top. Only `below` moves:
+    /// the window's rectangle stays. `below` needs the rows in one column from top to bottom, each starting lower
+    /// than the one before and sharing some of its width, and must neither be, hold nor lie inside a row's control;
+    /// otherwise it stays where it is, with one warning.
+    fn place_below(&mut self, tree: &mut UiTree, controls: &RowControls) {
+        let Some(below) = controls.below else { return };
+        let Some(rects) = controls
+            .rows
+            .iter()
+            .map(|row| row.layout_rect(tree))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let column = rects.iter().zip(rects.iter().skip(1)).all(
+            |(&[left, top, right, _], &[next_left, next_top, next_right, _])| {
+                next_top > top && next_left < right && left < next_right
+            },
+        );
+        let apart = controls
+            .rows
+            .iter()
+            .flat_map(RowNodes::ids)
+            .all(|id| id != below && !inside(tree, id, below) && !inside(tree, below, id));
+        if !column || !apart {
+            if !std::mem::replace(&mut self.below_warned, true) {
+                let control = tree
+                    .node(below)
+                    .map(|node| node.control_id.clone())
+                    .unwrap_or_default();
+                if column {
+                    tracing::warn!(%control, "the control below a list of rows is a row's own: it is not moved");
+                } else {
+                    tracing::warn!(%control, "the rows above this control are not one column: it is not moved");
+                }
+            }
+            return;
+        }
+        let shown = self
+            .entries
+            .len()
+            .saturating_sub(self.first)
+            .min(controls.rows.len());
+        let at = match shown.checked_sub(1).and_then(|last| rects.get(last)) {
+            Some(&[left, _, _, bottom]) => [left, bottom],
+            None => match rects.first() {
+                Some(&[left, top, _, _]) => [left, top],
+                None => return,
+            },
+        };
+        move_layout(tree, below, at);
     }
 
     /// The layout's values of `id`, kept the first time the list sees it; `origin` is the control `select`'s
@@ -396,6 +482,11 @@ mod tests {
     /// colour [`LAYOUT_COLOUR`]), the button `btn_N` and the images `on_N` and `off_N`; a fourth row at 70 of a
     /// label only, `label_3`; and the image `img_select` 4 px left of and 2 px above row 0's label.
     fn tree() -> TestResult<UiTree> {
+        tree_with("")
+    }
+
+    /// [`tree`] with the root's children `extra` after its own.
+    fn tree_with(extra: &str) -> TestResult<UiTree> {
         let mut source =
             String::from("format=1\ndesign_size=[200,100]\n[root]\nkind='window'\nrect=[0,0,200,100]\n");
         for row in 0..3 {
@@ -415,6 +506,7 @@ mod tests {
              text={{literal='layout'}}\nrect=[10,70,190,90]\n\
              [[root.children]]\nid='img_select'\nkind='image'\ntexture='ui/select.ktx2'\nrect=[6,8,194,32]\n"
         ));
+        source.push_str(extra);
         Ok(UiTree::new(
             &layout::read(source.as_bytes())?.root,
             UiScale::default(),
@@ -423,13 +515,62 @@ mod tests {
 
     /// The rows of [`tree`]: the three grouped rows with their buttons and the label-only row, with `img_select`.
     fn controls(tree: &UiTree) -> TestResult<RowControls> {
+        resolved(tree, &binding())
+    }
+
+    fn resolved(tree: &UiTree, binding: &ListRows) -> TestResult<RowControls> {
+        Ok(
+            RowControls::resolve(binding, tree, |path| tree.find(path.split('/')))
+                .ok_or("rows not resolved")?,
+        )
+    }
+
+    /// [`tree`] with `base_after`, a 180 × 8 group at (0, 92) holding the button `btn_after` 20 px right of and 2 px
+    /// below its corner; a free label `text_free` at (30, 60)–(120, 70) with the button `btn_free` at
+    /// (40, 58)–(100, 74); and the label `text_side` at (200, 40)–(240, 60), right of the rows.
+    fn below_tree() -> TestResult<UiTree> {
+        tree_with(
+            "[[root.children]]\nid='base_after'\nkind='window'\nrect=[0,92,180,100]\n\
+             [[root.children.children]]\nid='btn_after'\nkind='button'\nrect=[20,2,60,8]\n\
+             [[root.children]]\nid='text_free'\nkind='text'\nfont={role='ui',size=12}\n\
+             text={literal='free'}\nrect=[30,60,120,70]\n\
+             [[root.children]]\nid='btn_free'\nkind='button'\nrect=[40,58,100,74]\n\
+             [[root.children]]\nid='text_side'\nkind='text'\nfont={role='ui',size=12}\n\
+             text={literal='side'}\nrect=[200,40,240,60]\n",
+        )
+    }
+
+    /// [`binding`] with `below` = `base_after`.
+    fn below_binding() -> ListRows {
+        ListRows {
+            below: Some("base_after".into()),
+            ..binding()
+        }
+    }
+
+    /// The rectangle of the control at `path`.
+    fn rect(tree: &UiTree, path: &str) -> TestResult<[i32; 4]> {
+        Ok(node(tree, path)?.rect)
+    }
+
+    /// `base_after`'s and `btn_after`'s rectangles with `base_after`'s top-left at `at`.
+    fn after_at([x, y]: [i32; 2]) -> [[i32; 4]; 2] {
+        [[x, y, x + 180, y + 8], [x + 20, y + 2, x + 60, y + 8]]
+    }
+
+    fn after(tree: &UiTree) -> TestResult<[[i32; 4]; 2]> {
+        Ok([rect(tree, "base_after")?, rect(tree, "base_after/btn_after")?])
+    }
+
+    /// The binding of [`controls`].
+    fn binding() -> ListRows {
         let row = |index: usize| ListRow {
             label: format!("row_{index}/label_{index}"),
             button: Some(format!("row_{index}/btn_{index}")),
             group: Some(format!("row_{index}")),
             marks: Default::default(),
         };
-        let binding = ListRows {
+        ListRows {
             rows: vec![
                 row(0),
                 row(1),
@@ -442,11 +583,8 @@ mod tests {
                 },
             ],
             select: Some("img_select".into()),
-        };
-        Ok(
-            RowControls::resolve(&binding, tree, |path| tree.find(path.split('/')))
-                .ok_or("rows not resolved")?,
-        )
+            below: None,
+        }
     }
 
     /// The three grouped rows of [`tree`] with the marks `online` = `on_N` and `offline` = `off_N` (Q-2482), no
@@ -464,11 +602,9 @@ mod tests {
                 })
                 .collect(),
             select: None,
+            below: None,
         };
-        Ok(
-            RowControls::resolve(&binding, tree, |path| tree.find(path.split('/')))
-                .ok_or("rows not resolved")?,
-        )
+        resolved(tree, &binding)
     }
 
     /// Each grouped row's marks shown, "on" or "off", empty when none; `None` when the row is hidden.
@@ -868,6 +1004,7 @@ mod tests {
                     marks: [("online".to_owned(), mark.to_owned())].into(),
                 }],
                 select: None,
+                below: None,
             };
             assert_eq!(
                 RowControls::resolve(&binding, &tree, find),
@@ -897,6 +1034,7 @@ mod tests {
                     marks: Default::default(),
                 }],
                 select: select.map(str::to_owned),
+                below: None,
             };
             assert_eq!(
                 RowControls::resolve(&binding, &tree, find),
@@ -904,6 +1042,158 @@ mod tests {
                 "{label} {button:?} {select:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2578): `below` moves, with all it holds, to the left and the bottom of the last shown row's
+    // group (the label-only row's label), to row 0's top with no row shown; the window's rectangle stays.
+    fn uis_035a_q2578_below_follows_the_last_shown_row_with_all_it_holds() -> TestResult {
+        let mut tree = below_tree()?;
+        let controls = resolved(&tree, &below_binding())?;
+        let root = tree.root().ok_or("missing root")?;
+        let window = tree.node(root).ok_or("missing node")?.rect;
+        let mut list = RowList::default();
+        for (count, at) in [
+            // 2 of the 4 rows shown: row 1's group, (0, 30)–(200, 50).
+            (2, [0, 50]),
+            // None shown: row 0's top.
+            (0, [0, 10]),
+            // All shown: the last row is the label-only row, (10, 70)–(190, 90).
+            (4, [10, 90]),
+            (6, [10, 90]),
+            (3, [0, 70]),
+            (1, [0, 30]),
+        ] {
+            list.set_entries(entries(count));
+            list.sync(&mut tree, &controls);
+            assert_eq!(after(&tree)?, after_at(at), "{count} entries");
+            assert_eq!(
+                tree.node(root).ok_or("missing node")?.rect,
+                window,
+                "{count} entries"
+            );
+        }
+        // Scrolled to the last entries, all rows stay shown.
+        list.set_entries(entries(6));
+        list.input(&tree, &controls, &frame(vec![], Some([100.0, 40.0]), false), -1.0);
+        list.sync(&mut tree, &controls);
+        assert_eq!(list.first(), 1);
+        assert_eq!(after(&tree)?, after_at([10, 90]));
+        // The rows themselves stay.
+        assert_eq!(rect(&tree, "row_1")?, [0, 30, 200, 50]);
+        assert_eq!(rect(&tree, "label_3")?, [10, 70, 190, 90]);
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2578): a row without a group is its label's and button's bounding rectangle.
+    fn uis_035a_q2578_a_row_without_a_group_takes_its_label_and_button() -> TestResult {
+        let mut tree = below_tree()?;
+        let mut binding = below_binding();
+        binding.rows.truncate(1);
+        binding.rows.push(ListRow {
+            label: "text_free".into(),
+            button: Some("btn_free".into()),
+            group: None,
+            marks: Default::default(),
+        });
+        let controls = resolved(&tree, &binding)?;
+        let mut list = RowList::default();
+        // (30, 60)–(120, 70) and (40, 58)–(100, 74) make (30, 58)–(120, 74).
+        for (count, at) in [(2, [30, 74]), (1, [0, 30]), (0, [0, 10]), (3, [30, 74])] {
+            list.set_entries(entries(count));
+            list.sync(&mut tree, &controls);
+            assert_eq!(after(&tree)?, after_at(at), "{count} entries");
+        }
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2578): a list without `below` moves no control.
+    fn uis_035a_q2578_a_list_without_below_moves_nothing() -> TestResult {
+        let paths = [
+            "base_after",
+            "base_after/btn_after",
+            "text_free",
+            "btn_free",
+            "row_0",
+            "row_2/label_2",
+            "label_3",
+        ];
+        let rects = |tree: &UiTree| -> TestResult<Vec<[i32; 4]>> {
+            paths.iter().map(|path| rect(tree, path)).collect()
+        };
+        let mut tree = below_tree()?;
+        let layout = rects(&tree)?;
+        let controls = controls(&tree)?;
+        assert_eq!(controls.below, None);
+        let mut list = RowList::default();
+        for count in [2, 0, 4, 6] {
+            list.set_entries(entries(count));
+            list.sync(&mut tree, &controls);
+            assert_eq!(rects(&tree)?, layout, "{count} entries");
+        }
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2578): `below` stays where it is when the rows are not one column from top to bottom, or
+    // when it is, holds or lies inside a row's control; a missing `below` leaves the rows unresolved.
+    fn uis_035a_q2578_below_stays_unless_the_rows_are_one_column_apart_from_it() -> TestResult {
+        let free = |label: &str| ListRow {
+            label: label.into(),
+            button: None,
+            group: None,
+            marks: Default::default(),
+        };
+        let reordered = |order: &[usize]| {
+            let mut binding = below_binding();
+            let rows = binding.rows.clone();
+            binding.rows = order
+                .iter()
+                .filter_map(|&index| rows.get(index).cloned())
+                .collect();
+            binding
+        };
+        let below = |path: &str| ListRows {
+            below: Some(path.into()),
+            ..binding()
+        };
+        let side = {
+            let mut binding = below_binding();
+            binding.rows.truncate(1);
+            binding.rows.push(free("text_side"));
+            binding
+        };
+        for (binding, path) in [
+            // Bottom to top.
+            (reordered(&[1, 0, 2, 3]), "base_after"),
+            // Side by side.
+            (side, "base_after"),
+            // A row's group, and a control inside one.
+            (below("row_1"), "row_1"),
+            (below("row_0/on_0"), "row_0/on_0"),
+        ] {
+            let mut tree = below_tree()?;
+            let before = rect(&tree, path)?;
+            let rows = rect(&tree, "row_0")?;
+            let controls = resolved(&tree, &binding)?;
+            let mut list = RowList::default();
+            for count in [2, 0, 4] {
+                list.set_entries(entries(count));
+                list.sync(&mut tree, &controls);
+                assert_eq!(rect(&tree, path)?, before, "{path} {count} entries");
+                assert_eq!(rect(&tree, "row_0")?, rows, "{path} {count} entries");
+            }
+        }
+        // One column again: it moves.
+        let mut tree = below_tree()?;
+        let controls = resolved(&tree, &reordered(&[0, 1, 3]))?;
+        let mut list = RowList::default();
+        list.set_entries(entries(3));
+        list.sync(&mut tree, &controls);
+        assert_eq!(after(&tree)?, after_at([10, 90]));
+        // A `below` the window lacks leaves the rows unresolved, as any missing control.
+        let tree = below_tree()?;
+        let find = |path: &str| tree.find(path.split('/'));
+        assert_eq!(RowControls::resolve(&below("base_missing"), &tree, find), None);
         Ok(())
     }
 }

@@ -16,7 +16,7 @@ use cs_ui::{
     controls::{ControlState, Controls},
     draw::{UiDrawList, UiFilter, UiQuad, UiTexture},
     input::NamedKey,
-    tree::{ButtonVisual, UiTree},
+    tree::UiTree,
 };
 
 use crate::{
@@ -330,13 +330,10 @@ impl Fortune {
                 };
                 let [_, top, _, _] = ui.windows.scale().rect([0, offset, 0, offset]);
                 ui.place_control(NAME, &path, translate(rect, top));
-                // IXC-062: the picked card shows pressed, the previously picked one normal again.
+                // IXC-062, UIS-030A (#234): the picked card is checked, so it shows pressed, and every other one
+                // cleared, the previously picked one and a card authored as a toggle that a click flipped included.
                 if let Some(node) = ui.node_mut(NAME, &path) {
-                    if picked {
-                        node.button_visual = ButtonVisual::Pressed;
-                    } else if node.button_visual == ButtonVisual::Pressed {
-                        node.button_visual = ButtonVisual::Normal;
-                    }
+                    node.set_checked(picked);
                 }
             }
         } else if session.page == Page::Card {
@@ -658,10 +655,16 @@ impl Visuals<'_, '_> {
 #[cfg(test)]
 mod tests {
     use cs_formats::table::{NoResolver, RowInput, Table, TableBuilder};
-    use cs_ui::input::{CursorPosition, MouseButtonState};
+    use cs_ui::{
+        input::{CursorPosition, MouseButtonState},
+        tree::ButtonVisual,
+    };
 
     use super::*;
-    use crate::m13::tests::{Fixture, REFUSALS, click, detail, label, press, table};
+    use crate::m13::tests::{
+        CLICK, Fixture, REFUSALS, assert_one_down, click, detail, label, make_toggles, open_group, points,
+        press, table,
+    };
 
     fn fixture() -> Fixture {
         fixture_with("")
@@ -1390,6 +1393,47 @@ text = "fx.four"
             assert!(shown(ui, "base_card") && !shown(ui, "base_pick"));
             assert!(ui.core.notices.is_empty());
         });
+    }
+
+    // UIS-030A (#234): cards authored as toggles, clicked through the pointer's walk in turn, back and forth and twice
+    // on one. After each click, on the click's frame, a frame with the cursor still on the card and one with it away,
+    // exactly the picked card is checked and drawn pressed; a click on the picked card keeps it picked.
+    #[test]
+    fn uis_030a_234_toggle_cards_show_only_the_picked_one_pressed() {
+        let mut fixture = fixture_with("[ixc.fortune]\npick_offset = 0\n");
+        tables(&mut fixture);
+        let mut fortune = Fortune::default();
+        let cards = [0, 2, 6, 13].map(card_button).to_vec();
+        fixture.ui(0.0, |ui| {
+            fortune.observe(
+                ui,
+                &ServerMessage::FortuneOpen {
+                    npc: None,
+                    token: 8,
+                    cards: 14,
+                },
+            );
+            assert!(cards.iter().all(|card| shown(ui, card)));
+            open_group(ui, NAME, "base_pick");
+            make_toggles(ui, NAME, &cards);
+        });
+        for (step, card) in [2_u8, 0, 2, 2, 13, 6, 6, 0].into_iter().enumerate() {
+            let path = card_button(card);
+            let (on, away) = fixture.ui(0.0, |ui| points(ui, NAME, &path));
+            let still = MouseButtonState::default();
+            let frames = [(on, CLICK[0]), (on, CLICK[1]), (on, still), (away, still)];
+            for (index, (point, left)) in frames.into_iter().enumerate() {
+                let frame = fixture.pass(point, left);
+                fixture.ui(0.0, |ui| {
+                    fortune.input(ui, &frame);
+                    fortune.reconcile(ui);
+                    if index > 0 {
+                        assert_eq!(fortune.session.as_ref().unwrap().pick, Some(card), "click {step}");
+                        assert_one_down(ui, NAME, &cards, &path, &format!("click {step}, frame {index}"));
+                    }
+                });
+            }
+        }
     }
 
     #[test]

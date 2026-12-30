@@ -44,6 +44,11 @@
 //! at the party member (or itself) with the lowest hp fraction under `--heal-below`, when there
 //! is one. It stands still while a main cast of its own runs. `--skill-tabs` spends its free
 //! skill points. Each cast's answer is logged as `cast <skill> at <target>: <result>`.
+//!
+//! **Repairs** (engine #240, [`crate::repair`], `--repair`, off by default). After the plan's
+//! strikes of its own the bot walks to the nearest repair NPC in view, opens its repair window
+//! through the NPC's menu and repairs each item its copy shows worn, at the price worked out from
+//! that copy; then it fights again. With no such NPC in view it fights on and looks again.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
@@ -60,6 +65,7 @@ use crate::ground::Ground;
 use crate::load::{self, Area, LoadArgs, Rng};
 use crate::party::Party;
 use crate::reach::Reach;
+use crate::repair::{Need, REPAIR_REACH, RepairBook, Repairer};
 use crate::skills::{self, Caster, Members, Rotation, SkillBook, SkillCount, SkillTabs};
 
 /// The client's report interval while moving (INP-095): the walker acts once per interval.
@@ -125,6 +131,8 @@ pub struct Tally {
     pub summons: u64,
     pub chats: u64,
     pub trade_asks: u64,
+    /// Repairs answered `ok` (`--repair`); refusals are errors.
+    pub repairs: u64,
     /// How trades ended, by `TradeState` reason.
     pub trades: Vec<String>,
     pub errors: Vec<String>,
@@ -309,6 +317,8 @@ pub struct Walker {
     /// The bot's own hp and hp maximum, and mana, from `SelfStats`.
     pub hp: Option<(u32, u32)>,
     pub mp: Option<u32>,
+    /// The repair step (`--repair`).
+    repairer: Option<Repairer>,
 }
 
 impl std::fmt::Debug for Walker {
@@ -384,6 +394,7 @@ impl Walker {
             members: Members::default(),
             hp: None,
             mp: None,
+            repairer: args.repair.map(Repairer::new),
             ground,
         };
         walker.see(entities);
@@ -411,6 +422,18 @@ impl Walker {
     }
 
     /// The bot keeps `party` from now on.
+    /// The prices the repair step works out (`--repair`, [`crate::ground::ReleaseGround::repair_book`]).
+    pub fn set_repair_book(&mut self, book: Arc<RepairBook>) {
+        if let Some(repairer) = &mut self.repairer {
+            repairer.set_book(book);
+        }
+    }
+
+    /// The repair step, with `--repair`.
+    pub fn repairer(&self) -> Option<&Repairer> {
+        self.repairer.as_ref()
+    }
+
     pub fn join_party(&mut self, party: Party) {
         self.party = Some(party);
     }
@@ -824,6 +847,9 @@ impl Walker {
             return;
         }
         self.rest_until = None;
+        if self.repair_step(args, now) {
+            return;
+        }
         match self.mode {
             Mode::Travel { goal, until } => {
                 if now >= until {
@@ -859,6 +885,78 @@ impl Walker {
                 Step::Arrived => self.resume(args, now),
             },
             Mode::Hunt { target, until } => self.hunt(args, now, target, until),
+        }
+    }
+
+    /// Engine #240 (`--repair`): a due repair takes the bot to the nearest repair NPC in view and
+    /// holds it there until the step ends. True while it does.
+    fn repair_step(&mut self, args: &LoadArgs, now: Duration) -> bool {
+        let need = match self.repairer.as_mut() {
+            Some(repairer) => repairer.need(now, &mut self.tally),
+            None => return false,
+        };
+        let npc = match need {
+            Need::Nothing => return false,
+            Need::Wait => {
+                self.stop(now);
+                return true;
+            }
+            Need::Walk(npc) => npc,
+            Need::Find(template) => {
+                let here = self.position;
+                let found = load::nearest(
+                    here,
+                    self.seen
+                        .iter()
+                        .filter(|(_, seen)| {
+                            seen.template == template && seen.kind != EntityKind::Player && !seen.dead
+                        })
+                        .map(|(&id, seen)| (id, seen.position)),
+                );
+                // None in view: it fights on and looks again.
+                let Some((npc, _)) = found else {
+                    return false;
+                };
+                self.stop_attack();
+                // Back from the NPC it picks a target afresh.
+                self.mode = Mode::Wander(here);
+                if let Some(repairer) = &mut self.repairer {
+                    repairer.walk(npc, now);
+                }
+                npc
+            }
+        };
+        let Some(at) = self
+            .seen
+            .get(&npc)
+            .filter(|seen| !seen.dead)
+            .map(|seen| seen.position)
+        else {
+            self.give_up_repair("the NPC went out of view");
+            return false;
+        };
+        if load::distance(self.position, at) <= REPAIR_REACH {
+            self.stop(now);
+            if let Some(repairer) = &mut self.repairer {
+                repairer.reached(npc, now, &mut self.out);
+            }
+            return true;
+        }
+        if args.speed <= 0.0 {
+            self.give_up_repair("the NPC is out of reach of a bot that holds its position");
+            return false;
+        }
+        let near = load::step_toward(at, self.position, REPAIR_REACH / 2.0).0;
+        if self.walk_to(now, [near[0], at[1], near[2]], args.speed) == Step::Blocked {
+            self.give_up_repair("no walkable way to the NPC");
+            self.refused(now, self.heading);
+        }
+        true
+    }
+
+    fn give_up_repair(&mut self, why: &str) {
+        if let Some(repairer) = &mut self.repairer {
+            repairer.give_up(&mut self.tally, why);
         }
     }
 
@@ -1036,6 +1134,9 @@ impl Walker {
             self.tally.cast_failures += 1;
         }
         self.drain_caster();
+        if let Some(repairer) = &mut self.repairer {
+            repairer.apply(self.me, &message, now, &mut self.out, &mut self.tally);
+        }
         match message {
             ServerMessage::EntitySpawn(spawn) => self.spawned(&spawn),
             ServerMessage::EntityMove(moved) => {
@@ -1364,6 +1465,211 @@ mod tests {
         let mut walker = walker(&args, at, None);
         walker.seen.insert(4, seen(EntityKind::Player, 0, 1, 51.0, 50.0));
         assert_eq!(walker.pick_target(&args), None);
+    }
+
+    fn item(serial: u64, durability: u32) -> cs_proto::ItemInst {
+        cs_proto::ItemInst {
+            serial,
+            item: 1001,
+            count: 1,
+            durability,
+            state: 0,
+            expires: None,
+            props: Vec::new(),
+        }
+    }
+
+    fn own_strike() -> ServerMessage {
+        ServerMessage::AttackResult(AttackResult {
+            attacker: ME,
+            target: 2,
+            result: AttackOutcome::Hit,
+            damage: 5,
+            target_hp_pct: 90,
+            kind: Some(AttackKind::Strike),
+        })
+    }
+
+    /// Acts every report interval from `now` until the walker sends `Interact`; its target.
+    fn walk_until_asked(walker: &mut Walker, args: &LoadArgs, now: &mut Duration) -> EntityId {
+        for _ in 0..100 {
+            *now += REPORT;
+            walker.act(args, *now);
+            if let Some(target) = walker.take_messages().iter().find_map(|message| match message {
+                ClientMessage::Interact(cs_proto::Interact { target }) => Some(*target),
+                _ => None,
+            }) {
+                return target;
+            }
+        }
+        panic!("no Interact: {walker:?}");
+    }
+
+    /// Engine #240 (`--repair`, off by default): after its strikes the bot walks to the nearest
+    /// repair NPC in view, asks for its menu, picks the repair choice and repairs each worn item
+    /// of its copy (the server's exact update applied) at the default price worked out from that
+    /// copy, closes the window and fights again. A refusal counts as an error.
+    #[test]
+    fn srv_010_a_repairing_walker_strikes_then_repairs_at_the_price_of_its_copy() {
+        use cs_proto::{
+            Inventory, InventoryReason, InventoryUpdate, ItemCode, ItemResult, ItemSlot, NpcMenu,
+            NpcMenuChoice, NpcWindow, NpcWindowClose, Pos, Repair, RepairOpen, SlotChange,
+        };
+
+        // Without --repair there is no repair step.
+        assert!(walker(&args(""), [50.0, 0.0, 50.0], None).repairer().is_none());
+
+        let args = args("--release rel --repair 2:11:2");
+        let mut walker = walker(&args, [50.0, 0.0, 50.0], None);
+        walker.set_repair_book(Arc::new(RepairBook::new(2, |number| {
+            (number == 1001).then_some((51, 100))
+        })));
+        view(&mut walker);
+        walker.seen.insert(10, seen(EntityKind::Npc, 11, 0, 54.0, 50.0));
+        let at = |area, index| Pos { area, index };
+        let mut now = Duration::ZERO;
+        walker.apply(
+            &args,
+            now,
+            ServerMessage::Inventory(Inventory {
+                money: 100,
+                weight: 0,
+                capacity: 0,
+                areas: Vec::new(),
+                slots: vec![
+                    ItemSlot {
+                        pos: at(0, 0),
+                        inst: item(101, 89),
+                    },
+                    ItemSlot {
+                        pos: at(1, 0),
+                        inst: item(102, 100),
+                    },
+                ],
+            }),
+        );
+        // It hunts as before until two strikes of its own have landed.
+        walker.mode = Mode::Hunt {
+            target: 2,
+            until: HUNT_LIMIT,
+        };
+        walker.act(&args, now);
+        assert!(matches!(walker.mode, Mode::Hunt { target: 2, .. }), "{walker:?}");
+        walker.apply(&args, now, own_strike());
+        walker.act(&args, now);
+        assert!(matches!(walker.mode, Mode::Hunt { .. }), "{walker:?}");
+        walker.take_messages();
+        walker.apply(&args, now, own_strike());
+
+        // It walks to the NPC and asks it, then waits for the answer.
+        assert_eq!(walk_until_asked(&mut walker, &args, &mut now), 10);
+        assert!(load::distance(walker.position, [54.0, 0.0, 50.0]) <= REPAIR_REACH);
+        walker.act(&args, now + REPORT);
+        assert!(
+            moves(&walker.take_messages())
+                .iter()
+                .all(|input| input.mode == MoveMode::Stop)
+        );
+        walker.apply(
+            &args,
+            now,
+            ServerMessage::NpcMenu(NpcMenu {
+                npc: 10,
+                menu: 3,
+                mall_shown: None,
+            }),
+        );
+        assert_eq!(
+            walker.take_messages(),
+            [ClientMessage::NpcMenuChoice(NpcMenuChoice {
+                npc: 10,
+                menu: 3,
+                choice: 2,
+            })]
+        );
+        // The server's exact durability comes before `RepairOpen` (ISV-041, Q-2590).
+        walker.apply(
+            &args,
+            now,
+            ServerMessage::InventoryUpdate(InventoryUpdate {
+                reason: InventoryReason::Wear,
+                changes: vec![SlotChange {
+                    pos: at(0, 0),
+                    inst: Some(item(101, 85)),
+                }],
+                money: None,
+                weight: None,
+                areas: None,
+                notice: None,
+            }),
+        );
+        let open = ServerMessage::RepairOpen(RepairOpen {
+            npc: 10,
+            price_percent: 150,
+        });
+        walker.apply(&args, now, open.clone());
+        // ⌈51 × 15 ÷ 100 × 150 ÷ 100 ÷ 2⌉ = ⌈5.74⌉; the item at its maximum is left alone.
+        let repair = ClientMessage::Repair(Repair {
+            seq: 1,
+            npc: 10,
+            at: at(0, 0),
+            serial: 101,
+            price: 6,
+        });
+        assert_eq!(walker.take_messages(), [repair]);
+        let answer = |seq, code| {
+            ServerMessage::ItemResult(ItemResult {
+                seq,
+                code,
+                detail: None,
+            })
+        };
+        let close = ClientMessage::NpcWindowClose(NpcWindowClose {
+            npc: 10,
+            window: NpcWindow::Repair,
+            code: None,
+            detail: None,
+        });
+        walker.apply(&args, now, answer(1, ItemCode::Ok));
+        assert_eq!(walker.take_messages(), std::slice::from_ref(&close));
+        let tally = walker.take_tally();
+        assert_eq!((tally.repairs, tally.errors.len()), (1, 0));
+
+        // It fights again; after two more strikes it repairs again, and a refusal is an error.
+        walker.act(&args, now + REPORT);
+        assert!(
+            !walker
+                .take_messages()
+                .iter()
+                .any(|message| matches!(message, ClientMessage::Interact(_)))
+        );
+        walker.apply(&args, now, own_strike());
+        walker.apply(&args, now, own_strike());
+        assert_eq!(walk_until_asked(&mut walker, &args, &mut now), 10);
+        walker.apply(
+            &args,
+            now,
+            ServerMessage::NpcMenu(NpcMenu {
+                npc: 10,
+                menu: 3,
+                mall_shown: None,
+            }),
+        );
+        walker.apply(&args, now, open);
+        let seq = walker
+            .take_messages()
+            .iter()
+            .find_map(|message| match message {
+                ClientMessage::Repair(repair) => Some(repair.seq),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(seq, 2);
+        walker.apply(&args, now, answer(2, ItemCode::PriceChanged));
+        assert_eq!(walker.take_messages(), [close]);
+        let tally = walker.take_tally();
+        assert_eq!(tally.repairs, 0);
+        assert_eq!(tally.errors, ["repair refused: PriceChanged"]);
     }
 
     #[test]

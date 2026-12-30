@@ -23,13 +23,15 @@ use cs_pack_core::{
 };
 use cs_profile::engine::items::ItemProfile;
 use cs_profile::engine::{engine_tables, profile_schema};
-use cs_profile::{Profile, ProfileSource, SourceError, TableOpenError};
+use cs_profile::{ProfileSource, SourceError, TableOpenError};
 use cs_world::assembly::{map_collision, zone_table};
 use cs_world::collision::{CollisionSettings, FaceTest, ZoneCollision, segment_hit};
+use cs_world::items::{ItemAudience, ItemCatalog, ItemValue};
 use cs_world::terrain::{Terrain, TerrainSettings};
 use glam::{Vec2, Vec3};
 
 use crate::reach::Reach;
+use crate::repair::RepairBook;
 use crate::skills::{SkillBook, read_book};
 
 /// The largest release manifest file the bot reads.
@@ -193,6 +195,9 @@ pub struct ReleaseGround {
     skills: Arc<SkillBook>,
     /// Why the skills could not be read, when they could not.
     skills_problem: Option<String>,
+    /// The default `repair_price` inputs of the release's items (`--repair`, engine #240), or why
+    /// its item tables could not be read.
+    repair: Result<Arc<RepairBook>, String>,
     loaded: Mutex<BTreeMap<u16, Result<Arc<ZoneGround>, String>>>,
 }
 
@@ -237,7 +242,8 @@ impl ReleaseGround {
         let store = BlobStore::new(&store_root, limits);
         let resolver = Resolver::resolve(&manifest, &store, &supported)
             .map_err(|error| release_error(&release_path, error.to_string()))?;
-        let profile = load_profile(&resolver)?;
+        let items = load_profile(&resolver)?;
+        let profile = items.profile().clone();
         let source = ReleaseSource(&resolver);
         let table = zone_table(&profile, &source).map_err(|error| GroundError::Zones(error.to_string()))?;
         let mut zones = BTreeMap::new();
@@ -254,9 +260,11 @@ impl ReleaseGround {
             }) => (SkillBook::new(), None),
             Err(error) => (SkillBook::new(), Some(error.to_string())),
         };
+        let repair = repair_book(items, &source);
         Ok(Self {
             skills: Arc::new(skills),
             skills_problem,
+            repair,
             collision: CollisionSettings::from_profile(&profile)
                 .map_err(|error| GroundError::Profile(error.to_string()))?,
             terrain: TerrainSettings::from_profile(&profile),
@@ -303,6 +311,12 @@ impl ReleaseGround {
     /// without its data.
     pub fn skills_problem(&self) -> Option<&str> {
         self.skills_problem.as_deref()
+    }
+
+    /// The prices of the repair step (`--repair`): ISV-140's default `repair_price` with the
+    /// release's item columns and `repair.divisor`, or why its item tables could not be read.
+    pub fn repair_book(&self) -> Result<Arc<RepairBook>, &str> {
+        self.repair.as_ref().map(Arc::clone).map_err(String::as_str)
     }
 
     fn load(&self, zone: u16) -> Result<ZoneGround, String> {
@@ -381,15 +395,38 @@ fn locate_release(path: &Path, channel: &str) -> Result<(PathBuf, PathBuf), Grou
     Err(missing(path))
 }
 
+/// The release's items as the server's catalog resolves them, for the repair step's prices: each
+/// item number's `price` and `durability_max`, as the server's default `repair_price` reads them.
+fn repair_book(items: ItemProfile, source: &dyn ProfileSource) -> Result<Arc<RepairBook>, String> {
+    let divisor = items
+        .profile()
+        .int("repair.divisor")
+        .and_then(|divisor| u64::try_from(divisor).ok())
+        .unwrap_or_default();
+    let catalog =
+        ItemCatalog::open(items, source, ItemAudience::Server).map_err(|error| error.to_string())?;
+    Ok(Arc::new(RepairBook::new(divisor, move |number| {
+        let item = catalog.resolve(number)?;
+        let price = match item.get("price") {
+            Some(ItemValue::UInt(price)) => price,
+            _ => 0,
+        };
+        let max = item
+            .get("durability_max")
+            .and_then(|max| max.as_u32())
+            .unwrap_or_default();
+        Some((price, max))
+    })))
+}
+
 /// The profile as the server loads it, with the item entries and without running rule scripts: a
-/// bot only needs the terrain and collision settings and the zones table.
-fn load_profile(resolver: &Resolver) -> Result<Profile, GroundError> {
+/// bot needs the terrain and collision settings, the zones table and the items.
+fn load_profile(resolver: &Resolver) -> Result<ItemProfile, GroundError> {
     let schema = profile_schema().map_err(|error| GroundError::Profile(error.to_string()))?;
     let tables = engine_tables().map_err(|error| GroundError::Profile(error.to_string()))?;
     ItemProfile::load_with_rule_exports(&ReleaseSource(resolver), &schema, &tables, |_, _, _| {
         Ok(Vec::new())
     })
-    .map(|items| items.profile().clone())
     .map_err(|error| GroundError::Profile(error.to_string()))
 }
 
@@ -434,6 +471,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use cs_formats::zone::{CellType, Face, Grid, GridLists, Header};
+    use cs_profile::Profile;
 
     use super::*;
 

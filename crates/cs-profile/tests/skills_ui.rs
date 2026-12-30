@@ -9,8 +9,8 @@ use cs_profile::{
         self,
         hud::TextEffect,
         skills_ui::{
-            self, Affects, AimMarkerEffect, AimRetrigger, Check, CooldownShape, HotkeyPolicy, Options, Rows,
-            Settings, SkillString, SlotTooltip, Window,
+            self, Affects, AimFollow, AimMarkerEffect, AimRetrigger, Check, CooldownShape, HotkeyPolicy,
+            Options, Rows, Settings, SkillString, SlotTooltip, Window,
         },
     },
     rules::{RuleDefault, RuleType, engine_rule, engine_rules},
@@ -60,6 +60,9 @@ fn skc_100_defaults_and_typed_overrides() {
     // SKC-044, INP-066 (Q-2395 to Q-2397): today's aiming by default.
     assert!(options.aim_marker_effects.is_empty());
     assert_eq!(options.aim_retrigger, AimRetrigger::Cancel);
+    // INP-066 (Q-2580): the point is picked every frame by default.
+    assert_eq!(options.aim_follow, AimFollow::Frame);
+    assert_eq!(skills_ui::aim_follow(&profile), AimFollow::Frame);
     assert!(!settings.aim_ordinary_press);
     // INP-066 (Q-2564): the cast of a ground skill keeps the target by default.
     assert!(!settings.aim_cast_clears_target);
@@ -125,6 +128,7 @@ fn skc_100_defaults_and_typed_overrides() {
         aim.marker_effect = 17
         aim.marker_effects = [{ nation = 2, effect = 4294967295 }, { nation = 255, effect = 0 }]
         aim.retrigger = "restart"
+        aim.follow = "cursor"
         aim.ordinary_press = true
         aim.cast_clears_target = true
     "#).with(ENGLISH, OFFER).with("ui/test.ktx2", Vec::<u8>::new())).unwrap();
@@ -147,6 +151,9 @@ fn skc_100_defaults_and_typed_overrides() {
     );
     assert_eq!(options.aim_retrigger, AimRetrigger::Restart);
     assert_eq!(AimRetrigger::Restart.name(), "restart");
+    assert_eq!(options.aim_follow, AimFollow::Cursor);
+    assert_eq!(skills_ui::aim_follow(&profile), AimFollow::Cursor);
+    assert_eq!(AimFollow::Cursor.name(), "cursor");
     assert!(settings.aim_ordinary_press);
     assert!(!settings.sight_ground);
     assert!(settings.aim_cast_clears_target);
@@ -233,6 +240,8 @@ fn skc_100_rejects_out_of_range_and_mistyped_values() {
         ("aim.marker_effects", "[{nation=1}]"),
         ("aim.retrigger", "'again'"),
         ("aim.retrigger", "true"),
+        ("aim.follow", "'mouse'"),
+        ("aim.follow", "true"),
         ("aim.ordinary_press", "'true'"),
         ("aim.cast_clears_target", "1"),
         ("aim_ring_shrink", "11"),

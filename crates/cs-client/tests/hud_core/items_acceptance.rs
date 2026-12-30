@@ -669,6 +669,123 @@ fn t_iwn_05_warning_line_fires_again_on_each_qualifying_event() {
     assert_eq!(warnings(&session), 3);
 }
 
+const TOGGLE: &str = "kind='button'\nmode='toggle'";
+
+/// UIS-030A (#234): status tabs authored as toggles, one of them with a second button, clicked in turn, back and forth
+/// and twice on one, the shown second button included. After each click, on the click's frame, a frame with the cursor
+/// still on the tab and one with it away, exactly the selected tab without a second button is checked and drawn
+/// pressed and every other one cleared and drawn normal; of the pair, the shown button is the selection and neither is
+/// checked or drawn pressed.
+#[test]
+fn uis_030a_234_toggle_status_tabs_show_only_the_selected_one_pressed() {
+    let mut source = fixture_source(
+        false,
+        "[iwn.status]\ntabs=[{control='tab_one',active='tab_one_active',window='status_page'},\
+         {control='tab_two',window='other_page'},{control='tab_three',window='third_page'}]\n",
+    );
+    win(
+        &mut source,
+        "status",
+        [0, 0, 180, 58],
+        &[
+            ("tab_one", [0, 0, 45, 25], TOGGLE),
+            ("tab_two", [50, 0, 95, 25], TOGGLE),
+            ("tab_three", [100, 0, 135, 25], TOGGLE),
+            ("tab_one_active", [0, 0, 45, 25], TOGGLE),
+            ("btn_close", [140, 0, 170, 25], BUTTON),
+        ],
+    );
+    win(&mut source, "third_page", [400, 460, 620, 650], &[]);
+    let registry_id = cs_formats::layout::registry::ASSET_ID;
+    let mut registry =
+        String::from_utf8(source.read(registry_id, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    register(&mut registry, "third_page", "layout='ui/hud/third_page.cslayout'");
+    source.insert(registry_id, registry);
+    let mut session = Session::new(&source, WorldScript::new(OWN));
+    session.key(KeyCode::KeyH);
+    session.advance(5);
+    assert!(session.window("status_page").visible());
+
+    let centre = |session: &Session, tab: &str| {
+        let [l, t, r, b] = session.node("status", &[tab]).rect;
+        [(l + r) / 2, (t + b) / 2]
+    };
+    let [left, _, _, bottom] = session.window("status").rect();
+    let away = [left + 5, bottom - 5];
+    let move_to = |session: &mut Session, [x, y]: [i32; 2]| {
+        let [x, y] = [x, y].map(f64::from);
+        session
+            .front()
+            .queue_input(InputEvent::CursorMoved(CursorPosition { x, y }));
+        session.advance(1);
+    };
+    let state = |session: &Session, tab: &str| {
+        let node = session.node("status", &[tab]);
+        let checked = matches!(&node.control, ControlState::Button(button) if button.checked());
+        (node.hidden, checked, node.button_visual)
+    };
+    let pages = [
+        ("tab_one", "status_page"),
+        ("tab_two", "other_page"),
+        ("tab_three", "third_page"),
+    ];
+    for (step, click) in [
+        "tab_two",
+        "tab_three",
+        "tab_two",
+        "tab_two",
+        "tab_one",
+        "tab_one_active",
+        "tab_one_active",
+        "tab_three",
+        "tab_one",
+        "tab_two",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let chosen = click.trim_end_matches("_active");
+        let point = centre(&session, click);
+        move_to(&mut session, point);
+        session.mouse(point, ButtonState::Pressed);
+        for frame in ["click", "on", "away"] {
+            match frame {
+                "click" => session.mouse(point, ButtonState::Released),
+                "on" => move_to(&mut session, point),
+                _ => move_to(&mut session, away),
+            }
+            let step = format!("click {step} on {click}, {frame}");
+            for (tab, page) in pages {
+                // A page is created the first time its tab is selected.
+                let ui = &session.host.front.ui.windows;
+                let visible = ui
+                    .named_window(page)
+                    .and_then(|id| ui.window(id))
+                    .is_some_and(|window| window.visible());
+                assert_eq!(visible, tab == chosen, "{step}: {page}");
+            }
+            for tab in ["tab_two", "tab_three"] {
+                let down = tab == chosen;
+                let visual = if down {
+                    ButtonVisual::Pressed
+                } else {
+                    ButtonVisual::Normal
+                };
+                assert_eq!(state(&session, tab), (false, down, visual), "{step}: {tab}");
+            }
+            // The pair: the second button shows while its tab is selected; neither is checked or drawn pressed.
+            let one = chosen == "tab_one";
+            for (tab, shown) in [("tab_one", !one), ("tab_one_active", one)] {
+                let (hidden, checked, visual) = state(&session, tab);
+                assert_eq!((hidden, checked), (!shown, false), "{step}: {tab}");
+                if shown {
+                    assert_ne!(visual, ButtonVisual::Pressed, "{step}: {tab}");
+                }
+            }
+        }
+    }
+}
+
 /// Replace (or add) a window's registry section.
 fn register(registry: &mut String, name: &str, body: &str) {
     let header = format!("[{name}]\n");

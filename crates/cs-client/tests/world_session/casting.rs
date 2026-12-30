@@ -9425,3 +9425,355 @@ fn inp_066_q2476_ground_aiming_finds_a_hostile_player_by_its_box_and_not_an_ally
     assert_eq!(front.world_target(), Some(Selection::Entity(ENEMY)));
     assert!(front.ground_aim().unwrap().fixed_at.is_none());
 }
+
+/// INP-066 (Q-2580): the cursor of the `aim.follow` tests, below the middle of the view, so that its ground point lies a
+/// few metres from the player; [`FOLLOW_OTHER`] is a second place on the ground.
+const FOLLOW_CURSOR: CursorPosition = CursorPosition { x: 700.0, y: 480.0 };
+const FOLLOW_OTHER: CursorPosition = CursorPosition { x: 560.0, y: 430.0 };
+
+/// INP-066 (Q-2580): a session for the `aim.follow` tests with [`aim_skills`], `aim.follow` set to `follow` (left out
+/// when `None`), and an unanswered cast request ending the aim after 0.5 s.
+fn follow_session(
+    follow: Option<&str>,
+    script: WorldScript,
+    configure: impl FnOnce(&mut FrontContent),
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let aim = follow.map_or(String::new(), |follow| format!("\n[aim]\nfollow='{follow}'"));
+    movement_session_from(
+        script,
+        &source(&format!("predict=false\nrequest_timeout=0.5{aim}")),
+        |content| {
+            aim_skills(content);
+            configure(content);
+        },
+    )
+}
+
+/// One frame, picked through a camera that follows the player, turned `yaw` radians; the casts then advance, as in
+/// a frame of the window (so an unanswered request times out).
+fn follow_step(front: &mut FrontRuntime, clock: &mut FrameLoop, picks: &mut PickFixture, yaw: f32) {
+    clock.run(front);
+    let camera = Camera {
+        target: own_position(front) + Vec3::new(0.0, 0.0, 2.0),
+        distance: 7.0,
+        yaw,
+        pitch: -0.4,
+        ..Camera::default()
+    };
+    front.step_world_with_picks(&FlatWorld, picks, VIEWPORT, Some(&camera));
+    front.advance_skill_casts();
+    front.advance_skill_landings();
+}
+
+/// The cursor moves to `at` on a [`follow_step`] frame.
+fn follow_cursor(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    picks: &mut PickFixture,
+    at: CursorPosition,
+    yaw: f32,
+) {
+    front.queue_input(InputEvent::CursorMoved(at));
+    follow_step(front, clock, picks, yaw);
+}
+
+/// A left press at `at`, on a [`follow_step`] frame; its release on the next.
+fn follow_click(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    picks: &mut PickFixture,
+    at: CursorPosition,
+    yaw: f32,
+) {
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        front.queue_input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+            position: at,
+            synthetic: false,
+        });
+        follow_step(front, clock, picks, yaw);
+    }
+}
+
+/// The player walks forward (`move_forward` held) until it is `metres` from where it stood, then stops, all on
+/// [`follow_step`] frames with the cursor at rest; the last frame begins and ends where the player stands. The walk's
+/// displacement.
+fn follow_walk(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    picks: &mut PickFixture,
+    metres: f32,
+) -> Vec3 {
+    let start = own_position(front);
+    key(front, KeyCode::KeyW, true);
+    for _ in 0..80 {
+        follow_step(front, clock, picks, 0.0);
+        if own_position(front).distance(start) >= metres {
+            break;
+        }
+    }
+    key(front, KeyCode::KeyW, false);
+    for _ in 0..10 {
+        let before = own_position(front);
+        follow_step(front, clock, picks, 0.0);
+        if own_position(front) == before {
+            break;
+        }
+    }
+    own_position(front) - start
+}
+
+/// The ground aim's point now.
+fn follow_point(front: &FrontRuntime) -> Vec3 {
+    front.ground_aim().unwrap().point.unwrap()
+}
+
+/// The point of the last `SkillCast` sent.
+fn cast_point(log: &Recording) -> Option<[f32; 3]> {
+    match casts(log).last()? {
+        ClientMessage::SkillCast { point, .. } => *point,
+        _ => None,
+    }
+}
+
+// INP-066 (Q-2580): with `aim.follow = cursor` the point is picked only on a frame whose cursor position differs from
+// the frame before. The cursor rests while the player walks 3.6 m and the camera, which follows the player, turns: the
+// point (where the marker and the circle effects are placed) stays where it is in the world, and the fixing press, the
+// cursor still at rest, sends `SkillCast` with that point.
+#[test]
+fn inp_066_q2580_a_resting_cursor_keeps_the_point_while_the_player_walks_and_the_camera_turns() {
+    let (mut front, mut clock, log) = follow_session(Some("cursor"), WorldScript::new(OWN), |_| {});
+    let mut picks = PickFixture::default();
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.0);
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    let first = follow_point(&front);
+    let walked = follow_walk(&mut front, &mut clock, &mut picks, 3.6);
+    assert!(walked.length() >= 3.6, "the player walked {walked:?}");
+    assert_eq!(follow_point(&front), first, "the player walked");
+    for turn in 1..=6 {
+        follow_step(&mut front, &mut clock, &mut picks, turn as f32 * 0.2);
+        assert_eq!(follow_point(&front), first, "the camera turned {turn} times");
+    }
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Pressed,
+        position: FOLLOW_CURSOR,
+        synthetic: false,
+    });
+    follow_step(&mut front, &mut clock, &mut picks, 1.2);
+    let aim = front.ground_aim().unwrap();
+    assert!(aim.fixed_at.is_some(), "the press fixes the point");
+    assert_eq!(aim.point, Some(first), "the press takes the point as it stands");
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Released,
+        position: FOLLOW_CURSOR,
+        synthetic: false,
+    });
+    follow_step(&mut front, &mut clock, &mut picks, 1.2);
+    assert_eq!(casts(&log).len(), 1);
+    assert_eq!(cast_point(&log), Some(first.to_array()));
+}
+
+/// INP-066 (Q-2580): the aim's point under `aim.follow` = `follow` at five moments of one run: its first frame (cursor
+/// at [`FOLLOW_CURSOR`]); after a 2 m walk with the cursor at rest; after the cursor moved to [`FOLLOW_OTHER`]; after a
+/// camera turn with the cursor at rest; after the cursor moved back.
+fn moved_cursor_points(follow: &str) -> Vec<Vec3> {
+    let (mut front, mut clock, _) = follow_session(Some(follow), WorldScript::new(OWN), |_| {});
+    let mut picks = PickFixture::default();
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.0);
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    let mut points = vec![follow_point(&front)];
+    follow_walk(&mut front, &mut clock, &mut picks, 2.0);
+    points.push(follow_point(&front));
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_OTHER, 0.0);
+    points.push(follow_point(&front));
+    follow_step(&mut front, &mut clock, &mut picks, 0.5);
+    points.push(follow_point(&front));
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.5);
+    points.push(follow_point(&front));
+    points
+}
+
+// INP-066 (Q-2580): under `aim.follow = cursor` a frame whose cursor moved picks the point anew, the same point the
+// every-frame pick of `frame` finds there; a frame whose cursor rests keeps it, where `frame` moves on.
+#[test]
+fn inp_066_q2580_a_moved_cursor_picks_the_point_anew() {
+    let frame = moved_cursor_points("frame");
+    let cursor = moved_cursor_points("cursor");
+    assert_eq!(cursor[0], frame[0], "the aim's first frame picks");
+    assert_ne!(frame[1], frame[0], "the walk moves the every-frame pick");
+    assert_eq!(cursor[1], cursor[0], "a resting cursor through the walk");
+    assert_ne!(cursor[2], cursor[1], "the cursor moved");
+    assert_eq!(cursor[2], frame[2], "the cursor moved");
+    assert_ne!(frame[3], frame[2], "the turn moves the every-frame pick");
+    assert_eq!(cursor[3], cursor[2], "a resting cursor through the turn");
+    assert_eq!(cursor[4], frame[4], "the cursor moved back");
+}
+
+// INP-066 (Q-2580): under `aim.follow = cursor` an aim begins at the point the last aim had in this zone, whether that
+// aim was fixed or ended unfixed, though the player walked since and the cursor rests elsewhere in the world; after a
+// zone change, with no aim there yet, it begins at a pick on its first frame.
+#[test]
+fn inp_066_q2580_an_aim_begins_at_the_last_aims_point_in_the_zone() {
+    let script = WorldScript::new(OWN).on_send(
+        ClientMessage::Emote { action: 1 },
+        [
+            (
+                0,
+                ServerMessage::ZoneChange {
+                    zone: 15,
+                    position: [6.0, 0.0, -4.0],
+                    heading: 0.0,
+                },
+            ),
+            (4, ServerMessage::ZoneEntered { zone: 15 }),
+        ],
+    );
+    let (mut front, mut clock, log) = follow_session(Some("cursor"), script, targeting_zones);
+    let mut picks = PickFixture::default();
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.0);
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    let fixed = follow_point(&front);
+    follow_click(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.0);
+    assert_eq!(cast_point(&log), Some(fixed.to_array()));
+    for _ in 0..40 {
+        if front.ground_aim().is_none() {
+            break;
+        }
+        follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    }
+    assert!(
+        front.ground_aim().is_none(),
+        "the unanswered request ends the aim"
+    );
+
+    follow_walk(&mut front, &mut clock, &mut picks, 2.0);
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    assert_eq!(follow_point(&front), fixed, "after a fixed aim");
+
+    // This aim's point is picked anew where the cursor moves; the skill's key again then ends the aim unfixed.
+    let stood = own_position(&front);
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_OTHER, 0.0);
+    let open = follow_point(&front);
+    assert_ne!(open, fixed);
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    assert!(front.ground_aim().is_none(), "the key again ends the aim");
+    follow_walk(&mut front, &mut clock, &mut picks, 2.0);
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    assert_eq!(follow_point(&front), open, "after an aim ended unfixed");
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    assert!(front.ground_aim().is_none());
+
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    step_until(&mut front, &mut clock, &FlatWorld, |front| {
+        front.screen() == Screen::World && front.world_player().is_some_and(|player| player.zone == 15)
+    });
+    assert_eq!(front.world_player().unwrap().zone, 15);
+    // The cursor is at FOLLOW_OTHER and rests there through a few frames without an aim, so that the aim's first frame
+    // is no moved frame: only the missing point makes it pick.
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_OTHER, 0.0);
+    for _ in 0..4 {
+        follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    }
+    let here = own_position(&front);
+    assert!(here.distance(stood) > 1.0, "the new zone's place {here:?}");
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    let fresh = follow_point(&front);
+    assert_ne!(fresh, open, "after a zone change");
+    // The camera follows the player, so the pick under the same cursor lies as far from the player as `open` did.
+    assert!(
+        (fresh - here).abs_diff_eq(open - stood, 1e-3),
+        "a pick at the cursor: {fresh:?} from {here:?}, {open:?} from {stood:?}"
+    );
+}
+
+// INP-066 (Q-2580): under `aim.follow = cursor` the target under the cursor is looked for only on a frame whose cursor
+// moved. A hostile player that comes under the resting cursor (found by its box, as in Q-2476) neither becomes the
+// target nor takes the point until the cursor moves; under `frame` it does on the next frame.
+#[test]
+fn inp_066_q2580_the_target_under_a_resting_cursor_is_looked_for_when_it_moves() {
+    const ENEMY: u32 = 41;
+    let body = Vec3::new(0.5, 1.0, 3.0);
+    for follow in ["frame", "cursor"] {
+        let script = WorldScript::new(OWN).at(0, target_spawn(ENEMY, EntityKind::Player, 0.0, 3.0, 2, 0));
+        let (mut front, mut clock, _) = follow_session(Some(follow), script, targeting_zones);
+        assert!(front.world_hostile(ENEMY));
+        let mut picks = PickFixture::default();
+        follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.0);
+        front.request_cast(2, None);
+        follow_step(&mut front, &mut clock, &mut picks, 0.0);
+        let ground = follow_point(&front);
+        assert_eq!(front.world_target(), None, "{follow}");
+
+        picks.bodies.insert(
+            ENEMY,
+            PickHits {
+                bounds: Some(body),
+                detail: Some(body),
+                ..PickHits::default()
+            },
+        );
+        follow_step(&mut front, &mut clock, &mut picks, 0.0);
+        let resting = follow == "cursor";
+        assert_eq!(
+            front.world_target(),
+            (!resting).then_some(Selection::Entity(ENEMY)),
+            "{follow}: the cursor at rest"
+        );
+        assert_eq!(
+            follow_point(&front),
+            if resting { ground } else { body.with_y(0.0) },
+            "{follow}: the cursor at rest"
+        );
+
+        let moved = CursorPosition {
+            x: FOLLOW_CURSOR.x + 1.0,
+            ..FOLLOW_CURSOR
+        };
+        follow_cursor(&mut front, &mut clock, &mut picks, moved, 0.0);
+        assert_eq!(
+            front.world_target(),
+            Some(Selection::Entity(ENEMY)),
+            "{follow}: the cursor moved"
+        );
+        assert_eq!(
+            follow_point(&front),
+            body.with_y(0.0),
+            "{follow}: the cursor moved"
+        );
+    }
+}
+
+// INP-066 (Q-2580): by default (`aim.follow = frame`) the point is picked again every frame: with the cursor at rest it
+// moves on with the player as the player walks (the camera following), and the fixing press sends the point picked on
+// its own frame.
+#[test]
+fn inp_066_q2580_by_default_the_point_follows_the_walk() {
+    let (mut front, mut clock, log) = follow_session(None, WorldScript::new(OWN), |_| {});
+    let mut picks = PickFixture::default();
+    follow_cursor(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.0);
+    front.request_cast(2, None);
+    follow_step(&mut front, &mut clock, &mut picks, 0.0);
+    let first = follow_point(&front);
+    let walked = follow_walk(&mut front, &mut clock, &mut picks, 3.6);
+    assert!(walked.length() >= 3.6, "the player walked {walked:?}");
+    let point = follow_point(&front);
+    assert!(
+        (point - first).abs_diff_eq(walked, 1e-3),
+        "the point moved {:?} with a walk of {walked:?}",
+        point - first
+    );
+    follow_click(&mut front, &mut clock, &mut picks, FOLLOW_CURSOR, 0.0);
+    assert_eq!(front.ground_aim().unwrap().point, Some(point));
+    assert_eq!(cast_point(&log), Some(point.to_array()));
+}

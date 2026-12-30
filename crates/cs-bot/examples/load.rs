@@ -31,7 +31,7 @@ use cs_bot::load::{self, Command, LoadArgs, PasswordSource, ProcessSample, Rng, 
 use cs_bot::party::{Party, Roster};
 use cs_bot::proto::{
     CharId, ClientMessage, CreateAccountReason, CreateCharacter, CreateCharacterReason, CreationStat,
-    DisconnectReason, EnterWorld, LoginFailReason, Logout, Platform, Role,
+    DisconnectReason, EnterWorld, LoginFailReason, Logout, Platform, Role, ServerMessage,
 };
 use cs_bot::skills::SkillCount;
 use cs_bot::walk::{self, Entered, Tally, Walker};
@@ -110,6 +110,8 @@ struct Counters {
     summons: AtomicU64,
     chats: AtomicU64,
     trade_asks: AtomicU64,
+    /// Repairs answered `ok` (`--repair`).
+    repairs: AtomicU64,
     errors: Mutex<BTreeMap<String, u64>>,
     /// Logins (and registrations) refused `RateLimited` and tried again after a wait, and the bots
     /// that got in after at least one such retry (engine#176). Not failures.
@@ -164,6 +166,7 @@ impl Counters {
             (&self.summons, tally.summons),
             (&self.chats, tally.chats),
             (&self.trade_asks, tally.trade_asks),
+            (&self.repairs, tally.repairs),
         ] {
             if value > 0 {
                 counter.fetch_add(value, Ordering::Relaxed);
@@ -268,6 +271,16 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
             );
             if let Some(problem) = ground.skills_problem() {
                 println!("load: --release: skills not read, bots cast without their data: {problem}");
+            }
+            if let Some(plan) = &args.repair {
+                ground
+                    .repair_book()
+                    .map_err(|error| format!("--repair: the release's items could not be read: {error}"))?;
+                println!(
+                    "load: --repair: after every {} strikes a bot repairs at the nearest NPC of template {} \
+                     (menu choice {})",
+                    plan.strikes, plan.npc, plan.choice
+                );
             }
             Some(Arc::new(ground))
         }
@@ -481,6 +494,12 @@ fn report(
         count(&counters.cast_failures),
         count(&counters.summons),
     );
+    if args.repair.is_some() {
+        println!(
+            "repairs: {} ok (refusals are among the errors as \"repair refused: <code>\")",
+            count(&counters.repairs)
+        );
+    }
     if args.cycle.is_some() {
         println!(
             "soak: sessions {} logouts {} drops {} failed logins after the first {} gate trips {} chat lines {} trade requests {}",
@@ -989,6 +1008,24 @@ async fn play(
     );
     if let Some(ground) = &shared.ground {
         walker.set_skill_book(ground.skill_book());
+        if let Ok(book) = ground.repair_book() {
+            walker.set_repair_book(book);
+        }
+    }
+    // The bot's copy of its items, for `--repair`'s prices.
+    if let Some(inventory) = &entry.inventory {
+        walker.apply(
+            args,
+            started.elapsed(),
+            ServerMessage::Inventory(inventory.clone()),
+        );
+    }
+    for update in &entry.inventory_updates {
+        walker.apply(
+            args,
+            started.elapsed(),
+            ServerMessage::InventoryUpdate(update.clone()),
+        );
     }
     // The reach and attack interval the server tests strikes with (Q-1753), hp and mana.
     if let Some(stats) = &entry.stats {
@@ -1032,6 +1069,9 @@ async fn play(
                     walker.arrive(args, started.elapsed(), change, &entry.entities);
                     if let Some(stats) = &entry.stats {
                         walker.self_stats(stats);
+                    }
+                    for update in entry.inventory_updates {
+                        walker.apply(args, started.elapsed(), ServerMessage::InventoryUpdate(update));
                     }
                     for message in entry.skill_state {
                         walker.apply(args, started.elapsed(), message);

@@ -4,6 +4,19 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `hud.windows.<window>.rows.<list>` in `profile/hud.toml` takes `below` (optional control path, default none): a
+  control of the window that follows the rows, moved with all it holds to the left and the bottom of the last shown
+  row on every fill, to row 0's top with no row shown (UIS-035A, Q-2578). An empty path is none; an invalid one is
+  refused. `ui_bindings::hud::row_list_controls` lists it as a required control of any kind. New field
+  `hud::ListRows::below`. Breaking: code that builds `ListRows` with a struct literal must set the new field.
+- `aim.follow` (`frame` or `cursor`, default `frame`) in `profile/skills.toml`: with `cursor` the ground-aim point is
+  picked only on a frame whose cursor position differs from the frame before, and an aim begins at the last aim's
+  point in the zone (INP-066, Q-2580). New enum `skills_ui::AimFollow`, function `skills_ui::aim_follow` and field
+  `Options::aim_follow`. Breaking: code that builds `skills_ui::Options` with a struct literal must set the new field.
+- `iwn.shop.basket.counts` (optional list of up to 28 control paths, unset by default) in `profile/ui/items.toml`: the
+  text controls that show each basket cell's count, as many as `cells`, each path valid and none repeated; the shop
+  binds them as required texts (IWN-063A, Q-2583). Unset, the basket shows no counts. New field
+  `ShopBasket::counts`. Breaking: code that builds `items_ui::ShopBasket` with a struct literal must set it.
 - `skills.whole_point` (server, bool, default false) in `profile/skills.toml`: the x and z of an accepted aim point lose
   their fraction, toward 0 (SKS-050, Q-2570).
 - `fam.preview` (optional, unset by default) in `profile/ui/companions.toml`: `iwn.preview`'s keys and checks for the

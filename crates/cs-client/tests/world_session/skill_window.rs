@@ -16,6 +16,7 @@ use cs_platform::input::{
 use cs_profile::{MemorySource, ProfileSource, engine::skills_ui::Window};
 use cs_ui::{
     NodeId,
+    controls::ControlState,
     draw::{UiDrawList, UiTexture},
     message_box::BoxStyle,
     tree::{ButtonVisual, UiTree},
@@ -709,6 +710,67 @@ fn t_skc_01_tabs_pages_and_rebuilds() {
     assert_eq!(text(&front, "skills", "slot_name_0"), "Form");
     deliver(&mut front, &mut clock, 104);
     assert_eq!(visual(&front, "tab_1"), ButtonVisual::Pressed);
+}
+
+/// Makes the window's tab buttons toggles, as a layout may author them (UIS-030).
+fn toggle_tabs(source: &mut MemorySource) {
+    let bytes = source.read("ui/skills.cslayout", 1 << 20).unwrap();
+    let mut layout = layout::read(&bytes).unwrap();
+    for node in &mut layout.root.children {
+        if node.id.starts_with("tab_")
+            && let layout::NodeKind::Button { mode, .. } = &mut node.kind
+        {
+            *mode = layout::ButtonMode::Toggle;
+        }
+    }
+    source.insert("ui/skills.cslayout", layout::write(&layout).unwrap());
+}
+
+// UIS-030A (#234): tabs authored as toggles, clicked in turn, back and forth and twice on one. After each click, on
+// the click's frame, a frame with the cursor still on the tab and one with it away, exactly the shown tree's tab is
+// checked and drawn pressed and the other one cleared and drawn normal; a click on the shown tab keeps it shown.
+#[test]
+fn uis_030a_234_toggle_tabs_show_only_the_shown_tree_pressed() {
+    let mut source = source("", &[], false, false, true);
+    toggle_tabs(&mut source);
+    let script = WorldScript::new(OWN).at(0, points(SkillPointsReason::Enter, 0, &[]));
+    let (mut front, mut clock, _) = start(script, &source);
+    open(&mut front, &mut clock);
+    let state = |front: &FrontRuntime, tab: &str| {
+        let button = tree(front, "skills").node(node(front, "skills", tab)).unwrap();
+        let checked = matches!(&button.control, ControlState::Button(toggle) if toggle.checked());
+        (checked, button.button_visual)
+    };
+    let down = |front: &FrontRuntime, chosen: &str, step: &str| {
+        for tab in ["tab_0", "tab_2"] {
+            let shown = tab == chosen;
+            let visual = if shown {
+                ButtonVisual::Pressed
+            } else {
+                ButtonVisual::Normal
+            };
+            assert_eq!(state(front, tab), (shown, visual), "{step}: {tab}");
+        }
+    };
+    down(&front, "tab_0", "opened");
+    let skills = tree(&front, "skills");
+    let [_, top, right, _] = skills.node(skills.root().unwrap()).unwrap().rect;
+    let away = CursorPosition {
+        x: f64::from(right - 20),
+        y: f64::from(top + 50),
+    };
+    for (step, tab) in ["tab_2", "tab_0", "tab_0", "tab_2", "tab_2", "tab_0"]
+        .into_iter()
+        .enumerate()
+    {
+        click(&mut front, &mut clock, "skills", tab);
+        down(&front, tab, &format!("click {step} on {tab}"));
+        clock.run(&mut front);
+        down(&front, tab, &format!("click {step} on {tab}, still on it"));
+        front.queue_input(InputEvent::CursorMoved(away));
+        clock.run(&mut front);
+        down(&front, tab, &format!("click {step} on {tab}, away"));
+    }
 }
 
 // SKC-013 (Q-1741): a `no_form` skill whose `forms` holds only a transformation form is listed in no form and in

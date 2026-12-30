@@ -297,6 +297,12 @@ impl FrontRuntime {
         {
             return;
         }
+        // Q-2586 (CSC-083): registration starts with `social:symbol`, so the source folder is made here (by a job,
+        // ENG-041) and a player finds it before any file is there.
+        let state = &self.clan.symbols;
+        if let Some([folder, _]) = &state.directories {
+            state.distribution.borrow().make_folder(folder.clone());
+        }
         self.close_box(CONFIRM);
         for name in [SOURCE, PREVIEW, CHARACTER] {
             self.clan_hide(name);
@@ -318,18 +324,23 @@ impl FrontRuntime {
         self.clan_show(SOURCE, true);
     }
 
-    /// Queues the source file's read and decode as a job (ENG-041); [`Self::symbol_read`] shows its answer.
+    /// Queues the source file's lookup, read and decode as a job (ENG-041); the job matches the name without regard
+    /// to case, an exact match first (Q-2586); [`Self::symbol_read`] shows its answer.
     fn load_symbol(&mut self, source: &Source) {
         let file = Path::new(&source.file);
-        let path = self.clan.symbols.directories.as_ref().and_then(|[settings, _]| {
+        let folder = self.clan.symbols.directories.as_ref().and_then(|[folder, _]| {
             (file.file_name()? == file.as_os_str() && !source.file.contains(['/', '\\', ':']))
-                .then(|| settings.join(file))
+                .then(|| folder.clone())
         });
         let normalise = self.content.profile.str("clans.symbol.pixel_format") == Some("a1r5g5b5");
         let state = &mut self.clan.symbols;
         let size = state.size;
-        let Some(ticket) = path.and_then(|path| state.distribution.get_mut().read(path, size, normalise))
-        else {
+        let Some(ticket) = folder.and_then(|folder| {
+            state
+                .distribution
+                .get_mut()
+                .read(folder, source.file.clone(), size, normalise)
+        }) else {
             self.symbol_invalid();
             return;
         };
@@ -885,5 +896,157 @@ clans.symbol.nation_images=[{nation=1, control="img_own"},{nation=2,control="img
         assert_eq!(cached, preview);
         f.front.advance_clan();
         assert!(f.requests().is_empty());
+    }
+
+    /// A settings folder of its own whose `symbols` folder holds the named 8×8 PNGs, one colour each; with none named
+    /// there is no `symbols` folder at all.
+    fn source_folder(f: &mut Fixture, files: &[(&str, [u8; 3])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("symbols");
+        if !files.is_empty() {
+            std::fs::create_dir(&images).unwrap();
+        }
+        for (name, colour) in files {
+            PngEncoder::new(std::fs::File::create(images.join(name)).unwrap())
+                .write_image(&colour.repeat(64), 8, 8, image::ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+        f.front.symbol_folders(dir.path(), &dir.path().join("cache"));
+        dir
+    }
+
+    /// The preview pixels of a source file, as registration normalises them.
+    fn normalised(path: &Path) -> Vec<u8> {
+        let mut pixels = Pixels::read(path, None, [8, 8]).unwrap();
+        pixels.normalise();
+        pixels.rgba
+    }
+
+    /// Starts registration, chooses the PNG source (`shape.png`) and lets its read run.
+    fn choose_png(f: &mut Fixture) {
+        f.front.open_symbol_registration();
+        f.front.symbol_input(&f.click(SOURCE, "btn_png"));
+        settle(f);
+    }
+
+    /// Whether `folder` keeps names differing only in case apart; a folder that does not cannot hold the files the
+    /// tests of two such names need, and there the exact name finds either.
+    fn keeps_case(folder: &Path) -> bool {
+        std::fs::write(folder.join("case-probe"), b"").unwrap();
+        let apart = !folder.join("CASE-PROBE").exists();
+        std::fs::remove_file(folder.join("case-probe")).unwrap();
+        apart
+    }
+
+    const RED: [u8; 3] = [200, 16, 16];
+    const BLUE: [u8; 3] = [16, 16, 200];
+
+    /// Q-2586 (CSC-083): a file of exactly the source's name loads.
+    #[test]
+    fn q2586_csc_083_the_exactly_named_file_loads() {
+        let mut f = fixture();
+        let dir = source_folder(&mut f, &[("shape.png", RED)]);
+        choose_png(&mut f);
+        assert!(f.visible(PREVIEW));
+        assert_eq!(
+            f.front.clan.symbols.registration.pixels().unwrap().rgba,
+            normalised(&dir.path().join("symbols/shape.png"))
+        );
+    }
+
+    /// Q-2586 (CSC-083): without a file of the exact name, the one whose name differs only in case loads.
+    #[test]
+    fn q2586_csc_083_a_name_differing_only_in_case_loads() {
+        let mut f = fixture();
+        let dir = source_folder(&mut f, &[("Shape.PNG", BLUE), ("shape.bmp.png", RED)]);
+        choose_png(&mut f);
+        assert!(f.visible(PREVIEW), "the case-differing file is found");
+        assert_eq!(
+            f.front.clan.symbols.registration.pixels().unwrap().rgba,
+            normalised(&dir.path().join("symbols/Shape.PNG"))
+        );
+    }
+
+    /// Q-2586 (CSC-083): the exact name wins over a name differing in case, though that one sorts first.
+    #[test]
+    fn q2586_csc_083_an_exact_name_wins_over_a_case_differing_one() {
+        let mut f = fixture();
+        let probe = tempfile::tempdir().unwrap();
+        if !keeps_case(probe.path()) {
+            return;
+        }
+        let dir = source_folder(&mut f, &[("SHAPE.png", BLUE), ("shape.png", RED)]);
+        choose_png(&mut f);
+        let exact = normalised(&dir.path().join("symbols/shape.png"));
+        assert_ne!(exact, normalised(&dir.path().join("symbols/SHAPE.png")));
+        assert_eq!(f.front.clan.symbols.registration.pixels().unwrap().rgba, exact);
+    }
+
+    /// Q-2586 (CSC-083): of several names differing from the source's only in case, the first in byte order is
+    /// taken, whatever order the folder lists them in.
+    #[test]
+    fn q2586_csc_083_of_several_case_differing_names_the_first_in_byte_order_loads() {
+        let mut f = fixture();
+        let probe = tempfile::tempdir().unwrap();
+        if !keeps_case(probe.path()) {
+            return;
+        }
+        let dir = source_folder(
+            &mut f,
+            &[("Shape.png", RED), ("SHAPE.PNG", BLUE), ("shaPE.png", RED)],
+        );
+        let folder = dir.path().join("symbols");
+        assert_eq!(
+            jobs::source_file(&folder, "shape.png"),
+            Some(folder.join("SHAPE.PNG"))
+        );
+        choose_png(&mut f);
+        assert_eq!(
+            f.front.clan.symbols.registration.pixels().unwrap().rgba,
+            normalised(&folder.join("SHAPE.PNG"))
+        );
+    }
+
+    /// Q-2586 (CSC-083): with no source folder, starting registration makes it (in a job, ENG-041), so a player
+    /// finds it before any file is there; the chooser still opens.
+    #[test]
+    fn q2586_csc_083_starting_registration_makes_the_source_folder() {
+        let mut f = fixture();
+        let dir = source_folder(&mut f, &[]);
+        let folder = dir.path().join("symbols");
+        settle(&mut f);
+        assert!(!folder.exists(), "installing the folders makes nothing");
+        f.front.open_symbol_registration();
+        assert!(f.visible(SOURCE));
+        assert!(!folder.exists(), "the frame does not touch the disk");
+        settle(&mut f);
+        assert!(folder.is_dir());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    /// Q-2586 (CSC-083): a source with no file of its name, in any case, still fails with `name_invalid`.
+    #[test]
+    fn q2586_csc_083_a_missing_file_still_fails() {
+        let mut f = fixture();
+        let _dir = source_folder(
+            &mut f,
+            &[("shape.bmp", RED), ("shapes.png", RED), ("shape.png.png", RED)],
+        );
+        choose_png(&mut f);
+        assert!(!f.visible(PREVIEW));
+        assert!(matches!(f.front.clan.symbols.registration, Registration::Idle));
+        assert_eq!(
+            f.front.hud().unwrap().lines().back().unwrap().text,
+            "Invalid image"
+        );
+        // A folder that registration made, still empty, fails the same way.
+        let mut f = fixture();
+        let _dir = source_folder(&mut f, &[]);
+        choose_png(&mut f);
+        assert!(!f.visible(PREVIEW));
+        assert_eq!(
+            f.front.hud().unwrap().lines().back().unwrap().text,
+            "Invalid image"
+        );
     }
 }

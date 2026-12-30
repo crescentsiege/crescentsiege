@@ -453,18 +453,21 @@ impl Status {
                 .and_then(|id| ui.window_mut(id))
                 .map(|w| &mut w.tree)
             {
+                // UIS-030A (#234): the look goes with the checked state, so a tab authored as a toggle that a click
+                // flipped draws as its tab is. With a second button the shown one of the pair is the selection and
+                // neither stays checked; without one the selected tab is checked and every other one cleared.
                 if let Some(active) = active {
                     tree.set_hidden(active, !selected);
+                    if let Some(node) = tree.node_mut(active) {
+                        node.set_checked(false);
+                    }
                 }
                 if let Some(idle) = idle {
                     if active.is_some() {
                         tree.set_hidden(idle, selected);
-                    } else if let Some(node) = tree.node_mut(idle) {
-                        node.button_visual = if selected {
-                            ButtonVisual::Pressed
-                        } else {
-                            ButtonVisual::Normal
-                        };
+                    }
+                    if let Some(node) = tree.node_mut(idle) {
+                        node.set_checked(selected && active.is_none());
                     }
                 }
             }

@@ -70,13 +70,12 @@ impl Wait {
     }
 }
 
-/// UIS-023 (Q-2473, Q-2484): the window each of this spec's child dialogs (WKC-002) asks for, and the introduction,
-/// which asks the treasury for a text. `castle_rate` replaces `castle_rate_message` and asks for the tariff.
-/// `arena_create` is the list's; `arena_message` belongs to the arena window that opened it, which only the arena
-/// knows (`arena_message_owner`).
+/// UIS-023 (Q-2473, Q-2484): the window each of this spec's child dialogs (WKC-002) asks for. `castle_rate` replaces
+/// `castle_rate_message` and asks for the tariff. `arena_create` is the list's; `arena_message` belongs to the arena
+/// window that opened it, which only the arena knows (`arena_message_owner`). The tax rate and the introduction are
+/// windows of their own, not the treasury's children (WKC-098, WKC-099, Q-2584).
 pub(super) fn war_dialog_owner(name: &str) -> Option<&'static str> {
     Some(match name {
-        "tax_rate" | "introduction" => "treasury",
         "confirm_box" => "siege_applicants",
         "castle_collect" => "castle_admin",
         "castle_rate_message" | "castle_rate" => "castle_tariff",
@@ -171,9 +170,12 @@ impl FrontRuntime {
             self.war.dialogs.owners.remove(name);
         }
         self.war.dialogs.waiting.remove(name);
+        // WKC-098, WKC-099 (Q-2584): the tax rate opens as an ordinary window that hides the treasury and every
+        // other window; the introduction hides the treasury by its `hides_others`. The NPC stays the owner of
+        // either, so the conversation goes on and closing the last of them sends WKC-002's `NpcWindowClose`.
         let styles: &[WindowStyle] = match name {
-            "treasury" | "castle_guard" => &[WindowStyle::HidesOthers, WindowStyle::HideOnMove],
-            "election" => &[WindowStyle::HideOnMove],
+            "treasury" | "tax_rate" | "castle_guard" => &[WindowStyle::HidesOthers, WindowStyle::HideOnMove],
+            "election" | "introduction" => &[WindowStyle::HideOnMove],
             "ruler_box" | "ruler_choice" | "confirm_box" => &[WindowStyle::AlwaysOnTop],
             // WKC-108A (Q-2422): with its entries the palette takes the keyboard.
             "cloak_palette" if self.cloak_palette_entries() => &[WindowStyle::AlwaysOnTop],

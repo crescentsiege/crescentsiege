@@ -359,11 +359,10 @@ impl SkillWindow {
                 let visible = tree.is_visible(node);
                 if let Some(node) = tree.node_mut(node) {
                     node.disabled = false;
-                    if Some(tab) == self.tree {
-                        node.button_visual = ButtonVisual::Pressed;
-                    } else if node.button_visual == ButtonVisual::Pressed {
-                        node.button_visual = ButtonVisual::Normal;
-                    }
+                    // UIS-030A (#234): the shown tree's tab is checked and every other one cleared, a tab authored as a
+                    // toggle that a click flipped included, so exactly the shown one draws pressed; a click on the
+                    // shown tab leaves it checked.
+                    node.set_checked(Some(tab) == self.tree);
                     if visible && hover.is_some_and(|point| node.icon_hit_test(point)) {
                         tab_tip = data
                             .tables
@@ -724,5 +723,56 @@ mod tests {
         assert_eq!(drawn[2], ("solid".to_owned(), dark, 0x8010_2030));
         assert_eq!(drawn.len(), 4);
         Ok(())
+    }
+
+    // UIS-030A (#234): a behaviour that draws a button pressed as a selection sets its checked state, whose look comes
+    // with it (`UiNode::set_checked`). A pressed look written alone lasts until the next pass, which draws the
+    // button's own state: a toggle a click flipped then draws as the click left it. So every write of a pressed look
+    // in the client's sources follows a `set_checked` call in the lines just before it, or is a flash that marks no
+    // selection.
+    #[test]
+    fn uis_030a_234_a_pressed_look_comes_with_the_checked_state() {
+        // Split, so that this test is not one of the writes it looks for.
+        const WRITE: &str = concat!("button_visual", " =");
+        const PRESSED: &str = concat!("ButtonVisual::", "Pressed");
+        const CHECKED: &str = concat!("set_checked", "(");
+        // Pictures alternated over time that mark no selection.
+        const FLASHES: &[&str] = &["m11/whispers.rs"];
+        fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, found);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "rs")
+                    || FLASHES.iter().any(|flash| path.ends_with(flash))
+                {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in source.match_indices(WRITE) {
+                    let rest = &source[at + WRITE.len()..];
+                    let statement = &rest[..rest.find(';').unwrap_or(rest.len())];
+                    if rest.starts_with('=') || !statement.contains(PRESSED) {
+                        continue;
+                    }
+                    let before = &source[..at];
+                    let from = before.rmatch_indices('\n').nth(6).map_or(0, |(line, _)| line);
+                    if !before[from..].contains(CHECKED) {
+                        found.push(format!("{}:{}", path.display(), before.lines().count()));
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "a pressed look written without the checked state (use UiNode::set_checked): {found:?}"
+        );
     }
 }

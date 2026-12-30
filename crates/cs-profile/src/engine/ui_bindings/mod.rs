@@ -1084,6 +1084,32 @@ Btn_Unblock=''
         }
     }
 
+    // UIS-035A (Q-2578): a list's `below` is a required control of any kind; an empty one is none.
+    #[test]
+    fn uis_035a_q2578_rows_below_is_a_required_control_of_any_kind() {
+        let rows = |below: &str| {
+            let hud = format!("windows.friends.rows.List_Friends={{rows=[{{label='t_0'}}],below='{below}'}}");
+            profile(
+                &[("profile/hud.toml", hud.as_str()), ("profile/social.toml", "")],
+                "'hud','social'",
+            )
+        };
+        let bound = rows("base_after");
+        let result = expand(&bound, "friends", 1, &fixture(""), &BTreeMap::new());
+        let missing: Vec<_> = result.missing_required().collect();
+        assert!(missing.contains(&"base_after"), "{missing:?}");
+        let unbound = rows("");
+        let result = expand(&unbound, "friends", 1, &fixture(""), &BTreeMap::new());
+        let missing: Vec<_> = result.missing_required().collect();
+        assert!(!missing.iter().any(|path| path.is_empty()), "{missing:?}");
+        // Any kind binds: here an image.
+        let controls = fixture_control("t_0", "text") + &fixture_control("base_after", "image");
+        let result = expand(&bound, "friends", 1, &fixture(&controls), &BTreeMap::new());
+        for path in ["t_0", "base_after"] {
+            assert!(resolved_path(&result, path).is_some(), "{path}");
+        }
+    }
+
     #[test]
     fn name_change_result_cancel_is_optional() {
         let profile = profile(&[], "");

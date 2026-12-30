@@ -181,6 +181,9 @@ impl FrontRuntime {
                 super::nqp_runtime::ui_sound_event(self.content.tables.get("sound")?, sound, one_shot)
             }));
         self.advance_whispers();
+        // CSC-151 (Q-2581): the room window comes back after a window that hid it, and its Escape leaves the room.
+        self.keep_room_window();
+        self.rooms_escape(escape);
         if trade_active {
             if !self.ui.box_keys_enabled {
                 self.whisper_input(frame, escape);
