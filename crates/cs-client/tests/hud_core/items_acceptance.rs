@@ -1,7 +1,7 @@
 //! Headless item information through the normal UI frame and the scripted world port.
 
 use cs_client::session::messages::{
-    InventoryReason, ItemCode, ItemInst, ItemSlot, Pos, ShopEntry, SlotChange, StatValue,
+    InventoryReason, ItemCode, ItemInst, ItemSlot, NpcWindow, Pos, ShopEntry, SlotChange, StatValue,
 };
 use cs_formats::{
     layout::NodeKind,
@@ -1062,6 +1062,309 @@ fn t_iwn_06_live_repair_tooltip_runs_the_shared_repair_price() {
     assert_eq!(label(&session, "repair_tip", "string_repairgold"), "Price 560");
     hover(&mut session, "inventory", "inv_bag_0");
     assert_eq!(label(&session, "repair_tip", "string_repairgold"), "Price 140");
+}
+
+/// The `NpcWindowClose` requests of `window` the client has sent.
+fn sent_closes(session: &Session, window: NpcWindow) -> usize {
+    session
+        .recording
+        .messages()
+        .into_iter()
+        .filter(|record| {
+            matches!(&record.message, ClientMessage::NpcWindowClose { window: sent, .. } if *sent == window)
+        })
+        .count()
+}
+
+/// The shown `item_info` lines, none while it is hidden.
+fn info_lines(session: &Session) -> Vec<String> {
+    if !session.window("item_info").visible() {
+        return Vec::new();
+    }
+    (0..40)
+        .map(|index| session.node("item_info", &[&format!("string_{index}")]))
+        .filter(|node| !node.hidden)
+        .filter_map(|node| node.text.clone())
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Whether a shown `item_info` line is `prefix` followed by a number: a quoted price.
+fn quotes(session: &Session, prefix: &str) -> bool {
+    info_lines(session).iter().any(|line| {
+        line.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// IWN-027: the live fixture in repair mode. The inventory has `btn_close`; an item's own tooltip is its name and
+/// durability; action 71 brings `RepairOpen` from `OTHER` and action 73 the server's close of it. While the mode is
+/// on, the worn item shows the repair tooltip, not its own.
+fn repairing_session() -> Session {
+    repairing_session_with("")
+}
+
+/// [`repairing_session`] with `config` before the tooltip rows of `profile/ui/items.toml`. The shop and a storage
+/// window each show a bag cell `inv_bag_0` beside their own `shop_0` or `storage_0`; action 72 opens the shop and
+/// action 74 the storage, both from `OTHER` (Q-2593).
+fn repairing_session_with(config: &str) -> Session {
+    let mut source = fixture_source(
+        true,
+        &format!(
+            "{config}[tooltip]\nfixed_lines=true\nlines=[{{text='{{name}}',style='title'}},{{when='ctx = inventory',text='Durability {{durability:int}}'}}]\n"
+        ),
+    );
+    let registry_id = cs_formats::layout::registry::ASSET_ID;
+    let registry = String::from_utf8(source.read(registry_id, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap()
+        + "\n[storage]\nlayout='ui/hud/storage.cslayout'\n";
+    source.insert(registry_id, registry);
+    for (name, own) in [("shop", "shop_0"), ("storage", "storage_0")] {
+        win(
+            &mut source,
+            name,
+            [725, 300, 850, 450],
+            &[
+                (own, [15, 30, 45, 65], "kind='area'\narea_kind='cells'"),
+                ("inv_bag_0", [55, 30, 85, 65], "kind='area'\narea_kind='cells'"),
+            ],
+        );
+    }
+    win(
+        &mut source,
+        "inventory",
+        [0, 0, 160, 140],
+        &[
+            ("inv_worn_0", [15, 30, 45, 65], "kind='area'\narea_kind='cells'"),
+            ("inv_bag_0", [55, 30, 85, 65], "kind='area'\narea_kind='cells'"),
+            ("inv_bag_1", [95, 30, 125, 65], "kind='area'\narea_kind='cells'"),
+            ("btn_close", [130, 0, 158, 20], BUTTON),
+        ],
+    );
+    let script = WorldScript::new(OWN)
+        .at(0, inventory(20))
+        .on_send(
+            ClientMessage::Emote { action: 71 },
+            [(
+                0,
+                ServerMessage::RepairOpen {
+                    npc: OTHER,
+                    price_percent: 100,
+                },
+            )],
+        )
+        .on_send(
+            ClientMessage::Emote { action: 73 },
+            [(
+                0,
+                ServerMessage::NpcWindowClose {
+                    npc: OTHER,
+                    window: NpcWindow::Repair,
+                    code: None,
+                    detail: None,
+                },
+            )],
+        )
+        .on_send(
+            ClientMessage::Emote { action: 72 },
+            [(
+                0,
+                ServerMessage::ShopOpen {
+                    npc: OTHER,
+                    shop: 9,
+                    currency: 0,
+                    tax_percent: 0,
+                    pages: 1,
+                    page_size: 4,
+                    entries: vec![],
+                    grant: None,
+                },
+            )],
+        )
+        .on_send(
+            ClientMessage::Emote { action: 74 },
+            [(
+                0,
+                ServerMessage::StorageOpen {
+                    npc: OTHER,
+                    area: 2,
+                    size: 8,
+                    pages: 1,
+                    money: 0,
+                    slots: vec![],
+                },
+            )],
+        );
+    let mut session = Session::new(&source, script);
+    session.trigger(71);
+    assert!(session.window("inventory").visible());
+    hover(&mut session, "inventory", "inv_worn_0");
+    assert!(session.window("repair_tip").visible());
+    assert_eq!(label(&session, "repair_tip", "string_repairgold"), "Price 400");
+    assert!(!session.window("item_info").visible());
+    session
+}
+
+/// IWN-027: once repair mode has ended, the bag opened again shows the worn item's own tooltip, not `repair_tip`.
+fn assert_own_tooltips(session: &mut Session) {
+    assert!(!session.window("inventory").visible());
+    session.key(KeyCode::KeyB);
+    assert!(session.window("inventory").visible());
+    hover(session, "inventory", "inv_worn_0");
+    assert!(!session.window("repair_tip").visible());
+    assert_eq!(info_lines(session), ["Traveler's gear", "Durability 20"]);
+}
+
+/// IWN-027 (#242): `btn_close` ends repair mode and sends `NpcWindowClose { repair }`; the bag then shows the items'
+/// own tooltips.
+#[test]
+fn iwn_027_the_close_button_ends_repair_mode_and_the_bag_shows_item_tooltips() {
+    let mut session = repairing_session();
+    session.button("inventory", &["btn_close"]);
+    assert_eq!(sent_closes(&session, NpcWindow::Repair), 1);
+    assert_own_tooltips(&mut session);
+}
+
+/// IWN-027 (#242): Escape ends repair mode as `btn_close` does.
+#[test]
+fn iwn_027_escape_ends_repair_mode_and_the_bag_shows_item_tooltips() {
+    let mut session = repairing_session();
+    // A press on no cell focuses the window and repairs nothing.
+    session.mouse([150, 120], ButtonState::Pressed);
+    session.mouse([150, 120], ButtonState::Released);
+    session.key(KeyCode::Escape);
+    assert_eq!(sent_closes(&session, NpcWindow::Repair), 1);
+    assert_own_tooltips(&mut session);
+}
+
+/// IWN-065 (#242): the server's close of repair mode still ends it, without a close sent back.
+#[test]
+fn iwn_065_the_servers_repair_close_gives_the_bag_its_item_tooltips() {
+    let mut session = repairing_session();
+    session.trigger(73);
+    assert_eq!(sent_closes(&session, NpcWindow::Repair), 0);
+    assert_own_tooltips(&mut session);
+}
+
+/// The `Repair` requests the client has sent.
+fn sent_repairs(session: &Session) -> usize {
+    session
+        .recording
+        .messages()
+        .into_iter()
+        .filter(|record| matches!(record.message, ClientMessage::Repair { .. }))
+        .count()
+}
+
+/// IWN-027 (Q-2593): a shop or storage opening where its bag cells take the inventory's place hides the inventory,
+/// which ends repair mode as `btn_close` does: `NpcWindowClose { repair }` goes out and no bag cell shows
+/// `repair_tip`.
+#[test]
+fn iwn_027_q2593_a_shop_or_storage_that_hides_the_inventory_ends_repair_mode() {
+    for (action, opened) in [(72, "shop"), (74, "storage")] {
+        let mut session = repairing_session();
+        session.trigger(action);
+        session.advance(2);
+        assert!(session.window(opened).visible(), "{opened}");
+        assert!(!session.window("inventory").visible(), "{opened}");
+        assert_eq!(sent_closes(&session, NpcWindow::Repair), 1, "{opened}");
+        hover(&mut session, opened, "inv_bag_0");
+        assert!(!session.window("repair_tip").visible(), "{opened}");
+    }
+}
+
+/// IWN-027 (Q-2593): with `iwn.inventory.with_windows` the inventory stays beside the opened shop or storage, and
+/// repair mode ends there too: `NpcWindowClose { repair }` goes out, the worn item shows its own tooltip, no bag cell
+/// in either window shows `repair_tip`, and a press on a bag item repairs nothing.
+#[test]
+fn iwn_027_q2593_a_shop_or_storage_beside_the_inventory_ends_repair_mode() {
+    for (action, opened) in [(72, "shop"), (74, "storage")] {
+        let mut session = repairing_session_with("[iwn.inventory]\nwith_windows=['shop','storage']\n");
+        session.trigger(action);
+        session.advance(2);
+        assert!(session.window(opened).visible(), "{opened}");
+        assert!(session.window("inventory").visible(), "{opened}");
+        assert_eq!(sent_closes(&session, NpcWindow::Repair), 1, "{opened}");
+        hover(&mut session, "inventory", "inv_worn_0");
+        assert!(!session.window("repair_tip").visible(), "{opened}");
+        assert_eq!(
+            info_lines(&session),
+            ["Traveler's gear", "Durability 20"],
+            "{opened}"
+        );
+        hover(&mut session, opened, "inv_bag_0");
+        assert!(!session.window("repair_tip").visible(), "{opened}");
+        // In repair mode this press would repair the bag item, quoted at 100 of the 100 carried.
+        session.button("inventory", &["inv_bag_0"]);
+        assert_eq!(sent_repairs(&session), 0, "{opened}");
+    }
+}
+
+/// IWN-062 (#242): while a shop is open its cell quotes `{buy_price}` and its bag copy `{sell_price}`; once the
+/// player closes it, the shop window shown again without a shop (`window:shop`, KeyP) quotes neither.
+#[test]
+fn iwn_062_a_shop_the_player_closes_quotes_no_buy_or_sell_price_after() {
+    let mut source = fixture_source(
+        true,
+        r#"
+[tooltip]
+fixed_lines=true
+lines=[
+  {text='{name}',style='title'},
+  {when='ctx = shop_buy',text='items.fixture_buy'},
+  {when='ctx = shop_sell',text='items.fixture_sell'},
+]
+"#,
+    );
+    source.insert(
+        "strings/en/items.toml",
+        locale().to_owned() + "\"items.fixture_sell\" = \"Sell {sell_price:int}\"\n",
+    );
+    win(
+        &mut source,
+        "shop",
+        [725, 300, 850, 450],
+        &[
+            ("shop_0", [15, 30, 45, 65], "kind='area'\narea_kind='cells'"),
+            ("inv_bag_0", [55, 30, 85, 65], "kind='area'\narea_kind='cells'"),
+            ("btn_close", [90, 5, 120, 25], BUTTON),
+        ],
+    );
+    // The one entry, at 777 and without a count limit.
+    let entry: ShopEntry =
+        toml::from_str(&format!("item = {ITEM}\npage = 0\nplace = 0\nprice = 777")).unwrap();
+    let script = WorldScript::new(OWN).at(0, inventory(20)).on_send(
+        ClientMessage::Emote { action: 72 },
+        [(
+            0,
+            ServerMessage::ShopOpen {
+                npc: OTHER,
+                shop: 9,
+                currency: 0,
+                tax_percent: 50,
+                pages: 1,
+                page_size: 4,
+                entries: vec![entry],
+                grant: None,
+            },
+        )],
+    );
+    let mut session = Session::new(&source, script);
+    session.trigger(72);
+    assert!(session.window("shop").visible());
+    hover(&mut session, "shop", "shop_0");
+    assert!(quotes(&session, "Quote "), "{:?}", info_lines(&session));
+    hover(&mut session, "shop", "inv_bag_0");
+    assert!(quotes(&session, "Sell "), "{:?}", info_lines(&session));
+
+    session.button("shop", &["btn_close"]);
+    assert!(!session.window("shop").visible());
+    assert_eq!(sent_closes(&session, NpcWindow::Shop), 1);
+    session.key(KeyCode::KeyP);
+    assert!(session.window("shop").visible());
+    hover(&mut session, "shop", "shop_0");
+    assert!(!quotes(&session, "Quote "), "{:?}", info_lines(&session));
+    hover(&mut session, "shop", "inv_bag_0");
+    assert!(!quotes(&session, "Sell "), "{:?}", info_lines(&session));
 }
 
 #[test]

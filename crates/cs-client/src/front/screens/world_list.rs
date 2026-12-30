@@ -1105,16 +1105,13 @@ impl FrontRuntime {
             self.queue_action(ScreenAction::WorldListConnectButton);
             return;
         }
+        // UIS-020 (Q-2594): the entry pressed is the window under the cursor by the mouse walk's own test.
         let world = frame.input.cursor.and_then(|pointer| {
-            self.ui.windows.visible().find_map(|(id, window)| {
-                if !window.tree.hit_root(pointer) {
-                    return None;
-                }
-                self.world_list
-                    .entries
-                    .iter()
-                    .find_map(|&(world, entry)| (entry == id).then_some(world))
-            })
+            let id = self.ui.windows.window_at(pointer, |_| true)?;
+            self.world_list
+                .entries
+                .iter()
+                .find_map(|&(world, entry)| (entry == id).then_some(world))
         });
         if (frame.input.left.press || frame.input.left.double)
             && let Some(world) = world

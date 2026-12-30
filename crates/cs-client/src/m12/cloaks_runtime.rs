@@ -799,11 +799,11 @@ impl FrontRuntime {
 
     fn cloak_grid_input(&mut self, frame: &UiFrame) {
         let focus = self.war_focused(SHOP);
+        // UIS-020 (Q-2594): the wheel turns the grid while the shop is the window under the cursor.
         let wheel = if focus
             && frame.input.cursor.is_some_and(|point| {
                 self.war_window(SHOP)
-                    .and_then(|id| self.ui.windows.window(id))
-                    .is_some_and(|window| cs_ui::placement::contains(window.rect(), point))
+                    .is_some_and(|id| self.ui.windows.window_at(point, |_| true) == Some(id))
             }) {
             frame.input.wheel[1]
         } else {

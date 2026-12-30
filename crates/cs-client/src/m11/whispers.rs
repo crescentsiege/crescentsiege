@@ -529,7 +529,7 @@ impl FrontRuntime {
                     self.ui
                         .windows
                         .window(open)
-                        .is_some_and(|window| window.tree.hit_root(point))
+                        .is_some_and(|window| window.claims_pointer(point))
                 })
                 && self.whisper_node(open, "btn_bar").is_none_or(|node| {
                     frame.input.cursor.is_none_or(|point| {

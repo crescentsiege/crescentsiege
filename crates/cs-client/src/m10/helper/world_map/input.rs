@@ -155,13 +155,13 @@ impl FrontRuntime {
         let enter = pressed(NamedKey::Enter);
         let direction = isize::from(pressed(NamedKey::ArrowDown)) - isize::from(pressed(NamedKey::ArrowUp));
         let point = frame.input.cursor.map(|point| [point.x as f32, point.y as f32]);
-        self.nqp.map.cursor = point.filter(|&point| {
+        // UIS-020 (Q-2594): the map has the cursor while it is the window under it, by the mouse walk's own test.
+        self.nqp.map.cursor = point.filter(|_| {
             focused
-                && self
-                    .ui
-                    .windows
-                    .window(id)
-                    .is_some_and(|window| map::contains(window.rect().map(|value| value as f32), point))
+                && frame
+                    .input
+                    .cursor
+                    .is_some_and(|cursor| self.ui.windows.window_at(cursor, |_| true) == Some(id))
         });
         if self.nqp_clicked(frame, MAP, "btn_close") {
             self.ui.windows.hide(id);

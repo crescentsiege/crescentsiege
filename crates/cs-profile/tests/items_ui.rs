@@ -1458,3 +1458,402 @@ fn iwn_021a_q2538_inventory_search_button_is_optional() {
     assert!(!bindings.controls.contains_key("btn_search"));
     assert!(!bindings.missing.contains("btn_search"), "btn_search is optional");
 }
+
+const SECTIONED_ROWS: &str = r#"
+[tooltip]
+lines = [
+    { text = "{name}", to = "name", colours = [{ when = "compare_with", colour = 1 }] },
+    { text = "{durability}", to = "durability" },
+    { extras = true, section = 2 },
+    { when = "compare_with", text = "{name}", section = 6, align = "right", wrap = true },
+]
+"#;
+
+fn sectioned(rows: &str, sections: &str) -> MemorySource {
+    source(&format!("{rows}\n[tooltip.sections]\n{sections}\n"))
+}
+
+// IWN-058 and IWN-058A (Q-2596): `tooltip.sections` loads its header, lines, bars, `bar_after`, width, extras, backs,
+// `bottom` (default 3) and `compare` (`key` default `ctrl`); the rows take `to`, `section`, `wrap` and `align =
+// "right"`, and `compare_with` is a tooltip condition.
+#[test]
+fn iwn_058_q2596_sectioned_tooltip_loads_header_sections_and_row_fields() {
+    use items_ui::{Align, HeaderField, TooltipCompare, TooltipHeader, TooltipSections, TooltipWidth};
+    let profile = load(&sectioned(
+        SECTIONED_ROWS,
+        r#"
+header = { heading = "str_heading", name = "base_main/str_name", durability_bar = "base_main/pro_durability", icon = "base_main/img_icon" }
+lines = ["base_str/string_0", "base_str/string_1"]
+bars = ["img_bar_2", "img_bar_3"]
+bar_after = [1, 6]
+width = { narrow = 290, wide = 400, chars = 40 }
+root_extra = 20
+back_extra = 10
+backs = ["img_back_2", "img_back"]
+compare = { heading = "items.tooltip.compare" }
+"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        TooltipSections::from_profile(&profile),
+        Some(TooltipSections {
+            header: TooltipHeader {
+                heading: Some("str_heading".into()),
+                name: Some("base_main/str_name".into()),
+                durability_bar: Some("base_main/pro_durability".into()),
+                icon: Some("base_main/img_icon".into()),
+                ..TooltipHeader::default()
+            },
+            lines: vec!["base_str/string_0".into(), "base_str/string_1".into()],
+            bars: vec!["img_bar_2".into(), "img_bar_3".into()],
+            bar_after: vec![1, 6],
+            width: TooltipWidth {
+                narrow: 290,
+                wide: 400,
+                chars: 40,
+            },
+            root_extra: 20,
+            back_extra: 10,
+            backs: vec!["img_back_2".into(), "img_back".into()],
+            bottom: 3,
+            compare: Some(TooltipCompare {
+                key: "ctrl".into(),
+                heading: "items.tooltip.compare".into(),
+            }),
+        })
+    );
+    let rows = Rows::from_profile(&profile).tooltip_lines;
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.to, row.section, row.wrap))
+            .collect::<Vec<_>>(),
+        [
+            (Some(HeaderField::Name), None, false),
+            (Some(HeaderField::Durability), None, false),
+            (None, Some(2), false),
+            (None, Some(6), true),
+        ]
+    );
+    assert!(rows[2].extras);
+    assert_eq!(rows[3].align, Align::Right);
+    assert!(profile.item_conditions().get("compare_with").is_some());
+
+    let bare = load(&sectioned(
+        "[tooltip]\nlines = [{ text = '{name}', section = 1 }]",
+        "lines = ['string_0']\nwidth = { narrow = 1, wide = 2, chars = 3 }\nbottom = -2",
+    ))
+    .unwrap();
+    let bare = TooltipSections::from_profile(&bare).unwrap();
+    assert_eq!(bare.header, TooltipHeader::default());
+    assert!(bare.bars.is_empty() && bare.bar_after.is_empty() && bare.backs.is_empty());
+    assert_eq!((bare.root_extra, bare.back_extra, bare.bottom), (0, 0, -2));
+    assert_eq!(bare.compare, None);
+    for key in ["Ctrl", "ControlLeft", "KeyQ", "shift"] {
+        let compare = format!("compare = {{ key = '{key}', heading = 'items.tooltip.compare' }}");
+        let profile = load(&sectioned(
+            SECTIONED_ROWS,
+            &format!("lines = ['string_0']\nwidth = {{ narrow = 1, wide = 2, chars = 3 }}\n{compare}"),
+        ))
+        .unwrap_or_else(|error| panic!("{key}: {error}"));
+        let sections = TooltipSections::from_profile(&profile).unwrap();
+        assert_eq!(sections.compare.unwrap().key, key);
+    }
+}
+
+// IWN-058 and IWN-058A (Q-2596): a bad `to`, a section out of 1 to 8 or missing on a row without `to` (an `extras`
+// row too) while `tooltip.sections` is set, more than 40 line controls, a bad key name, a `bar_after` entry out of 1
+// to 8 and a bad or repeated path are refused, each naming its key.
+#[test]
+fn iwn_058_q2596_sectioned_tooltip_refusals_name_their_keys() {
+    const SECTIONS: &str =
+        "lines = ['string_0', 'string_1']\nwidth = { narrow = 290, wide = 400, chars = 40 }";
+    let row = |row: &str| format!("[tooltip]\nlines = [{{ text = '{{name}}', to = 'name' }}, {row}]");
+    assert!(load(&sectioned(&row("{ text = 'x', section = 8 }"), SECTIONS)).is_ok());
+    let too_many = format!(
+        "lines = [{}]\nwidth = {{ narrow = 1, wide = 2, chars = 3 }}",
+        (0..41)
+            .map(|index| format!("'string_{index}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let forty = too_many.replace(", 'string_40'", "");
+    assert!(load(&sectioned(SECTIONED_ROWS, &forty)).is_ok());
+    let cases = [
+        (
+            row("{ text = 'x', to = 'price' }"),
+            SECTIONS.to_owned(),
+            "tooltip.lines",
+            "\"price\"",
+        ),
+        (
+            row("{ text = 'x', section = 0 }"),
+            SECTIONS.into(),
+            "tooltip.lines",
+            "0 is out of range",
+        ),
+        (
+            row("{ text = 'x', section = 9 }"),
+            SECTIONS.into(),
+            "tooltip.lines",
+            "9 is out of range",
+        ),
+        (
+            row("{ text = 'x' }"),
+            SECTIONS.into(),
+            "tooltip.lines[1].section",
+            "needs a section",
+        ),
+        (
+            row("{ extras = true }"),
+            SECTIONS.into(),
+            "tooltip.lines[1].section",
+            "needs a section",
+        ),
+        (SECTIONED_ROWS.into(), too_many, "tooltip.sections", "41 items"),
+        (
+            SECTIONED_ROWS.into(),
+            format!("{SECTIONS}\ncompare = {{ key = 'KeyCtrl', heading = 'items.tooltip.compare' }}"),
+            "tooltip.sections.compare.key",
+            "unknown key name",
+        ),
+        (
+            SECTIONED_ROWS.into(),
+            format!("{SECTIONS}\nbar_after = [1, 0]"),
+            "tooltip.sections",
+            "0 is out of range",
+        ),
+        (
+            SECTIONED_ROWS.into(),
+            format!("{SECTIONS}\nbar_after = [9]"),
+            "tooltip.sections",
+            "9 is out of range",
+        ),
+        (
+            SECTIONED_ROWS.into(),
+            SECTIONS.replace("'string_1'", "'STRING_0'"),
+            "tooltip.sections.lines[1]",
+            "repeated control path",
+        ),
+        (
+            SECTIONED_ROWS.into(),
+            format!("{SECTIONS}\nheader = {{ icon = 'base//img_icon' }}"),
+            "tooltip.sections.header.icon",
+            "invalid control path",
+        ),
+    ];
+    for (rows, sections, key, message) in cases {
+        let error = load(&sectioned(&rows, &sections)).unwrap_err().to_string();
+        assert!(
+            error.contains(key) && error.contains(message),
+            "{key}, {message}: {error}"
+        );
+    }
+}
+
+// IWN-058 (Q-2596): without `tooltip.sections` nothing changes: no sections, the default rows have no `to`, section or
+// wrap, and today's rows load without a section.
+#[test]
+fn iwn_058_q2596_profiles_without_sections_are_unchanged() {
+    use items_ui::TooltipSections;
+    let defaults = load(&source("")).unwrap();
+    assert_eq!(TooltipSections::from_profile(&defaults), None);
+    let rows = Rows::from_profile(&defaults).tooltip_lines;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.to.is_none() && row.section.is_none() && !row.wrap)
+    );
+    let today = load(&source(
+        "[tooltip]\nlines = [{ text = '{name}', style = 'title' }, { extras = true }, { text = '{description}', align = 'left' }]",
+    ))
+    .unwrap();
+    assert_eq!(TooltipSections::from_profile(&today), None);
+    assert_eq!(Rows::from_profile(&today).tooltip_lines.len(), 3);
+}
+
+// IWN-058 (Q-2596): with `tooltip.sections`, `item_info` binds the header texts, the durability bar (a progress
+// control), the icon, lines, bars and backs as paths from the root, all required and of their kinds; `mins` becomes
+// optional and the plain `string_<n>` lines are not looked up. Without it the window binds as before.
+#[test]
+fn iwn_058_q2596_item_info_binds_section_controls_by_kind() {
+    use cs_formats::layout;
+    use cs_profile::engine::items_ui::layouts::Layouts;
+
+    let layout = layout::read(
+        br#"
+        format = 1
+        design_size = [400, 400]
+        [root]
+        id = "root"
+        kind = "window"
+        rect = [0, 0, 400, 400]
+        [[root.children]]
+        id = "str_heading"
+        kind = "text"
+        font = { role = "default", size = 12 }
+        rect = [0, 0, 100, 20]
+        [[root.children]]
+        id = "base_main"
+        kind = "window"
+        rect = [0, 20, 400, 80]
+        [[root.children.children]]
+        id = "str_name"
+        kind = "text"
+        font = { role = "default", size = 12 }
+        rect = [0, 0, 100, 20]
+        [[root.children.children]]
+        id = "pro_durability"
+        kind = "progress"
+        rect = [0, 20, 100, 30]
+        [[root.children.children]]
+        id = "img_icon"
+        kind = "image"
+        rect = [0, 30, 32, 62]
+        [[root.children]]
+        id = "base_str"
+        kind = "window"
+        rect = [0, 80, 400, 400]
+        [[root.children.children]]
+        id = "string_0"
+        kind = "text"
+        font = { role = "default", size = 12 }
+        rect = [0, 0, 100, 20]
+        [[root.children]]
+        id = "img_bar_2"
+        kind = "image"
+        rect = [0, 100, 400, 103]
+        [[root.children]]
+        id = "str_bar"
+        kind = "text"
+        font = { role = "default", size = 12 }
+        rect = [0, 110, 100, 120]
+        [[root.children]]
+        id = "img_back"
+        kind = "image"
+        rect = [0, 0, 400, 400]
+        [[root.children]]
+        id = "string_5"
+        kind = "text"
+        font = { role = "default", size = 12 }
+        rect = [0, 120, 100, 140]
+    "#,
+    )
+    .unwrap();
+    let profile = load(&sectioned(
+        SECTIONED_ROWS,
+        r#"
+header = { heading = "str_heading", name = "base_main/str_name", kind = "base_main/str_kind", durability_bar = "base_main/pro_durability", icon = "base_main/img_icon" }
+lines = ["base_str/string_0", "base_str/string_1"]
+bars = ["img_bar_2", "str_bar"]
+backs = ["img_back"]
+width = { narrow = 290, wide = 400, chars = 40 }
+"#,
+    ))
+    .unwrap();
+    let bindings = Layouts::new(&profile, |_| None).resolve("item_info", &layout.root);
+    for (path, node) in [
+        ("str_heading", vec![0]),
+        ("base_main/str_name", vec![1, 0]),
+        ("base_main/pro_durability", vec![1, 1]),
+        ("base_main/img_icon", vec![1, 2]),
+        ("base_str/string_0", vec![2, 0]),
+        ("img_bar_2", vec![3]),
+        ("img_back", vec![5]),
+    ] {
+        assert_eq!(bindings.controls.get(path), Some(&vec![node]), "{path}");
+        assert!(!bindings.missing.contains(path), "{path}");
+    }
+    // Absent, or of another kind than a bar's image: missing.
+    for path in ["base_main/str_kind", "base_str/string_1", "str_bar"] {
+        assert!(bindings.missing.contains(path), "{path}: {:?}", bindings.missing);
+    }
+    assert!(!bindings.missing.contains("mins"), "{:?}", bindings.missing);
+    assert!(!bindings.controls.contains_key("string_5"));
+
+    let plain = load(&source("")).unwrap();
+    let bindings = Layouts::new(&plain, |_| None).resolve("item_info", &layout.root);
+    assert!(bindings.missing.contains("mins"), "{:?}", bindings.missing);
+    assert_eq!(bindings.controls.get("string_5"), Some(&vec![vec![6]]));
+    assert!(
+        bindings.controls.keys().all(|path| !path.contains('/')),
+        "{:?}",
+        bindings.controls.keys()
+    );
+}
+
+// IWN-083A (Q-2597): `iwn.trade.log = { list, text }` is none by default; set, it loads the list's path and the line's
+// string key, and a bad path or a text that is no string key is refused.
+#[test]
+fn iwn_083a_q2597_trade_log_loads_and_refuses_a_bad_path() {
+    use items_ui::TradeLog;
+    assert_eq!(TradeLog::from_profile(&load(&source("")).unwrap()), None);
+    let log = |list: &str, text: &str| {
+        source(&format!(
+            "[iwn.trade]\nlog = {{ list = '{list}', text = '{text}' }}"
+        ))
+    };
+    let profile = load(&log("base_log/list_iteminfo", "items.trade.registered")).unwrap();
+    assert_eq!(
+        TradeLog::from_profile(&profile),
+        Some(TradeLog {
+            list: "base_log/list_iteminfo".into(),
+            text: "items.trade.registered".into(),
+        })
+    );
+    for (list, text, key) in [
+        (
+            "base_log//list_iteminfo",
+            "items.trade.registered",
+            "iwn.trade.log.list",
+        ),
+        ("", "items.trade.registered", "iwn.trade.log.list"),
+        ("list_iteminfo", "Not a key!", "iwn.trade.log"),
+    ] {
+        let error = load(&log(list, text)).unwrap_err().to_string();
+        assert!(error.contains(key), "{list:?} {text:?}: {error}");
+    }
+}
+
+// IWN-083A (Q-2597): with `iwn.trade.log` the `trade` window binds its list as a required list control; without it the
+// list is not looked up.
+#[test]
+fn iwn_083a_q2597_trade_binds_the_log_list_as_a_required_list() {
+    use cs_formats::layout;
+    use cs_profile::engine::items_ui::layouts::Layouts;
+
+    let layout = |kind: &str| {
+        let font = if kind == "image" {
+            ""
+        } else {
+            "font = { role = \"default\", size = 12 }"
+        };
+        layout::read(
+            format!(
+                "format = 1\ndesign_size = [100, 100]\n[root]\nid = \"root\"\nkind = \"window\"\nrect = [0, 0, 100, 100]\n\
+                 [[root.children]]\nid = \"list_iteminfo\"\nkind = \"{kind}\"\n{font}\nrect = [0, 0, 100, 50]\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    let profile = load(&source(
+        "[iwn.trade]\nlog = { list = 'list_iteminfo', text = 'items.trade.registered' }",
+    ))
+    .unwrap();
+    let layouts = Layouts::new(&profile, |_| None);
+    let bindings = layouts.resolve("trade", &layout("list").root);
+    assert_eq!(bindings.controls.get("list_iteminfo"), Some(&vec![vec![0]]));
+    assert!(!bindings.missing.contains("list_iteminfo"));
+    for other in ["text", "image"] {
+        let bindings = layouts.resolve("trade", &layout(other).root);
+        assert!(
+            bindings.missing.contains("list_iteminfo"),
+            "{other}: {:?}",
+            bindings.missing
+        );
+    }
+    let plain = load(&source("")).unwrap();
+    let bindings = Layouts::new(&plain, |_| None).resolve("trade", &layout("list").root);
+    assert!(!bindings.controls.contains_key("list_iteminfo"));
+    assert!(!bindings.missing.contains("list_iteminfo"));
+}

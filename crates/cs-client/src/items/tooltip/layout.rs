@@ -164,6 +164,7 @@ impl Layout {
             text.align = match line.align {
                 Align::Centre => HorizontalAlign::Centre,
                 Align::Left => HorizontalAlign::Left,
+                Align::Right => HorizontalAlign::Right,
             };
             node.rect = [
                 x.saturating_add(left),
@@ -172,7 +173,7 @@ impl Layout {
                 y.saturating_add(bottom),
             ];
             node.text = Some(match line.align {
-                Align::Centre => line.text,
+                Align::Centre | Align::Right => line.text,
                 Align::Left => format!("  {}", line.text),
             });
             node.hidden = false;

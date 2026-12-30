@@ -488,14 +488,14 @@ impl FrontRuntime {
         if input.wheel == [0.0; 2] || self.ui.messages.focused().is_some() {
             return;
         }
+        // UIS-020 (Q-2594): the window under the cursor is the front-most one holding it by the mouse walk's test.
         if let Some(point) = input.cursor
             && self
                 .ui
                 .windows
-                .visible()
-                .rev()
-                .find(|(_, window)| cs_ui::placement::contains(window.rect(), point))
-                .is_some_and(|(_, window)| TABLES.iter().any(|(name, _)| *name == window.name()))
+                .window_at(point, |_| true)
+                .and_then(|id| self.ui.windows.window(id))
+                .is_some_and(|window| TABLES.iter().any(|(name, _)| *name == window.name()))
         {
             input.wheel = [0.0; 2];
         }

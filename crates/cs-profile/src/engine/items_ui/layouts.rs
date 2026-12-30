@@ -8,7 +8,8 @@ use cs_formats::{
 };
 
 use super::{
-    AreaKind as AreaRow, CellRole, Rows, Service, ServiceRun, ShopBasket, WindowBindings, window_bindings,
+    AreaKind as AreaRow, CellRole, Rows, SectionControl, Service, ServiceRun, ShopBasket, TooltipSections,
+    TradeLog, WindowBindings, window_bindings,
 };
 use crate::{
     Profile,
@@ -152,6 +153,10 @@ pub struct Layouts {
     currencies: Vec<u8>,
     /// IWN-063A (Q-2413): `iwn.shop.basket`, whose controls the shop binds when set.
     basket: Option<ShopBasket>,
+    /// IWN-058 (Q-2596): `tooltip.sections`, whose controls `item_info` binds when set.
+    sections: Option<TooltipSections>,
+    /// IWN-083A (Q-2597): `iwn.trade.log`, whose list `trade` binds when set.
+    trade_log: Option<TradeLog>,
 }
 
 impl Layouts {
@@ -167,6 +172,8 @@ impl Layouts {
             bag_size: None,
             currencies: Vec::new(),
             basket: ShopBasket::from_profile(profile),
+            sections: TooltipSections::from_profile(profile),
+            trade_log: TradeLog::from_profile(profile),
         };
         if let Some(table) = table("item_services") {
             for row in table.rows() {
@@ -321,6 +328,9 @@ impl Layouts {
         if window == "shop" {
             self.basket_bindings(root, &mut result);
         }
+        if window == "item_info" {
+            self.section_bindings(root, &mut result);
+        }
         if !search.is_empty() {
             self.cells(window, root, &search, &binding, &mut result);
         }
@@ -421,7 +431,26 @@ impl Layouts {
         }
     }
 
+    /// IWN-058 (Q-2596): with `tooltip.sections`, `item_info` binds the header's texts, its durability bar (a progress
+    /// control) and its icon (an image), the line controls (texts), and the bars and backs (images), all required,
+    /// each path followed from the layout root as written.
+    fn section_bindings(&self, root: &LayoutNode, result: &mut Bindings) {
+        let Some(sections) = &self.sections else { return };
+        for (path, control) in sections.controls() {
+            let kind = match control {
+                SectionControl::Text => Kind::Text,
+                SectionControl::Image => Kind::Image,
+                SectionControl::Progress => Kind::Progress,
+            };
+            result.bind_path(root, path, kind, Requirement::Required);
+        }
+    }
+
     fn expected_kind(&self, window: &str, id: &str) -> Kind {
+        // IWN-083A (Q-2597): the trade log's list.
+        if window == "trade" && self.trade_log.as_ref().is_some_and(|log| log.list == id) {
+            return Kind::List;
+        }
         // IWN-089A (Q-2414): a run's frames and group are controls of any kind; its cover is a picture.
         if self.service(window)
             && let Some(run) = self
@@ -532,6 +561,10 @@ impl Layouts {
             ("inventory", "btn_search") => return Requirement::Optional { rule: "IWN-021A" },
             // A layout can put the count controls directly under the root.
             ("count_dialog", "base_tradeedit") => return Requirement::Optional { rule: "IWN-001" },
+            // IWN-058 (Q-2596): a sectioned tooltip sizes its backs, not `mins` (IWN-053).
+            ("item_info", "mins") if self.sections.is_some() => {
+                return Requirement::Optional { rule: "IWN-058" };
+            }
             _ => {}
         }
         // Menus with no title use their authored caption. A custom menu can
@@ -646,8 +679,11 @@ impl Layouts {
                 ids.extend(rows.status_titles.iter().map(|row| row.control.clone()));
                 ids.extend(rows.status_raise.iter().map(|row| row.control.clone()));
             }
-            "item_info" => ids.extend((0..40).map(|i| format!("string_{i}"))),
+            // IWN-058 (Q-2596): a sectioned tooltip writes into its own line controls instead.
+            "item_info" if self.sections.is_none() => ids.extend((0..40).map(|i| format!("string_{i}"))),
             "shop" => ids.extend(self.currencies.iter().map(|id| format!("img_currency_{id}"))),
+            // IWN-083A (Q-2597): a required list.
+            "trade" => ids.extend(self.trade_log.iter().map(|log| log.list.clone())),
             "durability" => ids.extend(rows.durability_parts.iter().map(|part| part.control.clone())),
             _ => {}
         }

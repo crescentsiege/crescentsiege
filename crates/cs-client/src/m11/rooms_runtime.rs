@@ -758,7 +758,7 @@ impl FrontRuntime {
                 && frame.input.cursor.is_some_and(|point| {
                     self.social_window(MENU)
                         .and_then(|id| self.ui.windows.window(id))
-                        .is_none_or(|window| !window.tree.hit_root(point))
+                        .is_none_or(|window| !window.claims_pointer(point))
                 })
             {
                 self.hide_room_menu();
@@ -941,12 +941,8 @@ impl FrontRuntime {
             return;
         }
         let Some(point) = frame.input.cursor else { return };
-        let Some((id, _)) = self
-            .ui
-            .windows
-            .visible()
-            .find(|(_, window)| window.accepts_input() && window.tree.hit_root(point))
-        else {
+        // UIS-020 (Q-2594): the window under the cursor by the mouse walk's own test.
+        let Some(id) = self.ui.windows.window_at(point, |_| true) else {
             return;
         };
         let owner = self

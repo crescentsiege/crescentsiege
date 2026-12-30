@@ -732,6 +732,19 @@ fn iwn_051_and_skc_016_tooltip_shapes() {
     );
 }
 
+// IWN-058 (Q-2596): a `tooltip_extra` line may align `right`, as every tooltip line may.
+#[test]
+fn iwn_058_q2596_tooltip_extra_lines_align_left_centre_or_right() {
+    let item = engine_rule("tooltip_extra").unwrap();
+    let line = fields(list_item(ty(&item.outputs, "lines"), 256));
+    assert_eq!(
+        ty(line, "align"),
+        &RuleType::Enum {
+            values: vec!["left".into(), "centre".into(), "right".into()]
+        }
+    );
+}
+
 #[test]
 fn sks_110_effect_and_client_inputs() {
     let overtime = engine_rule("skill_over_time").unwrap();

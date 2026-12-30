@@ -727,17 +727,24 @@ mod tests {
 
     // UIS-030A (#234): a behaviour that draws a button pressed as a selection sets its checked state, whose look comes
     // with it (`UiNode::set_checked`). A pressed look written alone lasts until the next pass, which draws the
-    // button's own state: a toggle a click flipped then draws as the click left it. So every write of a pressed look
-    // in the client's sources follows a `set_checked` call in the lines just before it, or is a flash that marks no
-    // selection.
+    // button's own state: a toggle a click flipped then draws as the click left it. A pressed or normal look written
+    // over the state just set cancels what it gave: hover under the pointer, a held press. So every write of a pressed
+    // look in the client's sources follows a `set_checked` call in the lines just before it, or is a flash that marks no
+    // selection; and no write of a pressed or normal look follows one, unless it is a blink or disabled look's reset.
     #[test]
     fn uis_030a_234_a_pressed_look_comes_with_the_checked_state() {
         // Split, so that this test is not one of the writes it looks for.
         const WRITE: &str = concat!("button_visual", " =");
         const PRESSED: &str = concat!("ButtonVisual::", "Pressed");
+        const NORMAL: &str = concat!("ButtonVisual::", "Normal");
         const CHECKED: &str = concat!("set_checked", "(");
         // Pictures alternated over time that mark no selection.
         const FLASHES: &[&str] = &["m11/whispers.rs"];
+        // Looks that are the behaviour's own (UIS-030A): a statement naming one resets a blink or a disabled look.
+        const OWN: &[&str] = &[
+            concat!("ButtonVisual::", "Blinking"),
+            concat!("ButtonVisual::", "Disabled"),
+        ];
         fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -753,14 +760,21 @@ mod tests {
                 let source = std::fs::read_to_string(&path).unwrap();
                 for (at, _) in source.match_indices(WRITE) {
                     let rest = &source[at + WRITE.len()..];
-                    let statement = &rest[..rest.find(';').unwrap_or(rest.len())];
-                    if rest.starts_with('=') || !statement.contains(PRESSED) {
+                    if rest.starts_with('=') {
                         continue;
                     }
+                    let statement = &rest[..rest.find(';').unwrap_or(rest.len())];
                     let before = &source[..at];
                     let from = before.rmatch_indices('\n').nth(6).map_or(0, |(line, _)| line);
-                    if !before[from..].contains(CHECKED) {
-                        found.push(format!("{}:{}", path.display(), before.lines().count()));
+                    let checked = before[from..].contains(CHECKED);
+                    let place = format!("{}:{}", path.display(), before.lines().count());
+                    if statement.contains(PRESSED) && !checked {
+                        found.push(format!("{place} (pressed without the checked state)"));
+                    } else if checked
+                        && (statement.contains(PRESSED) || statement.contains(NORMAL))
+                        && !OWN.iter().any(|own| statement.contains(own))
+                    {
+                        found.push(format!("{place} (written over the checked state)"));
                     }
                 }
             }
@@ -772,7 +786,8 @@ mod tests {
         );
         assert!(
             found.is_empty(),
-            "a pressed look written without the checked state (use UiNode::set_checked): {found:?}"
+            "a pressed look written without the checked state, or a look written over it (use UiNode::set_checked \
+             alone): {found:?}"
         );
     }
 }

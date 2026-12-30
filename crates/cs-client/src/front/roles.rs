@@ -164,7 +164,25 @@ fn window_layout_assets(window: &layout::registry::Window) -> Vec<&str> {
     ids
 }
 
+/// The package table `name` wherever the client holds it: `tables`, else the creation tables `profile` keeps (GST-113).
+/// [`FrontContent::load`] leaves the creation tables (`nations`, `races`, `classes` and the rest) out of `tables`, so a
+/// read of one from `tables` alone finds nothing with a loaded package.
+pub fn held_table<'a>(
+    tables: &'a BTreeMap<String, cs_formats::table::Table>,
+    profile: &'a Profile,
+    name: &str,
+) -> Option<&'a cs_formats::table::Table> {
+    tables
+        .get(name)
+        .or_else(|| profile.front_data().creation.table(name))
+}
+
 impl FrontContent {
+    /// The package table `name` wherever the content holds it ([`held_table`]).
+    pub fn table(&self, name: &str) -> Option<&cs_formats::table::Table> {
+        held_table(&self.tables, &self.profile, name)
+    }
+
     /// Installs the client rule sandbox from the mounted runtime profile.
     pub fn set_skill_rule_host(&mut self, rules: Option<Arc<Mutex<cs_script::ScriptHost>>>) {
         self.rules = rules;

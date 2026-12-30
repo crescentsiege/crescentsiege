@@ -297,6 +297,12 @@ impl Session {
 }
 
 impl Shop {
+    /// IWN-062: the page the shop window shows while a shop is open; none once it has closed, by the player or the
+    /// server. The item tooltips quote shop prices only while this is some.
+    pub fn open_page(&self) -> Option<u8> {
+        self.session.as_ref().map(|_| self.page)
+    }
+
     pub fn unit_quote(&self, page: u8, place: u8) -> Option<(u32, u8, i16, ShopEntry)> {
         let session = self.session.as_ref()?;
         let quote = *session.entries.get(&(page, place))?;

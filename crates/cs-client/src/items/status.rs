@@ -103,9 +103,7 @@ pub(crate) struct PlayerValues<'a> {
 
 impl<'a> PlayerValues<'a> {
     pub(super) fn table(&self, name: &str) -> Option<&'a Table> {
-        self.tables
-            .get(name)
-            .or_else(|| self.profile.front_data().creation.table(name))
+        crate::front::roles::held_table(self.tables, self.profile, name)
     }
 
     fn raw_stat(&self, id: u16) -> i32 {

@@ -799,6 +799,8 @@ impl Merchants {
         ui: &WindowManager,
         point: CursorPosition,
     ) -> Option<(WindowId, Hovered)> {
+        // UIS-020 (Q-2594): the mouse walk's own hit test, so a window made of parts in front holds the cursor only
+        // over a shown part. The passive showcase and board are asked here beside the walk's windows.
         let (owner, window) = ui.visible().find(|(id, window)| {
             // The showcase is display-only (passive), but its icon takes the hover (IXC-032).
             if self.showcase.window() == Some(*id) {
@@ -810,7 +812,7 @@ impl Merchants {
                     .board
                     .as_ref()
                     .is_some_and(|board| board.window == window.name()))
-                && window.tree.hit_root(point)
+                && window.claims_pointer(point)
         })?;
         if let Some(entry) = self.seal.hover(core, ui, owner, point) {
             return Some((owner, entry));

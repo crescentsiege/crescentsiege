@@ -851,6 +851,102 @@ variant=0",
     assert_eq!(text_control(&front, "helper", "text_page"), "1 / 2");
 }
 
+/// NQP-047, NQP-048 (#241): the guide lists a quest for a class whose `line` its `classes` names, with `classes` from
+/// the package, which the loader keeps out of `content.tables`. A character of class 110 (line 103) sees both quests:
+/// one for anyone and one for classes 103 and 203.
+#[test]
+fn nqp_048_the_guide_lists_a_quest_for_the_class_line_from_a_packaged_classes_table() {
+    let mut source = audit_source(
+        &[
+            (
+                "helper",
+                "
+[[root.children]]
+kind='window'
+id='guide'
+rect=[10,20,350,150]
+[[root.children.children]]
+kind='button'
+id='btn_up'
+rect=[0,0,40,20]
+[[root.children.children]]
+kind='button'
+id='btn_down'
+rect=[45,0,85,20]
+[[root.children.children]]
+kind='button'
+id='btn_title0'
+rect=[0,25,120,50]
+[[root.children.children]]
+kind='text'
+id='text_page'
+rect=[0,55,120,80]
+font={role='ui',size=12}
+",
+            ),
+            ("quest_viewer", ""),
+        ],
+        "[nqp.helper]
+tabs=[{tab='guide',groups=['guide']}]
+[nqp.guide]
+per_page=1",
+    )
+    .with(
+        cs_profile::engine::controls::BINDINGS_FILE,
+        "bind=[{action='window:helper',keys=['F10']}]",
+    );
+    super::add_package_table(
+        &mut source,
+        "classes",
+        "[[row]]
+id=103
+nation=1
+line=103
+name='fixture.title'
+[[row]]
+id=110
+nation=1
+line=103
+name='fixture.title'",
+    );
+    let character = crate::CHARACTERS.replace("class = 1\n", "class = 110\n");
+    let port = crate::StubConfig::parse(crate::fixture::stub(&character, "").as_bytes())
+        .unwrap()
+        .into_port(3, "|")
+        .unwrap()
+        .with_world_script(WorldScript::new(OWN));
+    let (mut front, mut clock, _) = crate::movement_session_with_port(port, &source, "0.05", |content| {
+        add_quest_table(
+            content,
+            "quests",
+            "[[row]]
+id=1
+title='fixture.title'
+[[row]]
+id=2
+title='fixture.goal'
+classes=[103,203]",
+        );
+        add_quest_table(
+            content,
+            "quest_steps",
+            "[[row]]
+quest=1
+step=1
+variant=0
+[[row]]
+quest=2
+step=1
+variant=0",
+        );
+    });
+    assert_eq!(front.world_player().unwrap().character.summary.class, 110);
+    assert!(!front.content.tables.contains_key("classes"));
+    super::super::key(&mut front, cs_platform::input::KeyCode::F10, true);
+    clock.run(&mut front);
+    assert_eq!(text_control(&front, "helper", "text_page"), "1 / 2");
+}
+
 /// NQP-048 (Q-2271): a helper layout with two pairs of page arrows, the guide's in its own group and a later group's
 /// pair after it. By LAY-030 the later pair wins an unqualified search, so the release names the guide's pair by path
 /// in `nqp.windows.helper.ids`; then the guide's own `btn_up` and `btn_down` turn its pages, and the later group's

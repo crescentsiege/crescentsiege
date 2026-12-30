@@ -8488,8 +8488,32 @@ tested = ["cs-ui/tests/core_windows.rs::t_uis_01_window_focus_drag_and_child_ord
 
 [id."UIS-020"]
 file = "26-ui-system.md"
-implemented = ["crates/cs-ui/src/windows.rs::sample_cursor", "crates/cs-ui/src/windows.rs::mouse", "crates/cs-ui/src/windows.rs::set_mouse_parent", "crates/cs-client/src/items/status.rs::pages"]
-tested = ["cs-ui/tests/core_windows.rs::t_uis_020_empty_window_and_previous_cursor_position_shield_clicks", "cs-ui/tests/core_windows.rs::t_uis_020_a_mouse_child_passes_what_it_does_not_act_on_to_its_parent", "cs-client/tests/hud_core/items_acceptance.rs::q2059_frame_sized_pages_pass_clicks_they_do_not_act_on_to_the_frame_tabs", "cs-ui/tests/core_windows.rs::t_uis_01_exclusive_popup_routes_input", "cs-ui/tests/core_windows.rs::t_uis_01_window_focus_drag_and_child_order"]
+implemented = [
+    "crates/cs-ui/src/windows.rs::sample_cursor",
+    "crates/cs-ui/src/windows.rs::mouse",
+    "crates/cs-ui/src/windows.rs::set_mouse_parent",
+    "crates/cs-client/src/items/status.rs::pages",
+    # Q-2594: one walk and one hit test for every behaviour asking for the window under the cursor.
+    "crates/cs-ui/src/windows.rs::claims_pointer",  # Q-2594
+    "crates/cs-ui/src/windows.rs::holds_cursor",  # Q-2594
+    "crates/cs-ui/src/windows.rs::windows_at",  # Q-2594
+    "crates/cs-ui/src/windows.rs::window_at",  # Q-2594
+    "crates/cs-client/src/items/core.rs::window_at",  # Q-2594
+]
+tested = [
+    "cs-ui/tests/core_windows.rs::t_uis_020_empty_window_and_previous_cursor_position_shield_clicks",
+    "cs-ui/tests/core_windows.rs::t_uis_020_a_mouse_child_passes_what_it_does_not_act_on_to_its_parent",
+    "cs-client/tests/hud_core/items_acceptance.rs::q2059_frame_sized_pages_pass_clicks_they_do_not_act_on_to_the_frame_tabs",
+    "cs-ui/tests/core_windows.rs::t_uis_01_exclusive_popup_routes_input",
+    "cs-ui/tests/core_windows.rs::t_uis_01_window_focus_drag_and_child_order",
+    "cs-ui::windows::tests::uis_020_q2594_window_at_finds_the_window_by_the_routing_walk_and_hit_test",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_skill_drop_beside_the_parts_of_a_raised_bar_reaches_the_key_bar",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_an_item_drop_beside_the_parts_of_a_raised_bar_reaches_the_key_bar",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_right_press_beside_the_parts_of_a_raised_bar_reaches_the_key_bar",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_slot_beside_the_parts_of_a_raised_bar_shows_its_hover_text",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_shown_part_of_a_raised_bar_keeps_the_drop",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_part_the_pointer_passes_through_does_not_catch_the_drop",  # Q-2594
+]
 
 [id."UIS-021"]
 file = "26-ui-system.md"
@@ -8719,6 +8743,13 @@ implemented = [
     "crates/cs-client/src/items/status.rs::pages", # #234
     "crates/cs-client/src/m13/seal.rs::mark_slot", # #234
     "crates/cs-client/src/m13/fortune.rs::reconcile", # #234
+    # #234: the checked state set alone, the look left to the control: hover under the pointer, a held press and the
+    # disabled picture stay; of a tab pair, neither button stays checked.
+    "crates/cs-client/src/m11/clan_page.rs::clan_tabs", # #234
+    "crates/cs-client/src/m11/clan_points.rs::clan_pressed", # #234
+    "crates/cs-client/src/m11/alliance_window.rs::alliance_pressed", # #234
+    "crates/cs-client/src/m10/runtime/journal.rs::draw_nqp_tabs", # #234
+    "crates/cs-client/src/m10/helper/help_tab.rs::check_button", # #234
 ]
 tested = [
     # Q-2528: cleared by code (normal, or hover under the cursor), checked by code (pressed), held (stays held, the
@@ -8735,7 +8766,17 @@ tested = [
     "cs-client/tests/hud_core/items_acceptance.rs::uis_030a_234_toggle_status_tabs_show_only_the_selected_one_pressed", # #234
     "cs-client::m13::seal::tests::uis_030a_234_toggle_slots_show_only_the_selected_one_pressed", # #234
     "cs-client::m13::fortune::tests::uis_030a_234_toggle_cards_show_only_the_picked_one_pressed", # #234
-    # #234: no pressed look in the client's sources is written without the checked state.
+    # #234: clan tabs, a pair and a single tab, selected and left in turn, the shown second button clicked too; after
+    # each click, with the cursor on the button and away, only the selection is checked and drawn pressed.
+    "cs-client::m11::clan_runtime::tests::uis_030a_234_toggle_clan_tabs_show_only_the_selected_one_pressed", # #234
+    # #234: the chosen one checked and drawn pressed, a cleared one under the cursor drawn hover when drawn again,
+    # a disabled one drawn disabled.
+    "cs-client::m11::clan_runtime::tests::uis_030a_234_clan_method_buttons_take_their_look_from_their_state", # #234
+    "cs-client::m11::clan_runtime::tests::window::alliance::uis_030a_234_alliance_selection_takes_its_look_from_the_checked_state", # #234
+    "cs-client::front::nqp_runtime::quests::journal::tests::uis_030a_234_journal_tabs_take_their_look_from_the_checked_state", # #234
+    "cs-client::front::screens::helper::tests::uis_030a_234_menu_copies_take_their_look_from_the_checked_state", # #234
+    # #234: no pressed look in the client's sources is written without the checked state, and no pressed or normal
+    # look over one just set.
     "cs-client::skills::window::tests::uis_030a_234_a_pressed_look_comes_with_the_checked_state", # #234
 ]
 
@@ -11622,6 +11663,7 @@ implemented = [
     "crates/cs-client/src/hud/task_bar.rs::act",
     "crates/cs-client/src/hud/exp.rs::render",
     "crates/cs-ui/src/windows.rs::hit_window",
+    "crates/cs-ui/src/windows.rs::window_at",  # Q-2594: the parts are the window's for every behaviour, not only the routing
 ]
 tested = [
     "cs-client::hud::task_bar::tests::hud_031a_q2400_rules_move_stretch_and_centre_in_order_and_skip_missing_controls",  # Q-2400
@@ -11629,6 +11671,13 @@ tested = [
     "cs-profile::engine::hud::rows::tests::hud_031a_q2400_task_bar_parts_read_with_defaults_and_refuse_bad_rows",  # Q-2400
     "cs-client/tests/hud_core/task_bar_parts.rs::hud_031a_q2400_rules_place_the_parts_at_every_width_and_an_anchor_follows_a_part",  # Q-2400
     "cs-client/tests/hud_core/task_bar_parts.rs::hud_031a_q2400_states_fold_and_unfold_and_the_world_gets_a_press_between_parts",  # Q-2400
+    "cs-ui::windows::tests::uis_020_q2594_window_at_finds_the_window_by_the_routing_walk_and_hit_test",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_skill_drop_beside_the_parts_of_a_raised_bar_reaches_the_key_bar",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_an_item_drop_beside_the_parts_of_a_raised_bar_reaches_the_key_bar",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_right_press_beside_the_parts_of_a_raised_bar_reaches_the_key_bar",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_slot_beside_the_parts_of_a_raised_bar_shows_its_hover_text",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_shown_part_of_a_raised_bar_keeps_the_drop",  # Q-2594
+    "cs-client/tests/world_session/item_windows/skill_hotbar.rs::uis_020_q2594_a_part_the_pointer_passes_through_does_not_catch_the_drop",  # Q-2594
 ]
 
 [id."HUD-032"]
@@ -14332,8 +14381,23 @@ tested = [
 
 [id."IWN-027"]
 file = "2C-item-windows.md"
-implemented = ["crates/cs-client/src/items/inventory.rs::repair_cursor", "crates/cs-client/src/items/inventory.rs::before_input", "crates/cs-client/src/items/inventory.rs::repair_click"]
-tested = ["cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_menu_shop_and_repair"]
+implemented = [
+    "crates/cs-client/src/items/inventory.rs::repair_cursor",
+    "crates/cs-client/src/items/inventory.rs::before_input",
+    "crates/cs-client/src/items/inventory.rs::repair_click",
+    "crates/cs-client/src/items/inventory.rs::repair_percent", # #242: the mode's one record, which the tooltips read
+    "crates/cs-client/src/items/tooltip/source.rs::carried_item", # #242: the repair tooltip only while the inventory is in repair mode
+    "crates/cs-client/src/items/inventory.rs::finish_repair", # Q-2593: the one end of repair mode
+    "crates/cs-client/src/items/inventory.rs::observe", # Q-2593: a shop, storage or trade opening ends repair mode
+]
+tested = [
+    "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_menu_shop_and_repair",
+    "cs-client/tests/hud_core/items_acceptance.rs::iwn_027_the_close_button_ends_repair_mode_and_the_bag_shows_item_tooltips", # #242: btn_close gives the bag its own tooltips
+    "cs-client/tests/hud_core/items_acceptance.rs::iwn_027_escape_ends_repair_mode_and_the_bag_shows_item_tooltips", # #242: Escape gives the bag its own tooltips
+    "cs-client/tests/hud_core/items_acceptance.rs::iwn_065_the_servers_repair_close_gives_the_bag_its_item_tooltips", # #242: the server's close does too
+    "cs-client/tests/hud_core/items_acceptance.rs::iwn_027_q2593_a_shop_or_storage_that_hides_the_inventory_ends_repair_mode", # Q-2593: the hidden inventory's mode ends and its close goes out
+    "cs-client/tests/hud_core/items_acceptance.rs::iwn_027_q2593_a_shop_or_storage_beside_the_inventory_ends_repair_mode", # Q-2593: the inventory kept beside is the plain one
+]
 
 [id."IWN-028"]
 file = "2C-item-windows.md"
@@ -14446,6 +14510,44 @@ tested = [
     "cs-client::items::tooltip::tests::iwn_057_q2025_repair_tooltip_shows_the_price_signed", # Q-2025
 ]
 
+[id."IWN-058"]
+file = "2C-item-windows.md"
+# Gap: the profile keys, row fields and bindings are in (Q-2596); the client does not draw the sectioned tooltip yet.
+status = "todo"
+implemented = [
+    "crates/cs-profile/src/engine/items_ui/mod.rs::TooltipSections", # Q-2596
+    "crates/cs-profile/src/engine/items_ui/rows.rs::HeaderField", # Q-2596
+    "crates/cs-profile/src/engine/items_ui/rows.rs::tooltip_lines", # Q-2596
+    "crates/cs-profile/src/engine/items_ui/layouts.rs::section_bindings", # Q-2596
+    "crates/cs-profile/src/rules/tooltip.rs::signature", # Q-2596: `right` for the rule's lines
+]
+tested = [
+    "cs-profile/tests/items_ui.rs::iwn_058_q2596_sectioned_tooltip_loads_header_sections_and_row_fields", # Q-2596
+    "cs-profile/tests/items_ui.rs::iwn_058_q2596_sectioned_tooltip_refusals_name_their_keys", # Q-2596
+    "cs-profile/tests/items_ui.rs::iwn_058_q2596_profiles_without_sections_are_unchanged", # Q-2596
+    "cs-profile/tests/items_ui.rs::iwn_058_q2596_item_info_binds_section_controls_by_kind", # Q-2596
+    "cs-profile/tests/rules.rs::iwn_058_q2596_tooltip_extra_lines_align_left_centre_or_right", # Q-2596
+]
+
+[id."IWN-058A"]
+file = "2C-item-windows.md"
+# Gap: `compare` and the `compare_with` condition are in (Q-2596); the client shows no second box yet.
+status = "todo"
+implemented = [
+    "crates/cs-profile/src/engine/items_ui/mod.rs::TooltipCompare", # Q-2596
+    "crates/cs-profile/src/engine/items_ui/mod.rs::compare_key_name", # Q-2596
+    "crates/cs-profile/src/engine/items_ui/conditions.rs::kind", # Q-2596: `compare_with`
+]
+tested = [
+    "cs-profile/tests/items_ui.rs::iwn_058_q2596_sectioned_tooltip_loads_header_sections_and_row_fields", # Q-2596
+    "cs-profile/tests/items_ui.rs::iwn_058_q2596_sectioned_tooltip_refusals_name_their_keys", # Q-2596
+]
+
+[id."IWN-058B"]
+file = "2C-item-windows.md"
+# Gap: plain text mode and money items in a sectioned tooltip (Q-2596) are not drawn by the client yet.
+status = "todo"
+
 [id."IWN-060"]
 file = "2C-item-windows.md"
 implemented = ["crates/cs-client/src/items/durability.rs"]
@@ -14478,9 +14580,12 @@ implemented = [
     "crates/cs-client/src/items/npc/interaction.rs::page_wheel",
     "crates/cs-client/src/items/npc/shop.rs::show_shop_title", # Q-2284
     "crates/cs-client/src/m13/mall.rs::observe_mall",
+    "crates/cs-client/src/items/npc/shop.rs::open_page", # #242: the tooltips quote shop prices only while a shop is open
+    "crates/cs-client/src/items/tooltip/source.rs::hover_on_page", # #242: no shop cell entry once the shop has closed
 ]
 tested = [
     "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_menu_shop_and_repair",
+    "cs-client/tests/hud_core/items_acceptance.rs::iwn_062_a_shop_the_player_closes_quotes_no_buy_or_sell_price_after", # #242: no buy or sell price after the player's close
     "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_profiled_shop_paging_right_click_and_count_failures",
     "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_q2284_the_shop_shows_one_title_picture",
     "cs-client/tests/world_session/item_windows/merchants.rs::t_iwn_08_q2284_the_mall_shows_only_the_title_row_without_shops",
@@ -14587,7 +14692,10 @@ tested = [
 [id."IWN-065"]
 file = "2C-item-windows.md"
 implemented = ["crates/cs-client/src/items/npc/interaction.rs::observe_npc_items"]
-tested = ["cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_menu_shop_and_repair"]
+tested = [
+    "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_menu_shop_and_repair",
+    "cs-client/tests/hud_core/items_acceptance.rs::iwn_065_the_servers_repair_close_gives_the_bag_its_item_tooltips", # #242: a server close of repair mode restores the item tooltips
+]
 
 [id."IWN-070"]
 file = "2C-item-windows.md"
@@ -14668,6 +14776,19 @@ tested = [
     # Q-2495: bound as an optional button; asks the amount, sends `MoneyMove` and is disabled with `btn_gold`.
     "cs-profile::engine::items_ui::layouts::tests::iwn_083_q2495_the_trade_window_binds_an_optional_second_coin_button",
     "cs-client/tests/world_session/trade.rs::iwn_083_q2495_the_second_coin_button_is_the_coin_button",
+]
+
+[id."IWN-083A"]
+file = "2C-item-windows.md"
+# Gap: `iwn.trade.log` and its list binding are in (Q-2597); the client writes no lines yet.
+status = "todo"
+implemented = [
+    "crates/cs-profile/src/engine/items_ui/mod.rs::TradeLog", # Q-2597
+    "crates/cs-profile/src/engine/items_ui/layouts.rs::expected_kind", # Q-2597
+]
+tested = [
+    "cs-profile/tests/items_ui.rs::iwn_083a_q2597_trade_log_loads_and_refuses_a_bad_path", # Q-2597
+    "cs-profile/tests/items_ui.rs::iwn_083a_q2597_trade_binds_the_log_list_as_a_required_list", # Q-2597
 ]
 
 [id."IWN-084"]
@@ -16115,10 +16236,12 @@ file = "2E-npc-quest-party.md"
 implemented = [
     "crates/cs-client/src/m10/runtime/quests.rs::refresh_nqp_markers",
     "crates/cs-profile/src/engine/ui_bindings/foundation.rs",
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_class_line", # #241: the class's line from `classes` wherever the content holds it
+    "crates/cs-client/src/front/roles.rs::held_table", # #241: a creation table is read from the profile when `content.tables` lacks it
 ]
-source = "auto"
 tested = [
     "cs-client::front::nqp_runtime::quests::tests::t_nqp_06_available_markers_respect_zero_experience_level",
+    "cs-client/tests/world_session/m10/audit.rs::nqp_048_the_guide_lists_a_quest_for_the_class_line_from_a_packaged_classes_table", # #241: a quest for the line of a packaged class is one the player may start
 ]
 
 
@@ -16146,6 +16269,7 @@ tested = [
     "cs-client::front::nqp_runtime::quests::journal::tests::nqp_048_journal_row_template_stays_hidden",
     "cs-client::front::nqp_runtime::quests::journal::tests::nqp_048_row_template_is_the_quest_tabs_own_text",
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_06_guide_search_without_hits_after_hits_shows_nothing_stale",
+    "cs-client/tests/world_session/m10/audit.rs::nqp_048_the_guide_lists_a_quest_for_the_class_line_from_a_packaged_classes_table", # #241: the guide lists it with `classes` from the package
     "cs-client::front::nqp_runtime::quests::journal::tests::q1807_quest_rows_step_26_px_with_heading_button_indent_and_track_box", # Q-1807
     "cs-client::front::nqp_runtime::quests::journal::tests::q1807_heading_button_is_the_expanded_picture_else_role_1", # Q-1807
     "cs-client::front::nqp_runtime::quests::journal::tests::q1807_track_box_click_tracks_and_double_click_opens_the_viewer", # Q-1807
@@ -16324,8 +16448,12 @@ implemented = [
     "crates/cs-client/src/m10/npc/party/runtime.rs::receive_party_invite",
     "crates/cs-client/src/m10/npc/party/runtime.rs::party_for_zone",
     "crates/cs-client/src/m10/npc/party/runtime.rs::party_box_answer",
+    "crates/cs-client/src/m10/npc/party/runtime.rs::party_question", # #241: `{class}` from `classes` wherever the content holds it
 ]
-tested = ["cs-client/tests/world_session/m10/party.rs::t_nqp_party_01_07_invitation_roster_target_loot_chat_and_leave"]
+tested = [
+    "cs-client/tests/world_session/m10/party.rs::t_nqp_party_01_07_invitation_roster_target_loot_chat_and_leave",
+    "cs-client/tests/world_session/m10/party.rs::nqp_065_the_invitation_names_the_class_from_a_packaged_classes_table", # #241: the class name with `classes` from the package
+]
 
 [id."NQP-066"]
 file = "2E-npc-quest-party.md"
@@ -16417,6 +16545,7 @@ tested = [
     "cs-client/tests/world_session/m10/party.rs::t_nqp_08_kind_and_zone_filters_columns_and_auto_entry_interval_and_stops",
     "cs-client/tests/world_session/m10/party.rs::t_nqp_071_q2496_class_icon_size_is_the_row_height_less_the_trim", # Q-2496: the icon size is the row's height less the trim
     "cs-client/tests/world_session/m10/party.rs::nqs_080_a_class_fits_the_board_group_that_lists_its_line", # #233: the seeker's icon is the group listing its class's line
+    "cs-client/tests/world_session/m10/party.rs::nqs_080_a_packaged_classes_table_gives_class_110_the_icon_of_its_lines_group", # #241: the same with `classes` from the package
     "cs-profile::engine::c6_client::profile::quests_party::tests::nqp_071_q2496_class_icon_trim_loads_within_its_limits", # Q-2496: nqp.board.class_icon_trim
 ]
 
@@ -23203,8 +23332,17 @@ tested = ["cs-server::nqs_071_default_rule_awards_nothing", "cs-server::nqs_071_
 
 [id."NQS-080"]
 file = "48-npc-quest-party-server.md"
-implemented = ["crates/cs-server/src/world/party/board.rs::register", "crates/cs-server/src/world/party/board.rs::query"]
-tested = ["cs-server::t_nqs_11_board_lifecycle_join_asks_and_adverts", "cs-server::t_nqs_11_board_paging_filters_and_entry_expiry", "cs-server::nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts"]
+implemented = [
+    "crates/cs-server/src/world/party/board.rs::register",
+    "crates/cs-server/src/world/party/board.rs::query",
+    "crates/cs-client/src/m10/npc/party_board/runtime.rs::board_groups", # #241: a class's line from `classes` wherever the content holds it
+]
+tested = [
+    "cs-server::t_nqs_11_board_lifecycle_join_asks_and_adverts",
+    "cs-server::t_nqs_11_board_paging_filters_and_entry_expiry",
+    "cs-server::nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts",
+    "cs-client/tests/world_session/m10/party.rs::nqs_080_a_packaged_classes_table_gives_class_110_the_icon_of_its_lines_group", # #241: class 110's icon is its line's group with `classes` from the package
+]
 
 [id."NQS-081"]
 file = "48-npc-quest-party-server.md"

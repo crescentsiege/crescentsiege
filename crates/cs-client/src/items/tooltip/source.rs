@@ -58,7 +58,6 @@ pub(super) struct Sources {
     partner_offer: Vec<TradeEntry>,
     loot: Vec<LootEntry>,
     money_loot: u64,
-    repair: Option<u16>,
     inventory_received: bool,
 }
 
@@ -165,14 +164,10 @@ impl Sources {
                         .unwrap_or_default(),
                     lifetime: grant.map_or(0, |grant| grant.lifetime),
                 });
-                self.repair = None;
             }
-            ServerMessage::RepairOpen { price_percent, .. } => {
-                self.repair = Some(*price_percent);
-                self.shop = None;
-            }
+            // IWN-027: repair mode is the inventory's alone (`Inventory::repair_percent`); here it only ends the shop.
+            ServerMessage::RepairOpen { .. } => self.shop = None,
             ServerMessage::NpcWindowClose { window, .. } => match window {
-                NpcWindow::Repair => self.repair = None,
                 NpcWindow::Shop => self.shop = None,
                 NpcWindow::Storage => {
                     self.storage = None;
@@ -323,8 +318,9 @@ fn area_id(value: Column<'_>) -> Option<u8> {
 /// The pages the paged item windows show this frame, so a hovered cell names the entry its window draws there.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Pages {
-    /// The shop window's page (IWN-062).
-    pub shop: u8,
+    /// The open shop window's page (IWN-062); none while no shop is open, as the shop window holds it, so the shop's
+    /// quotes end with any close of the shop, the player's own included.
+    pub shop: Option<u8>,
     /// The open storage window's page (IWN-070); none while no storage is open.
     pub storage: Option<PageView>,
 }
@@ -454,7 +450,7 @@ impl<'a> View<'a> {
                 } else {
                     &cell.area
                 };
-                self.carried_item(name, area, index, cell.role)
+                self.carried_item(name, area, index, cell.role, pages)
             }
             CellRole::Storage => {
                 // IWN-070: the cell shows the storage place of the current page, as the storage window maps it.
@@ -487,11 +483,12 @@ impl<'a> View<'a> {
                 _ => None,
             },
             CellRole::Shop => {
+                let page = pages.shop?;
                 let shop = self.sources.shop.as_ref()?;
                 let entry = shop
                     .entries
                     .iter()
-                    .find(|entry| entry.page == pages.shop && u16::from(entry.place) == index)?;
+                    .find(|entry| entry.page == page && u16::from(entry.place) == index)?;
                 let item = shop.granted.get(&(entry.page, entry.place)).map_or_else(
                     || self.data.listing(entry.item, Some(1)),
                     |inst| self.data.item(inst),
@@ -516,7 +513,14 @@ impl<'a> View<'a> {
         Some(hovered)
     }
 
-    fn carried_item(&self, window: &str, area: &str, index: u16, role: CellRole) -> Option<Hovered<'a>> {
+    fn carried_item(
+        &self,
+        window: &str,
+        area: &str,
+        index: u16,
+        role: CellRole,
+        pages: Pages,
+    ) -> Option<Hovered<'a>> {
         let area = if area.is_empty() && role == CellRole::Copy {
             self.data.bag_area()
         } else {
@@ -534,13 +538,15 @@ impl<'a> View<'a> {
         let mut hovered = Hovered::new(kind, item);
         hovered.pos = Some(pos);
         hovered.worn = role == CellRole::Inv && self.data.worn_area() == Some(area);
+        // IWN-027: the repair tooltip shows only while the inventory is in repair mode.
         if kind == Kind::Inventory
-            && let Some(percent) = self.sources.repair
+            && let Some(percent) = self.inventory.repair_percent()
         {
             hovered.repair = Some(self.data.repair_allowed(pos));
             hovered.fields.price_percent = Some(percent);
         }
         if kind == Kind::ShopSell
+            && pages.shop.is_some()
             && let Some(shop) = &self.sources.shop
         {
             hovered.fields.shop = Some(shop.id);

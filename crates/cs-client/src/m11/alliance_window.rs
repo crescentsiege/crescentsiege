@@ -10,7 +10,6 @@ use cs_profile::engine::ui_bindings::social::{
 use cs_ui::{
     NodeId, UiEvent, UiFrame,
     controls::ControlState,
-    tree::ButtonVisual,
     windows::{WindowId, WindowManager},
 };
 
@@ -366,18 +365,13 @@ impl FrontRuntime {
         }
     }
 
-    /// A button's checked state and its look together: the hover pass (UIS-030) and a hide draw a checked button
-    /// pressed.
+    /// A button's checked state, whose look comes with it (UIS-030A, #234): a checked button draws pressed, also under
+    /// the hover pass (UIS-030) and after a hide; a cleared one under the pointer keeps its hover.
     fn alliance_pressed(&mut self, path: &str, pressed: bool) {
         if let Some(id) = self.clan_node(ALLIANCE_WINDOW, path)
             && let Some(node) = self.clan_tree(ALLIANCE_WINDOW).and_then(|tree| tree.node_mut(id))
         {
             node.set_checked(pressed);
-            node.button_visual = if pressed {
-                ButtonVisual::Pressed
-            } else {
-                ButtonVisual::Normal
-            };
         }
     }
 

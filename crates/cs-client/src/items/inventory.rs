@@ -225,17 +225,41 @@ impl Inventory {
         Vec::new()
     }
 
+    /// IWN-027: the price percent of the repair mode while it is on. The mode is held here alone; the item tooltips
+    /// read it, so every end of the mode (`btn_close`, Escape, the window hidden, a server close, a zone change or a
+    /// trade) gives the items their own tooltips again.
+    pub(crate) fn repair_percent(&self) -> Option<u16> {
+        self.repair.as_ref().map(|repair| repair.percent)
+    }
+
+    /// IWN-027, IWN-065: repair mode ended from outside the window (a server close, a zone change, a trade): the
+    /// window closes and nothing is sent.
     pub(crate) fn end_repair(&mut self, core: &mut Core, ui: &mut WindowManager, windows: &Windows) {
-        if self.repair.take().is_none() {
+        if self.repair.is_none() {
             return;
         }
-        self.repair_press = None;
         if let Some(id) = windows.id(NAME) {
             core.cancel_window(ui, id);
             ui.hide(id);
         }
+        self.finish_repair(ui, windows, false);
+    }
+
+    /// IWN-027: the one end of repair mode, every other path goes through. The mode, its pressed item and
+    /// `repair_tip` go; with `send` the close the player's own end sends, `NpcWindowClose { repair }`. Whether the
+    /// window stays is the caller's.
+    fn finish_repair(&mut self, ui: &mut WindowManager, windows: &Windows, send: bool) -> Vec<Effect> {
+        self.repair_press = None;
+        let Some(repair) = self.repair.take() else {
+            return Vec::new();
+        };
         if let Some(tip) = windows.id("repair_tip") {
             ui.hide(tip);
+        }
+        if send {
+            vec![Effect::Send(close_repair(repair.npc))]
+        } else {
+            Vec::new()
         }
     }
 
@@ -250,6 +274,7 @@ impl Inventory {
         let Some(id) = windows.id(NAME) else {
             return Vec::new();
         };
+        let mut effects = Vec::new();
         match message {
             ServerMessage::RepairOpen { npc, price_percent } => {
                 let effects = self.cancel(core, ui);
@@ -269,13 +294,25 @@ impl Inventory {
             } if self.repair.as_ref().is_some_and(|repair| repair.npc == *npc) => {
                 self.end_repair(core, ui, windows);
             }
+            // IWN-027 (Q-2593): opening a shop, storage or a trade ends repair mode as `btn_close` does. The window
+            // itself is left to the opening: hidden where the opened window takes its place (UIS-023, IWN-020), kept
+            // beside it as the plain inventory where `iwn.inventory.with_windows` names it.
+            ServerMessage::ShopOpen { .. }
+            | ServerMessage::StorageOpen { .. }
+            | ServerMessage::TradeState {
+                state: TradePhase::Open,
+                ..
+            } if self.repair.is_some() => {
+                core.cancel_window(ui, id);
+                effects = self.finish_repair(ui, windows, true);
+            }
             _ => {}
         }
         self.settle_parked(core);
         if self.pending.is_some() && !self.holds_icon(core) {
-            return self.cancel(core, ui);
+            effects.extend(self.cancel(core, ui));
         }
-        Vec::new()
+        effects
     }
 
     pub fn before_input(
@@ -338,9 +375,7 @@ impl Inventory {
             self.extra = false;
             self.sync_region(ui, windows, id);
             let mut effects = self.cancel(core, ui);
-            if let Some(repair) = self.repair.take() {
-                effects.push(Effect::Send(close_repair(repair.npc)));
-            }
+            effects.extend(self.finish_repair(ui, windows, true));
             return effects;
         }
         self.settle_parked(core);
@@ -666,10 +701,7 @@ impl Inventory {
         self.extra = false;
         self.sync_region(ui, windows, id);
         ui.hide(id);
-        self.repair_press = None;
-        self.repair
-            .take()
-            .map_or_else(Vec::new, |repair| vec![Effect::Send(close_repair(repair.npc))])
+        self.finish_repair(ui, windows, true)
     }
 
     pub fn input(

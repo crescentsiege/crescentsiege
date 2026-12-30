@@ -328,14 +328,9 @@ impl FrontRuntime {
                     .and_then(|node| tree.node_mut(node))
                 {
                     // HLP-012, NQP-048: the shown tab's button is checked, so it stays down whatever passes over it,
-                    // and every other one is released, a toggle the player pressed earlier included.
-                    let down = active.is_some_and(|active| active.name == tab.name);
-                    node.set_checked(down);
-                    node.button_visual = if down {
-                        cs_ui::tree::ButtonVisual::Pressed
-                    } else {
-                        cs_ui::tree::ButtonVisual::Normal
-                    };
+                    // and every other one is released, a toggle the player pressed earlier included. UIS-030A (#234):
+                    // the look comes with the checked state, so a released tab under the pointer keeps its hover.
+                    node.set_checked(active.is_some_and(|active| active.name == tab.name));
                 }
             }
         }
@@ -1391,6 +1386,63 @@ mod tests {
             .text
             .clone();
         assert_eq!(text.as_deref(), Some("Welcome, Player of Fixtures."));
+    }
+
+    /// UIS-030A (#234), HLP-012: the shown tab's button (a toggle, as a layout may author it) is checked and drawn
+    /// pressed and the other cleared; a cleared one under the pointer draws hover, also when the tabs are drawn again
+    /// with the pointer still on it; the other tab shown, the pressed look moves to it.
+    #[test]
+    fn uis_030a_234_journal_tabs_take_their_look_from_the_checked_state() {
+        use cs_ui::{UiBehaviour, controls::ControlState, tree::ButtonVisual};
+        let tab = |id: &str, rect: &str| {
+            format!("[[root.children]]\nid='{id}'\nkind='button'\nmode='toggle'\nrect={rect}\n")
+        };
+        let layout = format!(
+            "{}{}",
+            tab("btn_tab_quests", "[0,0,60,20]"),
+            tab("btn_tab_story", "[70,0,130,20]")
+        );
+        let (mut front, _) = super::super::super::helper_tests::front_with(
+            "",
+            "[nqp.helper]\ntabs=[{tab='quests',groups=[]},{tab='story',groups=[]}]",
+            &[],
+            &[(JOURNAL, layout.as_str())],
+            "",
+        );
+        let window = front.ui.windows.create(JOURNAL, 1).unwrap();
+        front.ui.windows.show(window, false);
+        front.nqp.quests.journal = Some(window);
+        front.nqp.quests.tab = 0;
+        front.draw_nqp_tabs(true);
+        let look = |front: &FrontRuntime, path: &str| {
+            let tree = &front.ui.windows.window(window).unwrap().tree;
+            let node = tree.node(tree.find([path]).unwrap()).unwrap();
+            let checked = matches!(&node.control, ControlState::Button(button) if button.checked());
+            (node.button_visual, checked)
+        };
+        let down = (ButtonVisual::Pressed, true);
+        assert_eq!(look(&front, "btn_tab_quests"), down);
+        assert_eq!(look(&front, "btn_tab_story"), (ButtonVisual::Normal, false));
+        // The button's own pass with the pointer on the cleared tab.
+        let tree = &mut front.ui.windows.window_mut(window).unwrap().tree;
+        let story = tree.find(["btn_tab_story"]).unwrap();
+        let mut frame = UiFrame::default();
+        frame.input.cursor = Some(cs_ui::input::CursorPosition { x: 100.0, y: 10.0 });
+        front.controls.begin_frame(&frame.input, 0.0);
+        front.controls.mouse(tree, story, &frame.input, &mut frame.events);
+        let hover = (ButtonVisual::Hover, false);
+        assert_eq!(look(&front, "btn_tab_story"), hover);
+        front.draw_nqp_tabs(true);
+        assert_eq!(look(&front, "btn_tab_story"), hover, "drawn again");
+        assert_eq!(look(&front, "btn_tab_quests"), down, "drawn again");
+        front.nqp.quests.tab = 1;
+        front.draw_nqp_tabs(true);
+        assert_eq!(look(&front, "btn_tab_story"), down, "the other tab");
+        assert_eq!(
+            look(&front, "btn_tab_quests"),
+            (ButtonVisual::Normal, false),
+            "the other tab"
+        );
     }
 
     #[test] // NQP-048: `txt_default` is the quest tab's hidden text; only the rows copied from it are drawn.

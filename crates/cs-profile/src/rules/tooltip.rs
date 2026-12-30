@@ -150,7 +150,8 @@ pub(super) fn signature() -> RuleSignature {
             ),
             field("colour", integer(0, u32::MAX)),
             field("style", RuleType::String { max_len: 64 }),
-            field("align", names(&["left", "centre"])),
+            // IWN-058 (Q-2596): `right` is new, for every tooltip.
+            field("align", names(&["left", "centre", "right"])),
         ],
     };
     RuleSignature {

@@ -3155,7 +3155,7 @@ area_kinds = [{kind='bag_cells', role='inv', area=1, window='inventory'}]
         &registry,
     );
     ui.show(windows.id("inventory").unwrap(), true);
-    let inventory = Inventory::default();
+    let mut inventory = Inventory::default();
     let rules = std::sync::Arc::new(client_host(
         "return { repair_price = function(c, item, instance) return item.durability_max - instance.durability end }",
     ));
@@ -3174,10 +3174,13 @@ area_kinds = [{kind='bag_cells', role='inv', area=1, window='inventory'}]
         },
         ..Player::default()
     };
-    tooltip.observe(&ServerMessage::RepairOpen {
-        npc: 40,
-        price_percent: 50,
-    });
+    open_repair(
+        &mut tooltip,
+        &mut inventory,
+        (&windows, &mut ui),
+        &fixture,
+        &options,
+    );
     let repair_tip = windows.id("repair_tip").unwrap();
     for (case, player, expected) in [
         ("default", None, "Price -49"),
@@ -3211,6 +3214,32 @@ area_kinds = [{kind='bag_cells', role='inv', area=1, window='inventory'}]
         });
         assert_eq!(colour, Some(fixture.settings.repair_price_colour), "{case}");
     }
+}
+
+/// `RepairOpen` (40, at 50 %) as the client takes it: the inventory enters repair mode (IWN-027, IWN-064), which the
+/// tooltips read, and the tooltip sources see the message too.
+fn open_repair(
+    tooltip: &mut Tooltip,
+    inventory: &mut Inventory,
+    (windows, ui): (&Windows, &mut WindowManager),
+    fixture: &Fixture,
+    options: &Options<'_>,
+) {
+    let open = ServerMessage::RepairOpen {
+        npc: 40,
+        price_percent: 50,
+    };
+    tooltip.observe(&open);
+    let player = crate::items::core::Player::default();
+    let data = item_data(fixture, &player, options);
+    inventory.observe(
+        &mut crate::items::core::Core::default(),
+        ui,
+        windows,
+        &data,
+        &open,
+    );
+    assert_eq!(inventory.repair_percent(), Some(50));
 }
 
 /// Prices the fixture's item at 600 with a durability maximum of 100.
@@ -3304,7 +3333,7 @@ lines = [{text='{name}', style='title'}, {when='ctx = shop_sell', text='Sell {se
         1,
         &registry,
     );
-    let inventory = Inventory::default();
+    let mut inventory = Inventory::default();
     let rules = std::sync::Arc::new(client_host(
         r#"
         return {
@@ -3375,6 +3404,11 @@ lines = [{text='{name}', style='title'}, {when='ctx = shop_sell', text='Sell {se
             (20., 20.),
             None,
             Drawn {
+                // IWN-062: the shop window holds the open shop, on its first page.
+                pages: source::Pages {
+                    shop: Some(0),
+                    ..source::Pages::default()
+                },
                 prices: data.as_ref().map(|data| Prices { data, copy: &copy }),
                 ..Drawn::default()
             },
@@ -3384,10 +3418,13 @@ lines = [{text='{name}', style='title'}, {when='ctx = shop_sell', text='Sell {se
     }
 
     shown(&mut ui, "inventory");
-    tooltip.observe(&ServerMessage::RepairOpen {
-        npc: 40,
-        price_percent: 50,
-    });
+    open_repair(
+        &mut tooltip,
+        &mut inventory,
+        (&windows, &mut ui),
+        &fixture,
+        &options,
+    );
     let repair_tip = windows.id("repair_tip").unwrap();
     for (case, player, expected) in [
         ("scripted", Some(&scripted), "Price 300"),

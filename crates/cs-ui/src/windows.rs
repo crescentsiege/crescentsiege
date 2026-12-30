@@ -294,9 +294,21 @@ impl UiWindow {
             )
     }
 
-    fn claims_pointer(&self, point: CursorPosition) -> bool {
+    /// UIS-020's hit test (Q-2594): whether `point` is the window's for the mouse. A window made of parts (`hits`,
+    /// HUD-031A) holds it only over a shown part, never by its whole rectangle, and a shown `pass_through` control
+    /// does not count. Every behaviour that asks which window is under the cursor uses this test, through
+    /// [WindowManager::window_at] or, for one window, [Self::holds_cursor].
+    #[must_use]
+    pub fn claims_pointer(&self, point: CursorPosition) -> bool {
         self.pointer.popup.is_some_and(|id| self.hit_control(id, point))
             || self.hit_window(point) && !self.passes_through(point)
+    }
+
+    /// UIS-020 (Q-2594): whether the mouse walk would stop at this window for `point`: it takes input, its pointer is
+    /// not suspended and [Self::claims_pointer] holds.
+    #[must_use]
+    pub fn holds_cursor(&self, point: CursorPosition) -> bool {
+        self.accepts_input() && !self.tree.pointer_suspended && self.claims_pointer(point)
     }
 
     /// Whether `point` is over a shown `pass_through` control.
@@ -490,6 +502,26 @@ impl WindowManager {
             let window = self.instances.get(&id)?;
             window.visible.then_some((id, window))
         })
+    }
+
+    /// UIS-020 (Q-2594): the shown windows that hold `point`, front to back, by the mouse walk's own test
+    /// ([UiWindow::holds_cursor]). The routing notes these as the windows holding the cursor each frame.
+    pub fn windows_at(&self, point: CursorPosition) -> impl Iterator<Item = (WindowId, &UiWindow)> {
+        self.visible()
+            .filter(move |&(_, window)| window.holds_cursor(point))
+    }
+
+    /// UIS-020 (Q-2594): the front-most window under `point` that `eligible` accepts, by the mouse walk's order and
+    /// hit test: a drop, a pick-up, a right press, a slot's tooltip and a press in the world all find their window
+    /// here. A window made of parts holds `point` only over a shown part, so the window behind it gets the rest.
+    pub fn window_at(
+        &self,
+        point: CursorPosition,
+        mut eligible: impl FnMut(&UiWindow) -> bool,
+    ) -> Option<WindowId> {
+        self.windows_at(point)
+            .find(|&(_, window)| eligible(window))
+            .map(|(id, _)| id)
     }
 
     pub fn drain_events(&mut self) -> impl Iterator<Item = UiEvent> + '_ {
@@ -2212,15 +2244,10 @@ impl WindowManager {
     /// Notes the frame's cursor, once per frame before any mouse pass, and returns the windows that held the last one.
     pub(crate) fn sample_cursor(&mut self, cursor: Option<CursorPosition>) -> HashSet<WindowId> {
         self.previous_cursor = std::mem::replace(&mut self.sampled_cursor, cursor);
-        let current = self
-            .visible()
-            .filter_map(|(id, window)| {
-                (window.accepts_input()
-                    && !window.tree.pointer_suspended
-                    && cursor.is_some_and(|point| window.claims_pointer(point)))
-                .then_some(id)
-            })
-            .collect();
+        // UIS-020 (Q-2594): the same walk and test every behaviour asking for the window under the cursor uses.
+        let current: HashSet<WindowId> = cursor
+            .map(|point| self.windows_at(point).map(|(id, _)| id).collect())
+            .unwrap_or_default();
         std::mem::replace(&mut self.cursor_windows, current)
     }
 
@@ -3053,6 +3080,98 @@ styles = ['never_focus']
         // Without handles the drag rectangle works as before, `drag_area` or not.
         let plain = WindowPointer::default();
         assert_eq!(drag(&mut windows, plain, false, strip), [30, 20]);
+    }
+
+    // UIS-020 (Q-2594), HUD-031A: `window_at` walks the windows front to back with the routing's own test. A bar made
+    // of parts raised over a key bar holds a point only over a shown part: the key bar gets the gaps, a hidden part
+    // and a part the pointer passes through, and nothing gets the bar's gap outside the key bar. A press on a shown
+    // part is the bar's, one in a gap the key bar's, and the routing notes the same windows as holding the cursor.
+    #[test]
+    fn uis_020_q2594_window_at_finds_the_window_by_the_routing_walk_and_hit_test() {
+        let registry = registry::read(
+            b"[keys]\nlayout = 'ui/keys.cslayout'\nplace = 'file'\n\
+              [bar]\nlayout = 'ui/bar.cslayout'\nplace = 'file'",
+        )
+        .unwrap();
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        insert_panel(&mut windows, "ui/keys.cslayout", [0, 0, 400, 40]);
+        let layout = layout::read(
+            b"format = 1\ndesign_size = [400, 200]\n[root]\nkind = 'window'\nrect = [0, 0, 400, 108]\n\
+              [[root.children]]\nkind = 'window'\nid = 'base'\nrect = [0, 60, 400, 108]\n\
+              [[root.children]]\nkind = 'window'\nid = 'part'\nrect = [300, 0, 400, 40]\n\
+              [[root.children]]\nkind = 'window'\nid = 'gone'\nrect = [100, 0, 200, 40]\n\
+              [[root.children]]\nkind = 'window'\nid = 'glass'\nrect = [0, 0, 60, 40]",
+        )
+        .unwrap();
+        let encoded = layout::write(&layout).unwrap();
+        windows.insert_layout(
+            "ui/bar.cslayout".into(),
+            layout::read(encoded.as_bytes()).unwrap(),
+        );
+        let keys = windows.create("keys", 0).unwrap();
+        let bar = windows.create("bar", 0).unwrap();
+        assert!(windows.show(keys, true));
+        assert!(windows.show(bar, true));
+        let tree = &windows.window(bar).unwrap().tree;
+        let [base, part, gone, glass] = ["base", "part", "gone", "glass"].map(|id| tree.find([id]).unwrap());
+        windows.window_mut(bar).unwrap().tree.set_hidden(gone, true);
+        windows.set_window_pointer(
+            bar,
+            WindowPointer {
+                hits: vec![base, part, gone, glass],
+                pass_through: vec![glass],
+                ..WindowPointer::default()
+            },
+        );
+        assert_eq!(
+            windows.visible().map(|(id, _)| id).collect::<Vec<_>>(),
+            [bar, keys]
+        );
+        let at = |x, y| CursorPosition { x, y };
+        for (point, expected, what) in [
+            (at(350.0, 20.0), Some(bar), "a shown part"),
+            (at(200.0, 80.0), Some(bar), "the strip below the key bar"),
+            (at(250.0, 20.0), Some(keys), "a gap"),
+            (at(150.0, 20.0), Some(keys), "a hidden part"),
+            (at(30.0, 20.0), Some(keys), "a part the pointer passes through"),
+            (at(250.0, 50.0), None, "the bar's gap outside the key bar"),
+        ] {
+            assert_eq!(windows.window_at(point, |_| true), expected, "{what}");
+            windows.sample_cursor(Some(point));
+            let walked: HashSet<_> = windows.windows_at(point).map(|(id, _)| id).collect();
+            assert_eq!(windows.cursor_windows, walked, "{what}");
+            assert_eq!(walked.contains(&bar), expected == Some(bar), "{what}");
+        }
+        assert_eq!(
+            windows.window_at(at(350.0, 20.0), |window| window.name() == "keys"),
+            Some(keys),
+            "a window `eligible` turns down is passed over"
+        );
+
+        let press = |windows: &mut WindowManager, point: CursorPosition| {
+            let previous = windows.sample_cursor(Some(point));
+            let input = UiInput {
+                cursor: Some(point),
+                left: MouseButtonState {
+                    press: true,
+                    held: true,
+                    ..MouseButtonState::default()
+                },
+                ..UiInput::default()
+            };
+            let taken = windows.mouse(&input, &previous, &mut (), &mut Vec::new());
+            (taken, windows.focused())
+        };
+        assert_eq!(
+            press(&mut windows, at(350.0, 20.0)),
+            (true, Some(bar)),
+            "the part takes its press"
+        );
+        assert_eq!(
+            press(&mut windows, at(250.0, 20.0)),
+            (true, Some(keys)),
+            "the gap's press is the key bar's"
+        );
     }
 
     // NQP-025 (Q-2460): with `hits` and `drag_area` the layout's drag rectangle is the window's beside the shown hits,

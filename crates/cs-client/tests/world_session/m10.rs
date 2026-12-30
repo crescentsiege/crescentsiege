@@ -1870,6 +1870,23 @@ fn add_quest_table(content: &mut cs_client::front::roles::FrontContent, name: &s
     );
 }
 
+/// Compiles `rows` as the engine table `name` into `source` at its package path, as a release ships it, so the
+/// content loader places it: a creation table (`classes`) stays with the profile, out of `content.tables`.
+fn add_package_table(source: &mut cs_profile::MemorySource, name: &str, rows: &str) {
+    use cs_formats::table::{KeyRef, Lookup, source as table_source};
+    let engine = cs_profile::engine::engine_tables().unwrap();
+    let schema = engine.get(name).unwrap();
+    let compiled = table_source::compile_with_schema(
+        schema,
+        &format!("tables/{name}.toml"),
+        rows.as_bytes(),
+        &|_: &str, _: KeyRef<'_>| Lookup::Found,
+        &Default::default(),
+    )
+    .unwrap();
+    source.insert(cs_profile::compiled_table_id(name), compiled.bytes);
+}
+
 fn progress_layout() -> &'static str {
     r#"
 [[root.children]]

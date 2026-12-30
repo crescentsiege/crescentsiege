@@ -5,7 +5,6 @@ use cs_ui::{
     NodeId, UiEvent, UiFrame,
     controls::{ControlState, list::Row},
     text::TextMetrics,
-    tree::ButtonVisual,
     windows::WindowManager,
 };
 
@@ -177,21 +176,22 @@ impl FrontRuntime {
         let selected = self.clan.page.is_some();
         let Some(ids) = self.clan_tab_ids() else { return };
         if let Some(tree) = self.clan_tree("status") {
+            // UIS-030A (#234): the look goes with the checked state (UIS-030's own rule keeps hover, a held press and
+            // the disabled picture), so a tab authored as a toggle that a click flipped draws as the selection is. With
+            // a second button the shown one of the pair is the selection and neither stays checked; without one the
+            // shown tab is checked while selected, and the hidden one never.
             for (alt, (idle, active)) in [false, true].into_iter().zip(ids) {
                 if let Some(id) = idle {
                     tree.set_hidden(id, alternate != alt || selected && active.is_some());
                     if let Some(button) = tree.node_mut(id) {
-                        let pressed = selected && active.is_none();
-                        button.set_checked(pressed);
-                        button.button_visual = if pressed {
-                            ButtonVisual::Pressed
-                        } else {
-                            ButtonVisual::Normal
-                        };
+                        button.set_checked(selected && active.is_none() && alternate == alt);
                     }
                 }
                 if let Some(id) = active {
                     tree.set_hidden(id, alternate != alt || !selected);
+                    if let Some(button) = tree.node_mut(id) {
+                        button.set_checked(false);
+                    }
                 }
             }
         }
@@ -449,13 +449,10 @@ impl FrontRuntime {
             for member in members {
                 let (duty, level, class, colour) = if member.online {
                     let duty = label(row(&self.content.tables, "clan_duties", member.duty), "label");
-                    let class = row(&self.content.tables, "classes", member.class).or_else(|| {
-                        text.profile
-                            .front_data()
-                            .creation
-                            .table("classes")?
-                            .get(u32::from(member.class))
-                    });
+                    let class = self
+                        .content
+                        .table("classes")
+                        .and_then(|classes| classes.get(u32::from(member.class)));
                     let class = label(class, "name");
                     (
                         duty.and_then(|id| text.optional_format(id, &[]))
@@ -680,11 +677,12 @@ impl FrontRuntime {
         let Some(point) = frame.input.cursor else {
             return false;
         };
-        self.ui
-            .windows
-            .visible()
-            .find(|(_, window)| window.allows_hover() && cs_ui::placement::contains(window.rect(), point))
-            .is_some_and(|(id, _)| self.clan_window(window) == Some(id))
+        // UIS-020 (Q-2594): the window under the cursor by the mouse walk's own test, so a window in front of the
+        // page that holds the cursor (a shown part of a bar made of parts) keeps the hover from it.
+        let ui = &self.ui.windows;
+        ui.window_at(point, |_| true)
+            .filter(|&id| ui.window(id).is_some_and(cs_ui::windows::UiWindow::allows_hover))
+            .is_some_and(|id| self.clan_window(window) == Some(id))
     }
 
     pub(super) fn clan_members_request(&mut self, button: bool) {

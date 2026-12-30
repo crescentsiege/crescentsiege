@@ -1,6 +1,6 @@
 //! Clan point dialogs, donation confirmation and chief transfer.
 
-use cs_ui::{UiEvent, controls::list::Row, tree::ButtonVisual};
+use cs_ui::{UiEvent, controls::list::Row};
 
 use super::*;
 use crate::session::social::ClanDonation;
@@ -65,17 +65,14 @@ impl FrontRuntime {
         self.clan_pressed("clan_points_method", "btn_confirm", false, method.is_none());
     }
 
+    /// A button's checked state and whether it is disabled. UIS-030A (#234): the look comes with the checked state, so
+    /// a cleared button under the pointer keeps its hover; a disabled one draws its disabled picture (UIS-030).
     fn clan_pressed(&mut self, window: &str, control: &str, selected: bool, disabled: bool) {
         if let Some(id) = self.clan_node(window, control)
             && let Some(node) = self.clan_tree(window).and_then(|tree| tree.node_mut(id))
         {
             node.disabled = disabled;
             node.set_checked(selected);
-            node.button_visual = if selected {
-                ButtonVisual::Pressed
-            } else {
-                ButtonVisual::Normal
-            };
         }
     }
 

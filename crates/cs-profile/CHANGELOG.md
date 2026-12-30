@@ -4,6 +4,27 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `tooltip.sections` (optional, unset by default) in `profile/ui/items.toml`: `item_info` drawn as a header and up to 8
+  sections (IWN-058, Q-2596). Fields: `header = { heading, name, grade, kind, durability, durability_bar, icon }` (each an
+  optional control path), `lines` (1 to 40 control paths), `bars` (up to 8 image paths, default none), `bar_after`
+  (up to 8 section numbers, 1 to 8, default none), `width = { narrow, wide, chars }` (required), `root_extra` and
+  `back_extra` (i32 px, default 0), `backs` (up to 8 image paths, default none), `bottom` (i32 px, default 3) and
+  `compare = { key, heading }` (optional; `key` an INP-031 key code or modifier name, any case, default `ctrl`;
+  `heading` a string ID; IWN-058A). Paths must be valid, and none repeated within `lines`, `bars` or `backs`. With it
+  set, `item_info` binds the header texts, `durability_bar` (a progress control), `icon`, `lines` (texts), `bars` and
+  `backs` (images) as required paths from the layout root, `mins` becomes optional and `string_0` to `string_39` are
+  no longer looked up. `tooltip.lines` rows take `to` (`heading`, `name`, `grade`, `kind` or `durability`), `section`
+  (1 to 8; required on a row without `to`, `extras` rows too, while `tooltip.sections` is set) and `wrap` (bool,
+  default false); every item tooltip row, and `tooltip_extra`'s returned lines, take the alignment `right`. Rows
+  take the condition `compare_with` (IWN-058A). Unset, nothing changes. New `items_ui::TooltipSections`,
+  `TooltipHeader`, `TooltipWidth`, `TooltipCompare`, `SectionControl`, `HeaderField`, `TOOLTIP_SECTIONS`,
+  `TOOLTIP_SECTION_LINES`, `TOOLTIP_SECTION_COUNT`, `COMPARE_KEY` and `compare_key_name`; new variant
+  `Align::Right`; new fields `TooltipLine::to`, `::section` and `::wrap`. Breaking: code that builds `TooltipLine`
+  with a struct literal must set the new fields, and an exhaustive `match` on `Align` needs the new variant.
+- `iwn.trade.log = { list, text }` (optional, unset by default) in `profile/ui/items.toml`: the `trade` window's list
+  of what the partner put in (IWN-083A, Q-2597). `list` is a control path, refused when invalid; `text` a string ID
+  whose text has `{item}`. Set, `trade` binds `list` as a required list control. Unset, nothing changes. New
+  `items_ui::TradeLog` and `items_ui::TRADE_LOG`.
 - `hud.windows.<window>.rows.<list>` in `profile/hud.toml` takes `below` (optional control path, default none): a
   control of the window that follows the rows, moved with all it holds to the left and the bottom of the last shown
   row on every fill, to row 0's top with no row shown (UIS-035A, Q-2578). An empty path is none; an invalid one is

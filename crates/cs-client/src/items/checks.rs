@@ -100,10 +100,7 @@ impl Data<'_> {
     }
 
     fn table_key(&self, table: &str, id: u16) -> Option<&str> {
-        let table = self
-            .tables
-            .get(table)
-            .or_else(|| self.profile.front_data().creation.table(table))?;
+        let table = crate::front::roles::held_table(self.tables, self.profile, table)?;
         match table.get(u32::from(id))?.get("key")? {
             Column::Str(key) => Some(key),
             _ => None,

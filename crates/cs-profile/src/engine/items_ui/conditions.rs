@@ -74,7 +74,11 @@ impl Fields<'_> {
         match (scope, name) {
             (Scope::RightClick, "area") | (Scope::Equip, "slot") => return Some(Number),
             (Scope::Equip, "player.mark.disarmed") => return Some(Bool),
-            (Scope::Equip, "requirement_failed") | (Scope::RightClick, "worn" | "holds_character") => {
+            // IWN-058A (Q-2596): `compare_with`, true when a worn item to compare with exists and the hovered one is
+            // not worn.
+            (Scope::Equip, "requirement_failed")
+            | (Scope::RightClick, "worn" | "holds_character")
+            | (Scope::Tooltip, "compare_with") => {
                 return Some(Bool);
             }
             (

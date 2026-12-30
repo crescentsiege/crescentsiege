@@ -67,7 +67,10 @@ enumeration!(CountDisplay { Count = "count", Durability = "durability", None = "
 enumeration!(ClickAction {
     Hotkey = "hotkey", Equip = "equip", Unequip = "unequip", Use = "use", SealInfo = "seal_info", None = "none",
 });
-enumeration!(Align { Centre = "centre", Left = "left" });
+// IWN-058 (Q-2596): `right` is new, for every tooltip.
+enumeration!(Align { Centre = "centre", Left = "left", Right = "right" });
+// IWN-058 (Q-2596): the header control a `tooltip.lines` row with `to` writes its text and colour into.
+enumeration!(HeaderField { Heading = "heading", Name = "name", Grade = "grade", Kind = "kind", Durability = "durability" });
 // IWN-088 (Q-2021): where a service's `confirm` box goes: the shared box centred on the screen (UIS-051), or a box of
 // the service window's own, centred on it and moving with it.
 enumeration!(ConfirmAt { Screen = "screen", Window = "window" });
@@ -228,6 +231,12 @@ row!(TooltipLine {
     #[serde(default)] part: String,
     // IWN-051 (Q-2019): adds no line; other rules' rows (seal, familiar) go here.
     #[serde(default)] extras: bool,
+    // IWN-058 (Q-2596): with `tooltip.sections`, the header control this row writes into instead of a line.
+    #[serde(default)] to: Option<HeaderField>,
+    // IWN-058 (Q-2596): with `tooltip.sections`, the section (1 to 8) of a row without `to`.
+    #[serde(default)] section: Option<u8>,
+    // IWN-058 (Q-2596): with `tooltip.sections`, the text breaks at words to the box's width.
+    #[serde(default)] wrap: bool,
 });
 row!(TooltipStyle {
     size: f32,
@@ -521,26 +530,43 @@ fn services() -> V {
     )
 }
 
-pub(in crate::engine) fn tooltip_line() -> V {
-    record(
-        &[],
-        &[
-            ("when", CONDITION),
-            ("text", TEXT),
-            ("colours", colours()),
-            ("style", symbol(64)),
-            ("align", Align::schema()),
-            ("split", V::Bool),
-            ("rule", V::Bool),
-            ("tail", V::Bool),
-            ("part", V::string(32)),
-            ("extras", V::Bool),
-        ],
-    )
+/// IWN-051's row fields, shared by every list of item tooltip rows.
+fn tooltip_line_fields() -> Vec<(&'static str, V)> {
+    vec![
+        ("when", CONDITION),
+        ("text", TEXT),
+        ("colours", colours()),
+        ("style", symbol(64)),
+        ("align", Align::schema()),
+        ("split", V::Bool),
+        ("rule", V::Bool),
+        ("tail", V::Bool),
+        ("part", V::string(32)),
+        ("extras", V::Bool),
+    ]
 }
 
+pub(in crate::engine) fn tooltip_line() -> V {
+    record(&[], &tooltip_line_fields())
+}
+
+/// IWN-058 (Q-2596): the most sections a sectioned tooltip has.
+pub const TOOLTIP_SECTION_COUNT: u8 = 8;
+
+/// IWN-058 (Q-2596): a section number, 1 to 8.
+pub(super) fn section_number() -> V {
+    V::int(1, i64::from(TOOLTIP_SECTION_COUNT))
+}
+
+/// IWN-051's row with IWN-058's `to`, `section` and `wrap` (Q-2596).
 fn tooltip_lines() -> V {
-    array(tooltip_line(), 256)
+    let mut fields = tooltip_line_fields();
+    fields.extend([
+        ("to", HeaderField::schema()),
+        ("section", section_number()),
+        ("wrap", V::Bool),
+    ]);
+    array(record(&[], &fields), 256)
 }
 
 fn money_colours() -> V {
@@ -685,6 +711,9 @@ fn default_tooltip_lines() -> Vec<TooltipLine> {
             tail,
             part: String::new(),
             extras: false,
+            to: None,
+            section: None,
+            wrap: false,
         })
         .collect()
 }

@@ -251,12 +251,12 @@ impl Hud {
 
     pub(super) fn minimap_input(&mut self, ui: &WindowManager, text: Text<'_>, frame: &UiFrame, now: f64) {
         let role = WindowRole::Minimap;
+        // UIS-020 (Q-2594): the minimap is hovered while it is the window under the cursor by the mouse walk's test.
         let point = frame.input.cursor.filter(|&point| {
             !frame.input.left.held
                 && ui
-                    .visible()
-                    .find(|(_, window)| window.tree.hit_root(point))
-                    .is_some_and(|(id, _)| Some(id) == self.windows.id(role))
+                    .window_at(point, |_| true)
+                    .is_some_and(|id| Some(id) == self.windows.id(role))
         });
         if self.minimap.hover.map(|(point, _)| point) != point {
             self.minimap.hover = point.map(|point| (point, now));

@@ -337,15 +337,7 @@ fn launch(script: WorldScript) -> (FrontRuntime, FrameLoop, crate::Recording) {
 }
 
 fn fixture_tables(content: &mut cs_client::front::roles::FrontContent) {
-    add_quest_table(
-        content,
-        "npc_menus",
-        r#"
-[[row]]
-id = 1
-choices = [{ control = "open_board", action = "party_board", label = "party.fixture.open_board" }]
-"#,
-    );
+    package_tables(content);
     add_quest_table(
         content,
         "classes",
@@ -354,6 +346,20 @@ id=9
 nation=1
 line=9
 name='party.fixture.scout'",
+    );
+}
+
+/// The fixture's tables but `classes`, which a package gives as a creation table the loader keeps out of
+/// `content.tables`.
+fn package_tables(content: &mut cs_client::front::roles::FrontContent) {
+    add_quest_table(
+        content,
+        "npc_menus",
+        r#"
+[[row]]
+id = 1
+choices = [{ control = "open_board", action = "party_board", label = "party.fixture.open_board" }]
+"#,
     );
     add_quest_table(
         content,
@@ -977,13 +983,42 @@ fn class_line_source() -> cs_profile::MemorySource {
     source
 }
 
-fn class_line_tables(content: &mut cs_client::front::roles::FrontContent) {
-    fixture_tables(content);
-    let rows: String = [(9, 9), (1, 1), (103, 103), (110, 103), (200, 200), (120, 200)]
+/// The `classes` rows of [`class_line_source`]: class 110 is of line 103, class 1 of its own line and class 120 of
+/// line 200.
+fn class_line_rows() -> String {
+    [(9, 9), (1, 1), (103, 103), (110, 103), (200, 200), (120, 200)]
         .iter()
         .map(|(id, line)| format!("[[row]]\nid={id}\nnation=1\nline={line}\nname='party.fixture.scout'\n"))
-        .collect();
-    add_quest_table(content, "classes", &rows);
+        .collect()
+}
+
+fn class_line_tables(content: &mut cs_client::front::roles::FrontContent) {
+    fixture_tables(content);
+    add_quest_table(content, "classes", &class_line_rows());
+}
+
+/// [`class_line_source`] with its `classes` table compiled into the package (#241), as a release gives it: the
+/// loader keeps it with the profile's creation tables, out of `content.tables`. Use with [`package_tables`].
+fn class_line_package() -> cs_profile::MemorySource {
+    let mut source = class_line_source();
+    super::add_package_table(&mut source, "classes", &class_line_rows());
+    source
+}
+
+/// The seeker icons drawn on the board's first row (cell `text_08`), the `tex/fixture-line-<group>.ktx2` ones.
+fn first_row_line_icons(front: &mut FrontRuntime) -> Vec<String> {
+    // Row 0's icons sit 1 px below the cell's top.
+    let top = node(front, BOARD, "text_08").rect[1] as f32 + 1.0;
+    let mut draw = cs_ui::draw::UiDrawList::default();
+    front.draw_ui(&mut draw);
+    draw.quads
+        .iter()
+        .filter_map(|quad| {
+            let asset = quad.texture.asset_id()?;
+            (asset.starts_with("tex/fixture-line-") && (quad.rect[1] - top).abs() < 0.5)
+                .then(|| asset.to_owned())
+        })
+        .collect()
 }
 
 /// NQS-080 (#233): a character fits a group of `board.class_lines` that lists its class or its class's `line`. A
@@ -1046,6 +1081,67 @@ fn nqs_080_a_class_fits_the_board_group_that_lists_its_line() {
             "class {class}"
         );
     }
+}
+
+/// NQS-080 (#241): with `classes` from the package, which the loader keeps out of `content.tables`, a seeker of class
+/// 110 (line 103) still gets the icon of the group listing 103.
+#[test]
+fn nqs_080_a_packaged_classes_table_gives_class_110_the_icon_of_its_lines_group() {
+    let seeker = BoardEntry {
+        class: 110,
+        wanted: 0,
+        ..entry(SCOUT, "Outside View", BoardKind::Seeker)
+    };
+    let script = WorldScript::new(OWN).on_send(
+        list_query(0, BoardQueryKind::All, None, 0),
+        [(0, listing(0, 1, vec![seeker]))],
+    );
+    let (mut front, mut clock, _) =
+        crate::movement_session_from(script, &class_line_package(), package_tables);
+    // The loader keeps the package's `classes` with the profile's creation tables, not in `content.tables`.
+    assert!(!front.content.tables.contains_key("classes"));
+    let creation = &front.content.profile.front_data().creation;
+    assert!(
+        creation
+            .table("classes")
+            .is_some_and(|classes| classes.get(110u32).is_some())
+    );
+    chat(&mut front, &mut clock, "/recruit");
+    crate::run_until(&mut front, &mut clock, |front| visible(front, BOARD));
+    assert_eq!(first_row_line_icons(&mut front), ["tex/fixture-line-2.ktx2"]);
+}
+
+/// NQP-065, NQP-091 (#241): the invitation's `{class}` is the class's name from the package's `classes` table, which
+/// the loader keeps out of `content.tables`.
+#[test]
+fn nqp_065_the_invitation_names_the_class_from_a_packaged_classes_table() {
+    let script = push(
+        WorldScript::new(OWN),
+        80,
+        vec![ServerMessage::PartyInvited {
+            from: 72,
+            name: "Visitor".into(),
+            level: 61,
+            class: 110,
+            expires: 60,
+        }],
+    );
+    let (mut front, mut clock, _) =
+        crate::movement_session_from(script, &class_line_package(), package_tables);
+    assert!(!front.content.tables.contains_key("classes"));
+    trigger(&mut front, &mut clock, 80);
+    let question = front
+        .state()
+        .boxes
+        .iter()
+        .find(|posted| posted.text.contains("Visitor"))
+        .map(|posted| posted.text.clone());
+    assert!(
+        question
+            .as_deref()
+            .is_some_and(|text| text.contains("(level 61, Scout class)")),
+        "{question:?}"
+    );
 }
 
 /// The fixture with four class groups, each with an icon `tex/fixture-icon-<group>.ktx2`, the `classes` cell of

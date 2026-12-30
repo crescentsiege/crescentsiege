@@ -23,7 +23,6 @@ use cs_ui::{
     controls::ControlState,
     draw::{UiDrawList, UiFilter, UiQuad, UiTexture},
     input::{CursorPosition, UiInput},
-    placement::contains,
     windows::{WindowId, WindowManager},
 };
 use cs_world::items::{ItemValue, ItemView, resolve_rows};
@@ -1120,14 +1119,15 @@ pub fn visible(ui: &WindowManager, id: WindowId) -> bool {
     ui.window(id).is_some_and(|window| window.visible())
 }
 
+/// UIS-020 (Q-2594): the front-most window under `point` whose name `eligible` accepts, by the mouse walk's own
+/// order and hit test ([WindowManager::window_at]): a window made of parts holds `point` only over a shown part, and a
+/// control the pointer passes through does not count.
 pub fn window_at(
     ui: &WindowManager,
     point: CursorPosition,
     eligible: impl Fn(&str) -> bool,
 ) -> Option<WindowId> {
-    ui.visible().find_map(|(id, window)| {
-        (window.accepts_input() && eligible(window.name()) && contains(window.rect(), point)).then_some(id)
-    })
+    ui.window_at(point, |window| eligible(window.name()))
 }
 
 #[derive(Debug)]

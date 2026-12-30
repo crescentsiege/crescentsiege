@@ -255,8 +255,7 @@ impl FrontRuntime {
     pub(super) fn party_question(&self, key: &str, name: &str, level: u16, class: u16) -> String {
         let label = self
             .content
-            .tables
-            .get("classes")
+            .table("classes")
             .and_then(|classes| classes.get(u32::from(class)))
             .and_then(|row| match row.get("name") {
                 Some(Column::Text(id)) => Some(self.nqp_text(id, &[])),

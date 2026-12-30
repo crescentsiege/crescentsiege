@@ -462,17 +462,14 @@ fn add_entry(
     Some(row)
 }
 
+/// HLP-015: a menu copy checked or cleared. UIS-030A (#234): its look comes with the checked state, so a cleared copy
+/// under the pointer keeps its hover.
 fn check_button(tree: &mut UiTree, id: NodeId, checked: bool) {
     if let Some(node) = tree.node_mut(id)
         && let NodeKind::Button { mode, .. } = &mut node.kind
     {
         *mode = ButtonMode::Push;
         node.set_checked(checked);
-        node.button_visual = if checked {
-            cs_ui::tree::ButtonVisual::Pressed
-        } else {
-            cs_ui::tree::ButtonVisual::Normal
-        };
     }
 }
 
@@ -554,5 +551,74 @@ impl FrontRuntime {
 
     pub(in crate::front) fn helper_paint(&self) -> Option<&HelpPaint> {
         self.help_tab.views.paint.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_formats::layout;
+    use cs_ui::{
+        NodeId, UiBehaviour, UiFrame,
+        controls::{ControlState, Controls},
+        input::CursorPosition,
+        placement::UiScale,
+        text::TextEngine,
+        tree::{ButtonVisual, UiTree},
+    };
+
+    use super::check_button;
+
+    /// UIS-030A (#234), HLP-015: the menu copy a click chose is checked and drawn pressed and the others cleared; a
+    /// cleared copy under the pointer draws hover, also when the copies are checked again with the pointer still on
+    /// it; the other copy chosen, the pressed look moves to it. The copies are toggles, as a template may be.
+    #[test]
+    fn uis_030a_234_menu_copies_take_their_look_from_the_checked_state() {
+        let layout = layout::read(
+            b"format=1\ndesign_size=[640,480]\n[root]\nid='root'\nkind='window'\nrect=[0,0,160,60]\n\
+              [[root.children]]\nid='topic_1'\nkind='button'\nmode='toggle'\nrect=[0,0,100,20]\n\
+              [[root.children]]\nid='topic_2'\nkind='button'\nmode='toggle'\nrect=[0,25,100,45]\n",
+        )
+        .unwrap();
+        let mut tree = UiTree::new(&layout.root, UiScale::default());
+        let [one, two] = ["topic_1", "topic_2"].map(|id| tree.find([id]).unwrap());
+        let mut controls = Controls::new(
+            TextEngine::new(Default::default(), |_| None).unwrap(),
+            Default::default(),
+        );
+        let look = |tree: &UiTree, id: NodeId| {
+            let node = tree.node(id).unwrap();
+            let checked = matches!(&node.control, ControlState::Button(button) if button.checked());
+            (node.button_visual, checked)
+        };
+        let choose = |tree: &mut UiTree, chosen: NodeId| {
+            for id in [one, two] {
+                check_button(tree, id, id == chosen);
+            }
+        };
+        let [down, normal, hover] = [
+            (ButtonVisual::Pressed, true),
+            (ButtonVisual::Normal, false),
+            (ButtonVisual::Hover, false),
+        ];
+        choose(&mut tree, one);
+        assert_eq!((look(&tree, one), look(&tree, two)), (down, normal));
+        // The copy's own pass with the pointer on the cleared copy.
+        let mut frame = UiFrame::default();
+        frame.input.cursor = Some(CursorPosition { x: 50.0, y: 35.0 });
+        controls.begin_frame(&frame.input, 0.0);
+        controls.mouse(&mut tree, two, &frame.input, &mut frame.events);
+        assert_eq!(look(&tree, two), hover);
+        choose(&mut tree, one);
+        assert_eq!(
+            (look(&tree, one), look(&tree, two)),
+            (down, hover),
+            "chosen again"
+        );
+        choose(&mut tree, two);
+        assert_eq!(
+            (look(&tree, one), look(&tree, two)),
+            (normal, down),
+            "the other chosen"
+        );
     }
 }

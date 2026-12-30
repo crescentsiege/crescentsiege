@@ -6,6 +6,7 @@ use cs_proto::{self as p, ClientMessage as Request, ServerMessage as Reply};
 use cs_ui::{
     BoxAnswer, UiEvent, UiFrame,
     controls::{ControlState, list::List},
+    input::{ButtonState, CursorPosition, InputEvent, MouseButton},
     tree::ButtonVisual,
 };
 
@@ -918,6 +919,182 @@ fn t_csc_020_absent_tab_keys_keep_the_default_active_images() {
     assert_eq!(missing_tabs(&f), ["btn_clan_active", "btn_knights_active"]);
 }
 
+const TOGGLE_TABS: &str =
+    "clans.tab = {control='btn_clan', alt_control='btn_clan_alt', active='btn_clan_active', alt_active=''}";
+
+/// A `status` layout whose tabs are toggles (UIS-030): the clan tab with its second button in its place, the
+/// alternate clan tab without one and a status tab, all right of the pages, which share the window's corner and are
+/// 160 px wide.
+const TOGGLE_STATUS: &str = r#"format=1
+design_size=[640,480]
+[root]
+id='root'
+kind='window'
+rect=[0,0,400,60]
+[[root.children]]
+id='btn_clan'
+kind='button'
+mode='toggle'
+rect=[200,0,248,19]
+[[root.children]]
+id='btn_clan_active'
+kind='button'
+mode='toggle'
+rect=[200,0,248,19]
+[[root.children]]
+id='btn_clan_alt'
+kind='button'
+mode='toggle'
+rect=[250,0,298,19]
+[[root.children]]
+id='btn_status'
+kind='button'
+mode='toggle'
+rect=[300,0,348,19]
+[[root.children]]
+id='btn_close'
+kind='button'
+rect=[350,0,398,19]
+"#;
+
+/// The clan fixture with [`TOGGLE_STATUS`] and a status tab for `status_page`, with the item windows' strings.
+fn toggle_tab_fixture() -> Fixture {
+    fixture_with(TOGGLE_TABS, LAYOUTS, |source| {
+        let layout = cs_formats::layout::read(TOGGLE_STATUS.as_bytes()).unwrap();
+        source.insert("ui/status.cslayout", cs_formats::layout::write(&layout).unwrap());
+        source.insert(
+            "strings/en/items.toml",
+            "'items.cannot_equip'='-'\n'items.destroy_confirm'='-'\n'items.count.quantity'='-'",
+        );
+        source.insert(
+            "profile/ui/items.toml",
+            "[iwn.status]\ntabs = [{control='btn_status',window='status_page'}]",
+        );
+    })
+}
+
+/// The centre of `path` of `window`.
+fn centre(f: &Fixture, window: &str, path: &str) -> [f64; 2] {
+    let [l, t, r, b] = f.node(window, path).rect;
+    [f64::from(l + r) / 2.0, f64::from(t + b) / 2.0]
+}
+
+/// One client frame (`FrontRuntime::run_ui`: the clan update, the UI's pass and the input of that pass) with the
+/// pointer at `point` and, when `left` names a state, the left button pressed or released there.
+fn frame_at(f: &mut Fixture, [x, y]: [f64; 2], left: Option<ButtonState>) {
+    let position = CursorPosition { x, y };
+    f.front.queue_input(InputEvent::CursorMoved(position));
+    if let Some(state) = left {
+        f.front.queue_input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+            position,
+            synthetic: false,
+        });
+    }
+    f.front.run_ui(&mut crate::front::HeadlessPlatform);
+}
+
+/// A left click on `path` of `window` through two client frames, a second after the last click so that it is no
+/// double click; returns the point clicked.
+fn click_at(f: &mut Fixture, window: &str, path: &str) -> [f64; 2] {
+    let now = f.front.time.now + 1.0;
+    f.at(now);
+    let point = centre(f, window, path);
+    frame_at(f, point, Some(ButtonState::Pressed));
+    frame_at(f, point, Some(ButtonState::Released));
+    point
+}
+
+/// A button's hidden flag, checked state and look.
+fn button_state(f: &Fixture, window: &str, path: &str) -> (bool, bool, ButtonVisual) {
+    let node = f.node(window, path);
+    let checked = matches!(&node.control, ControlState::Button(button) if button.checked());
+    (node.hidden, checked, node.button_visual)
+}
+
+/// Whether `point` is inside `path` of `window`.
+fn holds(f: &Fixture, window: &str, path: &str, [x, y]: [f64; 2]) -> bool {
+    let [l, t, r, b] = f.node(window, path).rect.map(f64::from);
+    (l..r).contains(&x) && (t..b).contains(&y)
+}
+
+/// UIS-030A (#234), CSC-020: clan tabs authored as toggles, the clan tab with a second button in its place and the
+/// alternate one without, selected and left for a status tab in turn, back and forth and twice on one, the shown
+/// second button included. After each click, one frame with the pointer still on the clicked spot and one with it
+/// away: the shown tab without a second button is checked and drawn pressed while its page shows and cleared once
+/// the status tab is chosen; of the pair, the shown button is the selection and neither is ever checked or drawn
+/// pressed; a cleared button under the pointer draws hover.
+#[test]
+fn uis_030a_234_toggle_clan_tabs_show_only_the_selected_one_pressed() {
+    let mut f = toggle_tab_fixture();
+    assert_eq!(missing_tabs(&f), Vec::<String>::new());
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.advance_clan();
+    show_status(&mut f);
+    let away = [380.0, 50.0];
+    let mut alliance = 0;
+    for (step, (clan, clicked, page)) in [
+        (0, "btn_clan", Some("clan")),
+        (0, "btn_clan_active", Some("clan")),
+        (0, "btn_clan_active", Some("clan")),
+        (0, "btn_status", None),
+        (0, "btn_clan", Some("clan")),
+        (0, "btn_status", None),
+        (10, "btn_clan_alt", Some("clan_alt")),
+        (10, "btn_clan_alt", Some("clan_alt")),
+        (10, "btn_status", None),
+        (10, "btn_clan_alt", Some("clan_alt")),
+        (10, "btn_status", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if clan != alliance {
+            alliance = clan;
+            info(&mut f, 1, Some(record(alliance, false)));
+        }
+        let alternate = alliance != 0;
+        let point = click_at(&mut f, "status", clicked);
+        for (frame, at) in [("on", point), ("away", away)] {
+            frame_at(&mut f, at, None);
+            let step = format!("click {step} on {clicked}, pointer {frame}");
+            assert_eq!(f.visible("clan"), page == Some("clan"), "{step}: clan");
+            assert_eq!(
+                f.visible("clan_alt"),
+                page == Some("clan_alt"),
+                "{step}: clan_alt"
+            );
+            for path in ["btn_clan", "btn_clan_active", "btn_clan_alt", "btn_status"] {
+                let shown = match path {
+                    "btn_clan" => !alternate && page.is_none(),
+                    "btn_clan_active" => page == Some("clan"),
+                    "btn_clan_alt" => alternate,
+                    _ => true,
+                };
+                // The second button and the tab it stands for are never checked.
+                let checked = match path {
+                    "btn_clan_alt" => page == Some("clan_alt"),
+                    "btn_status" => page.is_none(),
+                    _ => false,
+                };
+                let (hidden, is_checked, visual) = button_state(&f, "status", path);
+                assert_eq!((hidden, is_checked), (!shown, checked), "{step}: {path}");
+                if !shown {
+                    continue;
+                }
+                if checked {
+                    assert_eq!(visual, ButtonVisual::Pressed, "{step}: {path}");
+                } else if frame == "on" && holds(&f, "status", path, point) {
+                    assert_eq!(visual, ButtonVisual::Hover, "{step}: {path} under the pointer");
+                } else {
+                    assert_ne!(visual, ButtonVisual::Pressed, "{step}: {path}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn t_csc_030_create_checks_precede_focused_name_entry() {
     let mut f =
@@ -1271,6 +1448,123 @@ fn t_csc_042_method_waits_for_reply_and_donations_keep_reply_order() {
         0xff00ff00
     );
     assert_eq!(list(&f, "clan_donations", "List_clan_ID").selected(), None);
+}
+
+/// A layout of `buttons` (ID and rectangle) in a 160 by 60 window, each with its four pictures
+/// `ui/<ID>_<role>.ktx2` (UIS-030 roles: 0 normal, 1 pressed, 2 hover, 3 disabled).
+fn pictured_buttons(buttons: &[(&str, [i32; 4])]) -> String {
+    let mut layout = String::from(
+        "format=1\ndesign_size=[640,480]\n[root]\nid='root'\nkind='window'\nrect=[0,0,160,60]\n",
+    );
+    for (id, [l, t, r, b]) in buttons {
+        layout.push_str(&format!(
+            "[[root.children]]\nid='{id}'\nkind='button'\nrect=[{l},{t},{r},{b}]\n"
+        ));
+        for role in 0..4 {
+            layout.push_str(&format!(
+                "[[root.children.children]]\nid='img_{role}'\nkind='image'\nrole={role}\nrect=[{l},{t},{r},{b}]\n\
+                 texture='ui/{id}_{role}.ktx2'\nuv=[0,0,1,1]\n"
+            ));
+        }
+    }
+    layout
+}
+
+/// The pictures `path` of `window` draws, by role, out of [`pictured_buttons`]' textures.
+fn drawn_roles(f: &Fixture, window: &str, path: &str) -> Vec<u32> {
+    let mut controls = cs_ui::controls::Controls::new(
+        cs_ui::text::TextEngine::new(Default::default(), |_| None).unwrap(),
+        Default::default(),
+    );
+    let tree = &f.front.ui.windows.window(f.window(window)).unwrap().tree;
+    let mut list = cs_ui::draw::UiDrawList::default();
+    controls.draw_layout(tree, &mut list).unwrap();
+    let prefix = format!("ui/{path}_");
+    list.quads
+        .iter()
+        .filter_map(|quad| {
+            quad.texture
+                .asset_id()?
+                .strip_prefix(prefix.as_str())?
+                .strip_suffix(".ktx2")?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+/// UIS-030A (#234), CSC-042: the method buttons take their look from their state. Before the points reply all but
+/// `btn_close` are disabled and draw their disabled picture, the pointer on one too. The reply's method is checked
+/// and drawn pressed and the other cleared; a cleared one under the pointer draws hover, also when the buttons are
+/// drawn again with the pointer still on it; a click moves the pressed look to the clicked one. Opened again, the
+/// buttons are disabled until the reply, the hovered one too.
+#[test]
+fn uis_030a_234_clan_method_buttons_take_their_look_from_their_state() {
+    const METHOD: &str = "clan_points_method";
+    const WAITING: [&str; 3] = ["btn_autosave", "btn_freesave", "btn_confirm"];
+    let layout = pictured_buttons(&[
+        ("btn_autosave", [0, 0, 48, 19]),
+        ("btn_freesave", [50, 0, 98, 19]),
+        ("btn_confirm", [100, 0, 148, 19]),
+        ("btn_close", [0, 20, 48, 39]),
+    ]);
+    let mut f = fixture_with("", LAYOUTS, |source| {
+        let layout = cs_formats::layout::read(layout.as_bytes()).unwrap();
+        source.insert(
+            format!("ui/{METHOD}.cslayout"),
+            cs_formats::layout::write(&layout).unwrap(),
+        );
+    });
+    let look = |f: &Fixture, path: &str| {
+        let (_, checked, visual) = button_state(f, METHOD, path);
+        (checked, visual, drawn_roles(f, METHOD, path))
+    };
+    let waiting = |f: &Fixture, step: &str| {
+        for path in WAITING {
+            assert!(f.node(METHOD, path).disabled, "{step}: {path}");
+            let (checked, _, drawn) = look(f, path);
+            assert_eq!((checked, drawn), (false, vec![3]), "{step}: {path}");
+        }
+    };
+    let [auto, free] = ["btn_autosave", "btn_freesave"].map(|path| centre(&f, METHOD, path));
+    let away = [150.0, 50.0];
+    f.front.clan_show("clan_points_menu", false);
+    click(&mut f, "clan_points_menu", "btn_method");
+    assert!(f.visible(METHOD));
+    f.requests();
+    frame_at(&mut f, free, None);
+    waiting(&f, "before the reply");
+
+    points(&mut f, true, 8);
+    assert_eq!(look(&f, "btn_autosave"), (true, ButtonVisual::Pressed, vec![1]));
+    assert!(!f.node(METHOD, "btn_freesave").disabled);
+    frame_at(&mut f, free, None);
+    assert_eq!(look(&f, "btn_freesave"), (false, ButtonVisual::Hover, vec![2]));
+    // Drawn again by a click on the chosen one, the pointer still on the other: it keeps its hover.
+    click(&mut f, METHOD, "btn_autosave");
+    assert_eq!(look(&f, "btn_freesave"), (false, ButtonVisual::Hover, vec![2]));
+    assert_eq!(look(&f, "btn_autosave"), (true, ButtonVisual::Pressed, vec![1]));
+
+    click_at(&mut f, METHOD, "btn_freesave");
+    assert_eq!(look(&f, "btn_freesave"), (true, ButtonVisual::Pressed, vec![1]));
+    assert_eq!(look(&f, "btn_autosave"), (false, ButtonVisual::Normal, vec![0]));
+    frame_at(&mut f, away, None);
+    assert_eq!(look(&f, "btn_freesave"), (true, ButtonVisual::Pressed, vec![1]));
+    frame_at(&mut f, auto, None);
+    assert_eq!(look(&f, "btn_autosave"), (false, ButtonVisual::Hover, vec![2]));
+    assert_eq!(look(&f, "btn_freesave"), (true, ButtonVisual::Pressed, vec![1]));
+
+    f.front.clan_hide(METHOD);
+    let now = f.front.time.now + 5.0;
+    f.at(now);
+    f.front.clan_open_points(true);
+    assert!(
+        f.requests()
+            .contains(&Request::ClanPointsRequest(p::ClanPointsRequest {}))
+    );
+    waiting(&f, "opened again");
+    frame_at(&mut f, auto, None);
+    waiting(&f, "opened again, the pointer on one");
 }
 
 #[test]

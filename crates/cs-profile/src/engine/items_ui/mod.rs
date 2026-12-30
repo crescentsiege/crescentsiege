@@ -391,6 +391,283 @@ impl ShopBasket {
     }
 }
 
+/// IWN-083A (Q-2597): the `trade` window's list of what the partner put in, `{ list, text }`; absent, nothing is
+/// written.
+pub const TRADE_LOG: &str = "iwn.trade.log";
+
+/// IWN-083A (Q-2597): `iwn.trade.log`. `list` is the path of a list control of the `trade` window, `text` the string
+/// key of each line, whose `{item}` is the item's name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TradeLog {
+    pub list: String,
+    pub text: String,
+}
+
+impl TradeLog {
+    /// IWN-083A: the profile's trade log, or none when `iwn.trade.log` is absent.
+    pub fn from_profile(profile: &Profile) -> Option<Self> {
+        read(profile, TRADE_LOG)
+    }
+
+    fn schema() -> V {
+        optional(record(&[("list", V::string(255)), ("text", V::StringId)], &[]))
+    }
+
+    /// IWN-083A: `list` names a control.
+    fn validate(&self, problems: &mut Vec<Problem>) {
+        if self.list.trim().is_empty() || !valid_control_path(&self.list) {
+            invalid(problems, &format!("{TRADE_LOG}.list"), "invalid control path");
+        }
+    }
+}
+
+/// IWN-058 (Q-2596): `item_info` drawn as a header and up to 8 sections; absent, IWN-052 and IWN-053 as they are.
+pub const TOOLTIP_SECTIONS: &str = "tooltip.sections";
+
+/// IWN-058 (Q-2596): the most line controls `tooltip.sections.lines` lists.
+pub const TOOLTIP_SECTION_LINES: usize = 40;
+
+/// IWN-058A (Q-2596): the key `tooltip.sections.compare.key` holds by default.
+pub const COMPARE_KEY: &str = "ctrl";
+
+/// IWN-058 (Q-2596): `tooltip.sections`. Every control is a path in the `item_info` layout, followed from its root.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TooltipSections {
+    /// The header's controls, each optional.
+    #[serde(default)]
+    pub header: TooltipHeader,
+    /// The line controls in order, 1 to 40.
+    pub lines: Vec<String>,
+    /// The bar images in order, at most 8; default none.
+    #[serde(default)]
+    pub bars: Vec<String>,
+    /// The sections (1 to 8) after whose last line, when not empty, the next bar shows; default none.
+    #[serde(default)]
+    pub bar_after: Vec<u8>,
+    pub width: TooltipWidth,
+    /// Added to the width W for the root; default 0.
+    #[serde(default)]
+    pub root_extra: i32,
+    /// Added to the width W for the images in `backs`; default 0.
+    #[serde(default)]
+    pub back_extra: i32,
+    /// The back images, at most 8, as wide as W + `back_extra` and as high as the box; default none.
+    #[serde(default)]
+    pub backs: Vec<String>,
+    /// Added to the last used line's bottom for the height; default 3.
+    #[serde(default = "section_bottom")]
+    pub bottom: i32,
+    /// IWN-058A: the second box with the worn item; default none.
+    #[serde(default)]
+    pub compare: Option<TooltipCompare>,
+}
+
+/// IWN-058 (Q-2596): `tooltip.sections.header`. The texts take the rows with the same `to`; `durability_bar` is a
+/// progress control and `icon` an image.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TooltipHeader {
+    pub heading: Option<String>,
+    pub name: Option<String>,
+    pub grade: Option<String>,
+    pub kind: Option<String>,
+    pub durability: Option<String>,
+    pub durability_bar: Option<String>,
+    pub icon: Option<String>,
+}
+
+impl TooltipHeader {
+    /// The header's fields by name, in declaration order.
+    pub fn fields(&self) -> [(&'static str, Option<&str>); 7] {
+        [
+            ("heading", self.heading.as_deref()),
+            ("name", self.name.as_deref()),
+            ("grade", self.grade.as_deref()),
+            ("kind", self.kind.as_deref()),
+            ("durability", self.durability.as_deref()),
+            ("durability_bar", self.durability_bar.as_deref()),
+            ("icon", self.icon.as_deref()),
+        ]
+    }
+}
+
+/// IWN-058 (Q-2596): `tooltip.sections.width`: W is `narrow`, or `wide` when a line's text is longer than `chars`
+/// characters, and at least the longest line's measured width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct TooltipWidth {
+    pub narrow: i32,
+    pub wide: i32,
+    pub chars: u32,
+}
+
+/// IWN-058A (Q-2596): `tooltip.sections.compare`. `key` is an INP-031 key name (default `ctrl`), `heading` the string
+/// ID the second box's `heading` shows.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TooltipCompare {
+    #[serde(default = "compare_key")]
+    pub key: String,
+    pub heading: String,
+}
+
+fn section_bottom() -> i32 {
+    3
+}
+
+fn compare_key() -> String {
+    COMPARE_KEY.into()
+}
+
+/// IWN-058A (Q-2596): a key name `compare.key` takes: an INP-031 key code, or a modifier name in any case (so the
+/// default `ctrl` is `Ctrl`, either side).
+pub fn compare_key_name(name: &str) -> bool {
+    super::controls::is_key_code(name)
+        || ["Shift", "Ctrl", "Alt", "Meta"]
+            .iter()
+            .any(|modifier| modifier.eq_ignore_ascii_case(name))
+        || super::controls::Modifier::parse(name).is_some()
+}
+
+impl TooltipSections {
+    /// IWN-058: the profile's sections, or none when `tooltip.sections` is absent.
+    pub fn from_profile(profile: &Profile) -> Option<Self> {
+        read(profile, TOOLTIP_SECTIONS)
+    }
+
+    fn schema() -> V {
+        let path = V::string(255);
+        let paths = |min, max| V::list(path.clone(), min, max);
+        let images = u32::from(TOOLTIP_SECTION_COUNT);
+        let header = [
+            "heading",
+            "name",
+            "grade",
+            "kind",
+            "durability",
+            "durability_bar",
+            "icon",
+        ]
+        .map(|name| (name, path.clone()));
+        let px = V::int(0, i64::from(i32::MAX));
+        optional(record(
+            &[
+                ("lines", paths(1, TOOLTIP_SECTION_LINES as u32)),
+                (
+                    "width",
+                    record(
+                        &[
+                            ("narrow", px.clone()),
+                            ("wide", px),
+                            ("chars", V::int(0, i64::from(u16::MAX))),
+                        ],
+                        &[],
+                    ),
+                ),
+            ],
+            &[
+                ("header", record(&[], &header)),
+                ("bars", paths(0, images)),
+                (
+                    "bar_after",
+                    V::list(rows::section_number(), 0, u32::from(TOOLTIP_SECTION_COUNT)),
+                ),
+                ("root_extra", I32),
+                ("back_extra", I32),
+                ("backs", paths(0, images)),
+                ("bottom", I32),
+                (
+                    "compare",
+                    record(&[("heading", V::StringId)], &[("key", V::string(32))]),
+                ),
+            ],
+        ))
+    }
+
+    /// Every control path the sections bind, with its kind: header texts, the durability bar (a progress control),
+    /// the icon, lines (texts), bars and backs (images).
+    pub fn controls(&self) -> Vec<(&str, SectionControl)> {
+        let header = self.header.fields().into_iter().filter_map(|(field, path)| {
+            let kind = match field {
+                "durability_bar" => SectionControl::Progress,
+                "icon" => SectionControl::Image,
+                _ => SectionControl::Text,
+            };
+            Some((path?, kind))
+        });
+        header
+            .chain(
+                self.lines
+                    .iter()
+                    .map(|path| (path.as_str(), SectionControl::Text)),
+            )
+            .chain(
+                self.bars
+                    .iter()
+                    .chain(&self.backs)
+                    .map(|path| (path.as_str(), SectionControl::Image)),
+            )
+            .collect()
+    }
+
+    /// IWN-058 and IWN-058A: every path names a control and none is listed twice within `lines`, `bars` or `backs`;
+    /// `compare.key` is a key name; and every row of `tooltip.lines` without `to` names a section, `extras` rows too.
+    fn validate(&self, rows: &Rows, problems: &mut Vec<Problem>) {
+        let path = |value: &str| !value.trim().is_empty() && valid_control_path(value);
+        for (field, value) in self.header.fields() {
+            if value.is_some_and(|value| !path(value)) {
+                invalid(
+                    problems,
+                    &format!("{TOOLTIP_SECTIONS}.header.{field}"),
+                    "invalid control path",
+                );
+            }
+        }
+        for (name, list) in [
+            ("lines", &self.lines),
+            ("bars", &self.bars),
+            ("backs", &self.backs),
+        ] {
+            let mut seen = BTreeSet::new();
+            for (index, entry) in list.iter().enumerate() {
+                if !path(entry) || !seen.insert(entry.to_ascii_lowercase()) {
+                    invalid(
+                        problems,
+                        &format!("{TOOLTIP_SECTIONS}.{name}[{index}]"),
+                        "invalid or repeated control path",
+                    );
+                }
+            }
+        }
+        if let Some(compare) = &self.compare
+            && !compare_key_name(&compare.key)
+        {
+            invalid(
+                problems,
+                &format!("{TOOLTIP_SECTIONS}.compare.key"),
+                format!("unknown key name {:?}", compare.key),
+            );
+        }
+        for (index, row) in rows.tooltip_lines.iter().enumerate() {
+            if row.to.is_none() && row.section.is_none() {
+                invalid(
+                    problems,
+                    &format!("tooltip.lines[{index}].section"),
+                    format!(
+                        "with {TOOLTIP_SECTIONS} a row without `to` needs a section from 1 to {TOOLTIP_SECTION_COUNT}"
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// IWN-058 (Q-2596): the kind of control a `tooltip.sections` path is bound as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionControl {
+    Text,
+    Image,
+    Progress,
+}
+
 /// `iwn.preview`'s record with `light` as its light: positive `fit` and `fit_form`, any `pitch` and `turn`, and the
 /// optional `filter`.
 fn preview_type(light: V) -> V {
@@ -559,6 +836,8 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             "stack_max > 1 | use_skill != null".into(),
         ),
         ("tooltip.money_items", array(U32, 8), EMPTY),
+        (TOOLTIP_SECTIONS, TooltipSections::schema(), ProfileValue::Unset),
+        (TRADE_LOG, TradeLog::schema(), ProfileValue::Unset),
         (
             "tooltip.body_limit",
             optional(record(
@@ -769,5 +1048,11 @@ pub(crate) fn validate(
     }
     let rows = Rows::from_profile(profile);
     rows::validate(&rows, problems);
+    if let Some(sections) = TooltipSections::from_profile(profile) {
+        sections.validate(&rows, problems);
+    }
+    if let Some(log) = TradeLog::from_profile(profile) {
+        log.validate(problems);
+    }
     conditions::validate(profile, source, &options, &rows, problems)
 }

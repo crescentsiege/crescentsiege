@@ -214,13 +214,7 @@ impl Preview {
                 }
             }
             Some("form") => {
-                let forms = ui
-                    .data
-                    .profile
-                    .front_data()
-                    .creation
-                    .table("forms")
-                    .or_else(|| ui.data.tables.get("forms"));
+                let forms = crate::front::roles::held_table(ui.data.tables, ui.data.profile, "forms");
                 let Some(form) = row.get("form").and_then(unsigned).and_then(|id| forms?.get(id)) else {
                     return;
                 };

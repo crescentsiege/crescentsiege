@@ -64,16 +64,9 @@ impl FrontRuntime {
         };
         let is_offer = code == ClassChangeOfferCode::Offer;
         let offered = classes.first().copied().filter(|_| is_offer);
-        // SKC-080: the name comes from the classes table, a creation table the profile keeps (not in
-        // `content.tables`).
+        // SKC-080: the name comes from the classes table, a creation table wherever the content holds it.
         let info = offered.and_then(|class| {
-            let profile = &self.content.profile;
-            let row = profile
-                .front_data()
-                .creation
-                .table("classes")
-                .or_else(|| self.content.tables.get("classes"))?
-                .get(u32::from(class))?;
+            let row = self.content.table("classes")?.get(u32::from(class))?;
             let (Value::Text(name) | Value::Str(name)) = row.get("name")? else {
                 return None;
             };

@@ -125,6 +125,7 @@ name_colours = []
 money_colours = []
 local_checks = true
 asking_colour = 0xffffffff
+log = { list = "list_iteminfo", text = "items.test.trade_registered" }
 
 [iwn.menu]
 detail_box = false
@@ -150,9 +151,10 @@ accept = "stack_max > 1 | use_skill != null"
 
 [tooltip]
 lines = [
-    { text = "{name}", style = "title" },
-    { extras = true },
-    { when = "description != null", text = "{description}", style = "body", split = true, tail = true },
+    { text = "{name}", style = "title", to = "name" },
+    { extras = true, section = 2 },
+    { when = "description != null", text = "{description}", style = "body", split = true, tail = true, section = 6, wrap = true },
+    { when = "compare_with", text = "{name}", align = "right", section = 7 },
 ]
 styles = { title = { size = 13, bold = true }, body = { size = 11 } }
 max_lines = 40
@@ -163,6 +165,18 @@ offset_x = 26
 fixed_lines = false
 money_items = []
 money_line = "{count:int} {name}"
+
+[tooltip.sections]
+header = { heading = "str_heading", name = "base_main/str_name", grade = "base_main/str_grade", kind = "base_main/str_kind", durability = "base_main/str_durability", durability_bar = "base_main/pro_durability", icon = "base_main/img_icon" }
+lines = ["base_str/string_0", "base_str/string_1", "base_str/string_2"]
+bars = ["img_bar_2", "img_bar_3"]
+bar_after = [1, 2, 6]
+width = { narrow = 290, wide = 400, chars = 40 }
+root_extra = 20
+back_extra = 10
+backs = ["img_back_2", "img_back"]
+bottom = 3
+compare = { key = "ctrl", heading = "items.tooltip.compare" }
 
 [hotkeys]
 item_mode = "use_skill"

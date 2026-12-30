@@ -510,3 +510,43 @@ fn csc_052_q2447_without_the_key_the_two_pages_open() {
     f.front.advance_clan();
     assert!(f.visible("alliance_member") && !f.visible("alliance_leader"));
 }
+
+/// Makes the group `path` of the alliance window as large as the window, so the pointer's walk reaches what it holds
+/// (UIS-021): the fixture gives every control, a group too, a cell of its own.
+fn open_group(f: &mut Fixture, path: &str) {
+    let id = f.window(ALLY);
+    let group = f.control(ALLY, path);
+    let tree = &mut f.front.ui.windows.window_mut(id).unwrap().tree;
+    let rect = tree.node(tree.root().unwrap()).unwrap().rect;
+    tree.node_mut(group).unwrap().rect = rect;
+}
+
+/// UIS-030A (#234), CSC-052: the selected clan's button is checked and drawn pressed and the others cleared; a cleared
+/// one under the pointer draws hover, also when the list comes again with the pointer still on it; selecting it moves
+/// the pressed look to it. The clan tab stays down throughout.
+#[test]
+fn uis_030a_234_alliance_selection_takes_its_look_from_the_checked_state() {
+    let mut f = ally_fixture("", true);
+    info(&mut f, 1, Some(record(5, true)));
+    f.front.hud_window("alliance", true);
+    f.requests();
+    let clans = || vec![ally(9, "Paper Lanterns", &[]), ally(11, "Glass Kites", &[])];
+    let [first, second] = ["group_clan_0/btn_selected", "group_clan_1/btn_selected"];
+    list(&mut f, 9, clans(), "");
+    click(&mut f, ALLY, second);
+    assert_eq!(look(&f, second), (ButtonVisual::Pressed, true));
+    assert_eq!(look(&f, first), (ButtonVisual::Normal, false));
+    open_group(&mut f, "group_clan_0");
+    point_at(&mut f, first);
+    assert_eq!(look(&f, first), (ButtonVisual::Hover, false));
+    assert_eq!(look(&f, second), (ButtonVisual::Pressed, true));
+    list(&mut f, 9, clans(), "");
+    assert_eq!(look(&f, first), (ButtonVisual::Hover, false), "the list again");
+    assert_eq!(look(&f, second), (ButtonVisual::Pressed, true), "the list again");
+    click(&mut f, ALLY, first);
+    assert_eq!(look(&f, first), (ButtonVisual::Pressed, true), "selected");
+    assert_eq!(look(&f, second), (ButtonVisual::Normal, false), "selected");
+    point_at(&mut f, "text_notice");
+    assert_eq!(look(&f, first), (ButtonVisual::Pressed, true), "the pointer gone");
+    assert_eq!(look(&f, "btn_clan"), (ButtonVisual::Pressed, true));
+}

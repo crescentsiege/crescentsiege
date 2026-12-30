@@ -652,11 +652,8 @@ impl Tooltip {
                     .filter(|window| window.has_style(WindowStyle::ExclusiveMouse))
                     .map(|_| id)
             })
-            .or_else(|| {
-                ui.visible().find_map(|(id, window)| {
-                    (window.accepts_input() && window.tree.hit_root(point)).then_some(id)
-                })
-            });
+            // UIS-020 (Q-2594): a slot's tooltip finds its window by the mouse walk's own test.
+            .or_else(|| ui.window_at(point, |_| true));
         let Some(owner) = merchant.map(|(id, _)| id).or_else(|| {
             under_pointer.filter(|&id| ui.window(id).is_some_and(|window| window.allows_hover()))
         }) else {
@@ -1155,6 +1152,9 @@ fn seal_tooltip_rows(profile: &Profile) -> Vec<TooltipLine> {
                 tail: flag("tail"),
                 part: text("part", ""),
                 extras: flag("extras"),
+                to: None,
+                section: None,
+                wrap: false,
             }
         })
         .collect()

@@ -706,11 +706,7 @@ impl Seal {
         let race = label(&ui.data, "races", character.race);
         let money_value = money;
         let money = ui.data.money(*money);
-        let stat_table = ui
-            .data
-            .tables
-            .get("stats")
-            .or_else(|| profile.front_data().creation.table("stats"));
+        let stat_table = crate::front::roles::held_table(ui.data.tables, profile, "stats");
         let arg = |name: &str| -> Option<Value<'_>> {
             Some(match name {
                 "name" => Value::Text(&character.name),
@@ -964,9 +960,7 @@ pub(crate) fn label(data: &core::Data<'_>, table: &str, id: u16) -> String {
     table_label(
         data.catalog,
         data.language,
-        data.tables
-            .get(table)
-            .or_else(|| data.profile.front_data().creation.table(table)),
+        crate::front::roles::held_table(data.tables, data.profile, table),
         id,
     )
 }

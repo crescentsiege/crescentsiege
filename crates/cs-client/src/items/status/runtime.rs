@@ -176,7 +176,7 @@ impl FrontRuntime {
                         .map(|entry| entry.map(|(window, item)| (*window, item))),
                     merchant: merchant.as_ref().map(|(window, item)| (*window, item)),
                     pages: Pages {
-                        shop: hud.items.npc_windows.npc.shop.page,
+                        shop: hud.items.npc_windows.npc.shop.open_page(),
                         storage: hud
                             .items
                             .npc_windows

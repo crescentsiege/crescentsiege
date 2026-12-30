@@ -1524,3 +1524,217 @@ fn uis_052_focused_box_leaves_skill_and_hotkey_mouse_but_keeps_number_keys() {
         "without a box the key uses the slot"
     );
 }
+
+/// A bar made of parts (HUD-031A) over the key bar: `cover_bar`, 240 × 108 at the top left, so its rectangle holds the
+/// whole key bar. `base` is its strip below the key bar, `part` lies over the key bar's `slot_3` and `glass` over its
+/// `slot_2`; [covered] makes the three its `hits` and `glass` a control the pointer passes through.
+fn covered_source() -> cs_profile::MemorySource {
+    use cs_profile::ProfileSource;
+
+    let mut source = hotbar_source();
+    let mut registry = String::from_utf8(source.read(layout::registry::ASSET_ID, 32768).unwrap()).unwrap();
+    registry += "[cover_bar]\nlayout='ui/cover_bar.cslayout'\nplace={anchor={edge='top-left'}}\n\
+        styles=['never_focus','always_on_top']\n";
+    source.insert(layout::registry::ASSET_ID, registry);
+    source.insert("ui/cover_bar.cslayout", layout::write(&cover_layout()).unwrap());
+    source
+}
+
+/// `cover_bar`'s layout.
+fn cover_layout() -> layout::Layout {
+    let mut children = String::new();
+    for (id, rect) in [
+        ("base", "[0,60,240,108]"),
+        ("part", "[77,0,100,30]"),
+        ("glass", "[53,0,76,30]"),
+    ] {
+        children += &node("root.children", id, rect, "kind='window'");
+    }
+    layout_source("[0,0,240,108]", &children)
+}
+
+/// A client on [covered_source] with `cover_bar` shown, given its parts as HUD-031A's `hud.taskbar.hit` does for the
+/// task bar, and raised over the key bar by a click on its `base` (UIS-022). Also the points of the key bar's `slot_0`
+/// (beside the parts), `slot_2` (under `glass`) and `slot_3` (under `part`), and the bag item 100 × 3.
+struct Covered {
+    front: FrontRuntime,
+    clock: FrameLoop,
+    _dir: tempfile::TempDir,
+    cover: cs_ui::windows::WindowId,
+    bar: cs_ui::windows::WindowId,
+    beside: CursorPosition,
+    under_glass: CursorPosition,
+    on_part: CursorPosition,
+}
+
+fn covered() -> Covered {
+    let script = WorldScript::new(OWN).at(0, snapshot(0, 0, 20, vec![(at(BAG, 0), stack(100, 3))]));
+    let dir = tempfile::tempdir().unwrap();
+    let (mut front, mut clock, _) = start_bar_with_tables(
+        script,
+        &covered_source(),
+        dir.path(),
+        |_| {},
+        |content| {
+            content
+                .layouts
+                .insert("ui/cover_bar.cslayout".into(), cover_layout());
+        },
+    );
+    let cover = front.ui.windows.create("cover_bar", 0).unwrap();
+    assert!(front.ui.windows.show(cover, true));
+    let tree = window_tree(&front, "cover_bar");
+    let [base, part, glass] = ["base", "part", "glass"].map(|id| tree.find([id]).unwrap());
+    front.ui.windows.set_window_pointer(
+        cover,
+        cs_ui::windows::WindowPointer {
+            hits: vec![base, part, glass],
+            pass_through: vec![glass],
+            ..cs_ui::windows::WindowPointer::default()
+        },
+    );
+    let bar = front.ui.windows.named_window(BAR).unwrap();
+    let base = point(&front, "cover_bar", "base");
+    left(&mut front, &mut clock, base, base);
+    let order: Vec<_> = front.ui.windows.visible().map(|(id, _)| id).collect();
+    let at_order = |id| order.iter().position(|&shown| shown == id).unwrap();
+    assert!(
+        at_order(cover) < at_order(bar),
+        "the click raised the bar of parts"
+    );
+    let [cl, ct, cr, cb] = front.ui.windows.window(cover).unwrap().rect();
+    let [bl, bt, br, bb] = front.ui.windows.window(bar).unwrap().rect();
+    assert!(
+        cl <= bl && ct <= bt && cr >= br && cb >= bb,
+        "its rectangle holds the key bar"
+    );
+    Covered {
+        beside: group_point(&front, "layout_b", "slot_0"),
+        under_glass: group_point(&front, "layout_b", "slot_2"),
+        on_part: group_point(&front, "layout_b", "slot_3"),
+        front,
+        clock,
+        _dir: dir,
+        cover,
+        bar,
+    }
+}
+
+// UIS-020 (Q-2594), HUD-031A: a skill dropped beside the parts of a bar raised over the key bar reaches the key bar,
+// whose window the drop finds with the mouse walk's own test, not by the bar's whole rectangle.
+#[test]
+fn uis_020_q2594_a_skill_drop_beside_the_parts_of_a_raised_bar_reaches_the_key_bar() {
+    let Covered {
+        mut front,
+        mut clock,
+        beside,
+        bar,
+        ..
+    } = covered();
+    assert_eq!(
+        cs_client::items::core::window_at(&front.ui.windows, beside, |_| true),
+        Some(bar)
+    );
+    open_skills(&mut front, &mut clock);
+    let skill = point(&front, SOURCE_WINDOW, "slot_0");
+    left(&mut front, &mut clock, skill, beside);
+    assert_eq!(saved(&mut front), ["skill:30"]);
+}
+
+// UIS-020 (Q-2594), HUD-031A: an item dropped from the bag beside the parts reaches the key bar.
+#[test]
+fn uis_020_q2594_an_item_drop_beside_the_parts_of_a_raised_bar_reaches_the_key_bar() {
+    let Covered {
+        mut front,
+        mut clock,
+        beside,
+        ..
+    } = covered();
+    open(&mut front, &mut clock);
+    let bag = point(&front, "inventory", "bag0");
+    left(&mut front, &mut clock, bag, beside);
+    assert_eq!(saved(&mut front), ["item:100"]);
+}
+
+// UIS-020 (Q-2594), HUD-031A: a right press on a filled slot beside the parts makes it the mouse slot.
+#[test]
+fn uis_020_q2594_a_right_press_beside_the_parts_of_a_raised_bar_reaches_the_key_bar() {
+    let Covered {
+        mut front,
+        mut clock,
+        beside,
+        ..
+    } = covered();
+    open_skills(&mut front, &mut clock);
+    place_by_right_click(&mut front, &mut clock, 0);
+    assert_eq!(saved(&mut front), ["skill:30"]);
+    assert!(!set_frames(&mut front).iter().any(|(asset, _)| asset == MOUSE_A));
+    right(&mut front, &mut clock, beside);
+    assert!(set_frames(&mut front).contains(&(MOUSE_A.into(), 0x80ff_ffff)));
+}
+
+// UIS-020 (Q-2594), HUD-031A: resting on a filled slot beside the parts shows the slot's hover text (SKC-032).
+#[test]
+fn uis_020_q2594_a_slot_beside_the_parts_of_a_raised_bar_shows_its_hover_text() {
+    let Covered {
+        mut front,
+        mut clock,
+        beside,
+        ..
+    } = covered();
+    open_skills(&mut front, &mut clock);
+    place_by_right_click(&mut front, &mut clock, 0);
+    let name_text = |front: &FrontRuntime| {
+        let tree = window_tree(front, BAR);
+        let node = tree.find(["layout_b", "slot_0"]).unwrap();
+        tree.node(node).unwrap().text.clone().unwrap_or_default()
+    };
+    assert_eq!(name_text(&front), "");
+    front.queue_input(InputEvent::CursorMoved(beside));
+    for _ in 0..2 {
+        clock.run(&mut front);
+    }
+    assert_eq!(name_text(&front), "Fixture Skill");
+}
+
+// UIS-020 (Q-2594), HUD-031A: a shown part of the raised bar keeps the cursor: the window there is the bar, and a
+// skill dropped on the key bar's slot under it is not placed.
+#[test]
+fn uis_020_q2594_a_shown_part_of_a_raised_bar_keeps_the_drop() {
+    let Covered {
+        mut front,
+        mut clock,
+        on_part,
+        cover,
+        ..
+    } = covered();
+    assert_eq!(
+        cs_client::items::core::window_at(&front.ui.windows, on_part, |_| true),
+        Some(cover)
+    );
+    open_skills(&mut front, &mut clock);
+    let skill = point(&front, SOURCE_WINDOW, "slot_0");
+    left(&mut front, &mut clock, skill, on_part);
+    assert!(saved(&mut front).is_empty(), "the part kept the drop");
+}
+
+// UIS-020 (Q-2594): a part of the raised bar the pointer passes through does not catch: a skill dropped on the key
+// bar's slot under it is placed.
+#[test]
+fn uis_020_q2594_a_part_the_pointer_passes_through_does_not_catch_the_drop() {
+    let Covered {
+        mut front,
+        mut clock,
+        under_glass,
+        bar,
+        ..
+    } = covered();
+    assert_eq!(
+        cs_client::items::core::window_at(&front.ui.windows, under_glass, |_| true),
+        Some(bar)
+    );
+    open_skills(&mut front, &mut clock);
+    let skill = point(&front, SOURCE_WINDOW, "slot_1");
+    left(&mut front, &mut clock, skill, under_glass);
+    assert_eq!(saved(&mut front), ["skill:31"]);
+}

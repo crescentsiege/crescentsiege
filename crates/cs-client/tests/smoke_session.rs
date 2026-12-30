@@ -1609,13 +1609,10 @@ fn run_cases(gpu: &GpuDevice) {
     assert_eq!(level.get("command"), Some(&json!("level 2")));
     assert_eq!(level.get("ok"), Some(&json!(true)));
     let assignment = speed.get("hotkey_assignment").unwrap();
-    assert_eq!(
-        assignment
-            .get("ui_actions")
-            .and_then(|clicks| clicks.get(0))
-            .and_then(|click| click.get("covering_window")),
-        Some(&json!("quest_popup"))
-    );
+    // The quest popup shown over the skill slot takes the pointer only on its buttons and drag area (NQP-025,
+    // Q-2460), so the skill window holds the slot by the mouse walk's own test (UIS-020, Q-2594) and no click is
+    // needed to reach it.
+    assert_eq!(assignment.get("ui_actions"), Some(&json!([])));
     assert_eq!(assignment.get("window_under_cursor"), Some(&json!("skills")));
     assert_eq!(
         assignment.get("hotkey_bar"),
