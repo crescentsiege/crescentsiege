@@ -6,8 +6,8 @@ mod speech;
 mod views;
 
 pub(crate) use model::{Companion, Familiars, record_updates};
-pub(crate) use views::BAR;
 pub(crate) use views::skill_count;
+pub(crate) use views::{BAR, VITALS};
 pub(crate) use views::{percent, status_tooltip};
 
 use cs_profile::ProfileValue;

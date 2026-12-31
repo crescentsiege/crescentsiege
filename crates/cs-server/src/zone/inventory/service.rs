@@ -581,7 +581,9 @@ fn stage<'a>(
     before: &'a Places,
 ) -> Result<Vec<Staged<'a, impl Context>>, ItemCode> {
     let mut sources = BTreeMap::<_, (u64, bool)>::new();
-    let mut roles = BTreeMap::<_, (usize, usize, Option<(u32, u32)>)>::new();
+    let mut roles = BTreeMap::<_, (usize, usize)>::new();
+    // ISV-080 (Q-2608): roles with the same `same_divisor` and `same_modulus` are tested together.
+    let mut same_groups = BTreeMap::<(u32, u32), (u32, u32)>::new();
     let mut staged = Vec::new();
     for input in inputs {
         let place = at(input);
@@ -622,7 +624,10 @@ fn stage<'a>(
         }
         if let Some((divisor, modulus)) = role.same {
             let same = (item.item / divisor, item.item % modulus);
-            if tally.2.replace(same).is_some_and(|earlier| earlier != same) {
+            if same_groups
+                .insert((divisor, modulus), same)
+                .is_some_and(|earlier| earlier != same)
+            {
                 return Err(ItemCode::NotAllowed);
             }
         }
@@ -650,7 +655,14 @@ fn select_recipe<'a>(
     staged: &[Staged<'_, impl Context>],
 ) -> Result<Selected<'a>, ItemCode> {
     let mut materials = BTreeMap::new();
-    for entry in staged.iter().filter(|entry| entry.input.role != 0) {
+    // ISV-082 (Q-2608): only the inputs of roles whose `material` holds are the recipe's materials;
+    // the other roles' inputs are judged by `match` alone.
+    for entry in staged.iter().filter(|entry| {
+        service
+            .roles
+            .get(&entry.input.role)
+            .is_some_and(|role| role.material)
+    }) {
         *materials.entry(entry.item.item).or_default() += u64::from(entry.input.count);
     }
     let recipe = profile

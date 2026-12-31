@@ -115,6 +115,7 @@ impl FrontRuntime {
         self.restore_item_hotkeys();
         self.update_hud_location();
         self.sync_mail_indicator();
+        self.enter_familiar_windows();
     }
 
     pub(in crate::front) fn refresh_social_identity(&mut self) {

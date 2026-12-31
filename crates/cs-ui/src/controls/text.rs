@@ -197,6 +197,47 @@ impl StyledText {
         styled
     }
 
+    /// UIS-035 (IWN-083A, Q-2597): runs of text drawn one after another as one line, each in its own packed ARGB
+    /// colour, without markup.
+    pub(super) fn coloured<'a>(
+        parts: impl IntoIterator<Item = (&'a str, u32)>,
+        font: &Font,
+        scale: f32,
+    ) -> Self {
+        let mut plain = String::new();
+        let mut runs: Vec<Run> = Vec::new();
+        for (whole, colour) in parts {
+            let remaining = MAX_TEXT_BYTES - plain.len();
+            let end = whole.floor_char_boundary(remaining.min(whole.len()));
+            let Some(text) = whole.get(..end) else { break };
+            if !text.is_empty() {
+                let start = plain.len();
+                plain.push_str(text);
+                if let Some(last) = runs.last_mut()
+                    && last.colour == colour
+                {
+                    last.bytes.end = plain.len();
+                } else {
+                    runs.push(Run {
+                        bytes: start..plain.len(),
+                        font: font.clone(),
+                        colour,
+                    });
+                }
+            }
+            if end < whole.len() {
+                break;
+            }
+        }
+        Self {
+            plain,
+            trim_line_start: false,
+            runs,
+            scale,
+            effect_offsets: None,
+        }
+    }
+
     fn from_spans(spans: &[Span], font: &Font, colour: u32, scale: f32) -> Self {
         let mut plain = String::new();
         let mut runs: Vec<Run> = Vec::new();

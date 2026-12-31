@@ -9,9 +9,10 @@ use crate::{
     items::{
         ItemUi,
         inventory::Effect,
+        tooltip::Kind,
         trade::{self, Trade},
     },
-    session::messages::{NpcWindow, ServerMessage, TradePhase},
+    session::messages::{ItemInst, NpcWindow, ServerMessage, TradePhase},
 };
 
 impl FrontRuntime {
@@ -38,6 +39,31 @@ impl FrontRuntime {
             .as_ref()
             .map_or("", |player| player.character.summary.name.as_str());
         let Some(hud) = &mut self.hud else { return };
+        // IWN-083A (Q-2597): a log line's item takes the colour of its tooltip's name line in the context `trade`.
+        let info = &hud.item_info;
+        let carried = &info.tooltip.carried;
+        let values = self.player.as_ref().map(|player| {
+            info.status.values(
+                &player.character,
+                &self.content.tables,
+                &self.content.profile,
+                carried.money,
+                carried.weight,
+                carried.capacity,
+            )
+        });
+        let tooltip_data = crate::items::tooltip::source::Data {
+            profile: self.content.item_profile.as_ref(),
+            tables: &self.content.tables,
+        };
+        let name_colour = |item: &ItemInst| {
+            info.tooltip.name_colour(
+                (&info.rows, &self.content.profile),
+                tooltip_data,
+                values.as_ref()?,
+                (item, Kind::Trade),
+            )
+        };
         let ItemUi {
             core,
             trade,
@@ -53,7 +79,7 @@ impl FrontRuntime {
             &hud.item_windows,
             &data,
             (name, refuse),
-            message,
+            (message, &name_colour),
         );
         self.item_effects(effects);
     }
@@ -164,11 +190,21 @@ impl FrontRuntime {
             event_player,
             party: &world.targeting.party,
         });
-        trade.refresh(core, &mut self.ui.windows, &hud.item_windows, &data, name, |id| {
-            let marks = marks?;
-            trade::partner_colour(&data, marks.entities, id, |entity, own, name| {
-                hud.plate_colour_mark(marks, entity, own, name)
-            })
-        });
+        trade.refresh(
+            core,
+            &mut self.ui.windows,
+            &hud.item_windows,
+            &data,
+            name,
+            (
+                |id| {
+                    let marks = marks?;
+                    trade::partner_colour(&data, marks.entities, id, |entity, own, name| {
+                        hud.plate_colour_mark(marks, entity, own, name)
+                    })
+                },
+                self.controls.text_metrics(),
+            ),
+        );
     }
 }

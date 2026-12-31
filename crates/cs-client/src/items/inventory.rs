@@ -51,6 +51,9 @@ pub(crate) const PROMPT_CONTROLS: [&[&str]; 2] = [DESTROY_CONTROLS, BAG_CONTROLS
 pub struct Inventory {
     extra: bool,
     selected_area: Option<String>,
+    /// IWN-021 (Q-2607): every way a cell row may name an area of the shared grid (the areas of `bag_buttons`): as
+    /// the buttons write it, and by the key and decimal ID of the area it resolves to.
+    grid_areas: BTreeSet<String>,
     opening: bool,
     /// How far the open extra panel grew the window's region, while it is grown (IWN-021, Q-1557).
     grown: Option<Growth>,
@@ -323,6 +326,7 @@ impl Inventory {
         data: &Data<'_>,
     ) -> Vec<Effect> {
         core.track_visibility(ui);
+        self.grid_areas = grid_areas(core, data);
         let Some(id) = windows.id(NAME) else {
             return Vec::new();
         };
@@ -459,8 +463,10 @@ impl Inventory {
             .collect()
     }
 
-    /// The inventory area a bound cell shows (IWN-002, MAP-403): a cell in the extra panel shows the area
-    /// its bag buttons selected while the panel is open and none while it is closed.
+    /// The inventory area a bound cell shows (IWN-002, MAP-403): a cell in the extra panel shows nothing while the
+    /// panel is closed. While it is open, a cell of the shared grid (its row names an area of `bag_buttons`) shows
+    /// the area the bag buttons selected, and every other cell of the panel (costume slots, the slots that hold the
+    /// bags) its own row's area (IWN-021, Q-2607). The tooltip's source asks the same.
     pub(crate) fn cell_area<'a>(
         &'a self,
         ui: &WindowManager,
@@ -474,6 +480,9 @@ impl Inventory {
             .is_some_and(|parent| descendant(tree, node, parent));
         if !in_extra {
             return Some(&cell.area);
+        }
+        if !self.grid_areas.contains(&cell.area) {
+            return self.extra.then_some(cell.area.as_str());
         }
         self.extra
             .then(|| self.selected_area.as_deref().unwrap_or(&cell.area))
@@ -1763,6 +1772,24 @@ fn repair_price(data: &Data<'_>, copy: &core::Copy, at: Place, item: &ItemInst, 
     }
     // ISV-140's shared `repair_price`, as the server reckons the repair (IWN-057, IWN-064).
     super::prices::Prices { data, copy }.repair(item, percent)
+}
+
+/// IWN-021 (Q-2607): the names of the areas the bag buttons choose between: each as its button writes it, and the
+/// key and decimal ID of the area it resolves to, so a cell row naming the area either way is of the shared grid.
+fn grid_areas(core: &Core, data: &Data<'_>) -> BTreeSet<String> {
+    let areas = core.copy.areas(data);
+    data.rows
+        .bag_buttons
+        .iter()
+        .flat_map(|button| {
+            let resolved = areas.iter().find(|area| area.matches_reference(&button.area));
+            std::iter::once(button.area.clone()).chain(
+                resolved
+                    .into_iter()
+                    .flat_map(|area| [area.key.to_owned(), area.id.to_string()]),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

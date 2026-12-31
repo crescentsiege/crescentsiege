@@ -14,6 +14,8 @@ column = [
         { name = "limit_max", type = "u8", default = 0 },
         { name = "same_divisor", type = "u32", min = 1, nullable = true },
         { name = "same_modulus", type = "u32", default = 1 },
+        # ISV-080 (Q-2608): whether the role's inputs count as materials; null: role 0 no, others yes.
+        { name = "material", type = "bool", nullable = true },
     ] },
     { name = "preview", type = "bool", default = false },
     { name = "unseal_state", type = "ref", table = "item_states", nullable = true },

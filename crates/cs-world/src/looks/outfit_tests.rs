@@ -81,11 +81,12 @@ trail_colour = [4, 3, 2, 1]
             );
         let profile =
             ItemProfile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap();
+        let item_rows = format!("{ITEMS_ROWS}{OUTFIT_ROWS}");
         for (table, format, data) in [
             (LOOKS, SourceFormat::Toml, LOOKS_ROWS),
-            (ITEMS, SourceFormat::Toml, ITEMS_ROWS),
+            (ITEMS, SourceFormat::Toml, item_rows.as_str()),
             (ITEM_VARIANTS, SourceFormat::Toml, VARIANTS),
-            (EQUIPMENT_SLOTS, SourceFormat::Csv, SLOTS),
+            (EQUIPMENT_SLOTS, SourceFormat::Toml, SLOTS),
             (ITEM_LOOKS, SourceFormat::Csv, MODELS),
             ("effects", SourceFormat::Csv, EFFECTS),
         ] {
@@ -213,16 +214,59 @@ joint_left = 2
 joint_left_shield = 4
 "#;
 
-const SLOTS: &str = r#"id,key,role,part_slot,covers,shown,armour_sound
-3,right_hand,right_hand,,,,none
-4,left_hand,left_hand,,,,none
-7,torso,body,upper,,,upper
-8,trousers,body,lower,,,lower
-9,head,body,hair,,,none
-10,cloak,back,,,,none
-12,costume,costume,upper,7;3;9,,none
-13,ring,other,,,false,none
-14,left_cover,costume,,4,,none
+// TOML: the `companions` column is a list of records, which has no CSV form (TBL-021).
+const SLOTS: &str = r#"
+[[row]]
+id = 3
+key = 'right_hand'
+role = 'right_hand'
+[[row]]
+id = 4
+key = 'left_hand'
+role = 'left_hand'
+[[row]]
+id = 7
+key = 'torso'
+role = 'body'
+part_slot = 'upper'
+armour_sound = 'upper'
+[[row]]
+id = 8
+key = 'trousers'
+role = 'body'
+part_slot = 'lower'
+armour_sound = 'lower'
+[[row]]
+id = 9
+key = 'head'
+role = 'body'
+part_slot = 'hair'
+[[row]]
+id = 10
+key = 'cloak'
+role = 'back'
+[[row]]
+id = 12
+key = 'costume'
+role = 'costume'
+part_slot = 'upper'
+covers = [7, 3, 9]
+[[row]]
+id = 13
+key = 'ring'
+shown = false
+[[row]]
+id = 14
+key = 'left_cover'
+role = 'costume'
+covers = [4]
+[[row]]
+id = 15
+key = 'outfit'
+role = 'costume'
+part_slot = 'upper'
+covers = [7]
+companions = [{ part_slot = 'lower', offset = 1000 }, { part_slot = 'hands', offset = 3000 }, { part_slot = 'feet', offset = 4000 }]
 "#;
 
 const MODELS: &str = r#"id,model,body,part,plug,hides
@@ -237,6 +281,11 @@ const MODELS: &str = r#"id,model,body,part,plug,hides
 9,7,2,,back_two.csplug,
 10,8,0,costume.glb,,
 11,9,0,,variant.csplug,
+12,10,0,outfit_upper.glb,,
+13,11,0,outfit_lower.glb,,
+14,12,0,outfit_hands.glb,,
+15,13,0,outfit_feet.glb,,
+16,14,0,,outfit.csplug,
 "#;
 
 const EFFECTS: &str = r#"id,effect
@@ -344,6 +393,36 @@ effect_plug = 'base_right.csfxplug'
 effect_plug_left = 'base_left.csfxplug'
 "#;
 
+// ITM-090 (Q-2609): an outfit costume and the pieces its slot's companions name at + 1000, + 3000 and + 4000; a
+// second costume whose + 1000 and + 4000 items are missing and whose + 3000 item has no part.
+const OUTFIT_ROWS: &str = r#"
+[[row]]
+id = 2000
+name = 'item.outfit'
+model = 10
+variant_set = 4
+[[row]]
+id = 3000
+name = 'item.outfit_lower'
+model = 11
+[[row]]
+id = 5000
+name = 'item.outfit_hands'
+model = 12
+[[row]]
+id = 6000
+name = 'item.outfit_feet'
+model = 13
+[[row]]
+id = 7000
+name = 'item.outfit_alone'
+model = 10
+[[row]]
+id = 10000
+name = 'item.outfit_plug_only'
+model = 14
+"#;
+
 const VARIANTS: &str = r#"
 [[row]]
 id = 15
@@ -361,6 +440,11 @@ upgrade = 5
 id = 35
 effect_plug = 'variant_right.csfxplug'
 effect_plug_left = 'variant_left.csfxplug'
+[[row]]
+id = 40
+[[row]]
+id = 45
+upgrade = 5
 "#;
 
 #[test]
@@ -761,6 +845,56 @@ fn t_itm_08_costume_changes_looks_and_preserves_worn_items() {
     assert!(!restored.parts.contains_key("lower"));
     assert_eq!(restored.plugs["right"].asset, "variant.csplug");
     assert_eq!(restored.default_parts, dressed.default_parts);
+}
+
+// ITM-090 (Q-2609): an upper costume dresses the upper body and, by its slot's companions, the pieces at its base
+// + 1000 (lower), + 3000 (hands) and + 4000 (feet), from those items' own rows without a variant; taking it off
+// gives the worn and default parts back.
+#[test]
+fn itm_090_q2609_costume_companions_dress_their_part_slots() {
+    let fixture = Fixture::new();
+    let worn = [(7, 10), (8, 20)];
+    let plain = fixture.player(1, &worn);
+    assert_eq!(plain.parts["upper"], "upper_one.glb");
+    assert_eq!(plain.parts["lower"], "lower_generic.glb");
+    assert!(!plain.parts.contains_key("hands"));
+    assert!(!plain.parts.contains_key("feet"));
+    let outfit = |number| {
+        let mut worn = worn.to_vec();
+        worn.push((15, number));
+        fixture.player(1, &worn)
+    };
+    let dressed = outfit(2000);
+    for (slot, part) in [
+        ("upper", "outfit_upper.glb"),
+        ("lower", "outfit_lower.glb"),
+        ("hands", "outfit_hands.glb"),
+        ("feet", "outfit_feet.glb"),
+    ] {
+        assert_eq!(dressed.parts.get(slot).map(String::as_str), Some(part), "{slot}");
+    }
+    // The pieces are the costume's, not the trousers' (which ITM-077 would overlay).
+    assert!(!dressed.worn_parts.contains_key("lower"));
+    // A variant of the costume brings the same pieces: its base + offset, not its number + offset.
+    let variant = outfit(2005);
+    for slot in ["lower", "hands", "feet"] {
+        assert_eq!(variant.parts.get(slot), dressed.parts.get(slot), "{slot}");
+    }
+    // Taken off, the costume gives the parts back.
+    assert_eq!(fixture.player(1, &worn).parts, plain.parts);
+}
+
+// ITM-090 (Q-2609): a companion whose item (+ 1000, + 4000) or part (+ 3000) doesn't exist leaves its part slot with
+// the descriptor's default part, even where a worn body item would dress it.
+#[test]
+fn itm_090_q2609_a_missing_companion_leaves_the_default_part() {
+    let fixture = Fixture::new();
+    let alone = fixture.player(1, &[(7, 10), (8, 20), (15, 7000)]);
+    assert_eq!(alone.parts["upper"], "outfit_upper.glb");
+    assert_eq!(alone.parts["lower"], "base_lower.glb");
+    assert_eq!(alone.parts["lower"], alone.default_parts["lower"]);
+    assert!(!alone.parts.contains_key("hands"));
+    assert!(!alone.parts.contains_key("feet"));
 }
 
 #[test]

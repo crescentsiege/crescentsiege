@@ -1,4 +1,5 @@
 items.cannot_equip = "Cet objet ne peut pas être équipé."
 items.destroy_confirm = "Détruire cet objet ?"
+items.bag_confirm = "Équiper ce sac ?"
 items.fixture_credit = "Crédit de démonstration"
 items.count.quantity = "Quantité"

@@ -1,0 +1,16 @@
+[[row]]
+id = 0
+key = "right_hand"
+role = "right_hand"
+
+[[row]]
+id = 1
+key = "left_hand"
+role = "left_hand"
+
+[[row]]
+id = 2
+key = "outfit"
+role = "costume"
+part_slot = "body"
+companions = [{ part_slot = "head", offset = 1000 }, { part_slot = "hair_alt", offset = 3000 }]

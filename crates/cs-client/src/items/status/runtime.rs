@@ -162,6 +162,9 @@ impl FrontRuntime {
                 &hud.items.rows,
                 &options,
             );
+            // IWN-058A (Q-2596): the compare key's state this frame.
+            let keys = &self.input.keys;
+            info.tooltip.hold_compare(|code| keys.code(code).down);
             info.tooltip.present(
                 windows,
                 ui,

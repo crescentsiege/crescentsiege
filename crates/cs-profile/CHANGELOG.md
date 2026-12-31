@@ -4,6 +4,19 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `equipment_slots` gains the column `companions` (list of up to 8 records `{ part_slot string (max 32 bytes),
+  offset u32 1 to 100,000 }`, default `[]`): further parts a worn costume brings, each the part of the item at the worn
+  item's base + `offset` (ITM-030, ITM-090, Q-2609). Checks (ITM-031): only on `costume` rows, each naming a part slot of
+  `looks.part_slots`, none twice nor the row's own `part_slot`. A list of records has no CSV form (TBL-021), so an
+  `equipment_slots` table is now written in TOML; a CSV source is refused naming the column. The table's compiled
+  schema, and so its bytes, change. New `items::slot_companions`, `items::MAX_COMPANIONS` and
+  `items::MAX_COMPANION_OFFSET`; `cs_world::items::EquipmentSlot` gains the field `companions` (new
+  `cs_world::items::SlotCompanion`). Breaking: an `equipment_slots` table authored in CSV must move to TOML, and code
+  that builds `EquipmentSlot` with a struct literal must set the new field.
+- `items.bag_confirm` is a required English item string while `iwn.inventory.bag_confirm` is true (IWN-022, Q-2606):
+  a profile without it fails to load, naming the string file and the key. With the switch off it stays optional.
+- `item_services.inputs[].material` (optional bool, unset by default): whether the role's inputs count as a recipe's
+  materials; unset, every role but 0 (ISV-080, ISV-082, Q-2608).
 - `tooltip.sections` (optional, unset by default) in `profile/ui/items.toml`: `item_info` drawn as a header and up to 8
   sections (IWN-058, Q-2596). Fields: `header = { heading, name, grade, kind, durability, durability_bar, icon }` (each an
   optional control path), `lines` (1 to 40 control paths), `bars` (up to 8 image paths, default none), `bar_after`

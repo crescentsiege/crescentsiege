@@ -205,6 +205,94 @@ hp_cost=128
     world.end().await;
 }
 
+/// The messages a GM command sends before its answer, which must be `ok`.
+async fn before_answer(bot: &mut Bot, line: &str) -> Vec<ServerMessage> {
+    bot.gm_command(line).unwrap();
+    let mut seen = Vec::new();
+    message(bot, |message| match message {
+        ServerMessage::GmResult(reply) => {
+            assert!(reply.ok, "{line}: {reply:?}");
+            Some(())
+        }
+        other => {
+            seen.push(other);
+            None
+        }
+    })
+    .await;
+    seen
+}
+
+/// FMS-130 and FMS-062: `familiarlevel` on the summoned familiar reaches its owner as a gained level does, before
+/// the command's answer: `FamiliarProgress` with the set level, progress 0 (experience 0) and that level's stats,
+/// with no experience change and no level-up mark, and `LevelChange` for the companion. `familiarfeed` sends no
+/// `FamiliarProgress`.
+#[tokio::test]
+async fn fms_130_062_gm_level_sends_the_familiar_progress() {
+    let _timed = Timed::start("fms_130_062");
+    let world = start_hz(
+        &[
+            ("tables/npc_templates.toml", NPCS),
+            ("tables/npc_combat.toml", COMBAT),
+        ],
+        10,
+    )
+    .await;
+    const SERIAL: u64 = 700;
+    let id = owner(
+        &world,
+        "Keeper",
+        GmLevel::Administrator,
+        holding(vec![worn(SERIAL, 600)]),
+    )
+    .await;
+    record(&world, id, SERIAL, 1, "Penny", |_| ()).await;
+    let (mut bot, _, _) = world.join("Keeper", id).await;
+    let pet = summon(&mut bot, 1, 1).await;
+    assert_stats(&pet, 1, 100, 12);
+    let progress_of = |messages: &[ServerMessage]| {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::FamiliarProgress(progress) if progress.id == pet.id => Some(progress.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let sent = before_answer(&mut bot, "familiarlevel 10").await;
+    let progress = progress_of(&sent);
+    assert_eq!(progress.len(), 1, "{sent:?}");
+    let progress = &progress[0];
+    assert_eq!(
+        (
+            progress.level,
+            progress.progress,
+            progress.change,
+            progress.levelled,
+            progress.attack,
+            progress.defence,
+            progress.resists.as_slice()
+        ),
+        (10, 0, 0, false, 18, 7, &[2, 4][..])
+    );
+    assert!(
+        sent.iter()
+            .any(|message| matches!(message, ServerMessage::LevelChange(change)
+                if change.id == pet.id && change.level == 10)),
+        "{sent:?}"
+    );
+    // Back down to level 1: the stats follow.
+    let sent = before_answer(&mut bot, "familiarlevel 1").await;
+    let lowered: Vec<_> = progress_of(&sent)
+        .iter()
+        .map(|progress| (progress.level, progress.attack, progress.change))
+        .collect();
+    assert_eq!(lowered, [(1, 12, 0)], "{sent:?}");
+    let sent = before_answer(&mut bot, "familiarfeed 50").await;
+    assert!(progress_of(&sent).is_empty(), "{sent:?}");
+    world.end().await;
+}
+
 /// FMS-060: the owner's kill experience gives 10 % to a summoned, fed familiar within the leash,
 /// and nothing to a hungry (FMS-071) or distant one. FMS-061: levels carry the rest over and stop
 /// at `level_max`, where experience stays one below the next level. FMS-062: each gain sends

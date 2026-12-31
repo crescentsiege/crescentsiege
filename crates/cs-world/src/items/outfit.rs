@@ -470,6 +470,23 @@ impl LooksTable {
         looks.apply_appearance(&mut parts, profile, appearance, helmet);
         for worn in visible().filter(|worn| worn.slot.role == SlotRole::Costume) {
             worn.dress_part(&mut parts);
+            // ITM-090 (Q-2609): each companion dresses its part slot with the part of the item at the worn item's
+            // base + offset, without a variant; a missing item or part leaves the slot's default part.
+            for companion in &worn.slot.companions {
+                let part = worn
+                    .item
+                    .base()
+                    .checked_add(companion.offset)
+                    .and_then(|key| items.base_item(key))
+                    .and_then(|item| item.model())
+                    .and_then(|model| items.item_look(model, looks.body))
+                    .and_then(|look| look.part)
+                    .or_else(|| default_parts.get(&companion.part_slot).map(String::as_str));
+                match part {
+                    Some(asset) => parts.insert(companion.part_slot.clone(), asset.to_owned()),
+                    None => parts.remove(&companion.part_slot),
+                };
+            }
         }
         for hides in visible().filter_map(|worn| worn.look.map(|look| look.hides)) {
             for slot in hides.iter() {

@@ -492,6 +492,28 @@ fn iwn_100_load_enforces_only_the_required_english_strings() {
     assert!(load(&compiled).is_ok());
 }
 
+// IWN-022 (Q-2606): while `iwn.inventory.bag_confirm` is true the bag question's text `items.bag_confirm` is required,
+// so a profile without it fails to load naming the key; with the switch off the text stays optional.
+#[test]
+fn iwn_022_q2606_bag_confirm_requires_its_text() {
+    let on = "[iwn.inventory]\nbag_confirm = true\n";
+    assert!(load(&source("[iwn.inventory]\nbag_confirm = false\n")).is_ok());
+    let errors = load(&source(on)).unwrap_err();
+    assert!(
+        errors
+            .problems
+            .iter()
+            .any(|p| p.file == ENGLISH && p.key.as_deref() == Some("items.bag_confirm")),
+        "{errors}"
+    );
+    assert!(errors.to_string().contains("items.bag_confirm"), "{errors}");
+    let with_text = source(on).with(
+        ENGLISH,
+        format!("items.bag_confirm = 'Equip this bag?'\n{REQUIRED}"),
+    );
+    assert!(load(&with_text).is_ok());
+}
+
 struct Sample;
 
 impl Context for Sample {

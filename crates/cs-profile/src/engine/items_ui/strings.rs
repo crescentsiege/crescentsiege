@@ -173,7 +173,9 @@ impl ItemString {
     }
 }
 
-pub(super) fn validate(source: &dyn ProfileSource, problems: &mut Vec<Problem>) {
+/// The English item strings a loaded profile must define: every IWN-100 string not marked optional, and
+/// `items.bag_confirm` while `iwn.inventory.bag_confirm` is true (IWN-022, Q-2606).
+pub(super) fn validate(source: &dyn ProfileSource, bag_confirm: bool, problems: &mut Vec<Problem>) {
     if !source.is_complete() {
         return;
     }
@@ -184,19 +186,19 @@ pub(super) fn validate(source: &dyn ProfileSource, problems: &mut Vec<Problem>) 
         Ok(bytes) => (
             COMPILED,
             strings::read(bytes, COMPILED)
-                .map(|table| missing_ids(|id| table.get(id).is_some()))
+                .map(|table| missing_ids(bag_confirm, |id| table.get(id).is_some()))
                 .map_err(|err| err.to_string()),
         ),
         Err(crate::SourceError::NotFound(_)) => match source.read(LOOSE, strings::MAX_FILE_BYTES) {
             Ok(bytes) => (
                 LOOSE,
                 strings::parse_source("en", "items", &bytes)
-                    .map(|table| missing_ids(|id| table.get(id).is_some()))
+                    .map(|table| missing_ids(bag_confirm, |id| table.get(id).is_some()))
                     .map_err(|err| err.to_string()),
             ),
             Err(crate::SourceError::NotFound(_)) => {
-                for required in ItemString::ALL.iter().filter(|id| !id.descriptor().optional) {
-                    missing(problems, COMPILED, required.id());
+                for required in missing_ids(bag_confirm, |_| false) {
+                    missing(problems, COMPILED, required);
                 }
                 return;
             }
@@ -215,17 +217,19 @@ pub(super) fn validate(source: &dyn ProfileSource, problems: &mut Vec<Problem>) 
 }
 
 fn missing(problems: &mut Vec<Problem>, file: &str, id: &str) {
-    problems.push(Problem::key(
-        file,
-        id,
-        ProblemKind::Invalid("required English item string is missing".into()),
-    ));
+    let message = if id == ItemString::BagConfirm.id() {
+        "required English item string is missing while iwn.inventory.bag_confirm is true"
+    } else {
+        "required English item string is missing"
+    };
+    problems.push(Problem::key(file, id, ProblemKind::Invalid(message.into())));
 }
 
-fn missing_ids(has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+fn missing_ids(bag_confirm: bool, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
     ItemString::ALL
         .iter()
-        .filter(|id| !id.descriptor().optional && !has(id.id()))
+        .filter(|id| !id.descriptor().optional || (bag_confirm && **id == ItemString::BagConfirm))
+        .filter(|id| !has(id.id()))
         .map(|id| id.id())
         .collect()
 }

@@ -279,6 +279,11 @@ fn t_itm_02_all_item_columns_compile_from_toml_and_csv() {
         ("role", "'costume'", "costume"),
         ("part_slot", "'upper'", "upper"),
         ("covers", "[0, 1]", "0;1"),
+        (
+            "companions",
+            "[{ part_slot = 'lower', offset = 1000 }, { part_slot = 'feet', offset = 100000 }]",
+            "",
+        ),
         ("shown", "false", "false"),
         ("armour_sound", "'upper'", "upper"),
     ];
@@ -301,7 +306,7 @@ fn t_itm_02_all_item_columns_compile_from_toml_and_csv() {
         for (name, value, _) in columns {
             writeln!(&mut toml, "{name} = {value}").unwrap();
         }
-        let mut csv = format!(
+        let csv = format!(
             "{}\n{}\n",
             columns
                 .iter()
@@ -314,16 +319,34 @@ fn t_itm_02_all_item_columns_compile_from_toml_and_csv() {
                 .collect::<Vec<_>>()
                 .join(","),
         );
-        if name == EQUIPMENT_SLOTS {
-            toml.push_str("[[row]]\nid = 0\nkey = 'main'\nrole = 'right_hand'\n[[row]]\nid = 1\nkey = 'off'\nrole = 'left_hand'\n");
-            csv.push_str("0,main,,right_hand,,,,\n1,off,,left_hand,,,,\n");
-        }
         assert_eq!(
             profile.profile().tables().schema(name).unwrap().columns().len(),
             columns.len()
         );
+        if name == EQUIPMENT_SLOTS {
+            toml.push_str("[[row]]\nid = 0\nkey = 'main'\nrole = 'right_hand'\n[[row]]\nid = 1\nkey = 'off'\nrole = 'left_hand'\n");
+        }
         let bytes = compile(&profile, name, &toml, SourceFormat::Toml);
-        assert_eq!(bytes, compile(&profile, name, &csv, SourceFormat::Csv));
+        if name == EQUIPMENT_SLOTS {
+            // TBL-021: `companions` is a list of records, which has no CSV form, so the table is written in TOML.
+            let errors = source::compile_format(
+                profile.profile().tables().schema(name).unwrap(),
+                "tables/equipment_slots.csv",
+                csv.as_bytes(),
+                SourceFormat::Csv,
+                &NoResolver,
+                &source::SourceOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.to_string().contains("companions")),
+                "{errors:?}"
+            );
+        } else {
+            assert_eq!(bytes, compile(&profile, name, &csv, SourceFormat::Csv));
+        }
         assets.insert(compiled_table_id(name), bytes);
     }
     add_table(
@@ -343,6 +366,20 @@ fn t_itm_02_all_item_columns_compile_from_toml_and_csv() {
         ["lower", "hair"]
     );
     assert_eq!(client.slots().by_key("outer").unwrap().covers, [0, 1]);
+    assert_eq!(
+        client.slots().by_key("outer").unwrap().companions,
+        [
+            SlotCompanion {
+                part_slot: "lower".into(),
+                offset: 1000,
+            },
+            SlotCompanion {
+                part_slot: "feet".into(),
+                offset: 100_000,
+            },
+        ]
+    );
+    assert!(client.slots().by_key("main").unwrap().companions.is_empty());
     let item = client.resolve(1001).unwrap();
     assert_eq!(item.get("name"), Some(ItemValue::Text("item.variant")));
     assert_eq!(item.get("glow_effect"), Some(ItemValue::UInt(1)));
@@ -446,6 +483,48 @@ fn t_itm_02_invalid_rows_name_file_key_and_column() {
             slot(0, "a", "armour_sound = 'upper'") + &slot(1, "b", "armour_sound = 'upper'"),
             1,
             "armour_sound",
+        ),
+        // ITM-031 (Q-2609): companions only on costume rows, each naming a known part slot, none twice nor the
+        // row's own part slot.
+        (
+            EQUIPMENT_SLOTS,
+            slot(
+                0,
+                "torso",
+                "role = 'body'\npart_slot = 'upper'\ncompanions = [{ part_slot = 'lower', offset = 1000 }]",
+            ),
+            0,
+            "companions",
+        ),
+        (
+            EQUIPMENT_SLOTS,
+            slot(
+                0,
+                "outer",
+                "role = 'costume'\npart_slot = 'upper'\ncompanions = [{ part_slot = 'tail', offset = 1000 }]",
+            ),
+            0,
+            "companions",
+        ),
+        (
+            EQUIPMENT_SLOTS,
+            slot(
+                0,
+                "outer",
+                "role = 'costume'\npart_slot = 'upper'\ncompanions = [{ part_slot = 'upper', offset = 1000 }]",
+            ),
+            0,
+            "companions",
+        ),
+        (
+            EQUIPMENT_SLOTS,
+            slot(
+                0,
+                "outer",
+                "role = 'costume'\npart_slot = 'upper'\ncompanions = [{ part_slot = 'lower', offset = 1000 }, { part_slot = 'lower', offset = 2000 }]",
+            ),
+            0,
+            "companions",
         ),
         (
             ITEM_LOOKS,
@@ -1128,6 +1207,25 @@ fn itm_101_list_slot_and_part_slot_limits() {
     assert!(compiles(EQUIPMENT_SLOTS, &slot(31, 8)));
     assert!(!compiles(EQUIPMENT_SLOTS, &slot(32, 0)));
     assert!(!compiles(EQUIPMENT_SLOTS, &slot(0, 9)));
+    // ITM-030 (Q-2609): at most 8 companions, each offset 1 to 100,000.
+    let companions = |entries: &[u32]| {
+        let entries = entries
+            .iter()
+            .enumerate()
+            .map(|(index, offset)| format!("{{ part_slot = 'p{index}', offset = {offset} }}"))
+            .collect::<Vec<_>>();
+        format!(
+            "[[row]]\nid = 0\nkey = 'outer'\nrole = 'costume'\ncompanions = [{}]",
+            entries.join(", ")
+        )
+    };
+    assert!(compiles(
+        EQUIPMENT_SLOTS,
+        &companions(&[1, 100_000, 3, 4, 5, 6, 7, 8])
+    ));
+    assert!(!compiles(EQUIPMENT_SLOTS, &companions(&[1; 9])));
+    assert!(!compiles(EQUIPMENT_SLOTS, &companions(&[0])));
+    assert!(!compiles(EQUIPMENT_SLOTS, &companions(&[100_001])));
     let look = |hides| format!("[[row]]\nid = 1\nmodel = 1\nhides = {}", names(hides));
     assert!(compiles(ITEM_LOOKS, &look(8)));
     assert!(!compiles(ITEM_LOOKS, &look(9)));

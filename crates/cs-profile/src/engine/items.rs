@@ -24,6 +24,10 @@ pub const MAX_ITEM_ROWS: usize = 1_000_000;
 pub const MAX_EQUIPMENT_SLOTS: usize = 32;
 pub const DEFAULT_RIGHT_HAND: u8 = 0;
 pub const DEFAULT_LEFT_HAND: u8 = 1;
+/// ITM-030 (Q-2609): the most `companions` entries of one `equipment_slots` row.
+pub const MAX_COMPANIONS: u32 = 8;
+/// ITM-030 (Q-2609): the largest `companions` offset.
+pub const MAX_COMPANION_OFFSET: u32 = 100_000;
 
 pub const VARIANT_DIVISOR: &str = "items.variant_divisor";
 pub const MISSING_VARIANT: &str = "items.missing_variant";
@@ -285,6 +289,15 @@ fn equipment_columns() -> Vec<ColumnDef> {
         ),
         ColumnDef::scalar("part_slot", ScalarType::String { max_len: 32 }).nullable(),
         list("covers", ScalarType::int(IntType::U8), 8),
+        // ITM-030 (Q-2609): further parts a worn costume brings, each from the item at its base + `offset`.
+        list(
+            "companions",
+            ScalarType::Record(vec![
+                ColumnDef::scalar("part_slot", ScalarType::String { max_len: 32 }),
+                bounded_int("offset", IntType::U32, 1, Some(i128::from(MAX_COMPANION_OFFSET))),
+            ]),
+            MAX_COMPANIONS,
+        ),
         boolean("shown", true),
         enumeration("armour_sound", &["none", "upper", "lower"]),
     ]
@@ -1236,6 +1249,29 @@ fn enum_name<'a>(row: cs_formats::table::RowRef<'a>, column: &str) -> Option<&'a
     }
 }
 
+/// ITM-030 (Q-2609): the entries of an `equipment_slots` row's `companions` value, in order, as (part slot,
+/// offset). An entry missing a field is left out.
+#[must_use]
+pub fn slot_companions<'a>(value: &Value<'a>) -> Vec<(&'a str, u32)> {
+    let Value::List(entries) = value else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (mut part, mut offset) = (None, None);
+            for (name, value) in entry.record_fields()? {
+                match (name, value) {
+                    ("part_slot", Value::Str(slot)) => part = Some(*slot),
+                    ("offset", Value::UInt(number)) => offset = u32::try_from(*number).ok(),
+                    _ => {}
+                }
+            }
+            Some((part?, offset?))
+        })
+        .collect()
+}
+
 fn validate_slots(
     slots: Option<&Table>,
     part_slots: Option<&HashSet<&str>>,
@@ -1305,6 +1341,27 @@ fn validate_slots(
                     format!("slot {covered} must name an existing non-costume slot"),
                 ));
             }
+        }
+        // ITM-031 (Q-2609): companions only on costume rows, each naming a part slot of `looks.part_slots`, none
+        // twice nor the row's own part slot.
+        let companions = row
+            .get("companions")
+            .map(|value| slot_companions(&value))
+            .unwrap_or_default();
+        let mut named = HashSet::new();
+        for (index, (part, _)) in companions.iter().enumerate() {
+            let problem = if role != "costume" {
+                "only costume slots may bring companion parts".to_owned()
+            } else if !ids::is_valid_symbol(part) || part_slots.is_some_and(|slots| !slots.contains(part)) {
+                format!("companions[{index}]: unknown part slot {part:?}")
+            } else if parts.get(i).flatten() == Some(*part) {
+                format!("companions[{index}]: {part:?} is the slot's own part slot")
+            } else if !named.insert(*part) {
+                format!("companions[{index}]: part slot {part:?} named twice")
+            } else {
+                continue;
+            };
+            return Err(cell(EQUIPMENT_SLOTS, id, "companions", problem));
         }
         if let Some(sound @ ("upper" | "lower")) = enum_name(row, "armour_sound")
             && !armour_sounds.insert(sound)

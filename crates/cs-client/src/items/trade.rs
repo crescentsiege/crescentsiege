@@ -1,16 +1,26 @@
 //! IWN-080–085: player trade, with offers staged over the server's inventory copy.
 
-use cs_formats::{layout::NodeKind, strings::format::Value as Format};
+use std::{cell::Cell as Flag, collections::VecDeque, ops::Range};
+
+use cs_formats::{
+    layout::{HorizontalAlign, NodeKind},
+    strings::format::Value as Format,
+};
 use cs_profile::{
     Profile,
     engine::{
         hud::Relation,
-        items_ui::{CellRole, Options},
+        items_ui::{CellRole, Options, TradeLog},
     },
 };
 use cs_ui::{
     BoxAnswer, UiEvent, UiFrame,
+    controls::{
+        ControlState,
+        list::{Row, RowSpan},
+    },
     input::{ButtonState, KeyboardEvent, LogicalKey, NamedKey},
+    text::TextMetrics,
     windows::{WindowId, WindowManager},
 };
 use cs_world::{
@@ -27,8 +37,8 @@ use super::{
 use crate::{
     hud::rules,
     session::messages::{
-        ClientMessage, EntityId, EntityKind, ItemCode, MoneyPlace, NpcWindow, ServerMessage, TradePartner,
-        TradePhase, TradeReason, TradeSide,
+        ClientMessage, EntityId, EntityKind, ItemCode, ItemInst, MoneyPlace, NpcWindow, ServerMessage,
+        TradeEntry, TradePartner, TradePhase, TradeReason, TradeSide,
     },
 };
 
@@ -42,6 +52,14 @@ const DECISIONS: [&str; 2] = ["btn_trade_my", "btn_trade_other"];
 /// IWN-083 (Q-2495): `btn_gold` and the optional second coin button beside the offered money, the same button.
 const GOLD: [&str; 2] = ["btn_gold", "btn_gold2"];
 
+/// IWN-083A (Q-2597): the colour of an item's tooltip name line, none for the list's text colour.
+pub(crate) type NameColour<'a> = &'a dyn Fn(&ItemInst) -> Option<u32>;
+
+/// IWN-083A (Q-2597): the most lines the trade log keeps; the oldest go first.
+const LOG_LINES: usize = 64;
+/// Stands for `{item}` while a log line is formatted, so the name's place in the text is known.
+const ITEM_MARK: &str = "\u{e000}";
+
 #[derive(Debug, Default)]
 pub struct Trade {
     partner: Option<TradePartner>,
@@ -50,6 +68,28 @@ pub struct Trade {
     decided_partner: bool,
     closing: bool,
     shop: Option<EntityId>,
+    /// IWN-083A (Q-2597): what the partner put in.
+    log: Log,
+}
+
+/// IWN-083A (Q-2597): the lines of `iwn.trade.log`, oldest first.
+#[derive(Debug, Default)]
+struct Log {
+    lines: VecDeque<LogLine>,
+    /// The list control the lines were last written into.
+    list: Option<String>,
+    /// Set when a line is added: the next refresh scrolls the list to its newest line.
+    scroll: Flag<bool>,
+}
+
+/// IWN-083A (Q-2597): one line of the trade log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub text: String,
+    /// Where the item's name is in `text`.
+    pub item: Range<usize>,
+    /// The colour of the item's tooltip name line; none is the list's text colour.
+    pub colour: Option<u32>,
 }
 
 impl Trade {
@@ -117,8 +157,18 @@ impl Trade {
         windows: &Windows,
         data: &Data<'_>,
         (player, refuse): (&str, bool),
-        message: &ServerMessage,
+        (message, name_colour): (&ServerMessage, NameColour<'_>),
     ) -> Vec<Effect> {
+        if let Some(log) = TradeLog::from_profile(data.profile) {
+            self.record(
+                core,
+                (&mut *ui, windows),
+                data,
+                (player, &log),
+                message,
+                name_colour,
+            );
+        }
         match message {
             ServerMessage::TradeState {
                 state,
@@ -277,6 +327,124 @@ impl Trade {
         }
     }
 
+    /// IWN-083A (Q-2597): the log gets a line for each partner offer cell a `TradeOffers` fills or gives another item,
+    /// in cell order; a stack that only grows, an emptied cell, money and the own offers add none. It keeps at most
+    /// [LOG_LINES] lines, a line staying when its item leaves, and is emptied when the window opens and closes. It runs
+    /// before the copy takes the message, so the copy still holds the offers it replaces.
+    fn record(
+        &mut self,
+        core: &Core,
+        (ui, windows): (&mut WindowManager, &Windows),
+        data: &Data<'_>,
+        (player, log): (&str, &TradeLog),
+        message: &ServerMessage,
+        name_colour: NameColour<'_>,
+    ) {
+        match message {
+            ServerMessage::TradeState { state, .. } => {
+                let previous = core.copy.trade_phase.unwrap_or(TradePhase::None);
+                let opens = *state == TradePhase::Open && previous != TradePhase::Open;
+                if !opens && *state != TradePhase::None {
+                    return;
+                }
+                self.log.lines.clear();
+            }
+            ServerMessage::TradeOffers {
+                side: TradeSide::Partner,
+                items,
+                ..
+            } => {
+                let old = &core.copy.trade_partner.items;
+                let mut entries: Vec<&TradeEntry> = items.iter().collect();
+                entries.sort_by_key(|entry| entry.index);
+                let mut added = false;
+                for entry in entries {
+                    let before = old.iter().find(|old| old.index == entry.index);
+                    if !another_item(before, entry) {
+                        continue;
+                    }
+                    if let Some(line) = log_line(data, (player, log), &entry.inst, name_colour(&entry.inst)) {
+                        self.log.lines.push_back(line);
+                        added = true;
+                    }
+                }
+                if !added {
+                    return;
+                }
+                while self.log.lines.len() > LOG_LINES {
+                    self.log.lines.pop_front();
+                }
+                self.log.scroll.set(true);
+            }
+            _ => return,
+        }
+        self.log.list = Some(log.list.clone());
+        self.write_log(ui, windows, &log.list);
+    }
+
+    /// IWN-083A: the lines into the list control `list`, one row each, in the list's text colour; a line whose item has
+    /// a colour draws as three spans, the item's name in that colour between the text before and after it.
+    fn write_log(&self, ui: &mut WindowManager, windows: &Windows, list: &str) {
+        let (Some(id), Some(node)) = (windows.id(NAME), windows.control(ui, NAME, list)) else {
+            return;
+        };
+        if let Some(node) = ui.window_mut(id).and_then(|window| window.tree.node_mut(node))
+            && let ControlState::List(state) = &mut node.control
+        {
+            // IWN-083A (spec 9bb05f3): the log's lines are centred.
+            state.align = HorizontalAlign::Centre;
+            state.set_rows(
+                self.log
+                    .lines
+                    .iter()
+                    .map(|line| Row::new(line.text.clone()))
+                    .collect(),
+            );
+            state.set_row_spans(self.log.lines.iter().map(LogLine::spans).collect());
+        }
+    }
+
+    /// IWN-083A: after a line is added, the list's first row is the one that shows its newest line last.
+    fn scroll_log(&self, ui: &mut WindowManager, windows: &Windows, metrics: &mut impl TextMetrics) {
+        let Some(list) = self.log.list.as_deref().filter(|_| self.log.scroll.take()) else {
+            return;
+        };
+        let (Some(id), Some(node)) = (windows.id(NAME), windows.control(ui, NAME, list)) else {
+            return;
+        };
+        let Some(window) = ui.window_mut(id) else { return };
+        let scale = window.tree.scale();
+        let Some(node) = window.tree.node_mut(node) else {
+            return;
+        };
+        let NodeKind::List { font, .. } = &node.kind else {
+            return;
+        };
+        // UIS-035's rows: each a line high, `spacing` apart, shown while its bottom is above the list's.
+        let cell = metrics
+            .measure(font, scale.factor() as f32, "")
+            .line_height
+            .round() as i32;
+        let [_, top, _, bottom] = node.rect;
+        let ControlState::List(state) = &mut node.control else {
+            return;
+        };
+        let advance = cell.saturating_add(scale.pixels(state.spacing)).max(1);
+        let room = bottom.saturating_sub(top).saturating_sub(cell);
+        let shown = if cell > 0 && room > 0 {
+            usize::try_from((room - 1) / advance + 1).unwrap_or(0)
+        } else {
+            0
+        };
+        let rows = state.rows().len();
+        state.set_first_row(rows.saturating_sub(shown));
+    }
+
+    /// IWN-083A (Q-2597): the trade log's lines, oldest first.
+    pub fn log(&self) -> impl Iterator<Item = &LogLine> {
+        self.log.lines.iter()
+    }
+
     fn prompt(&self, data: &Data<'_>, id: &str, player: &str) -> String {
         let other = self.partner.as_ref().map_or("", |partner| partner.name.as_str());
         data.text(
@@ -394,11 +562,12 @@ impl Trade {
         windows: &Windows,
         data: &Data<'_>,
         player_name: &str,
-        partner_colour: impl Fn(EntityId) -> Option<u32>,
+        (partner_colour, metrics): (impl Fn(EntityId) -> Option<u32>, &mut impl TextMetrics),
     ) {
         let Some(id) = windows.id(NAME).filter(|_| shown(ui, NAME)) else {
             return;
         };
+        self.scroll_log(ui, windows, metrics);
         let partner = self.partner.as_ref();
         let other = partner.map_or("", |partner| partner.name.as_str());
         windows.set_text(ui, NAME, "text_id_my", player_name.into());
@@ -734,6 +903,56 @@ fn offer(
             Vec::new()
         }
     }
+}
+
+impl LogLine {
+    /// IWN-083A (Q-2597): the text before the item's name, the name in the item's colour and the text after it; none
+    /// (the whole line in the list's text colour) without an item colour.
+    pub fn spans(&self) -> Vec<RowSpan> {
+        let Some(colour) = self.colour else {
+            return Vec::new();
+        };
+        let span = |range: Range<usize>, colour| {
+            let text = self.text.get(range).unwrap_or_default().to_owned();
+            (!text.is_empty()).then_some(RowSpan { text, colour })
+        };
+        [
+            span(0..self.item.start, None),
+            span(self.item.clone(), Some(colour)),
+            span(self.item.end..self.text.len(), None),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+/// IWN-083A (Q-2597): whether an offer cell that held `before` now holds another item: it was empty, holds another
+/// item number, or another instance of the same item whose count did not grow (a stack that only grows is the same).
+fn another_item(before: Option<&TradeEntry>, after: &TradeEntry) -> bool {
+    before.is_none_or(|before| {
+        before.inst.item != after.inst.item
+            || (before.inst.serial != after.inst.serial && after.inst.count <= before.inst.count)
+    })
+}
+
+/// IWN-083A (Q-2597): the log's `text` with `{item}` the item's shown name (ITM-028), and where the name is; none
+/// when the string has no text.
+fn log_line(
+    data: &Data<'_>,
+    (player, log): (&str, &TradeLog),
+    item: &ItemInst,
+    colour: Option<u32>,
+) -> Option<LogLine> {
+    let name = crate::items::tooltip::display_name(data, item.item, player);
+    let marked = data.text(&log.text, &[("item", Format::Text(ITEM_MARK))])?;
+    let start = marked.find(ITEM_MARK);
+    let text = marked.replace(ITEM_MARK, &name);
+    Some(LogLine {
+        text,
+        item: start.map_or(0..0, |start| start..start + name.len()),
+        colour,
+    })
 }
 
 fn request(id: WindowId, seq: u16, message: ClientMessage, sound: Option<String>) -> Effect {

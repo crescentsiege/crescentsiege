@@ -542,7 +542,39 @@ impl FrontRuntime {
         })
     }
 
+    /// FAM-022 and FAM-002: the world screen's windows are made again at each screen change, and a familiar summoned
+    /// while the zone loads (its `CompanionInfo` came before the world screen) opens `familiar_bar`, with the saved
+    /// bar, and `familiar_vitals` here. The bar takes its saved place and dock again (FAM-051).
+    pub(crate) fn enter_familiar_windows(&mut self) {
+        let Some(hud) = &mut self.hud else { return };
+        let model = &mut hud.items.familiars;
+        model.bar_restored = false;
+        if model.own.is_none() {
+            return;
+        }
+        let mut view = View {
+            ui: &mut self.ui.windows,
+            bindings: &hud.windows.m13,
+        };
+        let focus = view.ui.focused();
+        for name in [BAR, VITALS] {
+            if let Some(id) = view.id(name)
+                && !view.visible(name)
+            {
+                view.ui.show(id, true);
+            }
+        }
+        if let Some(focus) = focus {
+            view.ui.focus(focus);
+        }
+        view.anchor_vitals(&self.content.profile);
+        model.last_bars = [None; 4];
+        self.refresh_familiars();
+    }
+
     pub(crate) fn refresh_familiars(&mut self) {
+        // FAM-121: the filter goes once the world screen takes requests; one due while the zone loads waits for it.
+        let requests_open = self.world_requests_open();
         let filter = (
             self.current_setting("familiar.loot_stackable")
                 .and_then(toml::Value::as_bool)
@@ -670,7 +702,7 @@ impl FrontRuntime {
                     core.refresh_cell(view.ui, &data, &cell);
                 }
             }
-            if model.loot_filter != Some(filter) {
+            if requests_open && model.loot_filter != Some(filter) {
                 model.loot_filter = Some(filter);
                 send_filter = true;
             }
@@ -680,12 +712,15 @@ impl FrontRuntime {
         if let Some(pet) = model.commands.and_then(|id| model.companion(id)) {
             view.commands(&data, pet);
         }
-        if send_filter {
-            self.send_familiar(Request::FamiliarLootFilter {
+        if send_filter
+            && !self.send_familiar(Request::FamiliarLootFilter {
                 stackable: filter.0,
                 min_value: filter.1,
                 enabled: true,
-            });
+            })
+            && let Some(hud) = &mut self.hud
+        {
+            hud.items.familiars.loot_filter = None;
         }
         if idle {
             self.familiar_event("familiar_idle");

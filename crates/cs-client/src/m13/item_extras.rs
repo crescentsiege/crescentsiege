@@ -196,7 +196,12 @@ impl Preview {
                             }
                             match slot.role {
                                 SlotRole::Body => look.part.is_some(),
-                                SlotRole::Costume => look.part.is_some() || !slot.covers.is_empty(),
+                                // ITM-090 (Q-2609): a costume also shows by the parts its companions bring.
+                                SlotRole::Costume => {
+                                    look.part.is_some()
+                                        || !slot.covers.is_empty()
+                                        || !slot.companions.is_empty()
+                                }
                                 SlotRole::RightHand | SlotRole::LeftHand | SlotRole::Back => {
                                     look.plug.is_some()
                                 }

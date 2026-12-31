@@ -152,10 +152,16 @@ impl Fixture {
     /// The service window open, with one unit in [ONE] and two in [TWO]; `rows` come before the general row
     /// that hides a count of 1.
     fn open(rows: &str) -> Self {
+        Self::open_service(SERVICES, rows, &[(ONE, stack(9, 1)), (TWO, stack(10, 2))])
+    }
+
+    /// The service window open on `services`' row 1, with `slots` in the bag; `rows` come before the general count
+    /// row.
+    fn open_service(services: &str, rows: &str, slots: &[(Place, ItemInst)]) -> Self {
         let compiled = compile_with_schema(
             engine_tables().unwrap().get("item_services").unwrap(),
             "tables/item_services.toml",
-            SERVICES.as_bytes(),
+            services.as_bytes(),
             &NoResolver,
             &SourceOptions::default(),
         )
@@ -199,8 +205,7 @@ impl Fixture {
         let font_roles = roles::read(b"[roles.ui]\nregular='fonts/fixture.ttf'").unwrap();
         let mut core = Core::default();
         core.copy.areas.insert(1, 4);
-        core.copy.slots.insert(ONE, stack(9, 1));
-        core.copy.slots.insert(TWO, stack(10, 2));
+        core.copy.slots.extend(slots.iter().cloned());
         let mut fixture = Self {
             rows: Rows::from_profile(&profile),
             profile,
@@ -287,6 +292,25 @@ impl Fixture {
         );
         assert_eq!(session.staged.len(), 1, "the unit is staged");
         self.frame(UiInput::default());
+    }
+
+    /// Tries to stage the bag place `at` in a cell of `role`, as a drop on that role's cell would; true when it was
+    /// staged.
+    fn stage_in(&mut self, at: Place, role: u8) -> bool {
+        let options = Options::from_profile(&self.profile);
+        let data = data!(self, options);
+        let serial = self.core.copy.slots[&at].serial;
+        let session = self.service.session.as_mut().unwrap();
+        let before = session.staged.len();
+        session.stage(
+            &mut self.core,
+            &self.ui.windows,
+            &data,
+            at,
+            serial,
+            std::iter::once(RoleCell { role, index: 0 }),
+        );
+        session.staged.len() > before
     }
 
     fn window(&self) -> WindowId {
@@ -487,4 +511,55 @@ fn q2247_iwn_006_rows_without_opening_match_after_a_change() {
         fixture.click("area_upgrade");
         assert_eq!(fixture.counts(), ["", "1"], "{rows}: after a service result");
     }
+}
+
+// ISV-080, IWN-011 (Q-2608): roles with the same `same_divisor` and `same_modulus` are tested together, as an accessory
+// compound's three accessories are: an input agrees with every staged input of those roles, not only its own role's.
+// A role with the same divisor but another modulus is tested apart.
+const COMPOUND: &str = r#"
+[[row]]
+id = 1
+key = "fixture_exchange"
+inputs = [
+    { role = 0, key = "first", slots = 1, required = 1, accept = "true", same_divisor = 100, same_modulus = 10 },
+    { role = 1, key = "second", slots = 1, required = 1, accept = "true", same_divisor = 100, same_modulus = 10 },
+    { role = 2, key = "third", slots = 1, required = 1, accept = "true", same_divisor = 100, same_modulus = 10 },
+    { role = 3, key = "charm", slots = 1, required = 0, accept = "true", same_divisor = 100, same_modulus = 7 },
+]
+outcomes = [{ id = 1, key = "done", animation = "none" }]
+"#;
+
+#[test]
+fn q2608_isv_080_roles_with_the_same_test_agree_with_each_other() {
+    let item = |serial, number| ItemInst {
+        item: number,
+        ..stack(serial, 1)
+    };
+    let mut fixture = Fixture::open_service(
+        COMPOUND,
+        "",
+        &[
+            ((1, 0), item(1, 1203)),
+            ((1, 1), item(2, 1213)),
+            ((1, 2), item(3, 1214)),
+            ((1, 3), item(4, 1303)),
+        ],
+    );
+    assert!(fixture.stage_in((1, 0), 0));
+    assert!(
+        fixture.stage_in((1, 1), 1),
+        "the same quotient and remainder in another role of the group is accepted"
+    );
+    assert!(
+        !fixture.stage_in((1, 2), 2),
+        "a remainder that differs from the other roles' inputs is refused"
+    );
+    assert!(
+        !fixture.stage_in((1, 3), 2),
+        "a quotient that differs from the other roles' inputs is refused"
+    );
+    assert!(
+        fixture.stage_in((1, 2), 3),
+        "a role with another modulus is tested apart"
+    );
 }

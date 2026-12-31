@@ -7,7 +7,14 @@ use cs_client::session::messages::{
 use cs_formats::layout::NodeKind;
 use cs_platform::input::{NamedKey, TextEvent};
 use cs_profile::ProfileSource;
-use cs_ui::{BoxAnswer, controls::ControlState, message_box::BoxStyle};
+use cs_ui::{
+    BoxAnswer,
+    controls::{
+        ControlState,
+        list::{INHERIT_COLOUR, Row, RowSpan},
+    },
+    message_box::BoxStyle,
+};
 
 const TRADE: &str = "trade";
 const DIALOG: &str = "count_dialog";
@@ -25,6 +32,22 @@ fn setup_with(
     local_checks: bool,
     block_world: bool,
     extra_strings: &str,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    setup_full(
+        script,
+        (local_checks, block_world),
+        (extra_strings, "", ""),
+        |_| {},
+    )
+}
+
+/// [setup_with], with `extra_items` added at the end of `profile/ui/items.toml` (so first in `[iwn.trade]`),
+/// `extra_children` added to the trade layout and `shape` editing the content after the fixture tables.
+fn setup_full(
+    script: WorldScript,
+    (local_checks, block_world): (bool, bool),
+    (extra_strings, extra_items, extra_children): (&str, &str, &str),
+    shape: impl FnOnce(&mut FrontContent),
 ) -> (FrontRuntime, FrameLoop, Recording) {
     let mut source = fixture::source(false, false).unwrap();
     source.insert(
@@ -108,14 +131,16 @@ name_colours = [
 ]
 money_colours = [{{at_least=15,colour=0xff223344}},{{at_least=0,colour=0xff445566}}]
 asking_colour = 0xff123456
+{extra_items}
 "#
         ),
     );
     movement_session_from(script, &source, |content| {
         fixture_tables(content);
         fixture_layouts(content);
+        shape(content);
         let text = "kind='text'\nfont={role='default',size=12}";
-        let mut children = String::new();
+        let mut children = String::from(extra_children);
         for (id, rect, kind) in [
             ("text_id_my", "[0,0,100,20]", text),
             ("text_id_other", "[130,0,250,20]", text),
@@ -1349,3 +1374,226 @@ fn iwn_083_q2495_the_second_coin_button_is_the_coin_button() {
 }
 
 const TRADE_GOLD: [&str; 2] = ["btn_gold", "btn_gold2"];
+
+/// IWN-083A (Q-2597): the item numbers the trade log tests offer beside the fixture's 100, 200 and 300, each named
+/// `Item <n>`.
+const LOG_ITEMS: std::ops::RangeInclusive<u32> = 1000..=1069;
+const LOG: &str = "list_log";
+const COLOUR_100: u32 = 0xff11_2233;
+const COLOUR_200: u32 = 0xff44_5566;
+
+/// The trade fixture with a `list_log` list, the items named `Item <n>`, a title row whose colour is
+/// [COLOUR_100] for item 100 and [COLOUR_200] for item 200, and with `log` the `iwn.trade.log` key.
+fn setup_log(script: WorldScript, log: bool) -> (FrontRuntime, FrameLoop, Recording) {
+    let mut strings = String::from("\"items.trade.registered\" = \"{item} registered\"\n");
+    let mut ids = vec![100_u32, 200, 300];
+    ids.extend(LOG_ITEMS);
+    for id in &ids {
+        strings += &format!("\"items.log_{id}\" = \"Item {id}\"\n");
+    }
+    let key = if log {
+        "log = { list = 'list_log', text = 'items.trade.registered' }"
+    } else {
+        ""
+    };
+    let items = format!(
+        "{key}\n[tooltip]\nlines = [{{ text = '{{name}}', style = 'title', colours = [{{ when = 'id = 100', colour = {COLOUR_100} }}, {{ when = 'id = 200', colour = {COLOUR_200} }}] }}]\n"
+    );
+    let list = node(
+        "root.children",
+        LOG,
+        "[10,128,240,150]",
+        "kind='list'\nfont={role='default',size=12}",
+    );
+    setup_full(script, (true, true), (&strings, &items, &list), move |content| {
+        let engine = engine_tables().unwrap();
+        let mut builder = cs_formats::table::TableBuilder::new(engine.get("items").unwrap());
+        for id in ids {
+            assert!(
+                builder.push_row(
+                    RowInput::new(())
+                        .with("id", id)
+                        .with("name", format!("items.log_{id}"))
+                        .with("category", "other")
+                        .with("stack_max", 50_u32)
+                        .with("icon", ICON)
+                )
+            );
+        }
+        content.tables.insert(
+            "items".into(),
+            cs_formats::table::Table::from_bytes(
+                builder.finish(&cs_formats::table::NoResolver).unwrap().bytes(),
+            )
+            .unwrap(),
+        );
+    })
+}
+
+fn partner(entries: &[(u8, u32, u32)], money: u64) -> ServerMessage {
+    ServerMessage::TradeOffers {
+        side: TradeSide::Partner,
+        items: entries
+            .iter()
+            .map(|&(index, item, count)| TradeEntry {
+                index,
+                inst: stack(item, count),
+            })
+            .collect(),
+        money,
+    }
+}
+
+/// The log list's rows (text and spans) and its first shown row; every row is in the list's text colour.
+/// Each log row's text and spans, and the list's first shown row.
+type LogRows = (Vec<(String, Vec<RowSpan>)>, usize);
+
+fn log_rows(front: &FrontRuntime) -> Option<LogRows> {
+    let ControlState::List(list) = &control_node(front, TRADE, LOG).control else {
+        return None;
+    };
+    assert!(list.rows().iter().all(|row| row.colour == INHERIT_COLOUR));
+    let spans = |index| list.row_spans().get(index).cloned().unwrap_or_default();
+    Some((
+        list.rows()
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.text.clone(), spans(index)))
+            .collect(),
+        list.first_row(),
+    ))
+}
+
+fn step(front: &mut FrontRuntime, clock: &mut FrameLoop, action: u16) {
+    front.send_world(ClientMessage::Emote { action }).unwrap();
+    advance(front, clock, 3);
+}
+
+// T-IWN-09A (IWN-083A): a partner's item and a second one each add a line, the item's name in the colour of its
+// tooltip's name line (none: the list's colour); a grown stack, money and the own offers add none; a swap adds a second
+// line and the first stays; two items in one message add theirs in cell order; an emptied cell adds none. The list
+// follows its newest line, keeps the newest 64 lines, and is empty when the trade closes and in the next trade.
+#[test]
+fn t_iwn_09a_the_partners_items_fill_the_log_in_their_colours() {
+    let emote = |action| ClientMessage::Emote { action };
+    let mut many: Vec<_> = (1002..=1069)
+        .map(|item| (0, partner(&[(0, item, 1)], 90)))
+        .collect();
+    many.insert(0, (0, partner(&[(0, 1001, 1)], 90)));
+    let script = base()
+        .on_send(emote(1), [(0, state(TradePhase::Open, false, false))])
+        .on_send(emote(2), [(0, partner(&[(0, 100, 5)], 0))])
+        .on_send(emote(3), [(0, partner(&[(0, 100, 5), (1, 200, 1)], 0))])
+        .on_send(emote(4), [(0, partner(&[(0, 100, 7), (1, 200, 1)], 0))])
+        .on_send(emote(5), [(0, partner(&[(0, 100, 7), (1, 300, 1)], 40))])
+        .on_send(emote(6), [(0, partner(&[(0, 100, 7), (1, 300, 1)], 90))])
+        .on_send(emote(7), [(0, offers(TradeSide::Own, 100, 1, 0))])
+        .on_send(
+            emote(8),
+            [(
+                0,
+                partner(&[(0, 100, 7), (1, 300, 1), (3, 1001, 1), (2, 1000, 1)], 90),
+            )],
+        )
+        .on_send(emote(9), [(0, partner(&[(0, 100, 7)], 90))])
+        .on_send(emote(10), many)
+        .on_send(emote(11), [(0, end(TradeReason::Cancelled, None))])
+        .on_send(emote(12), [(0, state(TradePhase::Open, false, false))]);
+    let (mut front, mut clock, _) = setup_log(script, true);
+    advance(&mut front, &mut clock, 2);
+    // The item's name in its colour, the rest in the list's; without a colour, the whole line in the list's.
+    let line = |item: u32, colour: Option<u32>| {
+        let spans = colour.map_or_else(Vec::new, |colour| {
+            vec![
+                RowSpan {
+                    text: format!("Item {item}"),
+                    colour: Some(colour),
+                },
+                RowSpan {
+                    text: " registered".into(),
+                    colour: None,
+                },
+            ]
+        });
+        (format!("Item {item} registered"), spans)
+    };
+
+    step(&mut front, &mut clock, 1);
+    assert!(visible(&front, TRADE));
+    assert_eq!(log_rows(&front).unwrap().0, []);
+    // The engine draws the log's lines centred.
+    let ControlState::List(list) = &control_node(&front, TRADE, LOG).control else {
+        panic!("{LOG} is a list");
+    };
+    assert_eq!(list.align, cs_formats::layout::HorizontalAlign::Centre);
+    step(&mut front, &mut clock, 2);
+    step(&mut front, &mut clock, 3);
+    let two = [line(100, Some(COLOUR_100)), line(200, Some(COLOUR_200))];
+    assert_eq!(log_rows(&front).unwrap().0, two);
+    // A grown stack, money and the own offers add nothing.
+    step(&mut front, &mut clock, 4);
+    assert_eq!(log_rows(&front).unwrap().0, two);
+    // The swap: item 200 leaves cell 1 and its line stays; item 300 adds the second.
+    step(&mut front, &mut clock, 5);
+    let three = [
+        line(100, Some(COLOUR_100)),
+        line(200, Some(COLOUR_200)),
+        line(300, None),
+    ];
+    let (rows, first_three) = log_rows(&front).unwrap();
+    assert_eq!(rows, three);
+    for action in [6, 7] {
+        step(&mut front, &mut clock, action);
+        assert_eq!(log_rows(&front).unwrap().0, three, "step {action}");
+    }
+    // Two items in one message, in cell order; the list scrolls by the two new lines.
+    step(&mut front, &mut clock, 8);
+    let (rows, first_five) = log_rows(&front).unwrap();
+    assert_eq!(rows[3..], [line(1000, None), line(1001, None)]);
+    assert!(first_three > 0, "three lines do not fit the list");
+    assert_eq!(first_five, first_three + 2);
+    step(&mut front, &mut clock, 9);
+    assert_eq!(log_rows(&front).unwrap().0.len(), 5);
+    // 69 more lines: the newest 64 stay.
+    step(&mut front, &mut clock, 10);
+    let (rows, first) = log_rows(&front).unwrap();
+    assert_eq!(rows.len(), 64);
+    assert_eq!(rows[0], line(1006, None));
+    assert_eq!(rows[63], line(1069, None));
+    assert_eq!(first, first_five + 64 - 5);
+    // Closing empties the list, and the next trade starts empty.
+    step(&mut front, &mut clock, 11);
+    assert_eq!(log_rows(&front).unwrap().0, []);
+    step(&mut front, &mut clock, 12);
+    assert!(visible(&front, TRADE));
+    assert_eq!(log_rows(&front).unwrap().0, []);
+}
+
+// T-IWN-09A (IWN-083A): without `iwn.trade.log` the layout's list stays as it is when the partner puts items in.
+#[test]
+fn t_iwn_09a_without_the_key_the_list_is_left_alone() {
+    let emote = |action| ClientMessage::Emote { action };
+    let script = base()
+        .on_send(emote(1), [(0, state(TradePhase::Open, false, false))])
+        .on_send(emote(2), [(0, partner(&[(0, 100, 5), (1, 200, 1)], 0))]);
+    let (mut front, mut clock, _) = setup_log(script, false);
+    advance(&mut front, &mut clock, 2);
+    step(&mut front, &mut clock, 1);
+    assert!(visible(&front, TRADE));
+    let id = front.ui.windows.named_window(TRADE).unwrap();
+    let list = control(&front, TRADE, LOG);
+    if let Some(node) = front
+        .ui
+        .windows
+        .window_mut(id)
+        .and_then(|window| window.tree.node_mut(list))
+        && let ControlState::List(state) = &mut node.control
+    {
+        state.set_rows(vec![Row::new("Authored")]);
+    }
+    step(&mut front, &mut clock, 2);
+    assert_eq!(
+        log_rows(&front).unwrap(),
+        (vec![("Authored".to_owned(), Vec::new())], 0)
+    );
+}

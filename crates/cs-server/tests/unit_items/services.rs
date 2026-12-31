@@ -52,6 +52,31 @@ name = 'item.synthetic_anvil'
 category = 'other'
 model = 3
 weight = 10000
+
+[[row]]
+id = 5001
+name = 'item.synthetic_ring'
+category = 'other'
+model = 4
+
+[[row]]
+id = 5002
+name = 'item.synthetic_ring_plus'
+category = 'other'
+model = 4
+
+[[row]]
+id = 5011
+name = 'item.synthetic_earring'
+category = 'other'
+model = 4
+
+[[row]]
+id = 6001
+name = 'item.synthetic_scroll'
+category = 'other'
+model = 5
+stack_max = 10
 ";
 
 const AREAS: &str = "
@@ -157,6 +182,7 @@ const TEXT_RULE: &str = "return {service_text_check = function(character, servic
 /// | 11 invalid_unseal | weapon; unseal state 7 | failure removes the target |
 /// | 12 bounded | two weapons with the same number | |
 /// | 13 currency | none; currency 1 | cost 3 |
+/// | 14 compound, 15 compound_lost | target, scroll, two parts; target and parts the same kind | the scroll alone is the material; 14 changes the target to 5002, 15 always fails and removes it; both consume the scroll and the parts |
 async fn service_world(rules: Option<&str>, text_rule: bool) -> World {
     service_world_with(rules, text_rule, None).await
 }
@@ -166,6 +192,11 @@ async fn service_world_with(rules: Option<&str>, text_rule: bool, npc_effect: Op
     let mut services = String::new();
     let target = "{role=0, key='target', slots=1, required=1, accept='category = weapon'}";
     let powder = "{role=1, key='powder', slots=2, required=1, one_per_place=false, count=2, accept='number = 2001', limit_when='count >= 2', limit_max=1, same_divisor=1000, same_modulus=10}";
+    // ISV-080, ISV-082 (Q-2608): a compound's target (role 0) and its two parts (role 2) are one
+    // `same` group; only the scroll (role 1) is a material: the parts set `material = false`.
+    let compound = "{role=0, key='target', slots=1, required=1, accept='number in [5001, 5011]', same_divisor=10, same_modulus=1}, \
+        {role=1, key='scroll', slots=1, required=1, accept='number = 6001'}, \
+        {role=2, key='parts', slots=2, required=2, accept='number in [5001, 5011]', same_divisor=10, same_modulus=1, material=false}".to_owned();
     let checked_target = "{role=0, key='target', slots=1, required=1, accept='prop.quality = 7 & check.quality = 7 & check.absent = null & player.level >= 1 | prop.quality = 9'}";
     for (id, key, inputs, settings) in [
         (1, "upgrade", format!("{checked_target}, {powder}"), "preview = true"),
@@ -181,6 +212,8 @@ async fn service_world_with(rules: Option<&str>, text_rule: bool, npc_effect: Op
         (11, "invalid_unseal", target.into(), "unseal_state = 7"),
         (13, "currency", String::new(), "currency = 1"),
         (12, "bounded", "{role=0, key='targets', slots=2, required=2, accept='category = weapon', same_divisor=1000, same_modulus=10}".into(), ""),
+        (14, "compound", compound.clone(), ""),
+        (15, "compound_lost", compound.clone(), ""),
     ] {
         let effect = match npc_effect {
             Some(effect) if id == 13 => format!(", npc_effect={effect}"),
@@ -197,6 +230,8 @@ async fn service_world_with(rules: Option<&str>, text_rule: bool, npc_effect: Op
     let failure = "{outcome=2, target='keep'}";
     let any = "[{role=0, condition='true'}]";
     let sealed = "[{role=0, condition='state = 7 & flags has no_service'}]";
+    let compound_match =
+        "[{role=0, condition='true'}, {role=1, condition='true'}, {role=2, condition='true'}]";
     let upgrade = "[{role=0, condition='number = 1001'}, {role=1, condition='number in [2001]'}]";
     let powder_cost = "[{item=2001, count=2}]";
     for (service, id, matching, materials, cost, chance, success, failure) in [
@@ -304,6 +339,26 @@ async fn service_world_with(rules: Option<&str>, text_rule: bool, npc_effect: Op
         ),
         (12, 1, any, "[]", 0, 1000000, keep, failure),
         (13, 1, "[]", "[]", 3, 1000000, keep, failure),
+        (
+            14,
+            1,
+            compound_match,
+            "[{item=6001, count=1}]",
+            0,
+            1000000,
+            "{outcome=1, target='change', change_to=5002, consume=[1, 2]}",
+            "{outcome=2, target='remove', consume=[1, 2]}",
+        ),
+        (
+            15,
+            1,
+            compound_match,
+            "[{item=6001, count=1}]",
+            0,
+            0,
+            "{outcome=1, target='change', change_to=5002, consume=[1, 2]}",
+            "{outcome=2, target='remove', consume=[1, 2]}",
+        ),
     ] {
         let text = if service == 2 { "required" } else { "none" };
         let with_consume = |branch: &str| {
@@ -322,7 +377,7 @@ async fn service_world_with(rules: Option<&str>, text_rule: bool, npc_effect: Op
     }
 
     let mut menus = String::new();
-    for (menu, services) in [(1, 1..=7), (2, 8..=13)] {
+    for (menu, services) in [(1, 1..=7), (2, 8..=15)] {
         menus.push_str(&format!("[[row]]\nid={menu}\nchoices=[\n"));
         for service in services {
             menus.push_str(&format!(
@@ -1132,5 +1187,81 @@ async fn isv_082_the_anywhere_hook_opens_a_service_out_of_range_and_the_plain_on
         ItemCode::Ok
     );
     smith.expect_service(1).await;
+    world.end().await;
+}
+
+/// ISV-080 and ISV-082 (Q-2608): an accessory compound stages the target in role 0, the scroll
+/// in role 1 and two further accessories in role 2 with `material = false`. Only the scroll is a
+/// material, so a recipe that lists the scroll alone is met; the parts are judged by `match`. Service 14 succeeds and changes the target to 5002, consuming the scroll
+/// and both parts; service 15 always fails and removes the target with them.
+#[tokio::test]
+async fn isv_080_082_q2608_an_accessory_compound_succeeds_or_fails_and_removes_all_three() {
+    let _timed = Timed::start("service_compound");
+    let world = service_world(None, false).await;
+    for (service, name, outcome, target, serials) in
+        [(14, "Winner", 1, Some(5002), 0), (15, "Loser", 2, None, 1000)]
+    {
+        // Each player's four items, with serials of its own.
+        let set: Vec<_> = [(0, 5001), (1, 6001), (2, 5001), (3, 5001)]
+            .into_iter()
+            .map(|(index, item)| {
+                let mut slot = slot(index, item, 1, 0, 0);
+                slot.item.serial += serials;
+                slot
+            })
+            .collect();
+        let stage = [
+            staged(&set[0], 0, 1),
+            staged(&set[1], 1, 1),
+            staged(&set[2], 2, 1),
+            staged(&set[3], 2, 1),
+        ];
+        let player = world.player(Seed::new(name, set.clone())).await;
+        let mut smith = Customer::new(&world, name, player).await;
+        smith.open_from_menu(service).await;
+        let result = smith.perform(&stage, None, ItemCode::Ok).await;
+        assert_eq!(result.outcome, outcome, "{name}: {result:?}");
+        let saved = world.saved(smith.id).await.inventory;
+        let at = |slot: &InventorySlot| saved.iter().find(|held| held.item.serial == slot.item.serial);
+        assert_eq!(
+            at(&set[0]).map(|held| held.item.item),
+            target,
+            "{name}: {saved:?}"
+        );
+        for gone in &set[1..] {
+            assert!(at(gone).is_none(), "{name}: {gone:?} in {saved:?}");
+        }
+    }
+    world.end().await;
+}
+
+/// ISV-080 (Q-2608): roles with the same `same_divisor` and `same_modulus` are tested together,
+/// so a compound's target (5011) cannot be made from parts of another kind (5001): the staged
+/// list is refused with `not_allowed` and nothing changes.
+#[tokio::test]
+async fn isv_080_q2608_the_same_test_spans_the_target_and_the_parts() {
+    let _timed = Timed::start("service_compound_same");
+    let earring = slot(0, 5011, 1, 0, 0);
+    let scroll = slot(1, 6001, 1, 0, 0);
+    let first = slot(2, 5001, 1, 0, 0);
+    let second = slot(3, 5001, 1, 0, 0);
+    let world = service_world(None, false).await;
+    let smith = world
+        .player(Seed::new(
+            "Smith",
+            vec![earring.clone(), scroll.clone(), first.clone(), second.clone()],
+        ))
+        .await;
+    let mut smith = Customer::new(&world, "Smith", smith).await;
+    smith.open_from_menu(14).await;
+    let mixed = [
+        staged(&earring, 0, 1),
+        staged(&scroll, 1, 1),
+        staged(&first, 2, 1),
+        staged(&second, 2, 1),
+    ];
+    smith.perform(&mixed, None, ItemCode::NotAllowed).await;
+    let saved = world.saved(smith.id).await.inventory;
+    assert_eq!(saved.len(), 4, "{saved:?}");
     world.end().await;
 }

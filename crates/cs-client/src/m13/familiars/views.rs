@@ -36,7 +36,7 @@ use super::{
 pub(super) const FRAME: &str = "familiar";
 pub(super) const ITEMS: &str = "familiar_items";
 pub(super) const SKILLS: &str = "familiar_skills";
-pub(super) const VITALS: &str = "familiar_vitals";
+pub(crate) const VITALS: &str = "familiar_vitals";
 pub(crate) const BAR: &str = "familiar_bar";
 pub(super) const COMMANDS: &str = "companion_commands";
 
@@ -916,19 +916,20 @@ fn model_quad(tree: &UiTree, area: NodeId) -> Option<(NodeId, UiQuad)> {
     ))
 }
 
-/// FAM-032, FAM-033 and FAM-032A: draws a familiar page's controls, skipping `img_familiar`, with the familiar's model
-/// in the page's model area, then the worn familiar item's icon in `img_familiar`.
+/// FAM-032, FAM-033 and FAM-032A: draws a familiar page's controls, skipping `img_familiar` and `later` (the controls
+/// the caller draws itself afterwards), with the familiar's model in the page's model area, then the worn familiar
+/// item's icon in `img_familiar`.
 fn draw_page(
     core: &Core,
     data: &Data<'_>,
     pet: &Companion,
     (tree, bindings): (&UiTree, &Windows),
-    window: &str,
+    (window, later): (&str, &[NodeId]),
     (controls, draw): (&mut cs_ui::controls::Controls, &mut UiDrawList),
 ) -> Option<Result<(), cs_ui::text::TextError>> {
     let image = bindings.control(window, "img_familiar");
     let model = model_area(core, data, pet, (tree, bindings), window).and_then(|area| model_quad(tree, area));
-    let skip: Vec<_> = image.into_iter().collect();
+    let skip: Vec<_> = image.into_iter().chain(later.iter().copied()).collect();
     if let Err(error) =
         crate::items::preview::draw_with_model(controls, tree, (tree.root()?, &skip), model, draw)
     {
@@ -938,14 +939,11 @@ fn draw_page(
     Some(Ok(()))
 }
 
-fn icon(list: &mut UiDrawList, asset: &str, rect: cs_formats::layout::Rect, uv: [f32; 4]) {
-    list.quads.push(UiQuad {
-        texture: UiTexture::Asset(asset.into()),
-        rect: rect.map(|n| n as f32),
-        uv,
-        colour: 0xffffffff,
-        filter: UiFilter::Linear,
-    });
+/// FAM-035, FAM-052 and the vitals' status icons: a skill or status icon over `rect`, through `skills.icon_uv` as
+/// every skill slot draws one (SKC-032). The uv is a fraction of the texture (0 to 1), so the quad maps the texture
+/// (`MappedAsset`); a plain `Asset` quad would read it as texels.
+fn icon(data: &Data<'_>, list: &mut UiDrawList, asset: &str, rect: cs_formats::layout::Rect) {
+    crate::skills::hotbar::draw_skill_icon(data.profile, list, asset, rect.map(|n| n as f32), u32::MAX);
 }
 
 impl Familiars {
@@ -965,7 +963,6 @@ impl Familiars {
             })
         };
         let pet = self.own()?;
-        let uv = cs_profile::engine::skills_ui::icon_uv(data.profile);
         let rect = |name: &str, id: &str| {
             bindings
                 .control(name, id)
@@ -974,7 +971,17 @@ impl Familiars {
                 .map(|node| node.rect)
         };
         if owns(BAR).is_some() {
-            controls.draw_tree(tree, draw);
+            // FAM-052 (Q-2603): the count texts draw last, over the slots' icons, cooldowns and marks.
+            let counts: Vec<_> = (0..2)
+                .flat_map(|layout| {
+                    (0..self.slots.len()).filter_map(move |index| {
+                        bindings.control(BAR, &format!("group_layout_{layout}/txt_count_{index}"))
+                    })
+                })
+                .collect();
+            if let Err(error) = controls.draw_control_tree(tree, tree.root()?, &counts, draw) {
+                return Some(Err(error));
+            }
             let style = crate::skills::cooldown::Style::new(data.profile, now);
             for (index, skill) in self.slots.iter().enumerate() {
                 let Some(row) = skill.and_then(|id| crate::items::hotkey::skill_row(data, id)) else {
@@ -983,7 +990,7 @@ impl Familiars {
                 let path = format!("group_layout_{}/area_slot_{index}", self.bar_layout);
                 let Some(rect) = rect(BAR, &path) else { continue };
                 if let Some(asset) = name(row, "icon") {
-                    icon(draw, asset, rect, uv);
+                    icon(data, draw, asset, rect);
                 }
                 self.cooldowns.draw(&style, row, rect.map(|n| n as f32), draw);
                 let flash = f64::from(data.integer("fam.bar.flash", 20)) * 0.04;
@@ -999,13 +1006,13 @@ impl Familiars {
                     });
                 }
             }
-            return Some(Ok(()));
+            return Some(draw_counts(controls, tree, &counts, draw));
         }
         if owns(VITALS).is_some() {
             controls.draw_tree(tree, draw);
             if let Some(area) = rect(VITALS, "area_statuses") {
                 for (_, asset, rect) in status_cells(data, tree, area, pet) {
-                    icon(draw, asset, rect, uv);
+                    icon(data, draw, asset, rect);
                 }
             }
             return Some(Ok(()));
@@ -1025,29 +1032,42 @@ impl Familiars {
                     name(row, "icon")
                 };
                 if let (Some(asset), Some(rect)) = (asset, rect(SKILLS, &format!("area_skill_{index}"))) {
-                    icon(draw, asset, rect, uv);
+                    icon(data, draw, asset, rect);
                 }
             }
             return Some(Ok(()));
         }
         let state = Page::State.window();
         if owns(state).is_some() {
-            return draw_page(core, data, pet, (tree, bindings), state, (controls, draw));
+            return draw_page(core, data, pet, (tree, bindings), (state, &[]), (controls, draw));
         }
         let window = owns(ITEMS)?;
+        let cells = cells(core, data, bindings, window);
+        // FAM-033 (Q-2603): the counts draw after the item icons, over them, as in the other item windows.
+        let counts: Vec<_> = cells.iter().filter_map(|cell| cell.count).collect();
+        // FAM-034 (Q-2604): the feeding question draws last, over the icons, the counts and the staged food.
+        let confirm = bindings.control(ITEMS, "group_feed_confirm");
+        let later: Vec<_> = counts.iter().copied().chain(confirm).collect();
         // FAM-033 (Q-2244): `img_familiar` shows the worn familiar item, never the layout's placeholder picture.
-        match draw_page(core, data, pet, (tree, bindings), ITEMS, (controls, draw)) {
+        match draw_page(
+            core,
+            data,
+            pet,
+            (tree, bindings),
+            (ITEMS, &later),
+            (controls, draw),
+        ) {
             Some(Ok(())) => {}
             other => return other,
         }
-        for cell in cells(core, data, bindings, window) {
+        for cell in &cells {
             if let (Some((at, serial)), Source::Place(place)) = (self.feed, cell.source)
                 && at == place
                 && core.copy.slots.get(&at).is_some_and(|item| item.serial == serial)
             {
                 continue;
             }
-            core.draw_cell(ui, data, &cell, draw);
+            core.draw_cell(ui, data, cell, draw);
         }
         if let Some((at, serial)) = self.feed
             && let Some(item) = core.copy.slots.get(&at).filter(|item| item.serial == serial)
@@ -1055,6 +1075,23 @@ impl Familiars {
         {
             data.draw_icon(draw, item, ITEMS, node.rect.map(|n| n as f32), false);
         }
-        Some(Ok(()))
+        if let Err(error) = draw_counts(controls, tree, &counts, draw) {
+            return Some(Err(error));
+        }
+        Some(draw_counts(controls, tree, confirm.as_slice(), draw))
     }
+}
+
+/// FAM-033 and FAM-052 (Q-2603): the shown count texts, each with its subtree, drawn after what they label. The items
+/// page draws its feeding question the same way, after them (FAM-034, Q-2604).
+fn draw_counts(
+    controls: &mut cs_ui::controls::Controls,
+    tree: &UiTree,
+    counts: &[NodeId],
+    draw: &mut UiDrawList,
+) -> Result<(), cs_ui::text::TextError> {
+    for &count in counts.iter().filter(|&&count| tree.is_visible(count)) {
+        controls.draw_control_tree(tree, count, &[], draw)?;
+    }
+    Ok(())
 }

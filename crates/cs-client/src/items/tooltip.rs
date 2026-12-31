@@ -18,7 +18,8 @@ use cs_formats::{
 use cs_profile::{
     Profile, ProfileValue,
     engine::items_ui::{
-        Align, ColourRule, ItemString, Options, Rows, Settings, TooltipBodyLimit, TooltipLine,
+        Align, ColourRule, HeaderField, ItemString, Options, Rows, Settings, TooltipBodyLimit, TooltipLine,
+        TooltipSections,
     },
     items::condition::{Context, Value},
 };
@@ -138,6 +139,9 @@ pub(crate) struct WindowFields<'a> {
     pub sealed_progress: Option<u32>,
     pub sealed_race: Option<u16>,
     pub sealed_class: Option<u16>,
+    /// IWN-058A (Q-2596): the row condition `compare_with`: a worn item to compare with exists and the hovered one is
+    /// not worn, whether or not the compare key is held.
+    pub compare_with: bool,
 }
 
 impl WindowFields<'_> {
@@ -443,6 +447,8 @@ fn extra_lines(output: &RuleValue) -> Option<Vec<ExtraLine>> {
                 align: match line.field("align")?.as_str()? {
                     "left" => Align::Left,
                     "centre" => Align::Centre,
+                    // IWN-058 (Q-2596): `right` is new, for every tooltip.
+                    "right" => Align::Right,
                     _ => return None,
                 },
             })
@@ -470,6 +476,128 @@ pub(super) struct Line {
     pub colour: u32,
     pub style: String,
     pub align: Align,
+}
+
+/// IWN-058 (Q-2596): where a composed line goes in a sectioned tooltip: its row's section and `wrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Meta {
+    pub section: u8,
+    pub wrap: bool,
+}
+
+impl Meta {
+    /// After every section: the rows other rules add when no `extras` row places them (IWN-051, Q-2019).
+    const LAST: Self = Self {
+        section: u8::MAX,
+        wrap: false,
+    };
+
+    fn of(row: &TooltipLine) -> Self {
+        Self {
+            section: row.section.unwrap_or(u8::MAX),
+            wrap: row.wrap,
+        }
+    }
+}
+
+/// The lines of one composed tooltip with their sections, and the header the rows with `to` wrote (IWN-058).
+#[derive(Debug)]
+struct Composed {
+    lines: Vec<(Line, Meta)>,
+    header: Header,
+    /// Where the rows other rules add go: the `extras` row's section.
+    extras: Meta,
+    /// A money item's single line (IWN-055).
+    money: bool,
+}
+
+/// IWN-058 (Q-2596): the text and colour each header control gets; none where no row with its `to` holds. A row
+/// without a colour leaves the control's own.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Header {
+    heading: Option<(String, Option<u32>)>,
+    name: Option<(String, Option<u32>)>,
+    grade: Option<(String, Option<u32>)>,
+    kind: Option<(String, Option<u32>)>,
+    durability: Option<(String, Option<u32>)>,
+}
+
+impl Header {
+    pub const FIELDS: [HeaderField; 5] = [
+        HeaderField::Heading,
+        HeaderField::Name,
+        HeaderField::Grade,
+        HeaderField::Kind,
+        HeaderField::Durability,
+    ];
+
+    fn slot(&mut self, field: HeaderField) -> &mut Option<(String, Option<u32>)> {
+        match field {
+            HeaderField::Heading => &mut self.heading,
+            HeaderField::Name => &mut self.name,
+            HeaderField::Grade => &mut self.grade,
+            HeaderField::Kind => &mut self.kind,
+            HeaderField::Durability => &mut self.durability,
+        }
+    }
+
+    /// Several rows with the same `to` join their texts with one space; the last row's colour counts.
+    fn add(&mut self, field: HeaderField, text: &str, colour: Option<u32>) {
+        let slot = self.slot(field);
+        match slot {
+            Some((joined, last)) => {
+                joined.push(' ');
+                joined.push_str(text);
+                *last = colour;
+            }
+            None => *slot = Some((text.to_owned(), colour)),
+        }
+    }
+
+    /// IWN-058A: the second box's `heading` text, in the colour its rows give.
+    fn set_heading(&mut self, text: String) {
+        let slot = self.slot(HeaderField::Heading);
+        let colour = slot.as_ref().and_then(|(_, colour)| *colour);
+        *slot = Some((text, colour));
+    }
+
+    pub fn get(&self, field: HeaderField) -> Option<&(String, Option<u32>)> {
+        match field {
+            HeaderField::Heading => &self.heading,
+            HeaderField::Name => &self.name,
+            HeaderField::Grade => &self.grade,
+            HeaderField::Kind => &self.kind,
+            HeaderField::Durability => &self.durability,
+        }
+        .as_ref()
+    }
+}
+
+/// IWN-058 (Q-2596): what a sectioned tooltip box shows.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Sectioned {
+    pub header: Header,
+    /// The lines in section order.
+    pub lines: Vec<(Line, Meta)>,
+    /// False in plain text mode and for a money item, which hide every listed bar (IWN-058B).
+    pub bars: bool,
+    /// The icon texture `icon` shows; none hides it.
+    pub icon: Option<String>,
+    /// The durability bar's current and maximum, when a `durability` row holds.
+    pub durability: Option<(u32, u32)>,
+}
+
+impl Sectioned {
+    /// IWN-058B: plain text mode: no header, icon, durability bar or bars; the lines from the first line control on.
+    fn plain(lines: Vec<Line>) -> Self {
+        Self {
+            header: Header::default(),
+            lines: lines.into_iter().map(|line| (line, Meta::LAST)).collect(),
+            bars: false,
+            icon: None,
+            durability: None,
+        }
+    }
 }
 
 /// A bag, storage or copy cell of an item window and the units its icon draws; none when it shows no item (an empty
@@ -528,6 +656,15 @@ pub struct Tooltip {
     money_items: Vec<u32>,
     repair_cannot: Option<cs_profile::items::condition::Condition>,
     extra: ExtraCache,
+    /// IWN-058 (Q-2596): `tooltip.sections`; none draws IWN-052 and IWN-053's tooltip.
+    sections: Option<TooltipSections>,
+    /// IWN-058A: the worn item's box's `tooltip_extra` results, apart from the hovered item's.
+    compare_extra: ExtraCache,
+    /// IWN-058A: whether `tooltip.sections.compare.key` is held this frame.
+    compare_held: bool,
+    /// IWN-004: how a cell draws an item's icon, which the sectioned header's `icon` copies.
+    icon_uv: [f32; 4],
+    icon_missing: Option<String>,
 }
 
 impl Tooltip {
@@ -541,6 +678,11 @@ impl Tooltip {
             limit: options.tooltip_body_limit,
             money_items: options.tooltip_money_items,
             extra: ExtraCache::default(),
+            sections: TooltipSections::from_profile(profile),
+            compare_extra: ExtraCache::default(),
+            compare_held: false,
+            icon_uv: options.icon_uv,
+            icon_missing: options.icon_missing.map(str::to_owned),
             // Engine #9 validates this shared ISV-150 key. Use the same predicate evaluator
             // here while the shared repair-rule adapter is still pending.
             repair_cannot: profile.str("repair.cannot_when").and_then(|condition| {
@@ -601,17 +743,49 @@ impl Tooltip {
             .find_map(|row| row_colour(row, applies))
     }
 
+    /// IWN-083A (Q-2597): the colour of the name line of `item`'s tooltip in the context `kind`: with `tooltip.sections`
+    /// the colour the last holding row with `to = "name"` gives (IWN-058), else that of the first title row with a
+    /// colour (as IWN-096's). None for a money item (IWN-055), an item without rows, or a name line without a colour.
+    pub(crate) fn name_colour(
+        &self,
+        (rows, profile): (&Rows, &Profile),
+        data: source::Data<'_>,
+        player: &PlayerValues<'_>,
+        (item, kind): (&ItemInst, Kind),
+    ) -> Option<u32> {
+        if self.money_items.contains(&item.item) {
+            return None;
+        }
+        let item = data.item(item);
+        item.view?;
+        let window = WindowFields::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        let ctx = ItemContext {
+            item,
+            kind,
+            window: &window,
+            player,
+            now,
+        };
+        let applies = |condition: &str| holds(profile, condition, &ctx);
+        if TooltipSections::from_profile(profile).is_some() {
+            return rows
+                .tooltip_lines
+                .iter()
+                .rfind(|row| !row.rule && row.to == Some(HeaderField::Name) && applies(&row.when))
+                .and_then(|row| row_colour(row, applies));
+        }
+        rows.tooltip_lines
+            .iter()
+            .filter(|row| !row.rule && row.style == "title" && applies(&row.when))
+            .find_map(|row| row_colour(row, applies))
+    }
+
     /// Whether the inventory copy (IWN-003) has arrived, so that [Self::carried] is the own player's.
     pub(crate) fn inventory_received(&self) -> bool {
         self.sources.inventory_received()
-    }
-
-    pub(super) fn hide(windows: &Windows, ui: &mut WindowManager) {
-        for name in [layout::INFO, layout::REPAIR] {
-            if let Some(id) = windows.id(name) {
-                ui.hide_immediately(id);
-            }
-        }
     }
 
     pub(crate) fn present(
@@ -643,7 +817,7 @@ impl Tooltip {
         // soon as the window under the cursor is idle again, for what its cell holds then; a drop's request locks
         // the window (no tooltip, below) until the answer has placed the item.
         let Some(point) = cursor.filter(|_| ui.dragged_window().is_none()) else {
-            return Self::hide(windows, ui);
+            return self.layout.hide(windows, ui);
         };
         let under_pointer = ui
             .focused()
@@ -657,7 +831,7 @@ impl Tooltip {
         let Some(owner) = merchant.map(|(id, _)| id).or_else(|| {
             under_pointer.filter(|&id| ui.window(id).is_some_and(|window| window.allows_hover()))
         }) else {
-            return Self::hide(windows, ui);
+            return self.layout.hide(windows, ui);
         };
         let mut composer = Composer {
             strings: Strings {
@@ -670,8 +844,15 @@ impl Tooltip {
             money_items: &self.money_items,
             extras_at: None,
         };
-        let lines = if let Some(id) = Status::title(windows, ui, rows, owner, point) {
-            composer.plain(id)
+        let sections = self.sections.as_ref();
+        let controls = sections.map_or(0, |sections| sections.lines.len());
+        let shown = if let Some(id) = Status::title(windows, ui, rows, owner, point) {
+            let lines = composer.plain(id);
+            match sections {
+                // IWN-058B: plain text mode has no header and no second box.
+                Some(_) => Shown::Sectioned(Box::new(Sectioned::plain(lines)), None),
+                None => Shown::Lines(lines),
+            }
         } else {
             let source = source::View {
                 sources: &self.sources,
@@ -708,22 +889,21 @@ impl Tooltip {
                     pages,
                 )
             }) else {
-                return Self::hide(windows, ui);
+                return self.layout.hide(windows, ui);
             };
             // IWN-050 (Q-2179): a right click sets no suppression. One that acts on the item shows at once what the
             // cell still holds, read from this frame's drawn cells after the click's release staged or moved it (an
             // emptied cell shows none, a partly staged stack its rest); a request locks the window, which shows
             // none until the reply has changed the cell. An information click leaves the tooltip as it is (Q-2013).
             if hover.item.view.is_none() && !self.money_items.contains(&hover.item.number) {
-                return Self::hide(windows, ui);
+                return self.layout.hide(windows, ui);
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs());
             if let Some(allowed) = hover.repair {
-                if let Some(id) = windows.id(layout::INFO) {
-                    ui.hide_immediately(id);
-                }
+                // IWN-058A: the repair tooltip has no second box.
+                self.layout.hide_item_boxes(windows, ui);
                 let ctx = ItemContext {
                     item: hover.item,
                     kind: hover.kind,
@@ -747,11 +927,12 @@ impl Tooltip {
                 layout::repair(windows, ui, settings, point, lines, colour);
                 return;
             }
-            let seal = hover
-                .item
-                .instance
-                .filter(|item| crate::m13::seal::eligible(text.profile, SealMode::Unseal, item.item))
-                .and_then(|item| seals.get(&item.serial));
+            let seal_of = |item: Item<'_>| {
+                item.instance
+                    .filter(|item| crate::m13::seal::eligible(text.profile, SealMode::Unseal, item.item))
+                    .and_then(|item| seals.get(&item.serial))
+            };
+            let seal = seal_of(hover.item);
             if let Some(record) = seal {
                 hover.fields.sealed_name = Some(&record.name);
                 hover.fields.sealed_level = Some(record.level);
@@ -759,28 +940,139 @@ impl Tooltip {
                 hover.fields.sealed_race = Some(record.race);
                 hover.fields.sealed_class = Some(record.class);
             }
-            let mut rule = ExtraRule::new(rules, &mut self.extra);
-            let mut lines = composer.hovered(&hover, &source, player, (now, seal), |item, ctx, part| {
-                rule.tooltip_extra(item, ctx, part)
-            });
-            if let Some(record) = familiar_record(hover.item, familiar_records) {
-                let ctx = ItemContext {
-                    item: hover.item,
-                    kind: hover.kind,
-                    window: &hover.fields,
-                    player,
-                    now,
+            if let Some(sections) = sections {
+                let money = self.money_items.contains(&hover.item.number);
+                // IWN-058A (Q-2596): the worn item to compare with, whether or not the key is held; none for a worn
+                // icon or a money item.
+                let worn = sections
+                    .compare
+                    .as_ref()
+                    .filter(|_| !money && !hover.worn)
+                    .and_then(|compare| Some((compare, source.compare_item(hover.item)?)));
+                hover.fields.compare_with = worn.is_some();
+                let icon = |item: Item<'_>| {
+                    item.view
+                        .and_then(|view| view.get("icon"))
+                        .and_then(|value| value.as_asset())
+                        .map(str::to_owned)
+                        .or_else(|| self.icon_missing.clone())
                 };
-                composer.familiar_rows(&ctx, record, &mut lines);
+                let mut rule = ExtraRule::new(rules, &mut self.extra);
+                let mut main = composer.sectioned(
+                    &hover,
+                    (&source, player),
+                    (now, seal, familiar_record(hover.item, familiar_records)),
+                    controls,
+                    |item, ctx, part| rule.tooltip_extra(item, ctx, part),
+                );
+                main.icon = icon(hover.item);
+                let compare = worn.filter(|_| self.compare_held).map(|(compare, (pos, inst))| {
+                    // IWN-058A: the worn item in the context `inventory`, worn and without prices.
+                    let mut worn = Hovered::new(Kind::Inventory, data.item(inst));
+                    worn.pos = Some(pos);
+                    worn.worn = true;
+                    let seal = seal_of(worn.item);
+                    if let Some(record) = seal {
+                        worn.fields.sealed_name = Some(&record.name);
+                        worn.fields.sealed_level = Some(record.level);
+                        worn.fields.sealed_progress = Some(u32::from(record.progress));
+                        worn.fields.sealed_race = Some(record.race);
+                        worn.fields.sealed_class = Some(record.class);
+                    }
+                    let mut rule = ExtraRule::new(rules, &mut self.compare_extra);
+                    let mut boxed = composer.sectioned(
+                        &worn,
+                        (&source, player),
+                        (now, seal, familiar_record(worn.item, familiar_records)),
+                        controls,
+                        |item, ctx, part| rule.tooltip_extra(item, ctx, part),
+                    );
+                    boxed.icon = icon(worn.item);
+                    boxed
+                        .header
+                        .set_heading(composer.strings.id(&compare.heading, |_| None));
+                    Box::new(boxed)
+                });
+                Shown::Sectioned(Box::new(main), compare)
+            } else {
+                let mut rule = ExtraRule::new(rules, &mut self.extra);
+                let mut lines = composer.hovered(&hover, &source, player, (now, seal), |item, ctx, part| {
+                    rule.tooltip_extra(item, ctx, part)
+                });
+                if let Some(record) = familiar_record(hover.item, familiar_records) {
+                    let ctx = ItemContext {
+                        item: hover.item,
+                        kind: hover.kind,
+                        window: &hover.fields,
+                        player,
+                        now,
+                    };
+                    composer.familiar_rows(&ctx, record, &mut lines);
+                }
+                Shown::Lines(lines)
             }
-            lines
         };
         if let Some(id) = windows.id(layout::REPAIR) {
             ui.hide_immediately(id);
         }
-        self.layout
-            .paint(windows, ui, metrics, presentation, point, lines);
+        match (shown, sections) {
+            (Shown::Sectioned(main, compare), Some(sections)) => self.layout.paint_sections(
+                windows,
+                ui,
+                metrics,
+                (rows, sections, (self.icon_uv, point)),
+                (*main, compare.map(|compare| *compare)),
+            ),
+            (Shown::Lines(lines), _) => self
+                .layout
+                .paint(windows, ui, metrics, presentation, point, lines),
+            (Shown::Sectioned(..), None) => self.layout.hide(windows, ui),
+        }
     }
+
+    /// IWN-058A (Q-2596): samples whether `tooltip.sections.compare.key` is held, by `down` for a physical key. Both
+    /// boxes follow it on the next presentation, without a move of the cursor.
+    pub(crate) fn hold_compare(&mut self, down: impl Fn(cs_platform::input::KeyCode) -> bool) {
+        self.compare_held = self
+            .sections
+            .as_ref()
+            .and_then(|sections| sections.compare.as_ref())
+            .is_some_and(|compare| compare_key_down(&compare.key, down));
+    }
+}
+
+/// What the item tooltip shows this frame.
+#[derive(Debug)]
+enum Shown {
+    /// IWN-052 and IWN-053's lines.
+    Lines(Vec<Line>),
+    /// IWN-058's box, and IWN-058A's second box with the worn item.
+    Sectioned(Box<Sectioned>, Option<Box<Sectioned>>),
+}
+
+/// IWN-058A: whether the INP-031 key name `name` is down: a modifier name in any case (either side), a modifier side,
+/// or a key code.
+fn compare_key_down(name: &str, down: impl Fn(cs_platform::input::KeyCode) -> bool) -> bool {
+    use cs_platform::input::KeyCode as Key;
+    let either = |left, right| down(left) || down(right);
+    if name.eq_ignore_ascii_case("shift") {
+        return either(Key::ShiftLeft, Key::ShiftRight);
+    }
+    if name.eq_ignore_ascii_case("ctrl") {
+        return either(Key::ControlLeft, Key::ControlRight);
+    }
+    if name.eq_ignore_ascii_case("alt") {
+        return either(Key::AltLeft, Key::AltRight);
+    }
+    if name.eq_ignore_ascii_case("meta") {
+        return either(Key::SuperLeft, Key::SuperRight);
+    }
+    let code = match name {
+        "MetaLeft" => Some(Key::SuperLeft),
+        "MetaRight" => Some(Key::SuperRight),
+        _ => Key::from_name(name),
+    };
+    code.is_some_and(down)
 }
 
 struct Strings<'a, 'b> {
@@ -906,6 +1198,7 @@ impl Context for ItemContext<'_> {
         }
         match field {
             "ctx" => Some(Value::Name(self.kind.name())),
+            "compare_with" => Some(Value::Bool(self.window.compare_with)),
             "number" | "id" => Some(Value::Int(self.item.number.into())),
             "count" | "durability" | "state" | "expires_in" => self.instance_value(field),
             _ => {
@@ -1145,6 +1438,8 @@ fn seal_tooltip_rows(profile: &Profile) -> Vec<TooltipLine> {
                 colours,
                 align: match field(row, "align").and_then(string) {
                     Some("left") => Align::Left,
+                    // IWN-058 (Q-2596): `right` is new, for every tooltip.
+                    Some("right") => Align::Right,
                     _ => Align::Centre,
                 },
                 split: flag("split"),
@@ -1188,8 +1483,24 @@ impl Composer<'_, '_> {
         source: &source::View<'_>,
         player: &PlayerValues<'_>,
         (now, seal): (u64, Option<&SealRecord>),
-        mut extra: impl FnMut(Item<'_>, &RuleContext<'_>, &str) -> Vec<ExtraLine>,
+        extra: impl FnMut(Item<'_>, &RuleContext<'_>, &str) -> Vec<ExtraLine>,
     ) -> Vec<Line> {
+        self.hovered_rows(hover, (source, player), (now, seal), None, extra)
+            .lines
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    /// [Self::compose] for a hovered icon, `tooltip_extra` taking its IWN-051 `ctx`.
+    fn hovered_rows(
+        &mut self,
+        hover: &Hovered<'_>,
+        (source, player): (&source::View<'_>, &PlayerValues<'_>),
+        (now, seal): (u64, Option<&SealRecord>),
+        sectioned: Option<usize>,
+        mut extra: impl FnMut(Item<'_>, &RuleContext<'_>, &str) -> Vec<ExtraLine>,
+    ) -> Composed {
         let ctx = ItemContext {
             item: hover.item,
             kind: hover.kind,
@@ -1197,29 +1508,117 @@ impl Composer<'_, '_> {
             player,
             now,
         };
-        self.item(&ctx, seal, |item, part| {
-            let rule_ctx = RuleContext {
-                kind: hover.kind,
-                worn: hover.worn,
-                pos: hover.pos,
-                player: RulePlayer {
-                    name: &player.character.summary.name,
-                    values: player,
-                    equipment: source.equipment(&player.character.summary.equipment),
-                },
-                window: &hover.fields,
-            };
-            extra(item, &rule_ctx, part)
-        })
+        self.compose(
+            &ctx,
+            seal,
+            |item, part| {
+                let rule_ctx = RuleContext {
+                    kind: hover.kind,
+                    worn: hover.worn,
+                    pos: hover.pos,
+                    player: RulePlayer {
+                        name: &player.character.summary.name,
+                        values: player,
+                        equipment: source.equipment(&player.character.summary.equipment),
+                    },
+                    window: &hover.fields,
+                };
+                extra(item, &rule_ctx, part)
+            },
+            sectioned,
+        )
     }
 
+    /// IWN-058 (Q-2596): the hovered icon's sectioned tooltip. Rows with `to` write the header, the lines go section
+    /// by section (in the rows' order inside one), the rows other rules add (FAM-011) in the `extras` row's section;
+    /// a money item's line goes into `name` (IWN-058B). `controls` is the number of line controls.
+    fn sectioned(
+        &mut self,
+        hover: &Hovered<'_>,
+        (source, player): (&source::View<'_>, &PlayerValues<'_>),
+        (now, seal, familiar): (
+            u64,
+            Option<&SealRecord>,
+            Option<&crate::session::m13::FamiliarRecord>,
+        ),
+        controls: usize,
+        extra: impl FnMut(Item<'_>, &RuleContext<'_>, &str) -> Vec<ExtraLine>,
+    ) -> Sectioned {
+        let composed = self.hovered_rows(hover, (source, player), (now, seal), Some(controls), extra);
+        if composed.money {
+            let mut header = Header::default();
+            if let Some((line, _)) = composed.lines.into_iter().next() {
+                header.add(HeaderField::Name, &line.text, Some(line.colour));
+            }
+            return Sectioned {
+                header,
+                lines: Vec::new(),
+                bars: false,
+                icon: None,
+                durability: None,
+            };
+        }
+        let (mut lines, mut metas): (Vec<Line>, Vec<Meta>) = composed.lines.into_iter().unzip();
+        if let Some(record) = familiar {
+            let ctx = ItemContext {
+                item: hover.item,
+                kind: hover.kind,
+                window: &hover.fields,
+                player,
+                now,
+            };
+            let before = lines.len();
+            let at = self.extras_at.map_or(before, |at| at.min(before));
+            self.familiar_rows(&ctx, record, &mut lines);
+            let added = lines.len().saturating_sub(before);
+            metas.splice(at..at, std::iter::repeat_n(composed.extras, added));
+        }
+        let mut lines: Vec<(Line, Meta)> = lines.into_iter().zip(metas).collect();
+        lines.truncate(controls);
+        // A stable sort: inside a section the rows' order stays.
+        lines.sort_by_key(|(_, meta)| meta.section);
+        let durability = composed.header.get(HeaderField::Durability).and_then(|_| {
+            let max = hover.item.max_durability();
+            let current = hover.item.instance.map_or(max, |item| item.durability);
+            (max > 0).then_some((current, max))
+        });
+        Sectioned {
+            header: composed.header,
+            lines,
+            bars: true,
+            icon: None,
+            durability,
+        }
+    }
+
+    #[cfg(test)]
     fn item(
         &mut self,
         ctx: &ItemContext<'_>,
         seal: Option<&SealRecord>,
-        mut extra: impl FnMut(Item<'_>, &str) -> Vec<ExtraLine>,
+        extra: impl FnMut(Item<'_>, &str) -> Vec<ExtraLine>,
     ) -> Vec<Line> {
-        let max = usize::from(self.settings.tooltip_max_lines).min(LINE_COUNT);
+        self.compose(ctx, seal, extra, None)
+            .lines
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    /// IWN-051 and IWN-052's lines in the rows' order, each with its row's IWN-058 section and `wrap`. With `sectioned`
+    /// (the number of `tooltip.sections.lines`, Q-2596) a row with `to` writes the header instead of a line, the line
+    /// controls also limit the lines and `body_limit` does not apply.
+    fn compose(
+        &mut self,
+        ctx: &ItemContext<'_>,
+        seal: Option<&SealRecord>,
+        mut extra: impl FnMut(Item<'_>, &str) -> Vec<ExtraLine>,
+        sectioned: Option<usize>,
+    ) -> Composed {
+        let mut max = usize::from(self.settings.tooltip_max_lines).min(LINE_COUNT);
+        if let Some(controls) = sectioned {
+            max = max.min(controls);
+        }
         self.extras_at = None;
         let name = shown_name(
             &mut self.strings,
@@ -1238,12 +1637,20 @@ impl Composer<'_, '_> {
                         _ => None,
                     })
             };
-            return vec![Line {
-                text,
-                colour: WHITE,
-                style: "title".into(),
-                align: Align::Centre,
-            }];
+            return Composed {
+                lines: vec![(
+                    Line {
+                        text,
+                        colour: WHITE,
+                        style: "title".into(),
+                        align: Align::Centre,
+                    },
+                    Meta::LAST,
+                )],
+                header: Header::default(),
+                extras: Meta::LAST,
+                money: true,
+            };
         }
 
         let player_name = &ctx.player.character.summary.name;
@@ -1266,16 +1673,18 @@ impl Composer<'_, '_> {
             currency: currency.as_deref(),
         };
 
-        let limit = self.body_limit.map_or(max, |limit| {
-            usize::from(if ctx.kind.priced() {
+        let limit = match (sectioned, self.body_limit) {
+            (None, Some(limit)) => usize::from(if ctx.kind.priced() {
                 limit.priced
             } else {
                 limit.plain
             })
-            .min(max)
-        });
+            .min(max),
+            _ => max,
+        };
         let mut body = Vec::with_capacity(max);
         let mut tail = Vec::new();
+        let mut header = Header::default();
         let profile = self.strings.text.profile;
         let seal_rows = seal.map_or_else(Vec::new, |_| seal_tooltip_rows(profile));
         let replace = seal.is_some() && profile.bool("ixc.seal.tooltip.replace").unwrap_or(false);
@@ -1303,8 +1712,14 @@ impl Composer<'_, '_> {
             })
         });
         // IWN-051 (Q-2019): the first `extras` row places the seal rows (their lines take its index, so the final
-        // sort puts them there); without one they follow every row.
+        // sort puts them there); without one they follow every row. IWN-058: they take its section, else go last.
         let marker = self.rows.tooltip_lines.iter().position(|row| row.extras);
+        let extras = marker
+            .and_then(|marker| self.rows.tooltip_lines.get(marker))
+            .map_or(Meta::LAST, |row| Meta {
+                wrap: false,
+                ..Meta::of(row)
+            });
         for (index, row) in self.rows.tooltip_lines.iter().chain(&seal_rows).enumerate() {
             if replace && index < self.rows.tooltip_lines.len() && self.has_level_or_progress(&row.text) {
                 continue;
@@ -1314,6 +1729,9 @@ impl Composer<'_, '_> {
                 continue;
             }
             let key = if bound_row { marker.unwrap_or(index) } else { index };
+            let meta = if bound_row { extras } else { Meta::of(row) };
+            // IWN-058 (Q-2596): with sections, a row with `to` writes a header control, not a line.
+            let to = row.to.filter(|_| sectioned.is_some() && !bound_row);
             let target = if row.tail { &mut tail } else { &mut body };
             let applies = |condition: &str| {
                 holds(profile, condition, ctx)
@@ -1321,36 +1739,43 @@ impl Composer<'_, '_> {
                         && profile.item_conditions().get(condition).is_none()
                         && seal_condition(condition, ctx)
             };
-            if target.len() >= if row.tail { max } else { limit } || !applies(&row.when) {
+            let full = to.is_none() && target.len() >= if row.tail { max } else { limit };
+            if full || !applies(&row.when) {
                 continue;
             }
-            let room = max - target.len();
+            let room = if to.is_some() {
+                EXTRA_LIMIT
+            } else {
+                max - target.len()
+            };
             if row.rule {
-                target.extend(
-                    extra(ctx.item, &row.part)
-                        .into_iter()
-                        .take(EXTRA_LIMIT)
-                        .take(room)
-                        .filter(|line| self.rows.tooltip_styles.contains_key(&line.style))
-                        .filter_map(|line| {
-                            let id = line.text.as_str();
-                            if self.template_suppressed(id, ctx) {
-                                return None;
-                            }
-                            let text = self
-                                .strings
-                                .id(id, |name| line.args.get(name).map(RuleArgument::value));
-                            Some((
-                                key,
-                                Line {
-                                    text,
-                                    colour: line.colour,
-                                    style: line.style,
-                                    align: line.align,
-                                },
-                            ))
-                        }),
-                );
+                let lines = extra(ctx.item, &row.part)
+                    .into_iter()
+                    .take(EXTRA_LIMIT)
+                    .take(room)
+                    // IWN-058 (Q-2598): a header row uses only its lines' texts and colours, not their style.
+                    .filter(|line| to.is_some() || self.rows.tooltip_styles.contains_key(&line.style))
+                    .filter_map(|line| {
+                        let id = line.text.as_str();
+                        if self.template_suppressed(id, ctx) {
+                            return None;
+                        }
+                        let text = self
+                            .strings
+                            .id(id, |name| line.args.get(name).map(RuleArgument::value));
+                        Some(Line {
+                            text,
+                            colour: line.colour,
+                            style: line.style,
+                            align: line.align,
+                        })
+                    });
+                // IWN-058 (Q-2598): with `to`, the returned lines' texts join in that header control, the last one's
+                // colour counting; no line means the row does not hold.
+                match to {
+                    Some(field) => lines.for_each(|line| header.add(field, &line.text, Some(line.colour))),
+                    None => target.extend(lines.map(|line| (key, line, meta))),
+                }
                 continue;
             }
             if self.template_suppressed(&row.text, ctx) {
@@ -1369,7 +1794,12 @@ impl Composer<'_, '_> {
                 }
                 item_text.argument(ctx, field)
             });
-            let colour = row_colour(row, applies).unwrap_or(WHITE);
+            let colour = row_colour(row, applies);
+            if let Some(field) = to {
+                header.add(field, &text, colour);
+                continue;
+            }
+            let colour = colour.unwrap_or(WHITE);
             let add = |text: &str| {
                 target.push((
                     key,
@@ -1379,6 +1809,7 @@ impl Composer<'_, '_> {
                         style: row.style.clone(),
                         align: row.align,
                     },
+                    meta,
                 ))
             };
             // A line break in the formatted text (a localised column's lines) starts a new line; `split` also
@@ -1389,14 +1820,19 @@ impl Composer<'_, '_> {
                 .take(room)
                 .for_each(add);
         }
-        if self.body_limit.is_none() {
+        if self.body_limit.is_none() || sectioned.is_some() {
             body.truncate(max.saturating_sub(tail.len()));
         }
         body.append(&mut tail);
-        body.sort_by_key(|&(index, _)| index);
+        body.sort_by_key(|&(index, ..)| index);
         body.truncate(max);
-        self.extras_at = marker.map(|marker| body.partition_point(|&(index, _)| index <= marker));
-        body.into_iter().map(|(_, line)| line).collect()
+        self.extras_at = marker.map(|marker| body.partition_point(|&(index, ..)| index <= marker));
+        Composed {
+            lines: body.into_iter().map(|(_, line, meta)| (line, meta)).collect(),
+            header,
+            extras,
+            money: false,
+        }
     }
 
     fn has_level_or_progress(&self, template: &str) -> bool {
@@ -1470,6 +1906,8 @@ impl Composer<'_, '_> {
             let style = value("style").unwrap_or("body");
             let align = match value("align") {
                 Some("centre") => Align::Centre,
+                // IWN-058 (Q-2596): `right` is new, for every tooltip.
+                Some("right") => Align::Right,
                 _ => Align::Left,
             };
             let colour = match row.get("colours") {

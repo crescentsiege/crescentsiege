@@ -104,6 +104,8 @@ impl UiPlatform for Platform {
 
 struct Fixture {
     profile: Profile,
+    /// The item tables' profile, when the fixture has item tables (IWN-021, IWN-022).
+    item_profile: Option<cs_profile::engine::items::ItemProfile>,
     rows: Rows,
     catalog: Catalog,
     tables: BTreeMap<String, cs_formats::table::Table>,
@@ -165,7 +167,7 @@ impl Fixture {
             .with("profile/ui/items.toml", items)
             .with(
                 "strings/en/items.toml",
-                "items.cannot_equip = 'Cannot equip'\nitems.destroy_confirm = 'Destroy?'\n[items.count]\nquantity = 'Quantity'",
+                "items.cannot_equip = 'Cannot equip'\nitems.destroy_confirm = 'Destroy?'\nitems.bag_confirm = 'Equip this bag?'\n[items.count]\nquantity = 'Quantity'",
             );
         let profile = Profile::load(&source, &schema, &definitions).unwrap();
         let registry = registry::read(
@@ -185,6 +187,7 @@ impl Fixture {
         let mut fixture = Self {
             rows: Rows::from_profile(&profile),
             profile,
+            item_profile: None,
             catalog: Catalog::new("en").unwrap(),
             tables: BTreeMap::new(),
             player: core::Player {
@@ -206,7 +209,7 @@ impl Fixture {
         let options = Options::from_profile(&self.profile);
         let data = Data {
             profile: &self.profile,
-            item_profile: None,
+            item_profile: self.item_profile.as_ref(),
             tables: &self.tables,
             catalog: &self.catalog,
             language: "en",
@@ -243,7 +246,7 @@ impl Fixture {
         let options = Options::from_profile(&self.profile);
         let data = Data {
             profile: &self.profile,
-            item_profile: None,
+            item_profile: self.item_profile.as_ref(),
             tables: &self.tables,
             catalog: &self.catalog,
             language: "en",
@@ -907,13 +910,14 @@ impl Fixture {
         let profile = self.profile.clone();
         let rows = Rows::from_profile(&profile);
         let tables = std::mem::take(&mut self.tables);
-        let catalog = Catalog::new("en").unwrap();
+        let item_profile = self.item_profile.take();
+        let catalog = std::mem::replace(&mut self.catalog, Catalog::new("en").unwrap());
         let player = std::mem::take(&mut self.player);
         let mut options = Options::from_profile(&profile);
         options.icon_missing = Some(ICON);
         let data = Data {
             profile: &profile,
-            item_profile: None,
+            item_profile: item_profile.as_ref(),
             tables: &tables,
             catalog: &catalog,
             language: "en",
@@ -923,6 +927,8 @@ impl Fixture {
         };
         let result = f(self, &data);
         self.tables = tables;
+        self.item_profile = item_profile;
+        self.catalog = catalog;
         self.player = player;
         result
     }
@@ -1842,7 +1848,7 @@ impl Fixture {
         let options = Options::from_profile(&self.profile);
         let data = Data {
             profile: &self.profile,
-            item_profile: None,
+            item_profile: self.item_profile.as_ref(),
             tables: &self.tables,
             catalog: &self.catalog,
             language: "en",
@@ -1922,4 +1928,353 @@ fn iwn_021a_q2538_btn_search_posts_the_search_box() {
     );
     let missing: Vec<_> = without.windows.missing().collect();
     assert_eq!(missing, fixture.windows.missing().collect::<Vec<_>>());
+}
+
+// IWN-021 (Q-2607), IWN-022 (Q-2606): the costume panel holds a shared grid that the bag buttons switch between two
+// extra areas, two costume slots of the worn area (cells 0 and 1 mapped to slots 20 and 21) and the two slots of
+// area 2 that hold the bags; the window's own bag cells lie outside the panel. Rectangles are relative to the parent.
+const COSTUME_LAYOUT: &str = r"[[root.children.children]]
+id='btn_bag1'
+kind='button'
+mode='toggle'
+rect=[60,10,80,25]
+[[root.children.children]]
+id='btn_bag2'
+kind='button'
+mode='toggle'
+rect=[85,10,105,25]
+[[root.children.children]]
+id='grid0'
+kind='area'
+area_kind='bag_grid'
+rect=[10,60,40,90]
+[[root.children.children]]
+id='grid1'
+kind='area'
+area_kind='bag_grid'
+rect=[45,60,75,90]
+[[root.children.children]]
+id='cos_0'
+kind='area'
+area_kind='cos_slot'
+rect=[10,100,40,130]
+[[root.children.children]]
+id='cos_1'
+kind='area'
+area_kind='cos_slot'
+rect=[45,100,75,130]
+[[root.children.children]]
+id='hold_0'
+kind='area'
+area_kind='holder'
+rect=[80,100,105,130]
+[[root.children.children]]
+id='hold_1'
+kind='area'
+area_kind='holder'
+rect=[110,100,135,130]
+[[root.children]]
+id='bag_0'
+kind='area'
+area_kind='bag_cells'
+rect=[10,100,40,130]
+[[root.children]]
+id='bag_1'
+kind='area'
+area_kind='bag_cells'
+rect=[45,100,75,130]
+[[root.children]]
+id='bag_2'
+kind='area'
+area_kind='bag_cells'
+rect=[80,100,110,130]
+[[root.children]]
+id='bag_3'
+kind='area'
+area_kind='bag_cells'
+rect=[115,100,145,130]
+[[root.children]]
+id='base_bag'
+kind='window'
+rect=[10,200,190,280]
+[[root.children.children]]
+id='string_Bag'
+kind='text'
+font={role='ui',size=10}
+rect=[10,10,170,30]
+[[root.children.children]]
+id='btn_bag_ok'
+kind='button'
+rect=[20,40,60,60]
+[[root.children.children]]
+id='btn_bag_cancel'
+kind='button'
+rect=[100,40,140,60]
+";
+const COSTUME_PROFILE: &str = r"[iwn]
+area_kinds = [
+    {kind='bag_grid', role='inv', area='cos_a', window='inventory'},
+    {kind='cos_slot', role='inv', area=0, slots={'0'=20, '1'=21}, count_offset='none', window='inventory'},
+    {kind='holder', role='inv', area=2, window='inventory'},
+    {kind='bag_cells', role='inv', area='bag', window='inventory'},
+]
+count_rules = [{when='', show='count'}]
+[iwn.inventory]
+bag_buttons = [{control='btn_bag1', area='cos_a'}, {control='btn_bag2', area='cos_b'}]
+bag_confirm = true
+";
+/// The costume panel's tables: area 2 holds the bags that enable the extra areas 3 and 4; the worn area has the two
+/// hands and two costume slots; a costume for each slot and a bag.
+const COSTUME_TABLES: [(&str, &str); 3] = [
+    (
+        "inventory_areas",
+        r"[[row]]
+id = 0
+key = 'worn'
+kind = 'worn'
+[[row]]
+id = 1
+key = 'bag'
+kind = 'bag'
+size = 4
+[[row]]
+id = 2
+key = 'holders'
+kind = 'extra'
+size = 2
+[[row]]
+id = 3
+key = 'cos_a'
+kind = 'extra'
+size = 4
+enabled_by = { area = 2, index = 0 }
+[[row]]
+id = 4
+key = 'cos_b'
+kind = 'extra'
+size = 4
+enabled_by = { area = 2, index = 1 }
+",
+    ),
+    (
+        "equipment_slots",
+        r"[[row]]
+id = 0
+key = 'right_hand'
+role = 'right_hand'
+[[row]]
+id = 1
+key = 'left_hand'
+role = 'left_hand'
+[[row]]
+id = 20
+key = 'costume_upper'
+role = 'costume'
+[[row]]
+id = 21
+key = 'costume_head'
+role = 'costume'
+",
+    ),
+    (
+        "items",
+        r"[[row]]
+id = 200
+name = 'item.costume_upper'
+slots = [20]
+[[row]]
+id = 300
+name = 'item.costume_head'
+slots = [21]
+[[row]]
+id = 400
+name = 'item.bag'
+capacity = 4
+",
+    ),
+];
+
+impl Fixture {
+    /// The costume panel, open: an upper costume worn in slot 20, a head costume in bag place 0 and a bag in bag
+    /// place 2; both extra areas are enabled and empty.
+    fn costume_panel() -> Self {
+        let mut fixture = Self::build([150, 140, 290, 300], "", COSTUME_PROFILE, COSTUME_LAYOUT);
+        for (name, rows) in COSTUME_TABLES {
+            let schema = fixture.profile.tables().schema(name).unwrap();
+            let compiled = cs_formats::table::compile_with_schema(
+                schema,
+                &format!("tables/{name}.toml"),
+                rows.as_bytes(),
+                &cs_formats::table::NoResolver,
+                &cs_formats::table::SourceOptions::default(),
+            )
+            .unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
+            let table = fixture.profile.tables().open(name, &compiled.bytes).unwrap();
+            fixture.tables.insert(name.to_owned(), table);
+        }
+        let definitions = engine_tables().unwrap();
+        let item_profile =
+            cs_profile::engine::items::ItemProfile::from_profile(fixture.profile.clone(), &definitions);
+        fixture.item_profile = Some(item_profile.unwrap());
+        let text = b"items.bag_confirm = 'Equip this bag?'";
+        let strings = cs_formats::strings::parse_source("en", "items", text).unwrap();
+        fixture
+            .catalog
+            .insert(
+                "strings/en/items.csstr",
+                cs_formats::strings::write(&strings).unwrap(),
+            )
+            .unwrap();
+        for (area, size) in [(0, 32), (1, 4), (2, 2), (3, 4), (4, 4)] {
+            fixture.core.copy.areas.insert(area, size);
+        }
+        for (place, item, serial) in [((0, 20), 200, 1), ((1, 0), 300, 2), ((1, 2), 400, 3)] {
+            fixture.core.copy.slots.insert(
+                place,
+                ItemInst {
+                    serial,
+                    item,
+                    count: 1,
+                    ..stack()
+                },
+            );
+        }
+        fixture.step(None, None);
+        fixture.step(None, Some("btn_open_cos"));
+        assert!(fixture.visible("base_cos"), "btn_open_cos shows the panel");
+        fixture
+    }
+
+    /// Each inventory cell the window shows, by control ID, with the place it shows, sorted by ID.
+    fn cell_places(&mut self) -> Vec<(String, Place)> {
+        let cells = self.with_data(|fixture, data| {
+            fixture
+                .inventory
+                .cells(&fixture.ui.windows, &fixture.windows, data, &fixture.core)
+        });
+        let tree = &self.ui.windows.window(self.id).unwrap().tree;
+        let mut places: Vec<_> = cells
+            .iter()
+            .map(|cell| {
+                let Source::Place(place) = cell.source else {
+                    panic!("an inventory cell shows a place");
+                };
+                (tree.node(cell.node).unwrap().control_id.clone(), place)
+            })
+            .collect();
+        places.sort();
+        places
+    }
+
+    /// Presses the left button on one control and releases it on another, returning the inventory's effects.
+    fn drag_effects(&mut self, from: &str, to: &str) -> Vec<Effect> {
+        let press = MouseButtonState {
+            press: true,
+            held: true,
+            ..MouseButtonState::default()
+        };
+        let release = MouseButtonState {
+            release: true,
+            ..MouseButtonState::default()
+        };
+        let (from, to) = (self.centre(from), self.centre(to));
+        let mut effects = self.step(Some((from, press)), None);
+        effects.extend(self.step(Some((to, release)), None));
+        effects
+    }
+
+    /// The text a text control shows.
+    fn text(&self, role: &str) -> String {
+        let ui = &self.ui.windows;
+        let node = self.windows.control(ui, NAME, role).unwrap();
+        let tree = &ui.window(self.id).unwrap().tree;
+        tree.node(node).unwrap().text.clone().unwrap_or_default()
+    }
+}
+
+/// The (from, to) places of the `ItemMove` requests among `effects`.
+fn item_moves(effects: &[Effect]) -> Vec<(Place, Place)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Request {
+                message: ClientMessage::ItemMove { from, to, .. },
+                ..
+            } => Some((core::place(*from), core::place(*to))),
+            _ => None,
+        })
+        .collect()
+}
+
+// IWN-021 (Q-2607): with the panel open and each bag chosen in turn, only the shared grid's cells follow the bag
+// buttons; the costume slots keep their worn slots and the holders their places of area 2. A closed panel shows none.
+#[test]
+fn q2607_iwn_021_only_the_shared_grid_follows_the_bag_buttons() {
+    let mut fixture = Fixture::costume_panel();
+    let bag_cells: [(String, Place); 4] = [
+        ("bag_0".to_owned(), (1, 0)),
+        ("bag_1".to_owned(), (1, 1)),
+        ("bag_2".to_owned(), (1, 2)),
+        ("bag_3".to_owned(), (1, 3)),
+    ];
+    for (button, grid) in [("btn_bag1", 3), ("btn_bag2", 4), ("btn_bag1", 3)] {
+        fixture.step(None, Some(button));
+        let mut expected = bag_cells.to_vec();
+        expected.extend([
+            ("cos_0".to_owned(), (0, 20)),
+            ("cos_1".to_owned(), (0, 21)),
+            ("grid0".to_owned(), (grid, 0)),
+            ("grid1".to_owned(), (grid, 1)),
+            ("hold_0".to_owned(), (2, 0)),
+            ("hold_1".to_owned(), (2, 1)),
+        ]);
+        assert_eq!(fixture.cell_places(), expected, "after {button}");
+    }
+    fixture.step(None, Some("btn_close_cos"));
+    assert_eq!(fixture.cell_places(), bag_cells);
+}
+
+// IWN-021 (Q-2607): with the panel open on the second bag, the worn costume shows in its slot and can be taken off,
+// a costume dropped on a costume slot is worn there, and a bag dropped on a holder goes there once confirmed.
+#[test]
+fn q2607_iwn_021_costume_slots_and_holders_show_and_take_items() {
+    let mut fixture = Fixture::costume_panel();
+    fixture.step(None, Some("btn_bag2"));
+    let slot = fixture.shape().control("cos_0");
+    assert!(
+        fixture.drawn().iter().any(|(id, at)| id == ICON && *at == slot),
+        "the worn costume shows in its slot"
+    );
+    assert_eq!(
+        item_moves(&fixture.drag_effects("cos_0", "bag_1")),
+        [((0, 20), (1, 1))]
+    );
+    assert_eq!(
+        item_moves(&fixture.drag_effects("bag_0", "cos_1")),
+        [((1, 0), (0, 21))]
+    );
+    assert!(item_moves(&fixture.drag_effects("bag_2", "hold_1")).is_empty());
+    assert!(fixture.visible("btn_bag_ok"), "the bag question shows (IWN-022)");
+    assert_eq!(
+        item_moves(&fixture.step(None, Some("btn_bag_ok"))),
+        [((1, 2), (2, 1))]
+    );
+}
+
+// IWN-022 (Q-2606): with `items.bag_confirm` defined, a bag dropped on the slot that holds it posts the yes/no group
+// `base_bag` with the text and sends nothing until the answer; cancelling hides it and sends nothing.
+#[test]
+fn q2606_iwn_022_a_bag_dropped_on_its_holder_asks_first() {
+    let mut fixture = Fixture::costume_panel();
+    assert!(!fixture.visible("base_bag"));
+    assert!(
+        item_moves(&fixture.drag_effects("bag_2", "hold_1")).is_empty(),
+        "nothing is sent before the answer"
+    );
+    for role in ["base_bag", "string_Bag", "btn_bag_ok", "btn_bag_cancel"] {
+        assert!(fixture.visible(role), "{role}");
+    }
+    assert_eq!(fixture.text("string_Bag"), "Equip this bag?");
+    assert!(item_moves(&fixture.step(None, Some("btn_bag_cancel"))).is_empty());
+    assert!(!fixture.visible("base_bag"));
 }

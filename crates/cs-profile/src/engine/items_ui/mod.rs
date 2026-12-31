@@ -1041,7 +1041,9 @@ pub(crate) fn validate(
         profile_fields::check_asset(source, FILE, "iwn.icon_missing", id, "texture", problems);
     }
     if profile.structured_file(FILE).is_some() {
-        strings::validate(source, problems);
+        // IWN-022 (Q-2606): the bag question's text is required while the question is on.
+        let bag_confirm = profile.bool("iwn.inventory.bag_confirm").unwrap_or(false);
+        strings::validate(source, bag_confirm, problems);
     }
     if let Some(basket) = ShopBasket::from_profile(profile) {
         basket.validate(problems);

@@ -7,7 +7,10 @@ use cs_ui::windows::{SavedWindow, SavedWindowFields, WindowId};
 use toml::{Table, Value};
 
 use super::{FrontRuntime, Screen};
-use crate::{items::inventory, m13::familiars::BAR};
+use crate::{
+    items::inventory,
+    m13::familiars::{BAR, VITALS},
+};
 
 const KEY: &str = "state.windows";
 
@@ -26,6 +29,7 @@ impl FrontRuntime {
         let applied = &mut self.window_settings.applied;
         applied.retain(|id, _| ui.window(*id).is_some());
         let familiar_bar = self.hud.as_ref().and_then(|hud| hud.windows.m13.id(ui, BAR));
+        let familiar_vitals = self.hud.as_ref().and_then(|hud| hud.windows.m13.id(ui, VITALS));
         let order = &self.content.profile.front_data().window_order;
         let rows = self
             .settings
@@ -70,6 +74,9 @@ impl FrontRuntime {
                 fields.visible = None;
                 fields.x = None;
                 fields.y = None;
+            } else if familiar_vitals == Some(id) {
+                // FAM-002: the vitals open and close with the own familiar (FAM-022, FAM-023).
+                fields.visible = None;
             }
             ui.restore_fields(id, fields);
         }
@@ -90,6 +97,7 @@ impl FrontRuntime {
         let ui = &self.ui.windows;
         let applied = &mut self.window_settings.applied;
         let familiar_bar = self.hud.as_ref().and_then(|hud| hud.windows.m13.id(ui, BAR));
+        let familiar_vitals = self.hud.as_ref().and_then(|hud| hud.windows.m13.id(ui, VITALS));
         let inventory = self.hud.as_ref().and_then(|hud| {
             Some((
                 hud.item_windows.id(inventory::NAME)?,
@@ -113,7 +121,9 @@ impl FrontRuntime {
                     current.x = previous.x;
                     current.y = previous.y;
                     current.visible = previous.visible;
-                } else if ui.window(id).is_some_and(|window| window.hidden_by_hide_all()) {
+                } else if familiar_vitals == Some(id)
+                    || ui.window(id).is_some_and(|window| window.hidden_by_hide_all())
+                {
                     current.visible = previous.visible;
                 }
                 (current != previous).then_some((name, id, previous, current))

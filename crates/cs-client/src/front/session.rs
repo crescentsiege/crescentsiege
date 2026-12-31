@@ -226,11 +226,16 @@ use cs_formats::strings::format::Value;
 use super::{FrontRuntime, Screen, messages::*, screens::world::WorldPlayer};
 
 impl FrontRuntime {
+    /// Whether world requests go now: the world screen shows, connected, with no screen change pending.
+    pub(crate) fn world_requests_open(&self) -> bool {
+        self.world_connected && self.screen == Screen::World && self.pending_screen.is_none()
+    }
+
     pub(crate) fn send_m13(
         &mut self,
         message: crate::session::m13::ClientMessage,
     ) -> Result<(), SessionError> {
-        if self.world_connected && self.screen == Screen::World && self.pending_screen.is_none() {
+        if self.world_requests_open() {
             let reply = ItemRequest::Feature(&message).reply_key();
             self.queue_message(OutboxMessage::M13(message))?;
             self.track_item_reply(reply);

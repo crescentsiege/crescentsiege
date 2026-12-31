@@ -1,5 +1,6 @@
 items.cannot_equip = "This item cannot be equipped."
 items.destroy_confirm = "Destroy this item?"
+items.bag_confirm = "Equip this bag?"
 items.fixture_credit = "Fixture credit"
 items.fixture_familiar = "Fixture familiar"
 

@@ -987,20 +987,27 @@ impl Session {
                 }
                 count += u64::from(staged.count);
             }
-            if staged.role == cell.role {
-                if let Some((divisor, modulus)) = input.same
-                    && (other.item / divisor != item.item / divisor
-                        || other.item % modulus != item.item % modulus)
-                {
-                    return Err(Refusal::Default);
-                }
-                if input
+            // ISV-080 (Q-2608): roles with the same `same_divisor` and `same_modulus` are tested together, so the
+            // input agrees with the staged inputs of each such role, its own included.
+            if let Some((divisor, modulus)) = input.same
+                && self
+                    .row
+                    .inputs
+                    .iter()
+                    .find(|row| row.role == staged.role)
+                    .is_some_and(|row| row.same == input.same)
+                && (other.item / divisor, other.item % modulus) != (item.item / divisor, item.item % modulus)
+            {
+                return Err(Refusal::Default);
+            }
+            // The limit test stays per role.
+            if staged.role == cell.role
+                && input
                     .limit
                     .as_ref()
                     .is_some_and(|(rule, _)| rule.evaluate(&data.context(other, &self.row.window)))
-                {
-                    limit += 1;
-                }
+            {
+                limit += 1;
             }
         }
         if count > u64::from(item.count)

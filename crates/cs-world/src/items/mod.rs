@@ -201,6 +201,13 @@ impl ItemCatalog {
         item
     }
 
+    /// The `items` row with key `key` alone, without a variant (ITM-090, Q-2609: the item a costume slot's companion
+    /// entry names). None when the row is missing.
+    pub fn base_item(&self, key: u32) -> Option<ItemView<'_>> {
+        let base = self.items.as_ref()?.get(key)?;
+        Some(ItemView::new(&self.profile, key, base, None, false))
+    }
+
     /// Looks up the exact body first and then the body-0 fallback.
     pub fn item_look(&self, model: u32, body: u16) -> Option<ItemLookRow<'_>> {
         let index = self
@@ -261,8 +268,18 @@ pub struct EquipmentSlot {
     pub role: SlotRole,
     pub part_slot: Option<String>,
     pub covers: Vec<u8>,
+    /// ITM-030 (Q-2609): the further parts an item worn here brings, in order.
+    pub companions: Vec<SlotCompanion>,
     pub shown: bool,
     pub armour_sound: Option<ArmourSound>,
+}
+
+/// One `companions` entry of a costume slot (ITM-030, ITM-090; Q-2609): the part slot it dresses with the part of
+/// the item at the worn item's base + `offset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotCompanion {
+    pub part_slot: String,
+    pub offset: u32,
 }
 
 #[derive(Debug)]
@@ -288,6 +305,7 @@ impl EquipmentSlots {
                             role,
                             part_slot: None,
                             covers: Vec::new(),
+                            companions: Vec::new(),
                             shown: true,
                             armour_sound: None,
                         },
@@ -339,6 +357,18 @@ impl EquipmentSlots {
                     .collect(),
                 _ => Vec::new(),
             };
+            let companions = row
+                .get("companions")
+                .map(|value| {
+                    cs_profile::engine::items::slot_companions(&value)
+                        .into_iter()
+                        .map(|(part_slot, offset)| SlotCompanion {
+                            part_slot: part_slot.to_owned(),
+                            offset,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let shown = row.get("shown") == Some(Value::Bool(true));
             Some((
                 id,
@@ -349,6 +379,7 @@ impl EquipmentSlots {
                     role,
                     part_slot,
                     covers,
+                    companions,
                     shown,
                     armour_sound,
                 },

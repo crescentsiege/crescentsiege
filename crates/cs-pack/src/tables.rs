@@ -420,7 +420,7 @@ mod tests {
             ),
             (
                 "equipment_slots",
-                "0d0d6ca1e2c06192ae9877866b0224d802299dd5490f3611915fd3593e112c1c",
+                "940cdea42fd11df83296b6a1cb1402e23cda61a86ae02b38b386427197602f42",
             ),
             (
                 "forms",

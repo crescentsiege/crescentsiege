@@ -3455,3 +3455,878 @@ lines = [{text='{name}', style='title'}, {when='ctx = shop_sell', text='Sell {se
         assert_eq!(price, expected, "{case}");
     }
 }
+
+// IWN-058 to IWN-058B (Q-2596), T-IWN-06A: the sectioned tooltip on a synthetic layout. The fixture's items are four
+// rings of a two-place pair (slots 2 and 3) and money; Mono measures 6 px per character.
+
+const RING: u32 = 101;
+const OLD_RING: u32 = 102;
+const SPARE_RING: u32 = 103;
+const COINS: u32 = 104;
+const SLOT_A: Pos = Pos { area: 0, index: 2 };
+const SLOT_B: Pos = Pos { area: 0, index: 3 };
+const LINE_CONTROLS: usize = 14;
+const LAYOUT_GREY: u32 = 0xff80_8080;
+
+/// The sectioned profile: header rows (two `kind` rows joined, the last colour counting), sections 1, 2, 4 and 5 with
+/// section 3 empty, rows that widen the box for one ring each, two wrapped rows and `compare_with`.
+const SECTIONED: &str = r#"
+[iwn]
+area_kinds = [
+    {kind='worn_cells', role='inv', area=0, window='inventory'},
+    {kind='bag_cells', role='inv', area=1, window='inventory'},
+]
+[iwn.status]
+titles = [{control='str_title', tooltip='tips.plain', when='true'}]
+[tooltip]
+money_items = [104]
+lines = [
+    {text='{ctx}', to='heading'},
+    {text='{name}', to='name', colours=[{when='compare_with', colour=0xff00ff00}, {when='default', colour=0xff112233}]},
+    {text='Grade', to='grade', when='durability_max > 45'},
+    {text='Ring', to='kind'},
+    {text='of rings', to='kind', colours=[{when='default', colour=0xff445566}]},
+    {text='{durability}/{durability_max}', to='durability', when='durability_max > 0'},
+    {text='Attack 5', section=2, align='left'},
+    {text='Defence 3', section=2, align='right'},
+    {text='Price', section=1},
+    {text='Never', section=3, when='durability_max > 1000'},
+    {text='A rather long line of text', section=2, when='durability_max = 40'},
+    {text='This line is much longer than the wide width', section=2, when='durability_max = 30'},
+    {text='alpha beta gamma delta epsilon zeta', section=4, wrap=true},
+    {text='Supercalifragilisticexpialidocious', section=4, wrap=true, when='durability_max = 50'},
+    {text='Hint', section=5, when='compare_with'},
+    {text='Older|Worn|Used|Tired|Faded|Dull', split=true, section=5, when='durability_max < 45'},
+]
+[tooltip.sections]
+header = { heading='str_heading', name='base_main/str_name', grade='base_main/str_grade', kind='base_main/str_kind', durability='base_main/str_dura', durability_bar='base_main/pro_dura', icon='base_main/img_icon' }
+lines = ['line_0', 'line_1', 'line_2', 'line_3', 'line_4', 'line_5', 'line_6', 'line_7', 'line_8', 'line_9', 'line_10', 'line_11', 'line_12', 'line_13']
+bars = ['bar_0', 'bar_1', 'bar_2', 'bar_3']
+bar_after = [1, 2, 3, 4]
+width = { narrow = 100, wide = 160, chars = 20 }
+root_extra = 20
+back_extra = 10
+backs = ['img_back']
+compare = { heading = 'tips.worn' }
+"#;
+
+/// The rings, the money item and their names.
+fn sectioned_items(fixture: &mut Fixture) {
+    let definitions = engine_tables().unwrap();
+    let mut items = TableBuilder::new(definitions.get("items").unwrap());
+    for (id, name, slots, max, icon) in [
+        (RING, "tips.ring", &[2u8, 3][..], 50u32, "icons/ring.ktx2"),
+        (OLD_RING, "tips.old", &[2u8, 3][..], 40, "icons/old.ktx2"),
+        (SPARE_RING, "tips.spare", &[2u8, 3][..], 30, "icons/spare.ktx2"),
+        (COINS, "tips.coins", &[2u8][..], 0, "icons/coin.ktx2"),
+    ] {
+        assert!(
+            items.push_row(
+                RowInput::new(())
+                    .with("id", id)
+                    .with("name", name)
+                    .with("category", "armour")
+                    .with("slots", slots.to_vec())
+                    .with("durability_max", max)
+                    .with("icon", icon)
+            )
+        );
+    }
+    let items = items.finish(&NoResolver).unwrap();
+    let items = fixture
+        .profile
+        .profile()
+        .tables()
+        .open("items", items.bytes())
+        .unwrap();
+    fixture.tables.insert("items".into(), items);
+    let content = "'tips.ring'='Silver ring'\n'tips.old'='Old ring'\n'tips.spare'='Spare ring'\n'tips.coins'='Coins'\n\
+                   'tips.worn'='Equipped'\n'tips.plain'='Plain head|first body|second body'\n";
+    let table = strings::parse_source("en", "tips", content.as_bytes()).unwrap();
+    fixture
+        .catalog
+        .insert(
+            &strings::asset_path("en", "tips").unwrap(),
+            strings::write(&table).unwrap(),
+        )
+        .unwrap();
+}
+
+/// The synthetic sectioned `item_info` layout: a back, a heading, the `base_main` group's name, grade, kind,
+/// durability, durability bar and icon, 14 line texts 12 px high every 14 px from y = 90, and four 2 px bars.
+fn sectioned_layout() -> layout::Layout {
+    let text = "kind='text'\nfont={role='ui',size=11}";
+    let mut info = format!(
+        "format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,200,300]\n\
+         [[root.children]]\nid='img_back'\nkind='image'\nrect=[0,0,200,300]\n\
+         [[root.children]]\nid='str_heading'\n{text}\ncolour={LAYOUT_GREY}\nrect=[10,2,150,14]\n\
+         [[root.children]]\nid='base_main'\nkind='static'\nrect=[0,0,200,80]\n"
+    );
+    for (id, rect) in [
+        ("str_name", "[40,16,150,28]"),
+        ("str_grade", "[10,30,150,42]"),
+        ("str_kind", "[10,44,150,56]"),
+        ("str_dura", "[10,58,150,70]"),
+    ] {
+        info += &format!("[[root.children.children]]\nid='{id}'\n{text}\nrect={rect}\n");
+    }
+    // The durability bar is drawn with two pictures (Q-2599: they move with it).
+    info += "[[root.children.children]]\nid='pro_dura'\nkind='progress'\nrect=[150,72,190,76]\n\
+             [[root.children.children.children]]\nid='dura_back'\nkind='image'\nrole=0\nrect=[0,0,40,4]\n\
+             [[root.children.children.children]]\nid='dura_fill'\nkind='image'\nrole=1\nrect=[0,0,40,4]\n\
+             [[root.children.children]]\nid='img_icon'\nkind='image'\nrect=[10,16,34,40]\n";
+    // A line image directly under the root that no list names, which always shows (Q-2599).
+    info += "[[root.children]]\nid='img_line'\nkind='image'\nrect=[10,80,150,82]\n";
+    for index in 0..LINE_CONTROLS {
+        let top = 90 + 14 * index;
+        info += &format!(
+            "[[root.children]]\nid='line_{index}'\n{text}\nrect=[10,{top},150,{}]\n",
+            top + 12
+        );
+    }
+    for index in 0..4 {
+        info += &format!("[[root.children]]\nid='bar_{index}'\nkind='image'\nrect=[10,0,150,2]\n");
+    }
+    layout::read(info.as_bytes()).unwrap()
+}
+
+fn ring(pos: Pos, item: u32, serial: u64) -> ItemSlot {
+    let mut slot = entry(pos, serial);
+    slot.inst.item = item;
+    slot
+}
+
+/// The inventory (worn cells `cell_2` and `cell_3`, bag cell `cell_0`), a status page with one title, and the
+/// sectioned tooltip.
+struct SectionedUi {
+    fixture: Fixture,
+    tooltip: Tooltip,
+    windows: Windows,
+    ui: WindowManager,
+    inventory: Inventory,
+}
+
+impl SectionedUi {
+    fn new(slots: Vec<ItemSlot>) -> Self {
+        let mut fixture = Fixture::new(SECTIONED);
+        sectioned_items(&mut fixture);
+        let mut tooltip = Tooltip::new(fixture.profile.profile());
+        tooltip.observe(&ServerMessage::Inventory {
+            money: 0,
+            weight: 0,
+            capacity: 0,
+            areas: vec![],
+            slots,
+        });
+        let registry = registry_for(&["inventory", "status_page", "item_info", "repair_tip"]);
+        let mut ui = WindowManager::new(registry.clone(), [800, 600], UiScale::default()).unwrap();
+        ui.insert_layout(
+            "ui/inventory".into(),
+            layout::read(
+                "format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,160,40]\n\
+                 [[root.children]]\nid='cell_0'\nkind='area'\narea_kind='bag_cells'\nrect=[0,0,40,40]\n\
+                 [[root.children]]\nid='cell_2'\nkind='area'\narea_kind='worn_cells'\nrect=[50,0,90,40]\n\
+                 [[root.children]]\nid='cell_3'\nkind='area'\narea_kind='worn_cells'\nrect=[100,0,140,40]\n"
+                    .as_bytes(),
+            )
+            .unwrap(),
+        );
+        ui.insert_layout(
+            "ui/status_page".into(),
+            layout::read(
+                "format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,100,40]\n\
+                 [[root.children]]\nid='str_title'\nkind='text'\nfont={role='ui',size=11}\nrect=[0,0,100,20]\n"
+                    .as_bytes(),
+            )
+            .unwrap(),
+        );
+        ui.insert_layout("ui/item_info".into(), sectioned_layout());
+        let mut repair =
+            String::from("format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,130,90]\n");
+        for id in [
+            "string_title",
+            "string_dur_max",
+            "string_dur_current",
+            "string_repairgold",
+        ] {
+            repair += &format!(
+                "[[root.children]]\nid='{id}'\nkind='text'\nfont={{role='ui',size=11}}\nrect=[0,0,120,17]\n"
+            );
+        }
+        ui.insert_layout("ui/repair_tip".into(), layout::read(repair.as_bytes()).unwrap());
+        let mut windows = Windows::default();
+        windows.register(
+            &mut ui,
+            Layouts::new(fixture.profile.profile(), |name| fixture.tables.get(name)),
+            1,
+            &registry,
+        );
+        ui.show(windows.id("inventory").unwrap(), true);
+        Self {
+            fixture,
+            tooltip,
+            windows,
+            ui,
+            inventory: Inventory::default(),
+        }
+    }
+
+    /// Moves the inventory so the cell `left` px from its left edge lies under `point`, then presents with the compare
+    /// key held or not.
+    fn hover(&mut self, left: i32, (x, y): (f64, f64), held: bool) {
+        let inventory = self.windows.id("inventory").unwrap();
+        self.ui.move_to(inventory, [x as i32 - left - 20, y as i32 - 20]);
+        self.present((x, y), held);
+    }
+
+    fn present(&mut self, (x, y): (f64, f64), held: bool) {
+        use cs_platform::input::KeyCode;
+        self.tooltip
+            .hold_compare(|code| held && code == KeyCode::ControlLeft);
+        let profile = self.fixture.profile.profile();
+        let status = Status::default();
+        let player = status.values(&self.fixture.character, &self.fixture.tables, profile, 0, 0, 0);
+        self.tooltip.present(
+            &self.windows,
+            &mut self.ui,
+            &mut Mono,
+            Presentation {
+                rows: &self.fixture.rows,
+                settings: &self.fixture.settings,
+                text: Text {
+                    profile,
+                    catalog: &self.fixture.catalog,
+                    language: "en",
+                },
+            },
+            HoverFrame {
+                data: source::Data {
+                    profile: Some(&self.fixture.profile),
+                    tables: &self.fixture.tables,
+                },
+                player: &player,
+                familiar_records: &BTreeMap::new(),
+                cursor: Some(CursorPosition { x, y }),
+                view_items: [None, None],
+                merchant: None,
+                pages: source::Pages::default(),
+                seals: &HashMap::new(),
+                inventory: &self.inventory,
+                loot: &Loot::default(),
+                rules: None,
+                prices: None,
+                drawn_cells: None,
+            },
+        );
+    }
+
+    fn main(&self) -> WindowId {
+        self.windows.id("item_info").unwrap()
+    }
+
+    /// The second box's window, while it is shown.
+    fn compare(&self) -> Option<WindowId> {
+        let main = self.main();
+        self.ui
+            .instances_named("item_info")
+            .into_iter()
+            .find(|&id| id != main && self.ui.window(id).is_some_and(|window| window.visible()))
+    }
+
+    /// The window's region, while it is shown.
+    fn region(&self, id: WindowId) -> Option<[i32; 4]> {
+        self.ui
+            .window(id)
+            .filter(|window| window.visible())
+            .map(|window| window.rect())
+    }
+
+    fn node(&self, id: WindowId, path: &str) -> &cs_ui::tree::UiNode {
+        let tree = &self.ui.window(id).unwrap().tree;
+        let path = &self.windows.bindings("item_info").unwrap().controls[path][0];
+        let node = path.iter().fold(tree.root().unwrap(), |parent, &child| {
+            tree.node(parent).unwrap().children()[child]
+        });
+        tree.node(node).unwrap()
+    }
+
+    /// The rectangle, relative to its window's top left corner, of the node at `path` (control IDs from the root).
+    fn rect_at(&self, id: WindowId, path: &[&str]) -> [i32; 4] {
+        let window = self.ui.window(id).unwrap();
+        let [x, y, _, _] = window.rect();
+        let node = window.tree.find(path.iter().copied()).unwrap();
+        let [l, t, r, b] = window.tree.node(node).unwrap().rect;
+        [l - x, t - y, r - x, b - y]
+    }
+
+    /// A control's rectangle relative to its window's top left corner.
+    fn rect(&self, id: WindowId, path: &str) -> [i32; 4] {
+        let [x, y, _, _] = self.ui.window(id).unwrap().rect();
+        let [l, t, r, b] = self.node(id, path).rect;
+        [l - x, t - y, r - x, b - y]
+    }
+
+    /// A header or line text: its text and colour.
+    fn text(&self, id: WindowId, path: &str) -> (String, u32) {
+        let node = self.node(id, path);
+        let layout::NodeKind::Text(text) = &node.kind else {
+            panic!("{path} is a text");
+        };
+        (node.text.clone().unwrap_or_default(), text.colour)
+    }
+
+    /// The shown lines with their alignment and rectangle (relative).
+    fn lines(&self, id: WindowId) -> Vec<(String, layout::HorizontalAlign, [i32; 4])> {
+        (0..LINE_CONTROLS)
+            .map(|index| format!("line_{index}"))
+            .filter(|path| !self.node(id, path).hidden)
+            .map(|path| {
+                let layout::NodeKind::Text(text) = &self.node(id, &path).kind else {
+                    panic!("{path} is a text");
+                };
+                (self.text(id, &path).0, text.align, self.rect(id, &path))
+            })
+            .collect()
+    }
+
+    fn line_texts(&self, id: WindowId) -> Vec<String> {
+        self.lines(id).into_iter().map(|(text, ..)| text).collect()
+    }
+
+    /// Each bar's relative rectangle, none while it is hidden.
+    fn bars(&self, id: WindowId) -> Vec<Option<[i32; 4]>> {
+        (0..4)
+            .map(|index| {
+                let path = format!("bar_{index}");
+                (!self.node(id, &path).hidden).then(|| self.rect(id, &path))
+            })
+            .collect()
+    }
+
+    /// The header's five texts, in `heading`, `name`, `grade`, `kind`, `durability` order.
+    fn header(&self, id: WindowId) -> Vec<(String, u32)> {
+        [
+            "str_heading",
+            "base_main/str_name",
+            "base_main/str_grade",
+            "base_main/str_kind",
+            "base_main/str_dura",
+        ]
+        .map(|path| self.text(id, path))
+        .to_vec()
+    }
+
+    /// The durability bar's value, none while it is hidden.
+    fn durability(&self, id: WindowId) -> Option<f64> {
+        let node = self.node(id, "base_main/pro_dura");
+        match &node.control {
+            cs_ui::controls::ControlState::Progress(progress) => (!node.hidden).then(|| progress.value()),
+            other => panic!("the durability bar is a progress control: {other:?}"),
+        }
+    }
+
+    /// The item icons the window draws, with the uv they sample.
+    fn icons(&self, id: WindowId) -> Vec<(String, [f32; 4])> {
+        use cs_ui::draw::{UiDrawList, UiTexture};
+        let roles = cs_formats::font::roles::read(b"[roles.ui]\nregular='fonts/fixture.ttf'").unwrap();
+        let font = std::sync::Arc::<[u8]>::from(
+            &include_bytes!("../../../../cs-testdata/fixtures/captures/regular.ttf")[..],
+        );
+        let text = TextEngine::new(roles, |_| Some(font.clone())).unwrap();
+        let mut controls = cs_ui::controls::Controls::new(text, Default::default());
+        let tree = &self.ui.window(id).unwrap().tree;
+        let mut list = UiDrawList::default();
+        controls
+            .draw_control_tree(tree, tree.root().unwrap(), &[], &mut list)
+            .unwrap();
+        list.quads
+            .iter()
+            .filter_map(|quad| match &quad.texture {
+                UiTexture::MappedAsset { id, .. } => Some((id.clone(), quad.uv)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+const LEFT: layout::HorizontalAlign = layout::HorizontalAlign::Left;
+const CENTRE: layout::HorizontalAlign = layout::HorizontalAlign::Centre;
+const RIGHT: layout::HorizontalAlign = layout::HorizontalAlign::Right;
+
+/// Line `index`'s relative rectangle at the width `width`.
+fn line_rect(index: i32, width: i32) -> [i32; 4] {
+    [10, 90 + 14 * index, 10 + width, 102 + 14 * index]
+}
+
+// T-IWN-06A (IWN-058): with a worn ring to compare with and the key up, the bag ring's header takes its rows (two
+// `kind` rows joined with a space in the last one's colour, `compare_with` true in the name's colour, `heading` in its
+// layout colour, `grade` empty for a ring without the row); the durability bar shows 25 of 50 and keeps its size and
+// right distance; the icon draws as its cell does; the lines go section by section in the rows' order, keeping their
+// rectangles at W = 100 (`right` drawn right); a bar follows each non-empty section of `bar_after` 3 px above its last
+// line's bottom, none follows the empty section 3 or section 5, which `bar_after` leaves out; the height is the last
+// line's bottom + 3, the root W + 20, the back W + 10 and the box's height; `name` ends where the lines do.
+#[test]
+fn t_iwn_06a_header_rows_sections_bars_and_height() {
+    let mut tooltip = SectionedUi::new(vec![ring(BAG, RING, 1), ring(SLOT_B, OLD_RING, 2)]);
+    tooltip.hover(0, (700., 400.), false);
+    let main = tooltip.main();
+    assert_eq!(tooltip.region(main), Some([580, 169, 700, 400]));
+    assert_eq!(tooltip.compare(), None);
+    assert_eq!(
+        tooltip.header(main),
+        [
+            ("inventory".to_owned(), LAYOUT_GREY),
+            ("Silver ring".into(), 0xff00_ff00),
+            ("Grade".into(), WHITE),
+            ("Ring of rings".into(), 0xff44_5566),
+            ("25/50".into(), WHITE),
+        ]
+    );
+    assert_eq!(tooltip.rect(main, "str_heading"), [10, 2, 110, 14]);
+    // Q-2599: `name` keeps its left edge and is W less the icon's 24 px wide.
+    assert_eq!(tooltip.rect(main, "base_main/str_name"), [40, 16, 116, 28]);
+    assert_eq!(tooltip.rect(main, "base_main/str_kind"), [10, 44, 110, 56]);
+    assert_eq!(tooltip.durability(main), Some(25.0));
+    // Q-2599: the bar keeps its 40 px and ends W from the root's left edge.
+    assert_eq!(tooltip.rect(main, "base_main/pro_dura"), [60, 72, 100, 76]);
+    assert_eq!(tooltip.rect(main, "base_main/img_icon"), [10, 16, 34, 40]);
+    let uv = Options::from_profile(tooltip.fixture.profile.profile()).icon_uv;
+    assert_eq!(tooltip.icons(main), [("icons/ring.ktx2".to_owned(), uv)]);
+    let expected = [
+        ("Price", CENTRE),
+        ("Attack 5", LEFT),
+        ("Defence 3", RIGHT),
+        ("alpha beta gamma", CENTRE),
+        ("delta epsilon", CENTRE),
+        ("zeta", CENTRE),
+        ("Supercalifragili", CENTRE),
+        ("sticexpialidocio", CENTRE),
+        ("us", CENTRE),
+        ("Hint", CENTRE),
+    ];
+    assert_eq!(
+        tooltip.lines(main),
+        expected
+            .iter()
+            .zip(0..)
+            .map(|(&(text, align), index)| (text.to_owned(), align, line_rect(index, 100)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        tooltip.bars(main),
+        [
+            Some([10, 99, 110, 101]),
+            Some([10, 127, 110, 129]),
+            Some([10, 211, 110, 213]),
+            None
+        ]
+    );
+    assert_eq!(tooltip.rect(main, "img_back"), [0, 0, 110, 231]);
+}
+
+// T-IWN-06A (IWN-058): W is `narrow` (100) while no line passes `chars`, `wide` (160) when one does, and the longest
+// line's measured width (44 × 6) when that is wider; a wrapped row breaks at words to W and a word wider than W at the
+// character; wrapped rows count for neither width test. The heights follow the last used line.
+#[test]
+fn t_iwn_06a_widths_word_breaks_and_heights() {
+    let mut tooltip = SectionedUi::new(vec![ring(BAG, RING, 1)]);
+    let main = tooltip.main();
+    for (item, width, wrapped, last) in [
+        (
+            RING,
+            100,
+            &[
+                "alpha beta gamma",
+                "delta epsilon",
+                "zeta",
+                "Supercalifragili",
+                "sticexpialidocio",
+                "us",
+            ][..],
+            8,
+        ),
+        (OLD_RING, 160, &["alpha beta gamma delta", "epsilon zeta"][..], 11),
+        (SPARE_RING, 264, &["alpha beta gamma delta epsilon zeta"][..], 10),
+    ] {
+        tooltip.tooltip.observe(&ServerMessage::Inventory {
+            money: 0,
+            weight: 0,
+            capacity: 0,
+            areas: vec![],
+            slots: vec![ring(BAG, item, 1)],
+        });
+        tooltip.hover(0, (700., 400.), false);
+        let height = 102 + 14 * last + 3;
+        assert_eq!(
+            tooltip.region(main),
+            Some([700 - width - 20, 400 - height, 700, 400]),
+            "{item}"
+        );
+        let lines = tooltip.lines(main);
+        assert_eq!(lines.len(), last as usize + 1, "{item}");
+        for (index, (text, _, rect)) in lines.iter().enumerate() {
+            assert_eq!(*rect, line_rect(index as i32, width), "{item}: {text}");
+        }
+        let texts = tooltip.line_texts(main);
+        let start = texts.iter().position(|text| text.starts_with("alpha")).unwrap();
+        assert_eq!(texts[start..start + wrapped.len()], *wrapped, "{item}");
+        assert_eq!(
+            tooltip.rect(main, "img_back"),
+            [0, 0, width + 10, height],
+            "{item}"
+        );
+        // Q-2599: in either width the unnamed line image is W wide from its own left edge at its own height, `name`
+        // is W less the icon's width, and the durability bar and its pictures end W from the root's left edge.
+        assert_eq!(
+            tooltip.rect_at(main, &["img_line"]),
+            [10, 80, 10 + width, 82],
+            "{item}"
+        );
+        assert_eq!(
+            tooltip.rect(main, "base_main/str_name"),
+            [40, 16, 40 + width - 24, 28],
+            "{item}"
+        );
+        for path in [
+            &["base_main", "pro_dura"][..],
+            &["base_main", "pro_dura", "dura_back"],
+            &["base_main", "pro_dura", "dura_fill"],
+        ] {
+            assert_eq!(
+                tooltip.rect_at(main, path),
+                [width - 40, 72, width, 76],
+                "{item}: {path:?}"
+            );
+        }
+    }
+}
+
+// T-IWN-06A (IWN-058): the box's bottom right corner is at the cursor; an edge that would leave the viewport at the
+// left or the top is at 0.
+#[test]
+fn t_iwn_06a_the_box_corner_is_at_the_cursor_in_the_four_corners() {
+    let mut tooltip = SectionedUi::new(vec![ring(BAG, RING, 1)]);
+    let main = tooltip.main();
+    for ((x, y), origin) in [
+        ((0., 0.), [0, 0]),
+        ((799., 0.), [679, 0]),
+        ((0., 599.), [0, 382]),
+        ((799., 599.), [679, 382]),
+        ((400., 300.), [280, 83]),
+    ] {
+        tooltip.hover(0, (x, y), false);
+        let [left, top] = origin;
+        assert_eq!(
+            tooltip.region(main),
+            Some([left, top, left + 120, top + 217]),
+            "cursor at {x}, {y}"
+        );
+    }
+}
+
+// T-IWN-06A (IWN-058A): with the key held over a bag ring, a second box shows the worn ring of the pair's occupied
+// place (slot 3 while slot 2 is empty; slot 2 when both are), in the context `inventory` worn (`compare_with` false,
+// so no hint and the name's default colour) with `heading` in its header; its right edge is at the first box's left
+// edge at the same top. Both change at once with the key and the cursor still. With no room at the left it is at 0
+// and the first box moves right to its edge; near the bottom both move up. Over the worn icon there is none, and
+// `compare_with` is false there; it is true with the key up.
+#[test]
+fn t_iwn_06a_the_worn_item_box_follows_the_compare_key() {
+    let mut tooltip = SectionedUi::new(vec![ring(BAG, RING, 1), ring(SLOT_B, OLD_RING, 2)]);
+    let main = tooltip.main();
+    tooltip.hover(0, (700., 400.), true);
+    let compare = tooltip.compare().expect("the worn ring's box");
+    assert_eq!(tooltip.region(main), Some([580, 169, 700, 400]));
+    assert_eq!(tooltip.region(compare), Some([400, 169, 580, 428]));
+    assert_eq!(
+        tooltip.header(compare),
+        [
+            ("Equipped".to_owned(), LAYOUT_GREY),
+            ("Old ring".into(), 0xff11_2233),
+            (String::new(), WHITE),
+            ("Ring of rings".into(), 0xff44_5566),
+            ("25/40".into(), WHITE),
+        ]
+    );
+    let uv = Options::from_profile(tooltip.fixture.profile.profile()).icon_uv;
+    assert_eq!(tooltip.icons(compare), [("icons/old.ktx2".to_owned(), uv)]);
+    assert_eq!(
+        tooltip.line_texts(compare),
+        [
+            "Price",
+            "Attack 5",
+            "Defence 3",
+            "A rather long line of text",
+            "alpha beta gamma delta",
+            "epsilon zeta",
+            "Older",
+            "Worn",
+            "Used",
+            "Tired",
+            "Faded",
+            "Dull",
+        ]
+    );
+    assert_eq!(
+        tooltip.bars(compare),
+        [
+            Some([10, 99, 170, 101]),
+            Some([10, 141, 170, 143]),
+            Some([10, 169, 170, 171]),
+            None
+        ]
+    );
+    assert_eq!(tooltip.line_texts(main).last().map(String::as_str), Some("Hint"));
+
+    // The key comes up and goes down again, the cursor still.
+    tooltip.present((700., 400.), false);
+    assert_eq!(tooltip.compare(), None);
+    assert_eq!(tooltip.region(main), Some([580, 169, 700, 400]));
+    assert_eq!(
+        tooltip.text(main, "base_main/str_name"),
+        ("Silver ring".into(), 0xff00_ff00)
+    );
+    tooltip.present((700., 400.), true);
+    assert_eq!(
+        tooltip.compare().and_then(|id| tooltip.region(id)),
+        Some([400, 169, 580, 428])
+    );
+
+    // No room at the left: the second box at 0, the first at its right edge; released, the first goes back.
+    tooltip.hover(0, (150., 400.), true);
+    let compare = tooltip.compare().expect("the worn ring's box");
+    assert_eq!(tooltip.region(compare), Some([0, 169, 180, 428]));
+    assert_eq!(tooltip.region(main), Some([180, 169, 300, 400]));
+    tooltip.present((150., 400.), false);
+    assert_eq!(tooltip.compare(), None);
+    assert_eq!(tooltip.region(main), Some([30, 169, 150, 400]));
+
+    // Near the bottom the taller second box would leave the viewport: both move up.
+    tooltip.hover(0, (700., 599.), true);
+    let compare = tooltip.compare().expect("the worn ring's box");
+    assert_eq!(tooltip.region(compare), Some([400, 341, 580, 600]));
+    assert_eq!(tooltip.region(main), Some([580, 341, 700, 572]));
+
+    // The worn icon has no second box, and no worn item to compare with.
+    tooltip.hover(100, (700., 400.), true);
+    assert_eq!(tooltip.compare(), None);
+    assert_eq!(tooltip.header(main)[1], ("Old ring".into(), 0xff11_2233));
+    assert!(!tooltip.line_texts(main).contains(&"Hint".to_owned()));
+
+    // Both places occupied: the first of the pair's places, slot 2.
+    let mut both = SectionedUi::new(vec![
+        ring(BAG, RING, 1),
+        ring(SLOT_B, OLD_RING, 2),
+        ring(SLOT_A, SPARE_RING, 3),
+    ]);
+    both.hover(0, (700., 400.), true);
+    let compare = both.compare().expect("the worn ring's box");
+    assert_eq!(both.header(compare)[1], ("Spare ring".into(), 0xff11_2233));
+    assert_eq!(both.region(compare), Some([296, 169, 580, 414]));
+
+    // No worn ring: no box and `compare_with` false.
+    let mut alone = SectionedUi::new(vec![ring(BAG, RING, 1)]);
+    alone.hover(0, (700., 400.), true);
+    assert_eq!(alone.compare(), None);
+    let main = alone.main();
+    assert_eq!(alone.header(main)[1], ("Silver ring".into(), 0xff11_2233));
+}
+
+// T-IWN-06A (IWN-058B, IWN-058A): a money item writes its line into `name` and shows its icon, leaving the other
+// header texts empty, the durability bar, every listed bar and every line hidden, the box ending after the first
+// line; plain text mode empties the header, hides the icon, the durability bar and the bars, and writes from the first
+// line control on; neither has a second box with the key held, nor has the repair tooltip, which hides both boxes.
+#[test]
+fn t_iwn_06a_money_plain_text_and_repair_have_no_header_bars_or_second_box() {
+    let mut coins = ring(BAG, COINS, 1);
+    coins.inst.count = 3;
+    let mut tooltip = SectionedUi::new(vec![coins, ring(SLOT_A, OLD_RING, 2)]);
+    let main = tooltip.main();
+    tooltip.hover(0, (700., 400.), true);
+    assert_eq!(tooltip.compare(), None);
+    assert_eq!(tooltip.region(main), Some([580, 295, 700, 400]));
+    assert_eq!(
+        tooltip.header(main),
+        [
+            (String::new(), LAYOUT_GREY),
+            ("3 Coins".into(), WHITE),
+            (String::new(), WHITE),
+            (String::new(), WHITE),
+            (String::new(), WHITE),
+        ]
+    );
+    let uv = Options::from_profile(tooltip.fixture.profile.profile()).icon_uv;
+    assert_eq!(tooltip.icons(main), [("icons/coin.ktx2".to_owned(), uv)]);
+    assert_eq!(tooltip.durability(main), None);
+    assert_eq!(tooltip.bars(main), [None; 4]);
+    assert!(tooltip.lines(main).is_empty());
+
+    // Plain text mode over the status page's title, with a ring box shown before.
+    let mut tooltip = SectionedUi::new(vec![ring(BAG, RING, 1), ring(SLOT_A, OLD_RING, 2)]);
+    tooltip.hover(0, (700., 400.), true);
+    assert!(tooltip.compare().is_some());
+    let inventory = tooltip.windows.id("inventory").unwrap();
+    tooltip.ui.hide_immediately(inventory);
+    let page = tooltip.windows.id("status_page").unwrap();
+    tooltip.ui.show(page, true);
+    tooltip.ui.move_to(page, [650, 390]);
+    tooltip.present((700., 400.), true);
+    assert_eq!(tooltip.compare(), None);
+    assert_eq!(
+        tooltip.lines(main),
+        [
+            ("Plain head".to_owned(), CENTRE, line_rect(0, 100)),
+            ("first body".into(), LEFT, line_rect(1, 100)),
+            ("second body".into(), LEFT, line_rect(2, 100)),
+        ]
+    );
+    assert_eq!(tooltip.region(main), Some([580, 267, 700, 400]));
+    assert!(tooltip.header(main).iter().all(|(text, _)| text.is_empty()));
+    assert!(tooltip.node(main, "base_main/img_icon").hidden);
+    assert!(tooltip.icons(main).is_empty());
+    assert_eq!(tooltip.durability(main), None);
+    assert_eq!(tooltip.bars(main), [None; 4]);
+
+    // Repair mode: the repair tooltip, and neither box.
+    tooltip.ui.hide_immediately(page);
+    tooltip.ui.show(inventory, true);
+    tooltip.hover(0, (700., 400.), true);
+    assert!(tooltip.compare().is_some());
+    let options = Options::from_profile(tooltip.fixture.profile.profile());
+    open_repair(
+        &mut tooltip.tooltip,
+        &mut tooltip.inventory,
+        (&tooltip.windows, &mut tooltip.ui),
+        &tooltip.fixture,
+        &options,
+    );
+    tooltip.hover(0, (700., 400.), true);
+    let repair = tooltip.windows.id("repair_tip").unwrap();
+    assert!(tooltip.region(repair).is_some());
+    assert_eq!(tooltip.region(main), None);
+    assert_eq!(tooltip.compare(), None);
+}
+
+// IWN-058 (Q-2596): `right` is an alignment for every tooltip: `tooltip_extra`'s lines and the seal rows take it.
+#[test]
+fn iwn_058_q2596_rule_and_seal_lines_align_right() {
+    let line = |align: &str| {
+        RuleValue::List(vec![RuleValue::View(RuleView::new([
+            ("text", RuleValue::str("items.detail")),
+            ("colour", RuleValue::Int(1)),
+            ("style", RuleValue::str("body")),
+            ("align", RuleValue::str(align)),
+        ]))])
+    };
+    let aligns = |align| extra_lines(&line(align)).map(|lines| lines[0].align);
+    assert_eq!(aligns("right"), Some(Align::Right));
+    assert_eq!(aligns("left"), Some(Align::Left));
+    assert_eq!(aligns("middle"), None);
+    let fixture = Fixture::with_seal_rows(
+        "",
+        Some("[ixc.seal.tooltip]\nrows = [{ text = 'x', align = 'right' }, { text = 'y' }]\n"),
+    );
+    let rows = seal_tooltip_rows(fixture.profile.profile());
+    assert_eq!(
+        rows.iter().map(|row| row.align).collect::<Vec<_>>(),
+        [Align::Right, Align::Centre]
+    );
+}
+
+// IWN-058 (Q-2598): a `rule = true` row with `to` gives that header control the texts of the lines `tooltip_extra`
+// returns, joined with one space after a plain row's for the same control, and the last line's colour, whatever their
+// style; a rule row that returns no line does not hold, so its control stays empty; a rule line aligned `right` keeps
+// that alignment in its row's section.
+#[test]
+fn iwn_058_q2598_rule_rows_fill_header_controls_and_align_right_in_a_section() {
+    let mut fixture = Fixture::new(
+        r#"
+[tooltip]
+lines = [
+    {text='Ring', to='kind', colours=[{when='default', colour=0xff445566}]},
+    {rule=true, part='kind', to='kind'},
+    {rule=true, part='none', to='heading'},
+    {text='Price', section=1},
+    {rule=true, part='body', section=2},
+]
+[tooltip.sections]
+lines = ['line_0', 'line_1']
+width = { narrow = 100, wide = 160, chars = 20 }
+"#,
+    );
+    let status = Status::default();
+    let player = status.values(
+        &fixture.character,
+        &fixture.tables,
+        fixture.profile.profile(),
+        0,
+        0,
+        0,
+    );
+    let data = source::Data {
+        profile: Some(&fixture.profile),
+        tables: &fixture.tables,
+    };
+    let listing = entry(BAG, 1);
+    let window = WindowFields::default();
+    let ctx = ItemContext {
+        item: data.item(&listing.inst),
+        kind: Kind::Inventory,
+        window: &window,
+        player: &player,
+        now: 0,
+    };
+    let mut composer = Composer {
+        strings: Strings {
+            text: Text {
+                profile: fixture.profile.profile(),
+                catalog: &fixture.catalog,
+                language: "en",
+            },
+            formats: &mut fixture.formats,
+        },
+        settings: &fixture.settings,
+        rows: &fixture.rows,
+        body_limit: None,
+        money_items: &[],
+        extras_at: None,
+    };
+    let rule_line = |text: &str, colour, style: &str, align| ExtraLine {
+        text: text.parse().unwrap(),
+        args: BTreeMap::new(),
+        colour,
+        style: style.into(),
+        align,
+    };
+    let composed = composer.compose(
+        &ctx,
+        None,
+        |_, part| match part {
+            // The header ignores the lines' style, even one `tooltip.styles` lacks.
+            "kind" => vec![
+                rule_line("items.extra_name", 0xff01_0203, "unknown", Align::Left),
+                rule_line("items.detail", 0xff04_0506, "body", Align::Right),
+            ],
+            "body" => vec![rule_line("items.detail", 0xff07_0809, "body", Align::Right)],
+            _ => Vec::new(),
+        },
+        Some(2),
+    );
+    assert_eq!(
+        composed.header.get(HeaderField::Kind),
+        Some(&("Ring en Last".to_owned(), Some(0xff04_0506)))
+    );
+    assert_eq!(composed.header.get(HeaderField::Heading), None);
+    let mut lines = composed.lines;
+    lines.sort_by_key(|(_, meta)| meta.section);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|(line, meta)| (line.text.as_str(), line.colour, line.align, meta.section))
+            .collect::<Vec<_>>(),
+        [
+            ("Price", WHITE, Align::Centre, 1),
+            ("Last", 0xff07_0809, Align::Right, 2)
+        ]
+    );
+}

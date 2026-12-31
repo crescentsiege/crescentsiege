@@ -11,7 +11,7 @@ use cs_ui::{
     input::CursorPosition,
     windows::{WindowId, WindowManager},
 };
-use cs_world::items::{ItemView, resolve_rows};
+use cs_world::items::{ItemValue, ItemView, resolve_rows};
 
 use crate::session::messages::{
     ItemInst, LootEntry, NpcWindow, Pos, ServerMessage, ShopEntry, TradeEntry, TradePhase, TradeSide,
@@ -382,6 +382,24 @@ impl<'a> View<'a> {
             }
         }
         equipment
+    }
+
+    /// IWN-058A (Q-2596): the worn item to compare `item` with: in the first place of the item's `slots` (IWN-012's
+    /// choice of a place, IWN-025) that holds one, so a pair with one occupied place gives that one. None when no
+    /// such place holds an item.
+    pub fn compare_item(&self, item: Item<'_>) -> Option<(Pos, &'a ItemInst)> {
+        let area = self.data.worn_area()?;
+        let Some(ItemValue::List(slots)) = item.view?.get("slots") else {
+            return None;
+        };
+        slots.into_iter().find_map(|slot| {
+            let Column::UInt(slot) = slot else { return None };
+            let pos = Pos {
+                area,
+                index: u16::try_from(slot).ok()?,
+            };
+            Some((pos, self.carried.get(pos)?))
+        })
     }
 
     pub fn hover_on_page<'s>(

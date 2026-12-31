@@ -347,7 +347,7 @@ impl Zone {
         }
     }
 
-    fn send_familiar_progress(
+    pub(super) fn send_familiar_progress(
         &self,
         owner: EntityId,
         id: EntityId,

@@ -886,6 +886,10 @@ caster='self'
         icon_at(&mut front, SKILLS, "area_skill_0", "ui/fixture-burst.png"),
         "level change unlocks the skill"
     );
+    // FMS-130: a level set by command arrives as this `FamiliarProgress` (no change, not levelled) and shows too.
+    for window_name in [STATE, "familiar_vitals"] {
+        assert_eq!(text(&front, window_name, "txt_level"), "5", "{window_name}");
+    }
     let origin = centre(node(&front, SKILLS, "area_skill_0").rect);
     let destination = centre(node(&front, "familiar_bar", "group_layout_0/area_slot_1").rect);
     mouse_event(
@@ -1653,4 +1657,322 @@ fn fam_032a_q2416_model_area_is_empty_without_a_worn_match_or_the_key() {
         assert_eq!(familiar_look(&front), None, "{what}");
         assert!(!model_drawn(&mut front), "{what}");
     }
+}
+
+const TEXEL_SKILL_ICON: &str = "ui/fixture-texel-skill.png";
+const TEXEL_STATUS_ICON: &str = "ui/fixture-texel-status.png";
+/// The size of the icon textures, for the texel rectangles their quads sample.
+const ICON_SIZE: [f32; 2] = [32.0, 32.0];
+
+/// The texel rectangle `quad` samples of an `ICON_SIZE` texture, as the renderer reads its uv: an `Asset` quad's uv
+/// are texels, a `MappedAsset` quad's are fractions of the texture.
+fn sampled_texels(quad: &cs_ui::draw::UiQuad) -> [f32; 4] {
+    let [u, v, u1, v1] = quad.uv;
+    let [w, h] = ICON_SIZE;
+    match quad.texture {
+        cs_ui::draw::UiTexture::MappedAsset { .. } => [u * w, v * h, u1 * w, v1 * h],
+        _ => quad.uv,
+    }
+}
+
+/// The texel rectangles of each quad drawing `asset`, only over `control`'s rectangle when one is given.
+fn icon_texels(front: &mut FrontRuntime, asset: &str, over: Option<(&str, &str)>) -> Vec<[f32; 4]> {
+    let rect = over.map(|(window, control)| node(front, window, control).rect.map(|v| v as f32));
+    draw(front)
+        .quads
+        .iter()
+        .filter(|quad| quad.texture.asset_id() == Some(asset) && rect.is_none_or(|rect| quad.rect == rect))
+        .map(sampled_texels)
+        .collect()
+}
+
+/// A summoned familiar with a status, food (3) in the first bag place and the familiar skill that uses the food on
+/// the familiar bar's first slot, put there from the skills page, which shows.
+fn icon_session() -> (FrontRuntime, FrameLoop) {
+    let mut source = item_source(true);
+    let skills = format!(
+        "[[row]]\nid=8\nname='fixture.skill.focus'\ncaster='familiar'\nicon='{TEXEL_SKILL_ICON}'\nitem=612"
+    );
+    let statuses =
+        format!("[[row]]\nid=1\nkey='fixture_focus'\nname='fixture.skill.focus'\nicon='{TEXEL_STATUS_ICON}'");
+    add_tables(&mut source, &[("skills", &skills), ("statuses", &statuses)]);
+    let script = WorldScript::new(OWN).at(0, inventory([(BAG, item(42, 612, 3))]));
+    let status = ServerMessage::EntityStatuses {
+        id: PET,
+        statuses: vec![EntityStatus {
+            status: 1,
+            skill: None,
+        }],
+    };
+    let script = replies(script, 90, [info(PET, "Tern", Some(1234)), status]);
+    let (mut front, mut clock, _log) = movement_session_from(script, &source, |_| {});
+    deliver(&mut front, &mut clock, 90);
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    click(&mut front, &mut clock, "familiar", "btn_skills");
+    control_mouse(&mut front, &mut clock, MouseButton::Right, SKILLS, "area_skill_0");
+    (front, clock)
+}
+
+/// FAM-035, FAM-052 and the vitals' status icons: each skill and status icon the familiar's windows draw samples
+/// `skills.icon_uv` (default the whole texture) of its icon, here all 32 × 32 texels, not its first texel.
+#[test]
+fn fam_035_052_skill_and_status_icons_sample_the_whole_icon() {
+    let (mut front, _clock) = icon_session();
+    let whole = [[0.0, 0.0, ICON_SIZE[0], ICON_SIZE[1]]];
+    for (what, asset, over) in [
+        ("skills page", TEXEL_SKILL_ICON, Some((SKILLS, "area_skill_0"))),
+        (
+            "familiar bar",
+            TEXEL_SKILL_ICON,
+            Some(("familiar_bar", "group_layout_0/area_slot_0")),
+        ),
+        ("vitals statuses", TEXEL_STATUS_ICON, None),
+    ] {
+        assert_eq!(icon_texels(&mut front, asset, over), whole, "{what}");
+    }
+}
+
+/// FAM-033 and FAM-052 (Q-2603): the count texts of the items page and the familiar bar draw after the icons they
+/// count, over them.
+#[test]
+fn fam_033_052_q2603_counts_draw_over_the_icons() {
+    const COUNT_COLOUR: u32 = 0xff34_12a6;
+    let (mut front, mut clock) = icon_session();
+    click(&mut front, &mut clock, "familiar", "btn_items");
+    for (window_name, count, area, asset) in [
+        (ITEMS, "txt_count_0", "area_bag_0", FOOD_ICON),
+        (
+            "familiar_bar",
+            "group_layout_0/txt_count_0",
+            "group_layout_0/area_slot_0",
+            TEXEL_SKILL_ICON,
+        ),
+    ] {
+        assert_eq!(text(&front, window_name, count), "3", "{window_name}");
+        // The count's own glyphs carry a colour no other text has.
+        let id = front.ui.windows.named_window(window_name).unwrap();
+        let tree = &mut front.ui.windows.window_mut(id).unwrap().tree;
+        let count_node = tree.find(count.split('/')).unwrap();
+        let cs_formats::layout::NodeKind::Text(style) = &mut tree.node_mut(count_node).unwrap().kind else {
+            panic!("{count} is not a text control");
+        };
+        style.colour = COUNT_COLOUR;
+        let rect = node(&front, window_name, area).rect.map(|v| v as f32);
+        let list = draw(&mut front);
+        let icon = list
+            .quads
+            .iter()
+            .position(|quad| quad.rect == rect && quad.texture.asset_id() == Some(asset))
+            .unwrap_or_else(|| panic!("{window_name}: no icon"));
+        let glyphs: Vec<_> = list
+            .quads
+            .iter()
+            .enumerate()
+            .filter(|(_, quad)| {
+                matches!(quad.texture, cs_ui::draw::UiTexture::GlyphAtlas(_)) && quad.colour == COUNT_COLOUR
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!glyphs.is_empty(), "{window_name}: no count glyphs");
+        assert!(
+            glyphs.iter().all(|&glyph| glyph > icon),
+            "{window_name}: count glyphs {glyphs:?}, icon {icon}"
+        );
+    }
+}
+
+/// FAM-034 (Q-2604): the feeding question draws last on the items page, over the cells' icons, their counts and the
+/// food staged on `area_feed`.
+#[test]
+fn fam_034_q2604_the_feeding_question_draws_over_the_page() {
+    const COUNT_COLOUR: u32 = 0xff34_12a6;
+    const PROMPT_COLOUR: u32 = 0xff56_34c8;
+    let source = item_source(true);
+    let script = WorldScript::new(OWN).at(
+        0,
+        inventory([(BAG, item(42, 612, 3)), (SECOND_BAG, item(43, 612, 2))]),
+    );
+    let script = replies(script, 90, [info(PET, "Tern", Some(1234))]);
+    let (mut front, mut clock, _log) = movement_session_from(script, &source, |_| {});
+    deliver(&mut front, &mut clock, 90);
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    click(&mut front, &mut clock, "familiar", "btn_items");
+    pointer(&mut front, &mut clock, ITEMS, "area_bag_1", "area_feed");
+    assert!(!node(&front, ITEMS, "group_feed_confirm").hidden);
+    assert_eq!(text(&front, ITEMS, "txt_count_0"), "3");
+    let id = front.ui.windows.named_window(ITEMS).unwrap();
+    let tree = &mut front.ui.windows.window_mut(id).unwrap().tree;
+    for (path, colour) in [
+        ("txt_count_0", COUNT_COLOUR),
+        ("group_feed_confirm/text_msg", PROMPT_COLOUR),
+    ] {
+        let found = tree.find(path.split('/')).unwrap();
+        let cs_formats::layout::NodeKind::Text(style) = &mut tree.node_mut(found).unwrap().kind else {
+            panic!("{path} is not a text control");
+        };
+        style.colour = colour;
+    }
+    let rect = |front: &FrontRuntime, control: &str| node(front, ITEMS, control).rect.map(|v| v as f32);
+    let (bag, feed) = (rect(&front, "area_bag_0"), rect(&front, "area_feed"));
+    let list = draw(&mut front);
+    let at = |pick: &dyn Fn(&cs_ui::draw::UiQuad) -> bool| -> Vec<usize> {
+        list.quads
+            .iter()
+            .enumerate()
+            .filter(|(_, quad)| pick(quad))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let glyphs = |colour| {
+        move |quad: &cs_ui::draw::UiQuad| {
+            matches!(quad.texture, cs_ui::draw::UiTexture::GlyphAtlas(_)) && quad.colour == colour
+        }
+    };
+    let icon = at(&|quad| quad.rect == bag && quad.texture.asset_id() == Some(FOOD_ICON));
+    let staged = at(&|quad| quad.rect == feed && quad.texture.asset_id() == Some(FOOD_ICON));
+    let count = at(&glyphs(COUNT_COLOUR));
+    let prompt = at(&glyphs(PROMPT_COLOUR));
+    for (what, quads) in [
+        ("icon", &icon),
+        ("staged food", &staged),
+        ("count", &count),
+        ("question", &prompt),
+    ] {
+        assert!(!quads.is_empty(), "no {what} quads");
+    }
+    let first_prompt = prompt[0];
+    for (what, quads) in [("icon", &icon), ("staged food", &staged), ("count", &count)] {
+        assert!(
+            quads.iter().all(|&index| index < first_prompt),
+            "{what} quads {quads:?} after the question's first, {first_prompt}"
+        );
+    }
+}
+
+/// FAM-022, FAM-002 and FAM-121: a zone change with the familiar out (its `CompanionGone`, then `ZoneChange`, and its
+/// `CompanionInfo` while the zone loads) opens the bar, with the same saved slots, and the vitals again once the world
+/// screen is back, though the vitals were saved hidden; the loot filter due at that `CompanionInfo` goes then.
+#[test]
+fn fam_022_zone_change_reopens_the_bar_and_vitals_with_the_saved_slots() {
+    const FIRST_ICON: &str = "ui/fixture-first-skill.png";
+    const LAST_ICON: &str = "ui/fixture-last-skill.png";
+    let mut source = item_source(true);
+    let registry = String::from_utf8(
+        source
+            .read(cs_formats::layout::registry::ASSET_ID, cs_profile::MAX_FILE_BYTES)
+            .unwrap(),
+    )
+    .unwrap();
+    let vitals_row = "[familiar_vitals]\nlayout='ui/test-familiar_vitals.cslayout'\n";
+    assert!(registry.contains(vitals_row));
+    source.insert(
+        cs_formats::layout::registry::ASSET_ID,
+        registry.replace(vitals_row, &format!("{vitals_row}save_position=true\n")),
+    );
+    add_tables(
+        &mut source,
+        &[(
+            "skills",
+            &format!(
+                "[[row]]\nid=1\nname='fixture.skill.focus'\ncaster='familiar'\nicon='{FIRST_ICON}'\n\
+                 [[row]]\nid=8\nname='fixture.skill.spark'\ncaster='familiar'\nicon='{LAST_ICON}'"
+            ),
+        )],
+    );
+    let spawn = || spawn_companion(PET, OWN, CompanionRole::Familiar, 1, "Tern", [0.0, 0.0, 8.0]);
+    let script = WorldScript::new(OWN).at(0, spawn());
+    let script = replies(script, 90, [info(PET, "Tern", Some(1234))]).on_send(
+        ClientMessage::Emote { action: 91 },
+        [
+            (
+                0,
+                ServerMessage::CompanionGone {
+                    id: PET,
+                    serial: None,
+                    reason: CompanionGoneReason::Zone,
+                },
+            ),
+            (
+                0,
+                ServerMessage::ZoneChange {
+                    zone: 15,
+                    position: [0.0; 3],
+                    heading: 0.0,
+                },
+            ),
+            (4, spawn()),
+            (4, info(PET, "Tern", Some(1234))),
+            (4, ServerMessage::ZoneEntered { zone: 15 }),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (mut front, mut clock, log) = prepare_movement_session(stub(script, ""), &source, "0.05", |_| {});
+    let mut store =
+        cs_client::settings::store::SettingsStore::open(dir.path(), &front.content.profile, true).unwrap();
+    store.login_ok(1).unwrap();
+    store.select_character(1, 42).unwrap();
+    store.wait_for_worker().unwrap();
+    let mut saved: toml::Table = "slots=[{slot=0,skill=1},{slot=7,skill=8}]".parse().unwrap();
+    let saved = saved.remove("slots").unwrap();
+    store.commit("state.familiar_bar", saved.clone()).unwrap();
+    store
+        .commit(
+            "state.windows",
+            toml::Value::Table("familiar_vitals = { visible = false }".parse().unwrap()),
+        )
+        .unwrap();
+    front.install_settings_store(store);
+    enter_stub_world(&mut front, &mut clock);
+    let loot_filters = || {
+        requests(&log)
+            .into_iter()
+            .filter(|request| matches!(request, Request::FamiliarLootFilter { .. }))
+            .count()
+    };
+    let slots_shown = |front: &mut FrontRuntime| {
+        [(0, FIRST_ICON), (7, LAST_ICON)].map(|(slot, icon)| {
+            icon_at(
+                front,
+                "familiar_bar",
+                &format!("group_layout_0/area_slot_{slot}"),
+                icon,
+            )
+        })
+    };
+    deliver(&mut front, &mut clock, 90);
+    for name in ["familiar_bar", "familiar_vitals"] {
+        assert!(window(&front, name).visible(), "{name} at the summon");
+    }
+    assert_eq!(slots_shown(&mut front), [true; 2]);
+    assert_eq!(loot_filters(), 1);
+
+    front.send_world(ClientMessage::Emote { action: 91 }).unwrap();
+    let mut loading = false;
+    for _ in 0..200 {
+        loading |= front.screen() == super::super::Screen::Loading;
+        if loading
+            && front.screen() == super::super::Screen::World
+            && front.world_player().is_some_and(|player| player.zone == 15)
+        {
+            break;
+        }
+        clock.run(&mut front);
+    }
+    assert!(loading, "the zone change goes through the loading screen");
+    assert_eq!(front.screen(), super::super::Screen::World);
+    for _ in 0..3 {
+        clock.run(&mut front);
+    }
+    for name in ["familiar_bar", "familiar_vitals"] {
+        assert!(window(&front, name).visible(), "{name} after the zone change");
+    }
+    assert!(!window(&front, "familiar").visible());
+    assert_eq!(slots_shown(&mut front), [true; 2], "the same slots");
+    assert_eq!(front.current_setting("state.familiar_bar").unwrap(), &saved);
+    assert_eq!(text(&front, "familiar_vitals", "pet_label"), "Tern");
+    assert_eq!(
+        loot_filters(),
+        2,
+        "the arrival's filter goes once the world screen is back"
+    );
 }

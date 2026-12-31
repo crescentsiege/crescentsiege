@@ -54,3 +54,64 @@ fn handles_disabled_variants_and_variant_key_overflow() {
     assert_eq!(resolve(0, 0).unwrap_err().0, 0);
     assert_eq!(resolve(1_000_000, 2_000_001).unwrap_err().0, 2_000_001);
 }
+
+// ITM-031 (Q-2609): the complete profile's costume row brings companion parts that pass the slot checks; naming the
+// row's own part slot is refused, naming the column.
+#[test]
+fn itm_031_q2609_complete_profile_costume_companions_pass_the_slot_checks() {
+    use cs_profile::engine::{
+        items::{EQUIPMENT_SLOTS, ItemAudience, ItemProfile, ItemTables, validate_tables},
+        profile_schema,
+    };
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/complete-profile");
+    let tables = engine_tables().unwrap();
+    let profile = cs_profile::Profile::load(
+        &cs_profile::FolderSource::new(&fixture),
+        &profile_schema().unwrap(),
+        &tables,
+    )
+    .unwrap();
+    let profile = ItemProfile::from_profile(profile, &tables).unwrap();
+    let source = std::fs::read_to_string(fixture.join("tables/equipment_slots.toml")).unwrap();
+    let compile = |source: &str| {
+        let schema = tables.get(EQUIPMENT_SLOTS).unwrap();
+        let compiled = table::compile_with_schema(
+            schema,
+            "tables/equipment_slots.toml",
+            source.as_bytes(),
+            &NoResolver,
+            &SourceOptions::default(),
+        )
+        .unwrap();
+        Table::from_bytes_expecting(&compiled.bytes, schema).unwrap()
+    };
+    let slots = compile(&source);
+    assert_eq!(
+        cs_profile::engine::items::slot_companions(&slots.get(2u32).unwrap().get("companions").unwrap()),
+        [("head", 1000), ("hair_alt", 3000)]
+    );
+    let check = |source: &str| {
+        let slots = compile(source);
+        validate_tables(
+            &profile,
+            ItemTables {
+                items: None,
+                variants: None,
+                equipment_slots: Some(&slots),
+                item_looks: None,
+                effects: None,
+            },
+            ItemAudience::Client,
+            |_| {},
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    };
+    assert_eq!(check(&source), Ok(()));
+    let own = source.replace("part_slot = \"head\"", "part_slot = \"body\"");
+    let error = check(&own).unwrap_err();
+    assert!(
+        error.contains("table equipment_slots, row key 2, column companions"),
+        "{error}"
+    );
+}

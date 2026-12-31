@@ -338,6 +338,15 @@ fn t_itm_06_synthetic_build_release_load_and_dress() {
             AssetKind::Part => cs_formats::character::part::FORMAT_VERSION,
             // PKG-051: no plug here is skeletal, so the package records plug 3.
             AssetKind::Plug => cs_formats::character::plug::BASE_FORMAT_VERSION,
+            // TBL-005, TBL-006: a table with a compound column (`equipment_slots`' `companions`) is version 2.
+            AssetKind::Table => {
+                formats.support(
+                    kind,
+                    u32::from(cs_formats::table::FORMAT_VERSION)
+                        ..=u32::from(cs_formats::table::EXTENDED_FORMAT_VERSION),
+                );
+                continue;
+            }
             _ => 1,
         };
         formats.support(kind, format..=format);

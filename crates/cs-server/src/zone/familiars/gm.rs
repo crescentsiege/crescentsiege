@@ -1,4 +1,6 @@
-use cs_proto::{CompanionGoneReason, CompanionRole, EntityId, InventoryReason, ItemCode};
+use cs_proto::{
+    CompanionGoneReason, CompanionRole, EntityId, InventoryReason, ItemCode, LevelChange, ServerMessage,
+};
 use cs_storage::{CharId, FamiliarWrite, GmLevel, ItemLogKind};
 
 use crate::inventory::{from_slots, initial_item, log};
@@ -83,8 +85,10 @@ impl Zone {
                     record.mp = npc.vitals.mp;
                 }
                 let mut stats = None;
+                let mut level_set = false;
                 let report = match action {
                     Gm::Level(level) => {
+                        level_set = true;
                         let kind = config
                             .kinds
                             .get(&record.kind)
@@ -129,6 +133,18 @@ impl Zone {
                     self.publish_companion_vitals(id);
                 }
                 self.send_owner_record(owner, record.serial);
+                // FMS-062, FMS-130: a level set on the summoned familiar reaches its owner as a gained level does,
+                // in `FamiliarProgress` (level, progress and stats; no experience change), and its viewers in
+                // `LevelChange`.
+                if let Some(id) = live.filter(|_| level_set) {
+                    let message = ServerMessage::LevelChange(LevelChange {
+                        id,
+                        level: record.level,
+                        own: None,
+                    });
+                    self.send_entity_update(id, &self.neighbours(id), &message);
+                    self.send_familiar_progress(owner, id, &record, 0, false);
+                }
                 Ok(vec![report])
             }
         }

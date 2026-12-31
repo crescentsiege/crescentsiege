@@ -3396,13 +3396,25 @@ tested = ["cs-client::items::tooltip::tests::t_itm_04_itm_028_shown_name_takes_r
 
 [id."ITM-030"]
 file = "1D-items-looks.md"
-implemented = ["crates/cs-profile/src/rules/skills.rs"]
-tested = ["cs-world::items::tests::t_itm_02_all_item_columns_compile_from_toml_and_csv"]
+implemented = [
+    "crates/cs-profile/src/rules/skills.rs",
+    "crates/cs-profile/src/engine/items.rs::equipment_columns", # Q-2609: `companions`, a list of { part_slot, offset }
+    "crates/cs-profile/src/engine/items.rs::slot_companions", # Q-2609
+    "crates/cs-world/src/items/mod.rs::from_table", # Q-2609: `EquipmentSlot::companions`
+]
+tested = [
+    "cs-world::items::tests::t_itm_02_all_item_columns_compile_from_toml_and_csv",
+    "cs-world::items::tests::itm_101_list_slot_and_part_slot_limits", # Q-2609: at most 8 companions, offsets 1 to 100,000
+    "cs-profile/tests/item_resolution.rs::itm_031_q2609_complete_profile_costume_companions_pass_the_slot_checks", # Q-2609
+]
 
 [id."ITM-031"]
 file = "1D-items-looks.md"
-implemented = ["crates/cs-profile/src/engine/items.rs::validate_slots"]
-tested = ["cs-world::items::tests::t_itm_02_invalid_rows_name_file_key_and_column"]
+implemented = ["crates/cs-profile/src/engine/items.rs::validate_slots"] # Q-2609: the `companions` checks
+tested = [
+    "cs-world::items::tests::t_itm_02_invalid_rows_name_file_key_and_column", # Q-2609: companions refused off costume rows, unknown, twice or the row's own part slot
+    "cs-profile/tests/item_resolution.rs::itm_031_q2609_complete_profile_costume_companions_pass_the_slot_checks", # Q-2609
+]
 
 # The `CharSummary` of a sealed character's `SealInfo` carries every worn slot, as `CharState` does
 # (specs/32 "Which slots are sent").
@@ -3774,8 +3786,17 @@ tested = [
 
 [id."ITM-090"]
 file = "1D-items-looks.md"
-implemented = ["crates/cs-world/src/items/outfit.rs"]
-tested = ["cs-world::looks::outfit_tests::t_itm_08_costume_changes_looks_and_preserves_worn_items"]
+implemented = [
+    "crates/cs-world/src/items/outfit.rs",
+    "crates/cs-world/src/items/outfit.rs::dress_with_social", # Q-2609: each companion dresses its part slot from base + offset
+    "crates/cs-world/src/items/mod.rs::base_item", # Q-2609: the companion's item without a variant
+    "crates/cs-client/src/m13/item_extras.rs::select_entry", # Q-2609: the costume preview counts a slot's companions
+]
+tested = [
+    "cs-world::looks::outfit_tests::t_itm_08_costume_changes_looks_and_preserves_worn_items",
+    "cs-world::looks::outfit_tests::itm_090_q2609_costume_companions_dress_their_part_slots", # Q-2609
+    "cs-world::looks::outfit_tests::itm_090_q2609_a_missing_companion_leaves_the_default_part", # Q-2609
+]
 
 [id."ITM-100"]
 file = "1D-items-looks.md"
@@ -14201,9 +14222,14 @@ implemented = [
     # Opening the panel selects the first bag (51m §2.3).
     "crates/cs-client/src/items/inventory.rs::input",
     "crates/cs-client/src/front/window_settings.rs::save_registered_windows",
+    # Q-2607: only the shared grid's cells follow the bag buttons; the tooltip's source asks the same.
+    "crates/cs-client/src/items/inventory.rs::grid_areas",
+    "crates/cs-client/src/items/inventory.rs::before_input",
 ]
 tested = [
     "cs-client/tests/world_session/item_windows.rs::t_iwn_02_scripted_inventory_draw_lists",
+    "cs-client::q2607_iwn_021_only_the_shared_grid_follows_the_bag_buttons", # Q-2607
+    "cs-client::q2607_iwn_021_costume_slots_and_holders_show_and_take_items", # Q-2607
     "cs-client::t_iwn_021_opening_the_extra_panel_moves_nothing",
     "cs-client::t_iwn_021_open_panel_area_hits_and_drags_the_window",
     "cs-client::t_iwn_021_close_restores_the_region_without_drift",
@@ -14258,11 +14284,15 @@ implemented = [
     "crates/cs-client/src/items/npc/interaction.rs::npc_drop",
     # Q-2076: `base_bag` draws above the window's other controls and icons.
     "crates/cs-client/src/items/inventory.rs::top_controls",
+    "crates/cs-client/src/items/inventory.rs::move_or_confirm", # Q-2606: the bag question on its holder
+    "crates/cs-profile/src/engine/items_ui/strings.rs::validate", # Q-2606: `items.bag_confirm` required while `bag_confirm` is true
 ]
 tested = [
     "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_storage_right_click_and_occupied_drop_policy",
     "cs-client/tests/world_session/item_windows.rs::t_iwn_03_drag_reverts_and_resynchronises",
     "cs-client::q2076_iwn_022_base_bag_draws_above_the_destroy_panel",
+    "cs-client::q2606_iwn_022_a_bag_dropped_on_its_holder_asks_first", # Q-2606
+    "cs-profile/tests/items_ui.rs::iwn_022_q2606_bag_confirm_requires_its_text", # Q-2606
 ]
 
 [id."IWN-023"]
@@ -14512,14 +14542,18 @@ tested = [
 
 [id."IWN-058"]
 file = "2C-item-windows.md"
-# Gap: the profile keys, row fields and bindings are in (Q-2596); the client does not draw the sectioned tooltip yet.
-status = "todo"
 implemented = [
     "crates/cs-profile/src/engine/items_ui/mod.rs::TooltipSections", # Q-2596
     "crates/cs-profile/src/engine/items_ui/rows.rs::HeaderField", # Q-2596
     "crates/cs-profile/src/engine/items_ui/rows.rs::tooltip_lines", # Q-2596
     "crates/cs-profile/src/engine/items_ui/layouts.rs::section_bindings", # Q-2596
     "crates/cs-profile/src/rules/tooltip.rs::signature", # Q-2596: `right` for the rule's lines
+    "crates/cs-client/src/items/tooltip.rs::compose", # Q-2596: header rows, sections, `wrap`; Q-2598: rule rows with `to`
+    "crates/cs-client/src/items/tooltip.rs::sectioned", # Q-2596
+    "crates/cs-client/src/items/tooltip.rs::extra_lines", # Q-2596: `right`
+    "crates/cs-client/src/items/tooltip/layout.rs::paint_sections", # Q-2596
+    "crates/cs-client/src/items/tooltip/layout.rs::plan", # Q-2596: width, wrap, bars, height; Q-2599: unnamed root images, name, durability bar
+    "crates/cs-client/src/items/tooltip/layout.rs::apply", # Q-2596; Q-2599: the durability bar's pictures move with it
 ]
 tested = [
     "cs-profile/tests/items_ui.rs::iwn_058_q2596_sectioned_tooltip_loads_header_sections_and_row_fields", # Q-2596
@@ -14527,26 +14561,40 @@ tested = [
     "cs-profile/tests/items_ui.rs::iwn_058_q2596_profiles_without_sections_are_unchanged", # Q-2596
     "cs-profile/tests/items_ui.rs::iwn_058_q2596_item_info_binds_section_controls_by_kind", # Q-2596
     "cs-profile/tests/rules.rs::iwn_058_q2596_tooltip_extra_lines_align_left_centre_or_right", # Q-2596
+    "cs-client::items::tooltip::tests::t_iwn_06a_header_rows_sections_bars_and_height", # Q-2596, Q-2599
+    "cs-client::items::tooltip::tests::t_iwn_06a_widths_word_breaks_and_heights", # Q-2596, Q-2599: both widths
+    "cs-client::items::tooltip::tests::t_iwn_06a_the_box_corner_is_at_the_cursor_in_the_four_corners", # Q-2596
+    "cs-client::items::tooltip::tests::iwn_058_q2596_rule_and_seal_lines_align_right", # Q-2596
+    "cs-client::items::tooltip::tests::iwn_058_q2598_rule_rows_fill_header_controls_and_align_right_in_a_section", # Q-2598
 ]
 
 [id."IWN-058A"]
 file = "2C-item-windows.md"
-# Gap: `compare` and the `compare_with` condition are in (Q-2596); the client shows no second box yet.
-status = "todo"
 implemented = [
     "crates/cs-profile/src/engine/items_ui/mod.rs::TooltipCompare", # Q-2596
     "crates/cs-profile/src/engine/items_ui/mod.rs::compare_key_name", # Q-2596
     "crates/cs-profile/src/engine/items_ui/conditions.rs::kind", # Q-2596: `compare_with`
+    "crates/cs-client/src/items/tooltip.rs::present", # Q-2596: the worn item's box
+    "crates/cs-client/src/items/tooltip.rs::hold_compare", # Q-2596
+    "crates/cs-client/src/items/tooltip/source.rs::compare_item", # Q-2596
+    "crates/cs-client/src/items/tooltip/layout.rs::paint_sections", # Q-2596: the two boxes' places
 ]
 tested = [
     "cs-profile/tests/items_ui.rs::iwn_058_q2596_sectioned_tooltip_loads_header_sections_and_row_fields", # Q-2596
     "cs-profile/tests/items_ui.rs::iwn_058_q2596_sectioned_tooltip_refusals_name_their_keys", # Q-2596
+    "cs-client::items::tooltip::tests::t_iwn_06a_the_worn_item_box_follows_the_compare_key", # Q-2596
+    "cs-client::items::tooltip::tests::t_iwn_06a_money_plain_text_and_repair_have_no_header_bars_or_second_box", # Q-2596
 ]
 
 [id."IWN-058B"]
 file = "2C-item-windows.md"
-# Gap: plain text mode and money items in a sectioned tooltip (Q-2596) are not drawn by the client yet.
-status = "todo"
+implemented = [
+    "crates/cs-client/src/items/tooltip.rs::sectioned", # Q-2596: a money item's line in `name`
+    "crates/cs-client/src/items/tooltip.rs::plain", # Q-2596
+]
+tested = [
+    "cs-client::items::tooltip::tests::t_iwn_06a_money_plain_text_and_repair_have_no_header_bars_or_second_box", # Q-2596
+]
 
 [id."IWN-060"]
 file = "2C-item-windows.md"
@@ -14780,15 +14828,26 @@ tested = [
 
 [id."IWN-083A"]
 file = "2C-item-windows.md"
-# Gap: `iwn.trade.log` and its list binding are in (Q-2597); the client writes no lines yet.
-status = "todo"
 implemented = [
     "crates/cs-profile/src/engine/items_ui/mod.rs::TradeLog", # Q-2597
     "crates/cs-profile/src/engine/items_ui/layouts.rs::expected_kind", # Q-2597
+    "crates/cs-client/src/items/trade.rs::record", # Q-2597
+    "crates/cs-client/src/items/trade.rs::another_item", # Q-2597
+    "crates/cs-client/src/items/trade.rs::log_line", # Q-2597
+    "crates/cs-client/src/items/trade.rs::write_log", # Q-2597; centred by the engine (spec 9bb05f3)
+    "crates/cs-client/src/items/trade.rs::scroll_log", # Q-2597
+    "crates/cs-client/src/items/tooltip.rs::name_colour", # Q-2597
+    "crates/cs-client/src/items/trade/runtime.rs::observe_trade", # Q-2597
+    "crates/cs-client/src/items/trade.rs::spans", # Q-2597: the name in its colour
+    "crates/cs-ui/src/controls/list.rs::set_row_spans", # Q-2597
+    "crates/cs-ui/src/controls/text.rs::coloured", # Q-2597
 ]
 tested = [
     "cs-profile/tests/items_ui.rs::iwn_083a_q2597_trade_log_loads_and_refuses_a_bad_path", # Q-2597
     "cs-profile/tests/items_ui.rs::iwn_083a_q2597_trade_binds_the_log_list_as_a_required_list", # Q-2597
+    "cs-client/tests/world_session/trade.rs::t_iwn_09a_the_partners_items_fill_the_log_in_their_colours", # Q-2597
+    "cs-client/tests/world_session/trade.rs::t_iwn_09a_without_the_key_the_list_is_left_alone", # Q-2597
+    "cs-ui/tests/controls.rs::iwn_083a_q2597_list_row_spans_draw_in_their_colours_left_and_centred", # Q-2597
 ]
 
 [id."IWN-084"]
@@ -18559,12 +18618,15 @@ file = "2I-familiars.md"
 implemented = [
     "crates/cs-client/src/m13/familiars/runtime.rs::familiar_key",
     "crates/cs-client/src/m13/familiars/runtime.rs::familiar_input",
+    "crates/cs-client/src/front/window_settings.rs::restore_registered_windows", # #247
+    "crates/cs-client/src/front/window_settings.rs::save_registered_windows", # #247
 ]
 tested = [
     "cs-client/tests/world_session/familiar_ui.rs::t_fam_01_t_fam_09_hatch_rename_and_transform_through_service_window",
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_01_frame_close_control_zone_change_and_missing_tab",
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_04_pages_item_moves_food_and_skills",
     "cs-client/tests/world_session/familiar_ui/orders.rs::t_fam_01_t_fam_07_guard_window_entries_and_chat_command_routing",
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_022_zone_change_reopens_the_bar_and_vitals_with_the_saved_slots", # #247
 ]
 
 [id."FAM-010"]
@@ -18602,8 +18664,13 @@ file = "2I-familiars.md"
 implemented = [
     "crates/cs-client/src/m13/familiars/runtime.rs::observe_familiars",
     "crates/cs-client/src/m13/familiars/runtime.rs::familiar_event",
+    "crates/cs-client/src/m13/familiars/runtime.rs::enter_familiar_windows", # #247
+    "crates/cs-client/src/hud/runtime.rs::enter_hud", # #247
 ]
-tested = ["cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_03_t_fam_10_summon_replacement_notices_loot_filters_and_dismissal"]
+tested = [
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_03_t_fam_10_summon_replacement_notices_loot_filters_and_dismissal",
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_022_zone_change_reopens_the_bar_and_vitals_with_the_saved_slots", # #247
+]
 
 [id."FAM-023"]
 file = "2I-familiars.md"
@@ -18698,6 +18765,8 @@ implemented = [
     "crates/cs-client/src/m13/familiars/runtime.rs::move_item",
     "crates/cs-client/src/m13/familiars/views.rs::draw_familiar_item", # Q-2244
     "crates/cs-profile/src/engine/ui_bindings/companion.rs::familiars_authored", # Q-2244
+    "crates/cs-client/src/m13/familiars/views.rs::draw", # #247 Q-2603
+    "crates/cs-client/src/m13/familiars/views.rs::draw_counts", # #247 Q-2603
 ]
 tested = [
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_04_pages_item_moves_food_and_skills",
@@ -18705,27 +18774,33 @@ tested = [
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::q2244_items_page_img_familiar_clears_without_a_matching_worn_item", # Q-2244
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::q2244_items_page_without_img_familiar_still_draws_its_cells", # Q-2244
     "cs-profile::engine::ui_bindings::tests::q2244_familiar_items_binds_an_optional_img_familiar", # Q-2244
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_033_052_q2603_counts_draw_over_the_icons", # #247 Q-2603
 ]
 
 [id."FAM-034"]
 file = "2I-familiars.md"
-implemented = ["crates/cs-profile/src/engine/familiar_profile/strings.rs"]
+implemented = [
+    "crates/cs-profile/src/engine/familiar_profile/strings.rs",
+    "crates/cs-client/src/m13/familiars/views.rs::draw", # Q-2604
+    "crates/cs-client/src/m13/familiars/views.rs::draw_counts", # Q-2604
+]
 tested = [
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_04_pages_item_moves_food_and_skills",
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_11_replacement_clears_values_and_missing_feed_prompt_returns_food",
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_034_q2604_the_feeding_question_draws_over_the_page", # Q-2604
 ]
-source = "auto"
 
 [id."FAM-035"]
 file = "2I-familiars.md"
 implemented = [
     "crates/cs-client/src/m13/familiars/runtime.rs",
     "crates/cs-profile/src/engine/familiar_profile/strings.rs",
+    "crates/cs-client/src/m13/familiars/views.rs::icon", # #247
 ]
 tested = [
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_04_pages_item_moves_food_and_skills",
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_035_052_skill_and_status_icons_sample_the_whole_icon", # #247
 ]
-source = "auto"
 
 [id."FAM-050"]
 file = "2I-familiars.md"
@@ -18768,11 +18843,15 @@ file = "2I-familiars.md"
 implemented = [
     "crates/cs-profile/src/engine/familiar_profile.rs",
     "crates/cs-client/src/m13/familiars/runtime.rs",
+    "crates/cs-client/src/m13/familiars/views.rs::icon", # #247
+    "crates/cs-client/src/m13/familiars/views.rs::draw", # #247 Q-2603
+    "crates/cs-client/src/m13/familiars/views.rs::draw_counts", # #247 Q-2603
 ]
-source = "auto"
 tested = [
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_03_t_fam_10_summon_replacement_notices_loot_filters_and_dismissal",
     "cs-profile/tests/m6_client_profile.rs::audit_level_tip_points_and_party_and_familiar_effect_keys",
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_035_052_skill_and_status_icons_sample_the_whole_icon", # #247
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_033_052_q2603_counts_draw_over_the_icons", # #247 Q-2603
 ]
 
 [id."FAM-053"]
@@ -18819,8 +18898,12 @@ implemented = [
     "crates/cs-client/src/m13/familiars/views.rs::status_cells",
     "crates/cs-client/src/m13/familiars/views.rs::status_tooltip",
     "crates/cs-client/src/m13/familiars/runtime.rs::familiar_input",
+    "crates/cs-client/src/m13/familiars/views.rs::icon", # #247
 ]
-tested = ["cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_06_vitals_animation_status_cancellation_and_health_crossings"]
+tested = [
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_06_vitals_animation_status_cancellation_and_health_crossings",
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_035_052_skill_and_status_icons_sample_the_whole_icon", # #247
+]
 
 [id."FAM-062"]
 file = "2I-familiars.md"
@@ -18920,8 +19003,12 @@ file = "2I-familiars.md"
 implemented = [
     "crates/cs-client/src/m13/familiars/runtime.rs::refresh_familiars",
     "crates/cs-client/src/m13/familiars/model.rs::observe",
+    "crates/cs-client/src/front/session.rs::world_requests_open", # #247
 ]
-tested = ["cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_03_t_fam_10_summon_replacement_notices_loot_filters_and_dismissal"]
+tested = [
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_03_t_fam_10_summon_replacement_notices_loot_filters_and_dismissal",
+    "cs-client/tests/world_session/familiar_ui/lifecycle.rs::fam_022_zone_change_reopens_the_bar_and_vitals_with_the_saved_slots", # #247
+]
 
 [id."FAM-130"]
 file = "2I-familiars.md"
@@ -22245,8 +22332,19 @@ tested = ["cs-server/tests/world/transfers.rs::t_isv_10_trade_invitations_refusa
 
 [id."ISV-080"]
 file = "46-items-server.md"
-implemented = ["crates/cs-profile/src/engine/companion_tables/item_services.toml", "crates/cs-server/src/inventory/services.rs"]
-tested = ["cs-server/tests/zone/service.rs::t_isv_11_bot_services_commit_effects_and_secrets_atomically", "cs-profile/tests/companion_tables.rs::t_isv_item_table_references_resolve_in_a_complete_profile"]
+implemented = [
+    "crates/cs-profile/src/engine/companion_tables/item_services.toml",
+    "crates/cs-server/src/inventory/services.rs",
+    "crates/cs-client/src/items/service.rs::validate", # Q-2608: the client's local same test, across roles sharing it
+]
+# Q-2608: `material`; the same test spans roles
+tested = [
+    "cs-server/tests/zone/service.rs::t_isv_11_bot_services_commit_effects_and_secrets_atomically",
+    "cs-profile/tests/companion_tables.rs::t_isv_item_table_references_resolve_in_a_complete_profile",
+    "cs-server/tests/unit_items/services.rs::isv_080_082_q2608_an_accessory_compound_succeeds_or_fails_and_removes_all_three",
+    "cs-server/tests/unit_items/services.rs::isv_080_q2608_the_same_test_spans_the_target_and_the_parts",
+    "cs-client::items::service::count_opening_tests::q2608_isv_080_roles_with_the_same_test_agree_with_each_other", # Q-2608
+]
 
 [id."ISV-081"]
 file = "46-items-server.md"
@@ -22256,7 +22354,7 @@ tested = ["cs-profile/tests/companion_tables.rs::t_isv_081_compiled_table_condit
 [id."ISV-082"]
 file = "46-items-server.md"
 implemented = ["crates/cs-profile/src/engine/item_server.rs::validate_recipe_table", "crates/cs-server/src/inventory/services.rs", "crates/cs-server/src/zone/inventory/service.rs"]
-tested = ["cs-server/tests/zone/service.rs::t_isv_11_bot_services_commit_effects_and_secrets_atomically", "cs-server/tests/zone/familiars/lifecycle.rs::t_fms_10_hatch_limit_untyped_egg_rename_transform_and_record_predicate", "cs-server/tests/unit_items/services.rs::isv_082_083_084_service_checks_recipe_choice_preview_and_perform"]
+tested = ["cs-server/tests/zone/service.rs::t_isv_11_bot_services_commit_effects_and_secrets_atomically", "cs-server/tests/zone/familiars/lifecycle.rs::t_fms_10_hatch_limit_untyped_egg_rename_transform_and_record_predicate", "cs-server/tests/unit_items/services.rs::isv_082_083_084_service_checks_recipe_choice_preview_and_perform", "cs-server/tests/unit_items/services.rs::isv_080_082_q2608_an_accessory_compound_succeeds_or_fails_and_removes_all_three"]  # Q-2608: only `material` roles are the recipe's materials
 
 [id."ISV-083"]
 file = "46-items-server.md"
@@ -24625,8 +24723,19 @@ tested = ["cs-server::t_fms_07_kill_share_carry_cap_hunger_distance_decay_and_fe
 
 [id."FMS-062"]
 file = "4C-familiars-server.md"
-implemented = ["crates/cs-server/src/zone/familiars/progress.rs::send_familiar_progress", "crates/cs-server/src/zone/familiars/progress.rs::companion_died"]
-tested = ["cs-server::t_fms_07_kill_share_carry_cap_hunger_distance_decay_and_feed_refusals", "cs-server::t_fms_06_cast_refusals_owner_buff_scaled_stats_and_death_loss", "cs-server/tests/unit_items/familiars/progress.rs::fms_013_060_072_kill_share_levels_hunger_distance_decay_and_feeding", "cs-server/tests/unit_items/familiars/progress.rs::fms_003_050_055_cast_refusals_owner_buff_scaled_stats_and_death_loss", "cs-server/tests/unit_items/familiars/progress.rs::fms_060_061_062_a_exact_level_steps_leash_edge_and_the_cap"]
+implemented = [
+    "crates/cs-server/src/zone/familiars/progress.rs::send_familiar_progress",
+    "crates/cs-server/src/zone/familiars/progress.rs::companion_died",
+    "crates/cs-server/src/zone/familiars/gm.rs::gm_companion", # #247
+]
+tested = [
+    "cs-server::t_fms_07_kill_share_carry_cap_hunger_distance_decay_and_feed_refusals",
+    "cs-server::t_fms_06_cast_refusals_owner_buff_scaled_stats_and_death_loss",
+    "cs-server/tests/unit_items/familiars/progress.rs::fms_013_060_072_kill_share_levels_hunger_distance_decay_and_feeding",
+    "cs-server/tests/unit_items/familiars/progress.rs::fms_003_050_055_cast_refusals_owner_buff_scaled_stats_and_death_loss",
+    "cs-server/tests/unit_items/familiars/progress.rs::fms_060_061_062_a_exact_level_steps_leash_edge_and_the_cap",
+    "cs-server/tests/unit_items/familiars/progress.rs::fms_130_062_gm_level_sends_the_familiar_progress", # #247
+]
 
 [id."FMS-070"]
 file = "4C-familiars-server.md"
@@ -24701,8 +24810,17 @@ tested = ["cs-server::t_fms_04_06_11_familiar_leash_death_revival_and_speech", "
 
 [id."FMS-130"]
 file = "4C-familiars-server.md"
-implemented = ["crates/cs-server/src/gm/mod.rs", "crates/cs-server/src/gm/line.rs", "crates/cs-server/src/zone/familiars/gm.rs"]
-tested = ["cs-server::t_fms_11_gm_permission_matrix", "cs-server/tests/unit_items/familiars/records.rs::fms_130_gm_command_levels"]
+implemented = [
+    "crates/cs-server/src/gm/mod.rs",
+    "crates/cs-server/src/gm/line.rs",
+    "crates/cs-server/src/zone/familiars/gm.rs",
+    "crates/cs-server/src/zone/familiars/gm.rs::gm_companion", # #247
+]
+tested = [
+    "cs-server::t_fms_11_gm_permission_matrix",
+    "cs-server/tests/unit_items/familiars/records.rs::fms_130_gm_command_levels",
+    "cs-server/tests/unit_items/familiars/progress.rs::fms_130_062_gm_level_sends_the_familiar_progress", # #247
+]
 
 [id."FMS-140"]
 file = "4C-familiars-server.md"

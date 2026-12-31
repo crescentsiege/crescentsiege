@@ -46,6 +46,8 @@ pub(crate) struct InputRole {
     pub(crate) count: u32,
     pub(crate) limit: Option<(Condition, u8)>,
     pub(crate) same: Option<(u32, u32)>,
+    /// ISV-080 (Q-2608): the role's inputs count as materials (ISV-082); unset, every role but 0.
+    pub(crate) material: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -165,6 +167,10 @@ impl Services {
                             })
                             .transpose()?,
                         same,
+                        material: match input.get("material") {
+                            Some(Cell::Bool(material)) => material,
+                            _ => role != 0,
+                        },
                     },
                 );
             }

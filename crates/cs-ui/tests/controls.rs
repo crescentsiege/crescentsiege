@@ -1078,6 +1078,83 @@ row_colour = 0xffff0000
     assert_eq!(ui.canvas.pixel(&list, [41, y]), WHITE);
 }
 
+/// The glyph quads of a draw list: their colours and left edges, in drawing order.
+fn glyphs(list: &UiDrawList) -> Vec<(u32, f32)> {
+    list.quads
+        .iter()
+        .filter(|quad| matches!(quad.texture, UiTexture::GlyphAtlas(_)))
+        .map(|quad| (quad.colour, quad.rect[0]))
+        .collect()
+}
+
+#[test] // UIS-035 (IWN-083A, Q-2597): a row drawn as spans: each in its colour, one after another, the whole line aligned.
+fn iwn_083a_q2597_list_row_spans_draw_in_their_colours_left_and_centred() {
+    use cs_formats::layout::{Font, HorizontalAlign};
+    use cs_ui::controls::list::RowSpan;
+    let mut ui = Fixture::new(
+        r#"
+[[root.children]]
+kind = "list"
+id = "list"
+rect = [10, 10, 190, 50]
+font = { role = "ui", size = 9 }
+row_colour = 0xffff0000
+"#,
+    );
+    let id = ui.find("list");
+    list_state(ui.tree(), id).set_rows(vec![Row::new("ABA")]);
+    let plain = glyphs(&ui.draw());
+    assert_eq!(
+        plain.iter().map(|(colour, _)| *colour).collect::<Vec<_>>(),
+        [RED; 3]
+    );
+    let span = |text: &str, colour| RowSpan {
+        text: text.into(),
+        colour,
+    };
+    let spans = vec![vec![
+        span("A", Some(GREEN)),
+        span("B", None),
+        span("A", Some(BLUE)),
+    ]];
+    let state = list_state(ui.tree(), id);
+    state.set_rows(vec![Row::new("ABA")]);
+    state.set_row_spans(spans);
+    let left = glyphs(&ui.draw());
+    // The spans sit where the plain row's characters do, each in its colour (none: the row's).
+    assert_eq!(
+        left.iter().map(|(colour, _)| *colour).collect::<Vec<_>>(),
+        [GREEN, RED, BLUE]
+    );
+    for ((_, x), (_, at)) in left.iter().zip(&plain) {
+        assert!((x - at).abs() <= 1.0, "{x} is not at {at}");
+    }
+    // Centred, the whole line moves by half the room the three spans leave.
+    let font = Font {
+        role: "ui".into(),
+        size: 9.0,
+        bold: false,
+        italic: false,
+    };
+    let width = cs_ui::text::TextMetrics::measure(ui.controls.text_metrics(), &font, 1.0, "ABA").width;
+    let shift = ((180.0 - width) / 2.0).floor();
+    list_state(ui.tree(), id).align = HorizontalAlign::Centre;
+    let centred = glyphs(&ui.draw());
+    assert_eq!(
+        centred.iter().map(|(colour, _)| *colour).collect::<Vec<_>>(),
+        [GREEN, RED, BLUE]
+    );
+    for ((_, x), (_, at)) in centred.iter().zip(&left) {
+        assert!((x - at - shift).abs() <= 1.0, "{x} is {shift} right of {at}");
+    }
+    // New rows clear the spans: the plain row draws as before.
+    let state = list_state(ui.tree(), id);
+    state.align = HorizontalAlign::Left;
+    state.set_rows(vec![Row::new("ABA")]);
+    assert!(state.row_spans().is_empty());
+    assert_eq!(glyphs(&ui.draw()), plain);
+}
+
 #[test] // T-UIS-02: clipping, row placement, expansion and selection in a tree.
 fn t_uis_02_tree_controls() {
     let mut source = r#"

@@ -1,6 +1,6 @@
 //! List rows, scrolling and selection (UIS-035).
 
-use cs_formats::layout::{Rect, TextValue};
+use cs_formats::layout::{HorizontalAlign, Rect, TextValue};
 
 use crate::{
     NodeId, UiEvent,
@@ -31,11 +31,22 @@ impl Row {
     }
 }
 
+/// UIS-035 (IWN-083A, Q-2597): a part of a row's line in its own packed ARGB colour; none is the row's colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowSpan {
+    pub text: String,
+    pub colour: Option<u32>,
+}
+
 #[derive(Debug, Default)]
 pub struct List {
     rows: Vec<Row>,
     icons: Vec<Option<String>>,
     notes: Vec<String>,
+    /// Rows drawn as spans instead of their text; an empty entry draws the row as it is.
+    spans: Vec<Vec<RowSpan>>,
+    /// Where a row's line sits between the row's left and right; left by default.
+    pub align: HorizontalAlign,
     pub spacing: i32,
     row_height: Option<f32>,
     pub selection_colour: Option<u32>,
@@ -61,6 +72,7 @@ impl List {
         self.rows = rows;
         self.icons.clear();
         self.notes.clear();
+        self.spans.clear();
         self.set_first_row(self.first_row);
         self.set_selected(self.selected);
     }
@@ -78,6 +90,18 @@ impl List {
     #[must_use]
     pub fn row_notes(&self) -> &[String] {
         &self.notes
+    }
+
+    /// UIS-035 (IWN-083A, Q-2597): spans aligned with list rows, drawn one after another on the row's line, each in
+    /// its colour (none: the row's), in place of the row's text; an empty entry draws the row's text. Set after
+    /// [Self::set_rows], which clears them.
+    pub fn set_row_spans(&mut self, spans: Vec<Vec<RowSpan>>) {
+        self.spans = spans;
+    }
+
+    #[must_use]
+    pub fn row_spans(&self) -> &[Vec<RowSpan>] {
+        &self.spans
     }
 
     #[must_use]
@@ -216,12 +240,28 @@ impl List {
             } else {
                 r
             };
-            let styled = StyledText::new(&row.text, None, font, colour, scale);
+            let styled = match self.spans.get(index).filter(|spans| !spans.is_empty()) {
+                Some(spans) => StyledText::coloured(
+                    spans
+                        .iter()
+                        .map(|span| (span.text.as_str(), span.colour.unwrap_or(colour))),
+                    font,
+                    scale,
+                ),
+                None => StyledText::new(&row.text, None, font, colour, scale),
+            };
             if let Some(line) = styled.lines(frame, split - l, true).first() {
+                // The whole line, measured as the sum of its runs, takes the list's alignment.
+                let room = (split - l - line.width()).max(0.0);
+                let x = match self.align {
+                    HorizontalAlign::Left => l,
+                    HorizontalAlign::Centre => l + (room / 2.0).floor(),
+                    HorizontalAlign::Right => l + room,
+                };
                 styled.draw(
                     frame,
                     line,
-                    [l, t],
+                    [x, t],
                     false,
                     [clip[0], clip[1], clip[2].min(split), clip[3]],
                 )?;
