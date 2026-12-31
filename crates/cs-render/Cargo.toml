@@ -21,7 +21,7 @@ cs-formats.workspace = true
 cs-pack-core.workspace = true
 cs-platform.workspace = true
 cs-profile.workspace = true
-cs-world = { path = "../cs-world", version = "0.1.0" }
+cs-world = { path = "../cs-world" }
 glam = "0.34.3"
 png = "0.18.1"
 pollster.workspace = true

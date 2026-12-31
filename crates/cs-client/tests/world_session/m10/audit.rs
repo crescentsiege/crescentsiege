@@ -947,6 +947,330 @@ variant=0",
     assert_eq!(text_control(&front, "helper", "text_page"), "1 / 2");
 }
 
+/// The guide of the giver entry tests (NQP-048, Q-2617, Q-2618): `slots` entries a page, each with its title, summary
+/// and map button.
+fn giver_guide_layout(slots: usize) -> String {
+    let mut layout = String::from(
+        "
+[[root.children]]
+kind='window'
+id='guide'
+rect=[10,20,390,290]
+[[root.children.children]]
+kind='text'
+id='text_page'
+rect=[0,0,120,20]
+font={role='ui',size=12}
+",
+    );
+    for slot in 0..slots {
+        let (top, bottom) = (25 + 50 * slot, 45 + 50 * slot);
+        layout.push_str(&format!(
+            "
+[[root.children.children]]
+kind='button'
+id='btn_title{slot}'
+rect=[0,{top},120,{bottom}]
+[[root.children.children]]
+kind='text'
+id='text_guide{slot}'
+rect=[125,{top},300,{bottom}]
+font={{role='ui',size=12}}
+[[root.children.children]]
+kind='button'
+id='btn_select_{slot}'
+rect=[305,{top},345,{bottom}]
+"
+        ));
+    }
+    layout
+}
+
+/// The quest map shows its place's caption.
+const GIVER_MAP: &str = "
+[[root.children]]
+kind='text'
+id='txt_map_desc'
+rect=[10,10,300,30]
+font={role='ui',size=12}
+";
+
+/// Four class lines (101 to 104) for nation 1; nation 2's classes 111 to 114 are of those lines.
+const GIVER_CLASSES: &str = "
+[[row]]
+id=101
+nation=1
+line=101
+name='fixture.title'
+[[row]]
+id=102
+nation=1
+line=102
+name='fixture.title'
+[[row]]
+id=103
+nation=1
+line=103
+name='fixture.title'
+[[row]]
+id=104
+nation=1
+line=104
+name='fixture.title'
+[[row]]
+id=111
+nation=2
+line=101
+name='fixture.title'
+[[row]]
+id=112
+nation=2
+line=102
+name='fixture.title'
+[[row]]
+id=113
+nation=2
+line=103
+name='fixture.title'
+[[row]]
+id=114
+nation=2
+line=104
+name='fixture.title'
+";
+
+/// The texts of the giver entry tests: each nation and class line's title, summary and place, the quest's own, and
+/// the titles of the ordered quests.
+fn giver_strings() -> String {
+    let mut strings = String::from(
+        "\"giver.title\" = \"Own title\"\n\"giver.summary\" = \"Own summary\"\n\"giver.place1\" = \"Own place\"\n",
+    );
+    for nation in 1..=2 {
+        for line in 1..=4 {
+            strings.push_str(&format!(
+                "\"giver.title{nation}{line}\" = \"Title {nation}-{line}\"\n\
+                 \"giver.summary{nation}{line}\" = \"Summary {nation}-{line}\"\n\
+                 \"giver.place{nation}{line}\" = \"Place {nation}-{line}\"\n"
+            ));
+        }
+    }
+    for quest in 1..=5 {
+        strings.push_str(&format!("\"giver.quest{quest}\" = \"Quest {quest}\"\n"));
+    }
+    strings
+}
+
+/// A session of a level 7 character of `nation` and `class` with the guide open, its package holding `classes`,
+/// `quest_locations` (1 and 11 to 24, each with its caption), `quests` and a first step for each of `ids`, all
+/// compiled as a release ships them, so the content loader places them.
+fn giver_guide(
+    nation: u8,
+    class: u16,
+    slots: usize,
+    quests: &str,
+    ids: &[u32],
+) -> (cs_client::front::FrontRuntime, crate::FrameLoop) {
+    let layout = giver_guide_layout(slots);
+    let mut source = audit_source(
+        &[
+            ("helper", layout.as_str()),
+            ("quest_viewer", ""),
+            ("quest_map", GIVER_MAP),
+        ],
+        &format!("[nqp.helper]\ntabs=[{{tab='guide',groups=['guide']}}]\n[nqp.guide]\nper_page={slots}"),
+    )
+    .with(
+        cs_profile::engine::controls::BINDINGS_FILE,
+        "bind=[{action='window:helper',keys=['F10']}]",
+    );
+    let strings = cs_formats::strings::parse_source("en", "giver", giver_strings().as_bytes()).unwrap();
+    source.insert(
+        "strings/en/giver.csstr",
+        cs_formats::strings::write(&strings).unwrap(),
+    );
+    super::add_package_table(&mut source, "classes", GIVER_CLASSES);
+    let locations: String = [1, 11, 12, 13, 14, 21, 22, 23, 24]
+        .iter()
+        .map(|id| {
+            format!("[[row]]\nid={id}\nkind='npc'\nzone=14\ncaption='giver.place{id}'\nshow_point=false\n")
+        })
+        .collect();
+    super::add_package_table(&mut source, "quest_locations", &locations);
+    super::add_package_table(&mut source, "quests", quests);
+    let steps: String = ids
+        .iter()
+        .map(|id| format!("[[row]]\nquest={id}\nstep=1\nvariant=0\n"))
+        .collect();
+    super::add_package_table(&mut source, "quest_steps", &steps);
+    let character = crate::CHARACTERS
+        .replace("nation = 1\n", &format!("nation = {nation}\n"))
+        .replace("class = 1\n", &format!("class = {class}\n"));
+    let port = crate::StubConfig::parse(crate::fixture::stub(&character, "").as_bytes())
+        .unwrap()
+        .into_port(3, "|")
+        .unwrap()
+        .with_world_script(WorldScript::new(OWN));
+    let (mut front, mut clock, _) = crate::movement_session_with_port(port, &source, "0.05", |_| {});
+    let summary = &front.world_player().unwrap().character.summary;
+    assert_eq!((summary.nation, summary.class), (nation, class));
+    assert!(!front.content.tables.contains_key("classes"));
+    assert!(front.content.tables.contains_key("quests"));
+    super::super::key(&mut front, cs_platform::input::KeyCode::F10, true);
+    clock.run(&mut front);
+    assert!(visible(&front, "helper"));
+    (front, clock)
+}
+
+/// NQP-048, NQS-040 (Q-2618, #251): one quest with a giver entry for each nation and class line, each with its own
+/// title, summary and place, from a package. Each of the 8 characters (2 nations × 4 classes; nation 2's are classes
+/// that fit an entry only through their `line`) sees its own entry's title and summary in the guide, and "See Map"
+/// opens its own entry's place, not the quest's.
+#[test]
+fn nqp_048_q2618_each_nation_and_class_sees_the_title_summary_and_place_of_its_giver_entry() {
+    let givers: Vec<String> = (1..=2)
+        .flat_map(|nation| {
+            (1..=4).map(move |line| {
+                format!(
+                    "{{template=7,nations=[{nation}],classes=[{}],title='giver.title{nation}{line}',\
+                     summary='giver.summary{nation}{line}',location={nation}{line}}}",
+                    100 + line
+                )
+            })
+        })
+        .collect();
+    let quests = format!(
+        "[[row]]\nid=1\ntitle='giver.title'\nsummary='giver.summary'\nlocation=1\ngiver=[{}]",
+        givers.join(",")
+    );
+    for nation in 1..=2u8 {
+        for line in 1..=4u16 {
+            let class = if nation == 1 { 100 + line } else { 110 + line };
+            let (mut front, mut clock) = giver_guide(nation, class, 1, &quests, &[1]);
+            let who = format!("nation {nation}, class {class}");
+            assert_eq!(text_control(&front, "helper", "text_page"), "1 / 1", "{who}");
+            assert_eq!(
+                text_control(&front, "helper", "btn_title0"),
+                format!("Title {nation}-{line}"),
+                "{who}"
+            );
+            assert_eq!(
+                text_control(&front, "helper", "text_guide0"),
+                format!("Summary {nation}-{line}"),
+                "{who}"
+            );
+            ui_click(&mut front, &mut clock, "helper", "btn_select_0");
+            assert!(visible(&front, "quest_map"), "{who}");
+            assert_eq!(
+                text_control(&front, "quest_map", "txt_map_desc"),
+                format!("Place {nation}-{line}"),
+                "{who}"
+            );
+        }
+    }
+}
+
+/// NQP-048 (Q-2617, #251): the guide lists quests by the `guide_order` of the first giver entry, by `list_order`,
+/// that fits the player; quests without one, also those whose entries all fit other characters, follow the others
+/// in the table's order, as do equal orders. For a nation 1 character of class 101: quest 3's fitting entries are
+/// taken by `list_order` (10 before 20, so order 1), and its entry for nation 2 (order 0) does not count; quests 2 and
+/// 5 share order 5; quest 1 has no giver and quest 4 only one for nation 2.
+#[test]
+fn nqp_048_q2617_the_guide_lists_quests_by_the_guide_order_of_the_fitting_giver_entry() {
+    let quests = "
+[[row]]
+id=1
+title='giver.quest1'
+[[row]]
+id=2
+title='giver.quest2'
+giver=[{template=7,guide_order=5}]
+[[row]]
+id=3
+title='giver.quest3'
+giver=[{template=7,list_order=20,guide_order=7},{template=7,list_order=10,guide_order=1},{template=7,nations=[2],list_order=0,guide_order=0}]
+[[row]]
+id=4
+title='giver.quest4'
+giver=[{template=7,nations=[2],guide_order=0}]
+[[row]]
+id=5
+title='giver.quest5'
+giver=[{template=7,classes=[101],guide_order=5}]";
+    let (front, _) = giver_guide(1, 101, 5, quests, &[1, 2, 3, 4, 5]);
+    let titles: Vec<_> = (0..5)
+        .map(|slot| text_control(&front, "helper", &format!("btn_title{slot}")))
+        .collect();
+    assert_eq!(titles, ["Quest 3", "Quest 2", "Quest 5", "Quest 1", "Quest 4"]);
+}
+
+/// NQP-048 (Q-2620): a quest whose fitting giver entry gives no `guide_order`, or that no entry fits, is listed by
+/// the quest's own `guide_order`; quests without either follow the others in the table's order. For a nation 1
+/// character of class 101: quest 3's only entry is for nation 2 (its 9 does not count), so its own 0 places it first;
+/// quest 2's entry gives 1; quest 4's fitting entry gives none, so its own 2; quest 1 has no giver and its own 3;
+/// quest 5 has neither.
+#[test]
+fn nqp_048_q2620_the_guide_falls_back_to_the_quests_own_guide_order() {
+    let quests = "
+[[row]]
+id=1
+title='giver.quest1'
+guide_order=3
+[[row]]
+id=2
+title='giver.quest2'
+guide_order=8
+giver=[{template=7,guide_order=1}]
+[[row]]
+id=3
+title='giver.quest3'
+guide_order=0
+giver=[{template=7,nations=[2],guide_order=9}]
+[[row]]
+id=4
+title='giver.quest4'
+guide_order=2
+giver=[{template=7,list_order=1}]
+[[row]]
+id=5
+title='giver.quest5'
+giver=[{template=7,classes=[101]}]";
+    let (front, _) = giver_guide(1, 101, 5, quests, &[1, 2, 3, 4, 5]);
+    let titles: Vec<_> = (0..5)
+        .map(|slot| text_control(&front, "helper", &format!("btn_title{slot}")))
+        .collect();
+    assert_eq!(titles, ["Quest 3", "Quest 2", "Quest 4", "Quest 1", "Quest 5"]);
+}
+
+/// NQP-048, NQS-040 (Q-2617, Q-2618, #251): a package whose giver entries carry none of the five fields lists its
+/// quests as before: in the table's order, each with the quest's own title and summary, and "See Map" opens the
+/// quest's own place, though an entry fits the character.
+#[test]
+fn nqp_048_q2618_giver_entries_without_the_fields_show_the_quests_own_values_in_the_tables_order() {
+    let quests = "
+[[row]]
+id=1
+title='giver.title'
+summary='giver.summary'
+location=1
+giver=[{template=7,nations=[1],list_order=4},{template=7,nations=[2]}]
+[[row]]
+id=2
+title='giver.quest2'
+giver=[{template=7}]
+[[row]]
+id=3
+title='giver.quest3'";
+    let (mut front, mut clock) = giver_guide(1, 101, 3, quests, &[1, 2, 3]);
+    let titles: Vec<_> = (0..3)
+        .map(|slot| text_control(&front, "helper", &format!("btn_title{slot}")))
+        .collect();
+    assert_eq!(titles, ["Own title", "Quest 2", "Quest 3"]);
+    assert_eq!(text_control(&front, "helper", "text_guide0"), "Own summary");
+    ui_click(&mut front, &mut clock, "helper", "btn_select_0");
+    assert!(visible(&front, "quest_map"));
+    assert_eq!(text_control(&front, "quest_map", "txt_map_desc"), "Own place");
+}
+
 /// NQP-048 (Q-2271): a helper layout with two pairs of page arrows, the guide's in its own group and a later group's
 /// pair after it. By LAY-030 the later pair wins an unqualified search, so the release names the guide's pair by path
 /// in `nqp.windows.helper.ids`; then the guide's own `btn_up` and `btn_down` turn its pages, and the later group's

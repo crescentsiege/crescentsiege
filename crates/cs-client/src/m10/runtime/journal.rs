@@ -247,10 +247,12 @@ impl FrontRuntime {
                         self.open_journal_viewer(id);
                         return;
                     }
+                    // Q-2618: the place of the giver entry that fits the player, else the quest's.
                     if self.nqp_clicked(frame, JOURNAL, &format!("btn_select_{slot}"))
-                        && let Some(location) = self.nqp_quest(id).and_then(|row| number(row.get("location")))
+                        && let Some(location) =
+                            self.nqp_quest(id).and_then(|row| self.nqp_quest_location(row))
                     {
-                        self.open_nqp_map(location as u32);
+                        self.open_nqp_map(location);
                         return;
                     }
                 }
@@ -390,7 +392,7 @@ impl FrontRuntime {
                 if heading.is_none() && !include_ungrouped {
                     return None;
                 }
-                let title = self.nqp_row_text(quest, "title");
+                let title = self.nqp_quest_text(quest, GiverValue::Title);
                 let suffix = self.nqp_status_suffix(Some(record.status)).unwrap_or_default();
                 let label = format!("{title}    {suffix}");
                 Some((heading, record.quest, label))
@@ -554,10 +556,12 @@ impl FrontRuntime {
         self.draw_nqp_guide();
     }
 
-    /// The quests the guide lists for level `level` (NQP-048).
+    /// The quests the guide lists for level `level` (NQP-048), by the `guide_order` of the giver entry that fits the
+    /// player, else the quest's own (Q-2620); quests without either follow the others in the table's order (Q-2617).
     fn nqp_guide_quests(&self, level: u16) -> Vec<u32> {
         let level = u64::from(level);
-        self.content
+        let mut quests: Vec<_> = self
+            .content
             .tables
             .get("quests")
             .into_iter()
@@ -575,10 +579,16 @@ impl FrontRuntime {
                     && level >= min
                     && (max == 0 || level <= max)
                     && self.nqp_may_start(row, true))
-                .then(|| number(row.get("id")).map(|id| id as u32))
+                .then(|| {
+                    let order = number(self.nqp_quest_value(row, GiverValue::GuideOrder));
+                    number(row.get("id")).map(|id| ((order.is_none(), order), id as u32))
+                })
                 .flatten()
             })
-            .collect()
+            .collect();
+        // A stable sort: equal orders, and the quests without one, keep the table's order.
+        quests.sort_by_key(|&(order, _)| order);
+        quests.into_iter().map(|(_, id)| id).collect()
     }
 
     fn draw_nqp_guide(&mut self) {
@@ -618,15 +628,16 @@ impl FrontRuntime {
                 .then(|| self.nqp.quests.guide.get(page * size + slot))
                 .flatten()
                 .and_then(|&id| self.nqp_quest(id));
+            // Q-2618: the title, summary and place of the giver entry that fits the player, else the quest's.
             let title = quest
-                .map(|row| self.nqp_row_text(row, "title"))
+                .map(|row| self.nqp_quest_text(row, GiverValue::Title))
                 .unwrap_or_default();
             let summary = quest
-                .map(|row| self.nqp_row_text(row, "summary"))
+                .map(|row| self.nqp_quest_text(row, GiverValue::Summary))
                 .unwrap_or_default();
             let map = quest
-                .and_then(|row| number(row.get("location")))
-                .is_some_and(|id| self.nqp_location(id as u32).is_some());
+                .and_then(|row| self.nqp_quest_location(row))
+                .is_some_and(|id| self.nqp_location(id).is_some());
             let level = quest
                 .and_then(|row| {
                     let level = number(row.get("level_min"))?;

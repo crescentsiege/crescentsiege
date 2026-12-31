@@ -397,9 +397,10 @@ impl FrontRuntime {
         self.update_quest_strip();
     }
 
+    /// The quest's title as the player sees it (NQP-048, Q-2618).
     pub(super) fn nqp_quest_title(&self, id: u32) -> String {
         self.nqp_quest(id)
-            .map(|quest| self.nqp_row_text(quest, "title"))
+            .map(|quest| self.nqp_quest_text(quest, GiverValue::Title))
             .unwrap_or_default()
     }
 
@@ -727,7 +728,7 @@ impl FrontRuntime {
         let status = record.map(|record| record.status);
         let mut text = String::new();
         if let Some(record) = record.filter(|record| tracked_status(record.status)) {
-            text = self.nqp_row_text(quest, "description");
+            text = self.nqp_quest_text(quest, GiverValue::Description);
             let rows = self.nqp_progress_rows(record);
             let kills = rows.iter().filter(|row| row.kill_name.is_some());
             let needs = rows
@@ -749,10 +750,7 @@ impl FrontRuntime {
                 _ => "text_offer",
             },
         ));
-        let portrait = number(row.get("portrait"))
-            .filter(|&id| id != 0)
-            .or_else(|| number(quest.get("portrait")))
-            .unwrap_or_default() as u32;
+        let portrait = self.nqp_quest_portrait(quest, row);
         self.draw_nqp_viewer(
             Some(DialogQuest {
                 quest: id,
@@ -821,7 +819,11 @@ impl FrontRuntime {
                     reward
                 })
                 .collect();
-            (self.nqp_row_text(quest, "title"), requirements, rewards)
+            (
+                self.nqp_quest_text(quest, GiverValue::Title),
+                requirements,
+                rewards,
+            )
         } else {
             (String::new(), Vec::new(), Vec::new())
         };
@@ -1590,13 +1592,74 @@ impl FrontRuntime {
                 return Some(template);
             }
             let player = player?;
-            if !matches_quest_filter(field(&giver, "classes"), u64::from(player.class), class_line)
-                || !matches_quest_filter(field(&giver, "nations"), u64::from(player.nation), None)
-            {
+            if !giver_fits(
+                &giver,
+                u64::from(player.class),
+                class_line,
+                u64::from(player.nation),
+            ) {
                 return None;
             }
             number(field(&giver, "template"))
         })
+    }
+
+    /// NQP-048 (Q-2617, Q-2618): the first `giver` entry of `quest` that fits the player, by NQS-040's filters (its
+    /// `nations`, and its `classes` naming the player's class or its `line` from [`Self::nqp_class_line`]), the
+    /// entries taken by `list_order` (an entry without one has the quest's own), ties in their order. `None` without
+    /// a player or a fitting entry. A bare template, the legacy schema's entry, fits anyone and gives no values.
+    fn nqp_fitting_giver<'a>(&self, quest: RowRef<'a>) -> Option<Value<'a>> {
+        let player = &self.player.as_ref()?.character.summary;
+        let class_line = self.nqp_class_line(player.class);
+        let own = number(quest.get("list_order")).unwrap_or_default();
+        list(quest, "giver")
+            .into_iter()
+            .filter(|giver| {
+                giver_fits(
+                    giver,
+                    u64::from(player.class),
+                    class_line,
+                    u64::from(player.nation),
+                )
+            })
+            .min_by_key(|giver| number(field(giver, "list_order")).unwrap_or(own))
+    }
+
+    /// NQP-048 (Q-2617, Q-2618, Q-2620): `which` value of `quest` the player sees: that of the giver entry that fits
+    /// them ([`Self::nqp_fitting_giver`]) where it gives one, else the quest's own. The guide, its order and map
+    /// button, the journal, the viewer, its portrait, the tracker and the notices read them here, so for one quest
+    /// each nation and class is shown its own text and portrait and sent to its own NPC.
+    pub(super) fn nqp_quest_value<'a>(&self, quest: RowRef<'a>, which: GiverValue) -> Option<Value<'a>> {
+        let name = which.column();
+        let given = |value: &Value<'_>| !matches!(value, Value::Null);
+        self.nqp_fitting_giver(quest)
+            .and_then(|giver| field(&giver, name))
+            .filter(given)
+            .or_else(|| quest.get(name))
+            .filter(given)
+    }
+
+    /// The journal viewer's portrait (specs/2E, NQS-042): the step's, else (0) the quest's as
+    /// [`Self::nqp_quest_value`] gives it, the fitting giver entry's where it gives one (Q-2620).
+    fn nqp_quest_portrait(&self, quest: RowRef<'_>, step: RowRef<'_>) -> u32 {
+        number(step.get("portrait"))
+            .filter(|&id| id != 0)
+            .or_else(|| number(self.nqp_quest_value(quest, GiverValue::Portrait)))
+            .and_then(|id| u32::try_from(id).ok())
+            .unwrap_or_default()
+    }
+
+    /// The text of [`Self::nqp_quest_value`], personalised; empty without one.
+    pub(super) fn nqp_quest_text(&self, quest: RowRef<'_>, which: GiverValue) -> String {
+        match self.nqp_quest_value(quest, which) {
+            Some(Value::Text(text)) => self.nqp_personal(text, &[]),
+            _ => String::new(),
+        }
+    }
+
+    /// The `quest_locations` row of [`Self::nqp_quest_value`]'s `location`.
+    pub(super) fn nqp_quest_location(&self, quest: RowRef<'_>) -> Option<u32> {
+        number(self.nqp_quest_value(quest, GiverValue::Location)).and_then(|id| u32::try_from(id).ok())
     }
 
     pub(super) fn nqp_quest_notices(&self) -> BTreeMap<String, Notice> {
@@ -1618,8 +1681,8 @@ impl FrontRuntime {
                         Notice {
                             style,
                             order,
-                            label: self.nqp_row_text(quest, "title"),
-                            body: self.nqp_row_text(quest, "summary"),
+                            label: self.nqp_quest_text(quest, GiverValue::Title),
+                            body: self.nqp_quest_text(quest, GiverValue::Summary),
                         },
                     )
                 })
@@ -1778,6 +1841,42 @@ impl FrontRuntime {
                     .is_some_and(|row| self.nqp_filters(row))
             })
     }
+}
+
+/// A value a quest's fitting giver entry gives in place of the quest's own (NQS-040, NQP-048, Q-2617, Q-2618,
+/// Q-2620).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GiverValue {
+    /// The guide's order.
+    GuideOrder,
+    Title,
+    Summary,
+    Description,
+    /// The `quest_locations` row "See Map" opens.
+    Location,
+    /// The quest portrait, under a step's own (NQS-042).
+    Portrait,
+}
+
+impl GiverValue {
+    fn column(self) -> &'static str {
+        match self {
+            Self::GuideOrder => "guide_order",
+            Self::Title => "title",
+            Self::Summary => "summary",
+            Self::Description => "description",
+            Self::Location => "location",
+            Self::Portrait => "portrait",
+        }
+    }
+}
+
+/// Whether a `giver` entry counts for a character of `class`, whose class line is `class_line`, and `nation`
+/// (NQS-040): its `classes` name the class or its line and its `nations` the nation, `[]` being anyone. A bare
+/// template, the legacy schema's entry, has no filters.
+fn giver_fits(giver: &Value<'_>, class: u64, class_line: Option<u64>, nation: u64) -> bool {
+    matches_quest_filter(field(giver, "classes"), class, class_line)
+        && matches_quest_filter(field(giver, "nations"), nation, None)
 }
 
 fn matches_quest_filter(values: Option<Value<'_>>, id: u64, class_line: Option<u64>) -> bool {
@@ -2695,6 +2794,58 @@ tags=[{{when='id = 2',tag=true,shade=true}}]
         assert_eq!(
             front.nqp.quests.markers,
             BTreeMap::from([(11, (generation, "quest_available"))])
+        );
+    }
+
+    /// specs/2E viewer, NQS-042 (Q-2620): the journal viewer's quest portrait is the step's, else that of the giver
+    /// entry, by `list_order`, that fits the player, else the quest's: for quest 1 nation 1 sees its entry's 31, nation
+    /// 2 (whose entry gives none) and nation 3 (no entry) the quest's 5; quest 2's step portrait 8 wins over the
+    /// entry's; quest 3's entries carry no portrait, as a source written before the field, and show the quest's 7.
+    #[test]
+    fn nqp_048_q2620_the_quest_portrait_follows_the_fitting_giver_entry() {
+        let (mut front, _) = super::super::helper_tests::front(
+            "",
+            "",
+            &[
+                (
+                    "quests",
+                    "[[row]]\nid=1\ntitle='fixture.title'\nportrait=5\n\
+                     giver=[{template=7,nations=[1],list_order=2,portrait=31},{template=7,nations=[2]},\
+                     {template=7,nations=[1],list_order=4,portrait=39}]\n\
+                     [[row]]\nid=2\ntitle='fixture.title'\nportrait=6\ngiver=[{template=7,portrait=32}]\n\
+                     [[row]]\nid=3\ntitle='fixture.title'\nportrait=7\ngiver=[{template=7,nations=[1]},{template=7}]",
+                ),
+                (
+                    "quest_steps",
+                    "[[row]]\nquest=1\nstep=1\nvariant=0\n[[row]]\nquest=2\nstep=1\nvariant=0\nportrait=8\n\
+                     [[row]]\nquest=3\nstep=1\nvariant=0",
+                ),
+            ],
+        );
+        let mut seen = Vec::new();
+        for nation in 1..=3 {
+            if let Some(player) = front.player.as_mut() {
+                player.character.summary.nation = nation;
+            }
+            for id in 1..=3 {
+                let quest = front.nqp_quest(id).unwrap();
+                let step = front.nqp_step(id, 1, 0).unwrap();
+                seen.push((nation, id, front.nqp_quest_portrait(quest, step)));
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                (1, 1, 31),
+                (1, 2, 8),
+                (1, 3, 7),
+                (2, 1, 5),
+                (2, 2, 8),
+                (2, 3, 7),
+                (3, 1, 5),
+                (3, 2, 8),
+                (3, 3, 7),
+            ]
         );
     }
 

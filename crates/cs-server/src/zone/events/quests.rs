@@ -16,7 +16,7 @@ use crate::{
     data::{
         NpcTalk,
         events::QuestFirst,
-        quests::{Auto, Quest, Step},
+        quests::{Auto, Step},
     },
     inventory::from_slots,
     zone::{
@@ -663,6 +663,8 @@ impl Zone {
             return;
         };
         let row = quest.step(step, variant);
+        // Q-2620: the texts and portrait of the giver entry that fits the character, else the quest's.
+        let shown = state::shown(data, &player.character, quest);
         let template = self.npcs.entities.get(&npc).map(|npc| npc.template);
         let config = &data.quests.config;
         let mut style = DialogStyle::Viewer;
@@ -716,9 +718,9 @@ impl Zone {
                 style,
                 window: None,
                 title: None,
-                text: dialogue_text(quest, text),
+                text: dialogue_text(shown, text),
                 args: Vec::new(),
-                portrait: portrait(quest, row),
+                portrait: portrait(shown, row),
                 choices,
                 quest: Some(DialogQuest {
                     quest: id,
@@ -819,6 +821,9 @@ impl Run<'_> {
                     return;
                 }
                 let row = quest.step(1, variant);
+                // NQS-051 (Q-2620): the summary, title and portrait of the first giver entry, by
+                // `list_order`, that fits the character where it gives them, else the quest's.
+                let shown = state::shown(data, &self.character, quest);
                 self.effects.push(Effect::Dialogue(
                     NpcDialog {
                         npc: None,
@@ -827,9 +832,9 @@ impl Run<'_> {
                         window: None,
                         title: None,
                         // NQS-051 (Q-1495): `offer_text`, else the summary, else the title.
-                        text: dialogue_text(quest, quest.offer.text.as_deref()),
+                        text: dialogue_text(shown, quest.offer.text.as_deref()),
                         args: Vec::new(),
-                        portrait: portrait(quest, row),
+                        portrait: portrait(shown, row),
                         choices: vec![
                             label(&data.quests.config.accept),
                             label(&data.quests.config.decline),
@@ -868,14 +873,16 @@ fn label(text: &str) -> DialogChoice {
     }
 }
 
-fn dialogue_text(quest: &Quest, text: Option<&str>) -> String {
-    text.or(quest.summary.as_deref())
-        .unwrap_or(&quest.title)
-        .to_owned()
+/// A quest dialogue's text (NQS-048, NQS-051, Q-1495): `text`, else the summary, else the title,
+/// both as `shown` gives them (Q-2620).
+fn dialogue_text(shown: state::Shown<'_>, text: Option<&str>) -> String {
+    text.or(shown.summary).unwrap_or(shown.title).to_owned()
 }
 
-fn portrait(quest: &Quest, step: Option<&Step>) -> u32 {
+/// A quest dialogue's portrait (NQS-042): the step's, else (0) the quest's as `shown` gives it, the
+/// fitting giver entry's where it gives one (Q-2620).
+fn portrait(shown: state::Shown<'_>, step: Option<&Step>) -> u32 {
     step.map(|row| row.portrait)
         .filter(|&portrait| portrait != 0)
-        .unwrap_or(quest.portrait)
+        .unwrap_or(shown.portrait)
 }

@@ -259,6 +259,17 @@ pub(super) async fn seed_player(
     class: u16,
     records: BTreeMap<u32, QuestRecord>,
 ) -> CharId {
+    seed_player_of(world, name, 1, class, records).await
+}
+
+/// As [`seed_player`], of `nation`.
+async fn seed_player_of(
+    world: &World,
+    name: &str,
+    nation: u8,
+    class: u16,
+    records: BTreeMap<u32, QuestRecord>,
+) -> CharId {
     let account = world.account(name, GmLevel::GameMaster).await;
     let id = world
         .storage()
@@ -267,7 +278,7 @@ pub(super) async fn seed_player(
             world: WORLD,
             slot: 0,
             name: name.to_owned(),
-            nation: 1,
+            nation,
             race: 1,
             class,
             appearance: vec![],
@@ -1357,6 +1368,191 @@ portrait=5
         assert_eq!((shown.quest.unwrap().quest, shown.portrait), (quest, portrait));
     }
     drop(bot);
+    world.end().await;
+}
+
+/// The login offer of each of `players` (name, nation, class) in a world of `quests`, each with
+/// one first step, as (name, quest, text, portrait).
+async fn login_offers(
+    quests: &str,
+    ids: &[u32],
+    players: &[(&'static str, u8, u16)],
+) -> Vec<(&'static str, u32, String, u32)> {
+    let steps: String = ids
+        .iter()
+        .map(|id| format!("[[row]]\nquest={id}\nstep=1\nvariant=0\n"))
+        .collect();
+    let world = quest_world(small_content("", "", quests, &steps)).await;
+    let mut offers = Vec::new();
+    for &(name, nation, class) in players {
+        let id = seed_player_of(&world, name, nation, class, BTreeMap::new()).await;
+        let (mut bot, _, _) = world.join(name, id).await;
+        let popup = dialog(&mut bot, None).await;
+        assert_eq!(popup.style, DialogStyle::Popup, "{name}");
+        offers.push((name, popup.quest.unwrap().quest, popup.text, popup.portrait));
+        drop(bot);
+    }
+    world.end().await;
+    offers
+}
+
+/// NQS-051 (Q-2620, engine#253): an automatic offer's summary and portrait are those of the first
+/// `giver` entry, by `list_order`, that fits the character, whatever its template, not the quest's
+/// (its first entry's): each nation, two classes of nation 1 and a class of line 1 (11) get their
+/// own entry's. Class 1's entry has no `list_order` and takes the quest's (20), so it comes before
+/// the nation-wide entry (30) listed first; class 2's entry is for another NPC (16). A nation that
+/// no entry fits gets the quest's own.
+#[tokio::test]
+async fn nqs_051_q_2620_an_automatic_offer_shows_the_fitting_giver_entrys_summary_and_portrait() {
+    let _timed = Timed::start("nqs_051_q_2620_offer");
+    let quests = "
+[[row]]
+id=130
+title='test.quest'
+summary='test.summary'
+portrait=5
+list_order=20
+auto_offer='popup'
+giver=[{template=4,nations=[1],list_order=30,summary='test.fallback',portrait=39},{template=4,nations=[1],classes=[1],summary='test.second',portrait=31},{template=16,nations=[1],classes=[2],list_order=10,summary='test.third',portrait=32},{template=4,nations=[2],list_order=10,summary='test.offer',portrait=33}]
+";
+    let offers = login_offers(
+        quests,
+        &[130],
+        &[
+            ("FirstClass", 1, 1),
+            ("SecondClass", 1, 2),
+            ("LineClass", 1, 11),
+            ("OtherNation", 2, 1),
+            ("NoEntry", 3, 1),
+        ],
+    )
+    .await;
+    assert_eq!(
+        offers,
+        [
+            ("FirstClass", 130, "test.second".to_owned(), 31),
+            ("SecondClass", 130, "test.third".to_owned(), 32),
+            ("LineClass", 130, "test.second".to_owned(), 31),
+            ("OtherNation", 130, "test.offer".to_owned(), 33),
+            ("NoEntry", 130, "test.summary".to_owned(), 5),
+        ]
+    );
+}
+
+/// NQS-051 (Q-1495, Q-2620): without `offer_text` or a summary the offer shows the title, the
+/// fitting entry's where it gives one; an entry's summary still comes before any title; each field
+/// the entry leaves out (here the portrait) is the quest's. A nation no entry fits gets the
+/// quest's title and portrait, and a step portrait still wins over the entry's (NQS-042).
+#[tokio::test]
+async fn nqs_051_q_2620_an_offer_without_a_summary_shows_the_fitting_entrys_title() {
+    let _timed = Timed::start("nqs_051_q_2620_title");
+    let quests = "
+[[row]]
+id=131
+title='test.quest'
+portrait=6
+auto_offer='popup'
+giver=[{template=4,nations=[1],title='test.second'},{template=4,nations=[2],title='test.third',summary='test.offer',portrait=34}]
+";
+    let offers = login_offers(
+        quests,
+        &[131],
+        &[("TitleOne", 1, 1), ("TitleTwo", 2, 1), ("TitleThree", 3, 1)],
+    )
+    .await;
+    assert_eq!(
+        offers,
+        [
+            ("TitleOne", 131, "test.second".to_owned(), 6),
+            ("TitleTwo", 131, "test.offer".to_owned(), 34),
+            ("TitleThree", 131, "test.quest".to_owned(), 6),
+        ]
+    );
+    let steps = "[[row]]\nquest=131\nstep=1\nvariant=0\nportrait=8";
+    let world = quest_world(small_content("", "", quests, steps)).await;
+    let id = seed_player_of(&world, "Stepped", 2, 1, BTreeMap::new()).await;
+    let (mut bot, _, _) = world.join("Stepped", id).await;
+    let popup = dialog(&mut bot, None).await;
+    assert_eq!((popup.text.as_str(), popup.portrait), ("test.offer", 8));
+    drop(bot);
+    world.end().await;
+}
+
+/// NQS-051, NQS-040 (Q-2620): giver entries without the new fields, a source written before them,
+/// leave the offer as it was: the quest's summary and portrait for each nation, though an entry
+/// fits each.
+#[tokio::test]
+async fn nqs_051_q_2620_giver_entries_without_the_fields_offer_the_quests_own() {
+    let _timed = Timed::start("nqs_051_q_2620_legacy");
+    let quests = "
+[[row]]
+id=132
+title='test.quest'
+summary='test.summary'
+portrait=7
+auto_offer='popup'
+giver=[{template=4,nations=[1],list_order=1},{template=16,nations=[2]}]
+";
+    let offers = login_offers(quests, &[132], &[("PlainOne", 1, 1), ("PlainTwo", 2, 2)]).await;
+    assert_eq!(
+        offers,
+        [
+            ("PlainOne", 132, "test.summary".to_owned(), 7),
+            ("PlainTwo", 132, "test.summary".to_owned(), 7),
+        ]
+    );
+}
+
+/// NQS-048 (Q-2620): a quest chosen at an NPC, whose step has no `text_offer` and no portrait,
+/// shows the summary and portrait of the giver entry that fits the character, else the quest's.
+#[tokio::test]
+async fn nqs_048_q_2620_a_quest_dialogue_at_an_npc_follows_the_fitting_giver_entry() {
+    let _timed = Timed::start("nqs_048_q_2620");
+    let quests = "
+[[row]]
+id=133
+title='test.quest'
+summary='test.summary'
+portrait=5
+giver=[{template=4,nations=[1],summary='test.second',portrait=31},{template=4,nations=[2],summary='test.third'},{template=4,nations=[3]}]
+";
+    let steps = "[[row]]\nquest=133\nstep=1\nvariant=0";
+    let world = quest_world(small_content("", "", quests, steps)).await;
+    for (name, nation, text, portrait) in [
+        ("AskOne", 1, "test.second", 31),
+        ("AskTwo", 2, "test.third", 5),
+        ("AskThree", 3, "test.summary", 5),
+    ] {
+        let id = seed_player_of(&world, name, nation, 1, BTreeMap::new()).await;
+        let (mut bot, _, entry) = world.join(name, id).await;
+        let npc = entry.npcs().find(|npc| npc.template == 4).unwrap().id;
+        // The list, or with its one quest the dialogue at once (NQS-005).
+        bot.interact(npc).unwrap();
+        let first = recv(&mut bot, |message| match message {
+            ServerMessage::NpcQuestList(_) => Some(None),
+            ServerMessage::NpcDialog(dialogue) => Some(Some(dialogue)),
+            _ => None,
+        })
+        .await;
+        let shown = match first {
+            Some(dialogue) => dialogue,
+            None => {
+                bot.npc_quest_choose(NpcQuestChoose { npc, quest: 133 }).unwrap();
+                dialog(&mut bot, None).await
+            }
+        };
+        assert_eq!(
+            (
+                shown.style,
+                shown.quest.unwrap().quest,
+                shown.text.as_str(),
+                shown.portrait
+            ),
+            (DialogStyle::Viewer, 133, text, portrait),
+            "{name}"
+        );
+        drop(bot);
+    }
     world.end().await;
 }
 

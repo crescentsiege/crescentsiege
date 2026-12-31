@@ -1317,6 +1317,64 @@ fn t_mch_08_submenus_back_refusal_and_granted_shop() {
     assert_eq!(value(&front, "item_info", "string_1"), "Grant Timed (2)");
 }
 
+// IWN-051 (Q-2624): a shop's goods are no instances yet: with or without the shop's grant, the tooltip's `{durability}`
+// is the item's combined `durability_max` (10). The grant row names the state, which a good without a grant lacks, so
+// there it adds no line rather than a placeholder's name; no line holds a `{`.
+#[test]
+fn iwn_051_q2624_shop_goods_show_their_maximum_as_current_durability() {
+    for (grant, expected) in [
+        (None, ["Fixture wares", "Current Durability : 10", ""]),
+        (
+            Some(ShopGrant {
+                state: 1,
+                lifetime: 121,
+            }),
+            ["Fixture wares", "Current Durability : 10", "Grant Timed (2)"],
+        ),
+    ] {
+        let script = on(
+            WorldScript::new(OWN),
+            ClientMessage::Emote { action: 17 },
+            vec![ServerMessage::ShopOpen {
+                npc: 51,
+                shop: 2,
+                currency: 0,
+                tax_percent: 0,
+                // The entry as the wire gives it, with no limit on the goods.
+                entries: vec![
+                    toml::from_str::<ShopEntry>("item = 100\npage = 0\nplace = 0\nprice = 25").unwrap(),
+                ],
+                grant,
+                pages: 1,
+                page_size: 1,
+            }],
+        );
+        let mut source = source(false);
+        let grant_row = "{when='ctx = shop_buy',text='Grant";
+        assert!(ITEMS.contains(grant_row));
+        source.insert(
+            "profile/ui/items.toml",
+            ITEMS.replace(
+                grant_row,
+                &format!(
+                    "{{when='ctx = shop_buy',text='Current Durability : {{durability}}'}},\n    {grant_row}"
+                ),
+            ),
+        );
+        let (mut front, mut clock, _recording) = start_with_source(script, &source);
+        send_signal(&mut front, &mut clock, 17);
+        let case = format!("grant {}", grant.is_some());
+        assert!(shown(&front, "shop"), "{case}");
+        hover(&mut front, &mut clock, "shop", "shop0");
+        assert!(shown(&front, "item_info"), "{case}");
+        let lines: Vec<String> = (0..5)
+            .map(|index| value(&front, "item_info", &format!("string_{index}")))
+            .collect();
+        assert_eq!(lines[..3], expected, "{case}");
+        assert!(lines.iter().all(|line| !line.contains('{')), "{case}: {lines:?}");
+    }
+}
+
 // T-IWN-08, IWN-062 (Q-2284): the mall shows the shop layout without a shop ID, so of three `iwn.shop.titles` rows (a
 // range, an empty `shops`, none) only the third's control shows.
 #[test]

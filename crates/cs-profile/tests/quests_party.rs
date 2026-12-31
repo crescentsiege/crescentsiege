@@ -342,3 +342,159 @@ fn nqs_005_q2200_q2201_giver_entries_take_an_optional_list_order_and_text() {
     let error = format!("{error:?}");
     assert!(error.contains("list_order"), "{error}");
 }
+
+/// NQP-048, NQS-040 (Q-2617, Q-2618): a giver entry may carry its own `guide_order`, `title`, `summary`, `description`
+/// and `location`, as the complete profile's `quests` rows do; an entry without them holds nulls, so a source written
+/// before them compiles unchanged. Each field takes only its own type, and an error names the field.
+#[test]
+fn nqp_048_q2617_q2618_giver_entries_take_an_optional_guide_order_text_and_location() {
+    use cs_formats::table::{NoResolver, Value, compile_with_schema};
+
+    let tables = engine::engine_tables().unwrap();
+    let compile = |input: &str| {
+        compile_with_schema(
+            tables.get("quests").unwrap(),
+            "quests.toml",
+            input.as_bytes(),
+            &NoResolver,
+            &Default::default(),
+        )
+    };
+    let profile = Profile::defaults(&engine::profile_schema().unwrap(), &tables);
+    // Each giver entry of quest 1 as its fields' names and values, in their debug form.
+    let entries = |input: &str| -> Vec<Vec<(String, String)>> {
+        let compiled = compile(input).unwrap();
+        let table = profile.tables().open("quests", &compiled.bytes).unwrap();
+        let row = table.get(1u32).unwrap();
+        match row.get("giver") {
+            Some(Value::List(givers)) => givers
+                .iter()
+                .map(|entry| {
+                    entry
+                        .record_fields()
+                        .into_iter()
+                        .flatten()
+                        .map(|(name, value)| (name.to_owned(), format!("{value:?}")))
+                        .collect()
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let value = |entry: Option<&Vec<(String, String)>>, name: &str| {
+        entry
+            .into_iter()
+            .flatten()
+            .find_map(|(key, found)| (key == name).then(|| found.clone()))
+    };
+    let fields = ["guide_order", "title", "summary", "description", "location"];
+    let fixture = entries(include_str!("fixtures/complete-profile/tables/quests.toml"));
+    assert_eq!(fixture.len(), 2);
+    let expected = [
+        format!("{:?}", Value::UInt(0)),
+        format!("{:?}", Value::Text("fixture.quest_first")),
+        format!("{:?}", Value::Text("fixture.quest_first_summary")),
+        format!("{:?}", Value::Text("fixture.quest_first_text")),
+        format!("{:?}", Value::UInt(1)),
+    ];
+    for (name, expected) in fields.iter().zip(&expected) {
+        assert_eq!(value(fixture.first(), name).as_ref(), Some(expected), "{name}");
+    }
+    let null = format!("{:?}", Value::Null);
+    assert_eq!(
+        value(fixture.get(1), "guide_order"),
+        Some(format!("{:?}", Value::UInt(1)))
+    );
+    for name in fields.iter().skip(1) {
+        assert_eq!(value(fixture.get(1), name).as_ref(), Some(&null), "{name}");
+    }
+    // A source without the fields compiles; every one is null.
+    let before = entries("[[row]]\nid=1\ntitle='test.title'\ngiver=[{template=7,list_order=3}]");
+    for name in fields {
+        assert_eq!(value(before.first(), name).as_ref(), Some(&null), "{name}");
+    }
+    for (entry, name) in [
+        ("guide_order=-1", "guide_order"),
+        ("guide_order=4294967296", "guide_order"),
+        ("title=5", "title"),
+        ("summary=5", "summary"),
+        ("description=5", "description"),
+        ("location='place'", "location"),
+    ] {
+        let error = compile(&format!(
+            "[[row]]\nid=1\ntitle='test.title'\ngiver=[{{template=7,{entry}}}]"
+        ))
+        .err();
+        assert!(error.is_some(), "{entry} is refused");
+        let error = format!("{error:?}");
+        assert!(error.contains(name), "{entry}: {error}");
+    }
+}
+
+/// NQS-040, NQS-051, NQP-048 (Q-2620): a giver entry may carry its own `portrait` and a quest its own `guide_order`,
+/// as the complete profile's `quests` row does (portrait 3 on the first entry, guide order 2 on the quest); an entry
+/// or a quest without them holds null, so a source written before them compiles unchanged. Each takes only a u32, and
+/// an error names the field.
+#[test]
+fn nqs_040_q2620_giver_entries_take_an_optional_portrait_and_quests_a_guide_order() {
+    use cs_formats::table::{NoResolver, Value, compile_with_schema};
+
+    let tables = engine::engine_tables().unwrap();
+    let compile = |input: &str| {
+        compile_with_schema(
+            tables.get("quests").unwrap(),
+            "quests.toml",
+            input.as_bytes(),
+            &NoResolver,
+            &Default::default(),
+        )
+    };
+    let profile = Profile::defaults(&engine::profile_schema().unwrap(), &tables);
+    // Quest 1's `guide_order` and each of its giver entries' `portrait`, in their debug form.
+    let read = |input: &str| -> (String, Vec<String>) {
+        let compiled = compile(input).unwrap();
+        let table = profile.tables().open("quests", &compiled.bytes).unwrap();
+        let row = table.get(1u32).unwrap();
+        let order = format!("{:?}", row.get("guide_order"));
+        let portraits = match row.get("giver") {
+            Some(Value::List(givers)) => givers
+                .iter()
+                .map(|entry| {
+                    let portrait = entry
+                        .record_fields()
+                        .into_iter()
+                        .flatten()
+                        .find_map(|(name, value)| (name == "portrait").then_some(value));
+                    format!("{portrait:?}")
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (order, portraits)
+    };
+    let some = |value: Value<'static>| format!("{:?}", Some(value));
+    let (order, portraits) = read(include_str!("fixtures/complete-profile/tables/quests.toml"));
+    assert_eq!(order, some(Value::UInt(2)));
+    assert_eq!(portraits, [some(Value::UInt(3)), some(Value::Null)]);
+    // A source without the fields compiles; both are null.
+    let (order, portraits) = read("[[row]]\nid=1\ntitle='test.title'\ngiver=[{template=7,list_order=3}]");
+    assert_eq!(order, some(Value::Null));
+    assert_eq!(portraits, [some(Value::Null)]);
+    let (order, portraits) =
+        read("[[row]]\nid=1\ntitle='test.title'\nguide_order=0\ngiver=[{template=7,portrait=4294967295}]");
+    assert_eq!(order, some(Value::UInt(0)));
+    assert_eq!(portraits, [some(Value::UInt(4_294_967_295))]);
+    for (row, name) in [
+        ("giver=[{template=7,portrait=-1}]", "portrait"),
+        ("giver=[{template=7,portrait=4294967296}]", "portrait"),
+        ("giver=[{template=7,portrait='face'}]", "portrait"),
+        ("guide_order=-1", "guide_order"),
+        ("guide_order=4294967296", "guide_order"),
+        ("guide_order='first'", "guide_order"),
+    ] {
+        let error = compile(&format!("[[row]]\nid=1\ntitle='test.title'\n{row}")).err();
+        assert!(error.is_some(), "{row} is refused");
+        let error = format!("{error:?}");
+        assert!(error.contains(name), "{row}: {error}");
+    }
+}

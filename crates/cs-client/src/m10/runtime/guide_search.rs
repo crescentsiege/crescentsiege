@@ -206,7 +206,7 @@ impl FrontRuntime {
             GuideMode::Name => {
                 let index = self.nqp.quests.guide.iter().position(|&id| {
                     self.nqp_quest(id)
-                        .is_some_and(|quest| self.nqp_row_text(quest, "title") == text)
+                        .is_some_and(|quest| self.nqp_quest_text(quest, GiverValue::Title) == text)
                 });
                 // None leaves the page.
                 if let Some(index) = index {
@@ -248,8 +248,10 @@ impl FrontRuntime {
                 headings.sort();
                 headings.into_iter().map(|(_, _, title)| title).collect()
             }
-            // Titles in the guide's order.
-            GuideMode::Name => rows.map(|quest| self.nqp_row_text(quest, "title")).collect(),
+            // Titles in the guide's order, as the player sees them (Q-2618).
+            GuideMode::Name => rows
+                .map(|quest| self.nqp_quest_text(quest, GiverValue::Title))
+                .collect(),
         };
         let needle = fold_case(text);
         let mut seen = BTreeSet::new();

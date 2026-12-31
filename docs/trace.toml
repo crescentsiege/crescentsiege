@@ -14499,8 +14499,34 @@ tested = [
 
 [id."IWN-051"]
 file = "2C-item-windows.md"
-implemented = ["crates/cs-client/src/items/tooltip.rs::item", "crates/cs-client/src/items/tooltip.rs::tooltip_extra", "crates/cs-client/src/items/status/runtime.rs::refresh_item_info", "crates/cs-profile/src/engine/items_ui/rows.rs", "crates/cs-client/src/items/tooltip.rs::sell_price", "crates/cs-client/src/items/tooltip/source.rs::carried_item"]
-tested = ["cs-client::items::tooltip::tests::t_iwn_06_extra_uses_instance_identity_language_and_tail_order", "cs-client::items::tooltip::tests::t_iwn_06_scripted_tooltip_extra_fills_rule_rows_by_part", "cs-client::items::tooltip::tests::iwn_051_line_breaks_in_a_row_start_new_lines", "cs-client::items::tooltip::tests::iwn_053_description_lines_are_centred_in_a_box_sized_by_the_longest_line", "cs-client::items::tooltip::tests::t_iwn_06_sell_and_repair_tooltips_quote_the_shared_price_rules", "cs-client::items::tooltip::tests::ixc_049_q2019_seal_rows_go_at_the_extras_row_and_progress_takes_a_width"]
+implemented = [
+    "crates/cs-client/src/items/tooltip.rs::item",
+    "crates/cs-client/src/items/tooltip.rs::tooltip_extra",
+    "crates/cs-client/src/items/status/runtime.rs::refresh_item_info",
+    "crates/cs-profile/src/engine/items_ui/rows.rs",
+    "crates/cs-client/src/items/tooltip.rs::sell_price",
+    "crates/cs-client/src/items/tooltip/source.rs::carried_item",
+    "crates/cs-client/src/items/tooltip.rs::durability", # Q-2624: a listed item's durability is its combined maximum
+    "crates/cs-client/src/items/tooltip.rs::instance_value", # Q-2624: placeholders and conditions read it
+    "crates/cs-client/src/items/tooltip.rs::item_rule_value", # Q-2624: the rule's item has it
+    "crates/cs-client/src/items/tooltip.rs::sectioned", # Q-2624: the header's bar is full
+    "crates/cs-client/src/items/tooltip.rs::compose", # Q-2624: a row naming an absent value adds no line
+    "crates/cs-client/src/items/tooltip/source.rs::listing", # Q-2624: shop goods and loot are listed
+    "crates/cs-client/src/items/tooltip/source.rs::hover_on_page", # Q-2624: a granted good is listed too
+]
+tested = [
+    "cs-client::items::tooltip::tests::t_iwn_06_extra_uses_instance_identity_language_and_tail_order",
+    "cs-client::items::tooltip::tests::t_iwn_06_scripted_tooltip_extra_fills_rule_rows_by_part",
+    "cs-client::items::tooltip::tests::iwn_051_line_breaks_in_a_row_start_new_lines",
+    "cs-client::items::tooltip::tests::iwn_053_description_lines_are_centred_in_a_box_sized_by_the_longest_line",
+    "cs-client::items::tooltip::tests::t_iwn_06_sell_and_repair_tooltips_quote_the_shared_price_rules",
+    "cs-client::items::tooltip::tests::ixc_049_q2019_seal_rows_go_at_the_extras_row_and_progress_takes_a_width",
+    "cs-client::items::tooltip::tests::iwn_051_q2624_shop_goods_with_or_without_a_grant_show_their_maximum_durability", # Q-2624: shop goods, with and without a grant
+    "cs-client::items::tooltip::tests::iwn_051_q2624_a_loot_item_shows_its_maximum_durability", # Q-2624: a loot item
+    "cs-client::items::tooltip::tests::iwn_051_q2624_a_mall_offer_shows_its_maximum_durability", # Q-2624: a mall offer
+    "cs-client::items::tooltip::tests::iwn_051_q2624_a_row_naming_an_absent_value_adds_no_line", # Q-2624: no placeholder name reaches the screen
+    "cs-client/tests/world_session/item_windows/merchants.rs::iwn_051_q2624_shop_goods_show_their_maximum_as_current_durability", # Q-2624: a live shop's goods, with and without a grant
+]
 
 [id."IWN-052"]
 file = "2C-item-windows.md"
@@ -16234,6 +16260,8 @@ tested = [
 file = "2E-npc-quest-party.md"
 implemented = [
     "crates/cs-client/src/m10/runtime/quests.rs::draw_nqp_viewer", # Q-1939: dialogue_close shows Close on a one-choice dialogue; group_middle shown when a group is used
+    "crates/cs-client/src/m10/runtime/quests.rs::draw_journal_viewer", # Q-2618: the viewer's title and description are the fitting giver entry's, else the quest's
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_quest_portrait", # Q-2620: the step portrait, else the fitting giver entry's, else the quest's
     "crates/cs-profile/src/engine/c6_client/profile/quests_party.rs", # Q-1939: nqp.viewer.dialogue_close
 ]
 tested = [
@@ -16245,6 +16273,7 @@ tested = [
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_05_viewer_and_reward_icons_draw_over_frames",
     "cs-client/tests/world_session/m10.rs::t_nqp_05_viewer_pick_uses_the_index_in_the_reward_table",
     "cs-client::front::nqp_runtime::quests::tests::itm_002a_quest_viewer_shows_variant_needs_and_rewards", # Q-2198: variant needs, kills and rewards
+    "cs-client::front::nqp_runtime::quests::tests::nqp_048_q2620_the_quest_portrait_follows_the_fitting_giver_entry", # Q-2620: the step's, else the fitting entry's, else the quest's
 ]
 
 [id."NQP-044A"]
@@ -16297,6 +16326,7 @@ implemented = [
     "crates/cs-profile/src/engine/ui_bindings/foundation.rs",
     "crates/cs-client/src/m10/runtime/quests.rs::nqp_class_line", # #241: the class's line from `classes` wherever the content holds it
     "crates/cs-client/src/front/roles.rs::held_table", # #241: a creation table is read from the profile when `content.tables` lacks it
+    "crates/cs-client/src/m10/runtime/quests.rs::giver_fits", # Q-2618: the markers' giver entries fit by the same filter as the guide's
 ]
 tested = [
     "cs-client::front::nqp_runtime::quests::tests::t_nqp_06_available_markers_respect_zero_experience_level",
@@ -16315,6 +16345,13 @@ implemented = [
     "crates/cs-profile/src/engine/ui_bindings/foundation.rs",
     "crates/cs-client/src/m10/runtime/guide_search.rs", # Q-2501
     "crates/cs-client/src/m10/runtime/guide_search.rs::sync_nqp_guide_hint", # Q-2525: the entry's hint
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_fitting_giver", # Q-2617, Q-2618: the first giver entry, by list_order, that fits the player
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_quest_value", # Q-2618: that entry's guide_order, title, summary, description and location, else the quest's; Q-2620: the quest's own guide_order too
+    "crates/cs-client/src/m10/runtime/journal.rs::nqp_guide_quests", # Q-2617: by that entry's guide_order, else the quest's (Q-2620), quests without either after the others in the table's order
+    "crates/cs-client/src/m10/runtime/journal.rs::draw_nqp_guide", # Q-2618: the entry's title, summary and map button
+    "crates/cs-client/src/m10/runtime/journal.rs::nqp_journal_input", # Q-2618: "See Map" opens the entry's location
+    "crates/cs-client/src/m10/runtime/guide_search.rs::nqp_guide_match_texts", # Q-2618: the titles `name` mode matches
+    "crates/cs-profile/src/engine/c6/quests.toml", # Q-2617, Q-2618: the giver entries' five fields; Q-2620: the quest's guide_order
 ]
 # Q-2501: the guide's optional search modes (`level`, `place`, `name`), the list of matches while typing and the
 # page entry `edit_page`; without those controls the guide searches by level as before.
@@ -16347,6 +16384,12 @@ tested = [
     "cs-profile::engine::ui_bindings::tests::nqp_048_q2525_the_guide_hint_is_an_optional_text", # Q-2525: optional binding
     "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2525_the_hint_shows_while_the_entry_is_empty_in_its_mode_s_string", # Q-2525: shown while empty, the mode's string
     "cs-client/tests/world_session/m10/quest_search.rs::nqp_048_q2525_a_mode_without_its_string_keeps_the_layout_text", # Q-2525: the layout's text
+    "cs-client/tests/world_session/m10/audit.rs::nqp_048_q2618_each_nation_and_class_sees_the_title_summary_and_place_of_its_giver_entry", # Q-2618: each nation and class line sees its entry's title, summary and place
+    "cs-client/tests/world_session/m10/audit.rs::nqp_048_q2617_the_guide_lists_quests_by_the_guide_order_of_the_fitting_giver_entry", # Q-2617: the order by the fitting entry's guide_order, quests without one after
+    "cs-client/tests/world_session/m10/audit.rs::nqp_048_q2618_giver_entries_without_the_fields_show_the_quests_own_values_in_the_tables_order", # Q-2617, Q-2618: entries without the fields: the quest's own values in the table's order
+    "cs-profile/tests/quests_party.rs::nqp_048_q2617_q2618_giver_entries_take_an_optional_guide_order_text_and_location", # Q-2617, Q-2618: the five fields load, nullable, each of its own type
+    "cs-client/tests/world_session/m10/audit.rs::nqp_048_q2620_the_guide_falls_back_to_the_quests_own_guide_order", # Q-2620: no fitting entry, or one without guide_order: the quest's own
+    "cs-profile/tests/quests_party.rs::nqs_040_q2620_giver_entries_take_an_optional_portrait_and_quests_a_guide_order", # Q-2620: the quest's guide_order loads, nullable
 ]
 
 
@@ -16354,6 +16397,7 @@ tested = [
 file = "2E-npc-quest-party.md"
 implemented = [
     "crates/cs-client/src/m10/runtime/journal.rs::draw_nqp_tracker",
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_quest_title", # Q-2618: the tracker's title is the fitting giver entry's, else the quest's
     "crates/cs-client/src/m10/runtime/journal.rs::toggle_nqp_track",
     "crates/cs-client/src/m10/runtime/journal.rs::restore_replay_tracker",
     "crates/cs-client/src/m10/runtime/quests.rs::refresh_nqp_records",
@@ -16400,7 +16444,11 @@ tested = [
 [id."NQP-050"]
 file = "2E-npc-quest-party.md"
 # Q-1775: `nqp.notice.style` defaults to the index of "quest" in `wkc.strip.styles` (0 without one); an explicit value wins.
-implemented = ["crates/cs-client/src/m10/runtime/quests.rs::nqp_quest_notices", "crates/cs-client/src/m10/scenes/event_strip.rs::observe_nqp_notice_strip", "crates/cs-client/src/m10/runtime/quests.rs::nqp_notice_style"]
+implemented = [
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_quest_notices", # Q-2618: the notice's title and summary are the fitting giver entry's, else the quest's
+    "crates/cs-client/src/m10/scenes/event_strip.rs::observe_nqp_notice_strip",
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_notice_style",
+]
 tested = ["cs-client/tests/world_session/m10/scenes.rs::t_wkc_06_strip_order_panel_fold_join_and_quest_ownership", "cs-client::front::nqp_runtime::quests::tests::q_1775_quest_strip_style_defaults_to_the_quest_entry_of_the_strip_styles"]
 
 [id."NQP-051"]
@@ -23292,8 +23340,26 @@ tested = ["cs-pack/tests/cli/server_data.rs::t_nqs_03_build_refuses_invalid_even
 
 [id."NQS-040"]
 file = "48-npc-quest-party-server.md"
-implemented = ["crates/cs-profile/src/engine/c6/quests.toml", "crates/cs-server/src/data/quests.rs", "crates/cs-server/src/zone/events/quests/state.rs::start_variant"]
-tested = ["cs-server::t_nqs_07_specialty_party_counters_and_atomic_hand_in", "cs-server::t_nqs_08_repeat_reset_cooldown_abandon_and_automatic_offers", "cs-server::t_nqs_01_terminal_quest_routing_and_list_limit", "cs-server::nqs_040_giver_filters_list_order_and_terminal_dialogues", "cs-server::nqs_005_a_promoted_class_sees_its_line_filtered_quests", "cs-server::zone::events::quests::state::checks::nqs_040_each_filter_misses_only_when_its_list_leaves_the_character_out"]
+implemented = [
+    "crates/cs-profile/src/engine/c6/quests.toml", # Q-2617, Q-2618: giver entries gain guide_order, title, summary, description and location; Q-2620: and portrait, and the quest a guide_order
+    "crates/cs-server/src/data/quests.rs",
+    "crates/cs-server/src/data/quests.rs::load", # Q-2620: a giver entry's title, summary and portrait
+    "crates/cs-server/src/zone/events/quests/state.rs::start_variant",
+    "crates/cs-server/src/zone/events/quests/state.rs::character_giver", # Q-2620: the first entry, by list_order, that counts for the character (Q-1142)
+    "crates/cs-client/src/m10/runtime/quests.rs::giver_fits", # Q-2618: a giver entry counts for the player by its nations and classes, a class's line included
+]
+tested = [
+    "cs-server::t_nqs_07_specialty_party_counters_and_atomic_hand_in",
+    "cs-server::t_nqs_08_repeat_reset_cooldown_abandon_and_automatic_offers",
+    "cs-server::t_nqs_01_terminal_quest_routing_and_list_limit",
+    "cs-server::nqs_040_giver_filters_list_order_and_terminal_dialogues",
+    "cs-server::nqs_005_a_promoted_class_sees_its_line_filtered_quests",
+    "cs-server::zone::events::quests::state::checks::nqs_040_each_filter_misses_only_when_its_list_leaves_the_character_out",
+    "cs-profile/tests/quests_party.rs::nqp_048_q2617_q2618_giver_entries_take_an_optional_guide_order_text_and_location", # Q-2617, Q-2618: the five giver fields, nullable, each of its own type
+    "cs-client/tests/world_session/m10/audit.rs::nqp_048_q2618_each_nation_and_class_sees_the_title_summary_and_place_of_its_giver_entry", # Q-2618: the fitting entry by nation and class line, with classes from the package
+    "cs-profile/tests/quests_party.rs::nqs_040_q2620_giver_entries_take_an_optional_portrait_and_quests_a_guide_order", # Q-2620: the entry's portrait and the quest's guide_order, nullable u32s
+    "cs-server::zone::events::quests::state::checks::nqs_051_q_2620_the_fitting_giver_entry_gives_the_title_summary_and_portrait", # Q-2620: the entry by list_order, nation and class, field by field
+]
 
 [id."NQS-041"]
 file = "48-npc-quest-party-server.md"
@@ -23341,8 +23407,18 @@ tested = ["cs-server::t_nqs_07_specialty_party_counters_and_atomic_hand_in", "cs
 file = "48-npc-quest-party-server.md"
 # Q-1946: an offer at an NPC labels its start choice `quests.label_npc_accept` when set and adds a decline choice
 # labelled `quests.label_npc_decline`, closing the dialogue, when that is set; NQS-051's automatic offer keeps its labels.
-implemented = ["crates/cs-server/src/zone/events/quests.rs::show_quest", "crates/cs-server/src/zone/events/quests.rs::quest_answer", "crates/cs-server/src/zone/events/quests.rs::show_quest_offer", "crates/cs-server/src/data/quests.rs::load", "crates/cs-profile/src/engine/c6/profile.rs"]
-tested = ["cs-server::t_nqs_01_terminal_quest_routing_and_list_limit", "cs-server::t_nqs_07_specialty_party_counters_and_atomic_hand_in", "cs-server::t_nqs_08_repeat_reset_cooldown_abandon_and_automatic_offers", "cs-server::nqs_046_047_048_052_requirements_hand_in_and_quest_dialogues", "cs-server/tests/unit_server/quests.rs::q1946_npc_offer_labels_give_a_start_and_a_closing_decline_choice", "cs-server/tests/unit_server/quests.rs::q1946_without_npc_offer_labels_the_npc_offer_has_one_accept_choice", "cs-profile/tests/quests_party.rs::q1946_npc_offer_labels_are_nullable_string_ids", "cs-server::nqs_048_a_quest_dialogue_shows_the_step_portrait_else_the_quest_portrait"]
+# Q-2620: the summary and title a dialogue falls back to, and the quest portrait under the step's, are those of the
+# first giver entry, by list_order, that fits the character where it gives them, else the quest's (as NQS-051).
+implemented = [
+    "crates/cs-server/src/zone/events/quests.rs::show_quest",
+    "crates/cs-server/src/zone/events/quests.rs::quest_answer",
+    "crates/cs-server/src/zone/events/quests.rs::show_quest_offer", # Q-2620: the fitting entry's summary, title and portrait
+    "crates/cs-server/src/zone/events/quests.rs::dialogue_text", # Q-2620
+    "crates/cs-server/src/zone/events/quests.rs::portrait", # Q-2620
+    "crates/cs-server/src/data/quests.rs::load",
+    "crates/cs-profile/src/engine/c6/profile.rs",
+]
+tested = ["cs-server::t_nqs_01_terminal_quest_routing_and_list_limit", "cs-server::t_nqs_07_specialty_party_counters_and_atomic_hand_in", "cs-server::t_nqs_08_repeat_reset_cooldown_abandon_and_automatic_offers", "cs-server::nqs_046_047_048_052_requirements_hand_in_and_quest_dialogues", "cs-server/tests/unit_server/quests.rs::q1946_npc_offer_labels_give_a_start_and_a_closing_decline_choice", "cs-server/tests/unit_server/quests.rs::q1946_without_npc_offer_labels_the_npc_offer_has_one_accept_choice", "cs-profile/tests/quests_party.rs::q1946_npc_offer_labels_are_nullable_string_ids", "cs-server::nqs_048_a_quest_dialogue_shows_the_step_portrait_else_the_quest_portrait", "cs-server/tests/unit_server/quests.rs::nqs_048_q_2620_a_quest_dialogue_at_an_npc_follows_the_fitting_giver_entry"]
 
 [id."NQS-049"]
 file = "48-npc-quest-party-server.md"
@@ -23356,8 +23432,17 @@ tested = ["cs-server::t_nqs_08_repeat_reset_cooldown_abandon_and_automatic_offer
 
 [id."NQS-051"]
 file = "48-npc-quest-party-server.md"
-implemented = ["crates/cs-server/src/zone/events/quests.rs::automatic_quest", "crates/cs-server/src/zone/events/mod.rs::event_login", "crates/cs-server/src/zone/events/mod.rs::event_levels"]
-tested = ["cs-server::t_nqs_08_repeat_reset_cooldown_abandon_and_automatic_offers", "cs-server/tests/zone/quests.rs::t_nqs_08_q_1495_offer_without_offer_text_shows_summary_else_title", "cs-server::nqs_041_050_051_hooks_abandon_and_automatic_offers", "cs-server::nqs_051_offer_requires_gates_other_offers_and_a_trade_holds_them_back", "cs-server::nqs_051_offer_below_skips_quests_too_far_below_the_level", "cs-server/tests/unit_server/quest_runs.rs::nqs_051_a_quest_set_without_offer_requires_makes_no_offer", "cs-server/tests/unit_server/event_runs.rs::nqs_051_experience_offers_follow_offer_on_experience", "cs-server/tests/unit_server/event_runs.rs::nqs_051_a_level_up_offers_even_when_per_level_experience_falls"]
+# Q-2620: the popup's summary, title and portrait are those of the first giver entry, by list_order, that fits the
+# character where it gives them, else the quest's; a step portrait still comes first (NQS-042).
+implemented = [
+    "crates/cs-server/src/zone/events/quests.rs::automatic_quest",
+    "crates/cs-server/src/zone/events/mod.rs::event_login",
+    "crates/cs-server/src/zone/events/mod.rs::event_levels",
+    "crates/cs-server/src/zone/events/quests.rs::automatic_offer", # Q-2620
+    "crates/cs-server/src/zone/events/quests/state.rs::shown", # Q-2620: the fitting entry's title, summary and portrait, else the quest's
+    "crates/cs-server/src/zone/events/quests/state.rs::character_giver", # Q-2620
+]
+tested = ["cs-server::t_nqs_08_repeat_reset_cooldown_abandon_and_automatic_offers", "cs-server/tests/zone/quests.rs::t_nqs_08_q_1495_offer_without_offer_text_shows_summary_else_title", "cs-server::nqs_041_050_051_hooks_abandon_and_automatic_offers", "cs-server::nqs_051_offer_requires_gates_other_offers_and_a_trade_holds_them_back", "cs-server::nqs_051_offer_below_skips_quests_too_far_below_the_level", "cs-server/tests/unit_server/quest_runs.rs::nqs_051_a_quest_set_without_offer_requires_makes_no_offer", "cs-server/tests/unit_server/event_runs.rs::nqs_051_experience_offers_follow_offer_on_experience", "cs-server/tests/unit_server/event_runs.rs::nqs_051_a_level_up_offers_even_when_per_level_experience_falls", "cs-server/tests/unit_server/quests.rs::nqs_051_q_2620_an_automatic_offer_shows_the_fitting_giver_entrys_summary_and_portrait", "cs-server/tests/unit_server/quests.rs::nqs_051_q_2620_an_offer_without_a_summary_shows_the_fitting_entrys_title", "cs-server/tests/unit_server/quests.rs::nqs_051_q_2620_giver_entries_without_the_fields_offer_the_quests_own", "cs-server::zone::events::quests::state::checks::nqs_051_q_2620_the_fitting_giver_entry_gives_the_title_summary_and_portrait"]
 
 [id."NQS-052"]
 file = "48-npc-quest-party-server.md"

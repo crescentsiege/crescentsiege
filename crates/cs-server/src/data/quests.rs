@@ -175,6 +175,12 @@ pub(crate) struct Giver {
     /// The entry's own `text` (Q-2201): the line above this NPC's quest list when the entry is the
     /// one NQS-005 picks; `None` leaves it to the next listed quest or the template's `quest_text`.
     pub text: Option<String>,
+    /// The entry's own `title`, `summary` and `portrait` (NQS-051, Q-2620): those an automatic offer
+    /// or a quest dialogue shows a character whom this entry is the first, by `list_order`, to fit;
+    /// `None` leaves the quest's.
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub portrait: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -429,10 +435,10 @@ impl Giver {
                 ..Filters::default()
             },
             list_order: unsigned(field(&value, "list_order")),
-            text: match field(&value, "text") {
-                Some(Value::Text(text) | Value::Str(text)) => Some((*text).to_owned()),
-                _ => None,
-            },
+            text: field_text(&value, "text"),
+            title: field_text(&value, "title"),
+            summary: field_text(&value, "summary"),
+            portrait: unsigned(field(&value, "portrait")),
         })
     }
 }
@@ -524,6 +530,14 @@ fn records<'a>(row: &RowRef<'a>, name: &str) -> impl Iterator<Item = Value<'a>> 
 fn unsigned<T: TryFrom<u64>>(value: Option<&Value<'_>>) -> Option<T> {
     match value? {
         Value::UInt(value) => (*value).try_into().ok(),
+        _ => None,
+    }
+}
+
+/// The text of the record field `name`; `None` when it is null or absent (a legacy entry).
+fn field_text(record: &Value<'_>, name: &str) -> Option<String> {
+    match field(record, name) {
+        Some(Value::Text(text) | Value::Str(text)) => Some((*text).to_owned()),
         _ => None,
     }
 }

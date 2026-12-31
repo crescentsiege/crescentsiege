@@ -16,14 +16,14 @@ workspace = true
 gpu = []
 
 [dependencies]
-cs-audio = { path = "../cs-audio", version = "0.1.0" }
+cs-audio = { path = "../cs-audio" }
 cs-formats.workspace = true
 cs-pack-core.workspace = true
 cs-platform.workspace = true
 cs-profile.workspace = true
-cs-render = { path = "../cs-render", version = "0.1.0" }
-cs-script = { path = "../cs-script", version = "0.1.0" }
-cs-world = { path = "../cs-world", version = "0.1.0" }
+cs-render = { path = "../cs-render" }
+cs-script = { path = "../cs-script" }
+cs-world = { path = "../cs-world" }
 glam = "0.34.3"
 png = "0.18.1"
 self_cell = "1.3.0"
@@ -35,8 +35,8 @@ tracing.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
-cs-pack = { path = "../cs-pack", version = "0.1.0" }
-cs-testdata = { path = "../cs-testdata", version = "0.1.0" }
+cs-pack = { path = "../cs-pack" }
+cs-testdata = { path = "../cs-testdata" }
 semver.workspace = true
 tempfile.workspace = true
 time.workspace = true

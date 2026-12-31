@@ -102,6 +102,9 @@ pub(crate) struct Item<'a> {
     pub view: Option<ItemView<'a>>,
     pub instance: Option<&'a ItemInst>,
     pub count: Option<u64>,
+    /// IWN-051 (Q-2624): an item that is no instance yet (a shop's goods, with or without the shop's grant, an item in
+    /// the loot window, a mall offer), whose `durability` is its combined `durability_max`.
+    pub listed: bool,
 }
 
 impl Item<'_> {
@@ -110,6 +113,16 @@ impl Item<'_> {
             .and_then(|item| item.get("durability_max"))
             .and_then(|value| value.as_u32())
             .unwrap_or(0)
+    }
+
+    /// IWN-051 (Q-2624): `durability` in placeholders, conditions, rules and the header's bar: an instance's own, and for
+    /// a listed item its combined `durability_max` (a granted good's instance holds no durability of its own). None
+    /// where neither is known.
+    pub(super) fn durability(self) -> Option<u32> {
+        if self.listed {
+            return self.view?.get("durability_max")?.as_u32();
+        }
+        Some(self.instance?.durability)
     }
 
     fn price(self) -> u64 {
@@ -329,6 +342,10 @@ fn item_rule_value(item: Item<'_>, player: &PlayerValues<'_>) -> RuleValue {
     if let Some(count) = item.count.and_then(|count| i64::try_from(count).ok()) {
         fields.push(("count", RuleValue::Int(count)));
     }
+    // IWN-051 (Q-2624): a listed item's `durability` is its combined `durability_max`.
+    if let Some(durability) = item.durability() {
+        fields.push(("durability", RuleValue::Int(durability.into())));
+    }
     if let Some(instance) = item.instance {
         let props = instance.props.iter().filter_map(|prop| {
             let row = player.table("item_props")?.get(u32::from(prop.id))?;
@@ -338,7 +355,6 @@ fn item_rule_value(item: Item<'_>, player: &PlayerValues<'_>) -> RuleValue {
             Some((key, RuleValue::Int(prop.value.into())))
         });
         fields.extend([
-            ("durability", RuleValue::Int(instance.durability.into())),
             ("state", RuleValue::Int(instance.state.into())),
             ("props", RuleValue::map(props)),
         ]);
@@ -869,6 +885,8 @@ impl Tooltip {
                 .map(|(_, item)| source::Hovered::new(Kind::View, data.item(item)));
             let merchant = merchant.map(|(_, entry)| {
                 let mut hovered = Hovered::new(entry.kind, data.item(&entry.item));
+                // IWN-051 (Q-2624): a mall offer is no instance yet.
+                hovered.item.listed = entry.kind == Kind::Mall;
                 hovered.fields = entry.fields.clone();
                 hovered.fields.expires_minutes = (entry.lifetime != 0).then_some(entry.lifetime / 60);
                 hovered
@@ -1140,9 +1158,7 @@ impl ItemContext<'_> {
     fn instance_value(&self, field: &str) -> Option<Value<'_>> {
         match field {
             "count" => Some(Value::Int(i128::from(self.item.count?))),
-            "durability" if self.kind != Kind::View => {
-                Some(Value::Int(i128::from(self.item.instance?.durability)))
-            }
+            "durability" if self.kind != Kind::View => Some(Value::Int(i128::from(self.item.durability()?))),
             "state" => Some(Value::Int(i128::from(self.item.instance?.state))),
             "expires_in" => Some(Value::Int(i128::from(
                 self.window
@@ -1579,7 +1595,8 @@ impl Composer<'_, '_> {
         lines.sort_by_key(|(_, meta)| meta.section);
         let durability = composed.header.get(HeaderField::Durability).and_then(|_| {
             let max = hover.item.max_durability();
-            let current = hover.item.instance.map_or(max, |item| item.durability);
+            // IWN-051 (Q-2624): a listed item's bar is full.
+            let current = hover.item.durability().unwrap_or(max);
             (max > 0).then_some((current, max))
         });
         Sectioned {
@@ -1760,9 +1777,16 @@ impl Composer<'_, '_> {
                         if self.template_suppressed(id, ctx) {
                             return None;
                         }
-                        let text = self
-                            .strings
-                            .id(id, |name| line.args.get(name).map(RuleArgument::value));
+                        let mut absent = false;
+                        let text = self.strings.id(id, |name| {
+                            let value = line.args.get(name).map(RuleArgument::value);
+                            absent |= value.is_none();
+                            value
+                        });
+                        // IWN-051 (Q-2624): a line whose text names a value that is absent is not added.
+                        if absent {
+                            return None;
+                        }
                         Some(Line {
                             text,
                             colour: line.colour,
@@ -1781,7 +1805,7 @@ impl Composer<'_, '_> {
             if self.template_suppressed(&row.text, ctx) {
                 continue;
             }
-            let text = self.strings.row(&row.text, |field| {
+            let argument = |field: &str| {
                 if let Some(record) = seal {
                     match field {
                         "sealed_name" => return Some(Argument::Text(&record.name)),
@@ -1793,7 +1817,19 @@ impl Composer<'_, '_> {
                     }
                 }
                 item_text.argument(ctx, field)
+            };
+            let mut absent = false;
+            let text = self.strings.row(&row.text, |field| {
+                let value = argument(field);
+                absent |= value.is_none();
+                value
             });
+            // IWN-051 (Q-2624): a placeholder's name never reaches the screen: a row whose text names a value that is
+            // absent adds no line (nor header text), as for a price (Q-2593). A value shown blank on purpose
+            // (`Argument::Blank`) is not absent, and a row with empty text names none, so it still adds a blank line.
+            if absent {
+                continue;
+            }
             let colour = row_colour(row, applies);
             if let Some(field) = to {
                 header.add(field, &text, colour);

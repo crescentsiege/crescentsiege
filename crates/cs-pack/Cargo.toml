@@ -24,7 +24,7 @@ cs-pack-core.workspace = true
 cs-platform = { path = "../cs-platform", default-features = false }
 cs-profile.workspace = true
 cs-script = { path = "../cs-script" }
-cs-server-data = { path = "../cs-server-data", version = "0.1.0" }
+cs-server-data = { path = "../cs-server-data" }
 cs-world = { path = "../cs-world" }
 glam = "0.34.3"
 globset.workspace = true

@@ -4,6 +4,20 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- The `quests` table's `giver` entries gain `portrait` (u32, nullable), and the table gains `guide_order` (u32,
+  nullable, after `abandon`) (NQS-040, NQS-051, NQP-048, Q-2620). An automatic offer's summary, title and portrait,
+  and those of a quest dialogue at an NPC, are those of the first giver entry, by `list_order`, that fits the
+  character where it gives them, else the quest's own; the client's quest portrait follows that entry the same way,
+  and its guide lists a quest whose fitting entry gives no `guide_order` (or that no entry fits) by the quest's own
+  `guide_order`. A source without the fields compiles and behaves as before. The table's compiled schema, and so its
+  bytes, change; a profile that restates the `quests` schema may add the fields (TBL-011).
+- The `quests` table's `giver` entries gain `guide_order` (u32, nullable), `title`, `summary` and `description`
+  (string IDs, nullable) and `location` (a `quest_locations` row, nullable) (NQS-040, NQP-048, Q-2617, Q-2618). The
+  client's guide lists a quest by the `guide_order` of its first giver entry, by `list_order`, that fits the player,
+  quests without one after the others in the table's order; that entry's title, summary, description and location,
+  where it gives them, are the ones that player sees, else the quest's own. A source without the fields compiles and
+  behaves as before. The table's compiled schema, and so its bytes, change; a profile that restates the `quests`
+  schema may add the fields (TBL-011).
 - `equipment_slots` gains the column `companions` (list of up to 8 records `{ part_slot string (max 32 bytes),
   offset u32 1 to 100,000 }`, default `[]`): further parts a worn costume brings, each the part of the item at the worn
   item's base + `offset` (ITM-030, ITM-090, Q-2609). Checks (ITM-031): only on `costume` rows, each naming a part slot of

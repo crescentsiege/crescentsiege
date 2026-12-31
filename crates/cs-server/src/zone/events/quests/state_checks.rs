@@ -7,8 +7,8 @@ use cs_proto::{QuestCode, QuestUpdateReason, ServerMessage};
 use cs_storage::{CharId, Character, CharacterState, ItemInstance, ItemPlace, QuestRecord, QuestStatus};
 
 use super::{
-    Misses, can_repeat, giver_list_text, inventory_readiness, kill_progress, misses, start_variant,
-    terminal_step,
+    Misses, Shown, can_repeat, character_giver, giver_list_text, inventory_readiness, kill_progress, misses,
+    shown, start_variant, terminal_step,
 };
 use crate::data::ServerData;
 use crate::data::quests::{Auto, Config, Filters, Giver, Kill, Need, Offer, Quest, Repeat, Scripts, Step};
@@ -370,6 +370,9 @@ fn giver(template: u32, nations: Vec<u8>, text: Option<&str>) -> Giver {
         },
         list_order: None,
         text: text.map(str::to_owned),
+        title: None,
+        summary: None,
+        portrait: None,
     }
 }
 
@@ -446,5 +449,126 @@ fn nqs_040_each_filter_misses_only_when_its_list_leaves_the_character_out() {
         (filters(vec![], vec![], vec![2]), miss(false, false, true)),
     ] {
         assert_eq!(misses(&data, &character, &given), expected, "{given:?}");
+    }
+}
+
+/// A giver entry of `template` for `nations` and `classes` with its own `list_order`, `title`,
+/// `summary` and `portrait` (Q-2620).
+fn offering(
+    template: u32,
+    nations: Vec<u8>,
+    classes: Vec<u16>,
+    list_order: Option<u32>,
+    texts: (Option<&str>, Option<&str>, Option<u32>),
+) -> Giver {
+    let (title, summary, portrait) = texts;
+    Giver {
+        template,
+        filters: Filters {
+            classes,
+            nations,
+            ..Filters::default()
+        },
+        list_order,
+        text: None,
+        title: title.map(str::to_owned),
+        summary: summary.map(str::to_owned),
+        portrait,
+    }
+}
+
+/// NQS-051, NQS-048 (Q-2620): a quest's title, summary and portrait for a character are those of
+/// its first giver entry, by `list_order` (an entry without one has the quest's own, 20 here; ties
+/// in their order), that fits the character's nation and class, whatever the entry's template;
+/// each field the entry does not give, and every field when no entry fits, is the quest's own.
+#[test]
+fn nqs_051_q_2620_the_fitting_giver_entry_gives_the_title_summary_and_portrait() {
+    let data = ServerData::default();
+    let mut quest = quest(Repeat::Once, true, 1, 0);
+    quest.list_order = 20;
+    quest.summary = Some("test.own_summary".into());
+    quest.portrait = 5;
+    quest.givers = vec![
+        // Fits nation 1 of any class but comes late by `list_order`.
+        offering(
+            900,
+            vec![1],
+            Vec::new(),
+            Some(30),
+            (Some("test.late"), Some("test.late"), Some(39)),
+        ),
+        // Class 2 of nation 1.
+        offering(
+            901,
+            vec![1],
+            vec![2],
+            Some(10),
+            (None, Some("test.second_summary"), Some(32)),
+        ),
+        // Class 1 of nation 1, without a `list_order` (the quest's 20).
+        offering(
+            902,
+            vec![1],
+            vec![1],
+            None,
+            (Some("test.first_title"), None, Some(31)),
+        ),
+        // Nation 2: the first two tie at 10, so the first of them counts.
+        offering(
+            903,
+            vec![2],
+            Vec::new(),
+            Some(10),
+            (Some("test.other_title"), Some("test.other_summary"), None),
+        ),
+        offering(
+            904,
+            vec![2],
+            Vec::new(),
+            Some(10),
+            (Some("test.tie"), Some("test.tie"), Some(49)),
+        ),
+    ];
+    let mut who = character(10, 0);
+    let mut seen = |nation: u8, class: u16| {
+        who.nation = nation;
+        who.class = class;
+        (
+            character_giver(&data, &who, &quest).map(|giver| giver.template),
+            shown(&data, &who, &quest),
+        )
+    };
+    let own = |title, summary, portrait| Shown {
+        title,
+        summary,
+        portrait,
+    };
+    assert_eq!(
+        seen(1, 1),
+        (Some(902), own("test.first_title", Some("test.own_summary"), 31))
+    );
+    assert_eq!(
+        seen(1, 2),
+        (Some(901), own("test.quest", Some("test.second_summary"), 32))
+    );
+    assert_eq!(seen(1, 3), (Some(900), own("test.late", Some("test.late"), 39)));
+    assert_eq!(
+        seen(2, 1),
+        (Some(903), own("test.other_title", Some("test.other_summary"), 5))
+    );
+    // No entry fits nation 3: the quest's own.
+    assert_eq!(seen(3, 1), (None, own("test.quest", Some("test.own_summary"), 5)));
+    // Entries without the fields (a source written before them): the quest's own, as before.
+    for giver in &mut quest.givers {
+        (giver.title, giver.summary, giver.portrait) = (None, None, None);
+    }
+    for (nation, class) in [(1, 1), (1, 2), (2, 1), (3, 1)] {
+        let mut who = character(10, 0);
+        (who.nation, who.class) = (nation, class);
+        assert_eq!(
+            shown(&data, &who, &quest),
+            own("test.quest", Some("test.own_summary"), 5),
+            "{nation} {class}"
+        );
     }
 }

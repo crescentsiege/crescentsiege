@@ -148,6 +148,9 @@ impl Sources {
                                 .map(|entry| {
                                     (
                                         (entry.page, entry.place),
+                                        // IWN-051 (Q-2624): a granted good is no instance yet; its tooltip
+                                        // reads the combined `durability_max` as `durability` (`Item::listed`),
+                                        // which only the item tables give, not this 0.
                                         ItemInst {
                                             item: entry.item,
                                             count: 1,
@@ -232,15 +235,18 @@ impl<'a> Data<'a> {
             view: self.view(instance.item),
             instance: Some(instance),
             count: Some(instance.count.into()),
+            listed: false,
         }
     }
 
+    /// An item that is no instance yet: a shop's goods or an item in the loot window (IWN-051, Q-2624).
     pub(super) fn listing(self, number: u32, count: Option<u64>) -> Item<'a> {
         Item {
             number,
             view: self.view(number),
             instance: None,
             count,
+            listed: true,
         }
     }
 
@@ -375,7 +381,11 @@ impl<'a> View<'a> {
         }
         if !self.sources.inventory_received {
             for worn in fallback {
-                let item = self.data.listing(worn.item, None);
+                // A worn item is an instance whose durability is not known yet, not a listed one.
+                let item = Item {
+                    listed: false,
+                    ..self.data.listing(worn.item, None)
+                };
                 if let (Some(key), Some(_)) = (self.data.slot_key(worn.slot), item.view) {
                     equipment.entry(key).or_insert(item);
                 }
@@ -507,9 +517,13 @@ impl<'a> View<'a> {
                     .entries
                     .iter()
                     .find(|entry| entry.page == page && u16::from(entry.place) == index)?;
+                // IWN-051 (Q-2624): a shop's goods are listed, with or without the shop's grant.
                 let item = shop.granted.get(&(entry.page, entry.place)).map_or_else(
                     || self.data.listing(entry.item, Some(1)),
-                    |inst| self.data.item(inst),
+                    |inst| Item {
+                        listed: true,
+                        ..self.data.item(inst)
+                    },
                 );
                 let mut hovered = Hovered::new(Kind::ShopBuy, item);
                 hovered.fields = WindowFields {

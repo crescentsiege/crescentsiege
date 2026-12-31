@@ -18,14 +18,14 @@ gpu = []
 
 [dependencies]
 cs-engine = { path = "../cs-engine" }
-cs-pack = { path = "../cs-pack", version = "0.1.0" }
+cs-pack = { path = "../cs-pack" }
 cs-pack-core.workspace = true
 cs-formats.workspace = true
-cs-audio = { path = "../cs-audio", version = "0.1.0" }
+cs-audio = { path = "../cs-audio" }
 cs-profile.workspace = true
 cs-ui = { path = "../cs-ui" }
-cs-render = { path = "../cs-render", version = "0.1.0" }
-cs-world = { path = "../cs-world", version = "0.1.0" }
+cs-render = { path = "../cs-render" }
+cs-world = { path = "../cs-world" }
 cs-platform.workspace = true
 bcdec_rs = "0.2.1"
 csv.workspace = true
@@ -42,7 +42,7 @@ wgpu.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-cs-testdata = { path = "../cs-testdata", version = "0.1.0" }
+cs-testdata = { path = "../cs-testdata" }
 base64.workspace = true
 semver.workspace = true
 tempfile.workspace = true

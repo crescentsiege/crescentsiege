@@ -520,8 +520,18 @@ impl Driver {
         self.frame();
     }
 
+    /// Presses and releases the left button on the centre of `path`, which must be on the screen (the create
+    /// window covers the viewport): a point a player cannot reach is a mistake in the test (UIS-020, Q-2594).
     fn click(&mut self, path: &str) {
         let position = self.centre(path);
+        let screen = self.tree().node(self.tree().root().unwrap()).unwrap().rect;
+        assert!(
+            f64::from(screen[0]) <= position.x
+                && position.x < f64::from(screen[2])
+                && f64::from(screen[1]) <= position.y
+                && position.y < f64::from(screen[3]),
+            "{path}'s centre {position:?} is off the screen {screen:?}: wait for the window to settle"
+        );
         for state in [ButtonState::Pressed, ButtonState::Released] {
             self.front.queue_input(InputEvent::MouseButton {
                 button: MouseButton::Left,
@@ -1482,6 +1492,10 @@ fn gst_010_q2158_create_opens_the_layout_of_the_players_nation() {
                 .is_none(),
             "nation {nation}"
         );
+        // The race buttons slide in when create opens (about 45 frames): click where a player can, once they rest.
+        for _ in 0..90 {
+            driver.frame();
+        }
         driver.click(&own);
         assert!(driver.checked(&own), "nation {nation}");
     }
@@ -2290,7 +2304,9 @@ fn gst_114a_the_create_screen_is_centred_with_no_slide_and_draws_its_model_after
 fn gst_114a_the_overlay_form_has_no_preview_area_and_slides_in() {
     let mut driver = Driver::new("", "ok", 30.0);
     driver.act(ScreenAction::SelectCreate);
-    driver.click("races/species_7");
+    // Two frames into the slide-in; the race buttons are still off the screen, so nothing is clicked here.
+    driver.frame();
+    driver.frame();
     assert!(!driver.front.create_screen_open());
     assert!(driver.front.create_screen_preview().is_none());
     assert_eq!(preview_quad(&driver.drawn()), None);

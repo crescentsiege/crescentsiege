@@ -196,6 +196,44 @@ pub(super) fn giver_list_order(
         .unwrap_or(quest.list_order)
 }
 
+/// The first `giver` entry of `quest` that counts for `character` (Q-1142), whatever its template,
+/// the entries taken by `list_order` (an entry without one has the quest's own), ties in their
+/// order (NQS-051, as NQP-048; Q-2620). `None` when no entry fits.
+pub(super) fn character_giver<'a>(
+    data: &ServerData,
+    character: &Character,
+    quest: &'a Quest,
+) -> Option<&'a Giver> {
+    quest
+        .givers
+        .iter()
+        .filter(|giver| giver_entry_fits(data, character, giver))
+        .min_by_key(|giver| giver.list_order.unwrap_or(quest.list_order))
+}
+
+/// A quest's title, summary and portrait as one character is shown them (NQS-048, NQS-051).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Shown<'a> {
+    pub title: &'a str,
+    pub summary: Option<&'a str>,
+    pub portrait: u32,
+}
+
+/// NQS-051 (Q-2620): `quest`'s title, summary and portrait for `character`: each that of
+/// [`character_giver`]'s entry where it gives one, else the quest's own, field by field.
+pub(super) fn shown<'a>(data: &ServerData, character: &Character, quest: &'a Quest) -> Shown<'a> {
+    let giver = character_giver(data, character, quest);
+    Shown {
+        title: giver
+            .and_then(|giver| giver.title.as_deref())
+            .unwrap_or(&quest.title),
+        summary: giver
+            .and_then(|giver| giver.summary.as_deref())
+            .or(quest.summary.as_deref()),
+        portrait: giver.and_then(|giver| giver.portrait).unwrap_or(quest.portrait),
+    }
+}
+
 /// True when the `giver` entry `giver` counts for `character`: its classes and nations fit (Q-1142).
 pub(super) fn giver_entry_fits(data: &ServerData, character: &Character, giver: &Giver) -> bool {
     filters(data, character, &giver.filters).is_ok()

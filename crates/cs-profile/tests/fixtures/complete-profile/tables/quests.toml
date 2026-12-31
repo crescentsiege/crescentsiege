@@ -1,0 +1,12 @@
+[[row]]
+id = 1
+title = "fixture.quest"
+summary = "fixture.quest_summary"
+description = "fixture.quest_text"
+heading = 1
+location = 1
+guide_order = 2
+giver = [
+    { template = 7, nations = [1], list_order = 10, guide_order = 0, title = "fixture.quest_first", summary = "fixture.quest_first_summary", description = "fixture.quest_first_text", location = 1, portrait = 3, text = "fixture.quest_talk" },
+    { template = 7, nations = [2], classes = [1], list_order = 11, guide_order = 1 },
+]

@@ -28,5 +28,5 @@ wgpu.workspace = true
 
 [dev-dependencies]
 cs-pack-core.workspace = true
-cs-testdata = { path = "../cs-testdata", version = "0.1.0" }
+cs-testdata = { path = "../cs-testdata" }
 tempfile.workspace = true

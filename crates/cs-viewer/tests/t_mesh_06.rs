@@ -66,33 +66,15 @@ fn gpu_test(name: &str, body: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// The formats every reader admits, from the one shared table (ARCH-012): the same range the programs resolve with,
+/// so a format bump cannot leave this test behind.
 fn supported() -> SupportedFormats {
-    let mut supported = SupportedFormats::new();
-    for kind in [
-        AssetKind::Table,
-        AssetKind::Strings,
-        AssetKind::Font,
-        AssetKind::Texture,
-        AssetKind::Skeleton,
-        AssetKind::Animation,
-        AssetKind::Character,
-        AssetKind::Terrain,
-        AssetKind::Zone,
-        AssetKind::Environment,
-        AssetKind::Effect,
-        AssetKind::Layout,
-        AssetKind::Sound,
-        AssetKind::Music,
-        AssetKind::Profile,
-        AssetKind::Script,
-        AssetKind::Raw,
-    ] {
-        supported.support(kind, 1..=1);
-    }
-    supported.support(AssetKind::Mesh, 1..=cs_formats::mesh::FORMAT_VERSION);
-    supported.support(AssetKind::Part, 1..=cs_formats::character::part::FORMAT_VERSION);
-    supported.support(AssetKind::Plug, 2..=plug::FORMAT_VERSION);
-    supported
+    SupportedFormats::from_admitted(
+        cs_formats::admitted::ADMITTED
+            .iter()
+            .map(|entry| (entry.kind, entry.oldest, entry.current)),
+    )
+    .unwrap()
 }
 
 /// Builds a development folder with `cs-pack`, mesh rules and quantisation included.

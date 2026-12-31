@@ -14,7 +14,7 @@ use cs_ui::{placement::UiScale, text::TextEngine};
 use crate::{
     front::messages::CharacterState,
     items::{inventory::Inventory, loot::Loot},
-    session::messages::{ItemSlot, ServerMessage},
+    session::messages::{ItemSlot, LootEntry, ServerMessage, ShopEntry, ShopGrant},
 };
 
 use super::*;
@@ -1050,9 +1050,11 @@ fn iwn_101_40_line_tooltip_rebuild() {
 
 #[test]
 fn character_seal_tooltip_rows_use_the_bound_character_and_replace_level_rows() {
+    // The items table has no `level`, and a row naming an absent value adds no line (IWN-051, Q-2624), so the
+    // ordinary row carries its level as escaped text, which IXC-049's replace still finds.
     let mut fixture = Fixture::with_seal_rows(
         r#"[tooltip]
-lines=[{text='{name}'},{text='Ordinary level {level}'}]"#,
+lines=[{text='{name}'},{text='Ordinary level {{level}}'}]"#,
         Some(
             r#"
 [ixc.seal]
@@ -1138,9 +1140,11 @@ rows=[{when='sealed_level >= 12',text='{sealed_name} {sealed_level} {sealed_prog
 
 #[test]
 fn ixc_049_seal_rows_follow_the_own_rows_without_replace_and_need_a_record() {
+    // The items table has no `level`, and a row naming an absent value adds no line (IWN-051, Q-2624), so the
+    // ordinary row carries its level as escaped text, which IXC-049's replace still finds.
     let mut fixture = Fixture::with_seal_rows(
         r#"[tooltip]
-lines=[{text='{name}'},{text='Ordinary level {level}'}]"#,
+lines=[{text='{name}'},{text='Ordinary level {{level}}'}]"#,
         Some(
             r#"
 [ixc.seal.tooltip]
@@ -1206,9 +1210,11 @@ rows=[{text='{sealed_name} {sealed_level}'},{text='At {sealed_progress}'}]
 // Without a record the marker still adds nothing.
 #[test]
 fn ixc_049_q2019_seal_rows_go_at_the_extras_row_and_progress_takes_a_width() {
+    // The items table has no `level`, and a row naming an absent value adds no line (IWN-051, Q-2624), so the
+    // ordinary row carries its level as escaped text, which IXC-049's replace still finds.
     let mut fixture = Fixture::with_seal_rows(
         r#"[tooltip]
-lines=[{text='{name}'},{extras=true},{text='Ordinary level {level}'}]"#,
+lines=[{text='{name}'},{extras=true},{text='Ordinary level {{level}}'}]"#,
         Some(
             r#"
 [ixc.seal]
@@ -1343,6 +1349,7 @@ fn t_fam_02_fam_011_familiar_items_with_a_record_get_the_tooltip_rows() {
             view: data.view(inst.item),
             instance: Some(inst),
             count: None,
+            listed: false,
         };
         let Some(record) = familiar_record(item, records) else {
             return Vec::new();
@@ -1407,6 +1414,7 @@ fn t_fam_02_fam_011_familiar_items_with_a_record_get_the_tooltip_rows() {
             view: data.view(inst.item),
             instance: Some(inst),
             count: None,
+            listed: false,
         };
         let Some(record) = familiar_record(item, records) else {
             return Vec::new();
@@ -4328,5 +4336,403 @@ width = { narrow = 100, wide = 160, chars = 20 }
             ("Price", WHITE, Align::Centre, 1),
             ("Last", 0xff07_0809, Align::Right, 2)
         ]
+    );
+}
+
+// IWN-051 (Q-2624): the listed-durability profile: a placeholder, a condition, a row naming a value that is absent and a
+// header row, with sections so that one profile serves the plain lines and the sectioned header.
+const LISTED: &str = r#"
+[iwn]
+area_kinds = [{kind='shop_cells', role='shop'}, {kind='loot_cells', role='loot'}]
+[tooltip]
+lines = [
+    {text='{name}', style='title', section=1},
+    {text='Current Durability : {durability}', section=1},
+    {text='Whole', section=1, when='durability >= 100'},
+    {text='Sealed {sealed_name}', section=1},
+    {text='{durability}/{durability_max}', to='durability', when='durability > 0'},
+]
+[tooltip.sections]
+lines = ['line_0', 'line_1', 'line_2', 'line_3']
+width = { narrow = 100, wide = 160, chars = 20 }
+"#;
+
+/// What [`listed_tooltip`] reads: the plain lines, the sectioned header's durability text and bar, and the rule's
+/// `item.durability`.
+type ListedTooltip = (Vec<String>, Option<String>, Option<(u32, u32)>, Option<i64>);
+
+/// The plain lines and the sectioned header's durability text and bar of `hovered`, and its rule `item.durability`.
+fn listed_tooltip(fixture: &Fixture, view: &source::View<'_>, hovered: &Hovered<'_>) -> ListedTooltip {
+    let status = Status::default();
+    let player = status.values(
+        &fixture.character,
+        &fixture.tables,
+        fixture.profile.profile(),
+        0,
+        0,
+        0,
+    );
+    let mut composer = Composer {
+        strings: Strings {
+            text: Text {
+                profile: fixture.profile.profile(),
+                catalog: &fixture.catalog,
+                language: "en",
+            },
+            formats: &mut BTreeMap::new(),
+        },
+        settings: &fixture.settings,
+        rows: &fixture.rows,
+        body_limit: None,
+        money_items: &[],
+        extras_at: None,
+    };
+    let lines = composer
+        .hovered(hovered, view, &player, (0, None), |_, _, _| vec![])
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    let sectioned = composer.sectioned(hovered, (view, &player), (0, None, None), 4, |_, _, _| vec![]);
+    let header = sectioned
+        .header
+        .get(HeaderField::Durability)
+        .map(|(text, _)| text.clone());
+    let rule = item_rule_value(hovered.item, &player)
+        .field("durability")
+        .and_then(|value| value.as_int());
+    (lines, header, sectioned.durability, rule)
+}
+
+// IWN-051 (Q-2624): a shop's goods are no instances yet: with or without the shop's grant, `durability` is the item's
+// combined `durability_max` (100) in the placeholder, the row condition, the sectioned header's text and bar (full) and
+// the rule's `item`; the row naming the absent `sealed_name` adds no line, and no line holds a `{`.
+#[test]
+fn iwn_051_q2624_shop_goods_with_or_without_a_grant_show_their_maximum_durability() {
+    for grant in [
+        None,
+        Some(ShopGrant {
+            state: 0,
+            lifetime: 0,
+        }),
+    ] {
+        let mut fixture = Fixture::new(LISTED);
+        price_item(&mut fixture);
+        let mut sources = source::Sources::default();
+        let mut carried = Carried::default();
+        sources.observe(
+            &mut carried,
+            &ServerMessage::ShopOpen {
+                npc: 40,
+                shop: 3,
+                currency: 0,
+                tax_percent: 0,
+                pages: 1,
+                page_size: 4,
+                // The entry as the wire gives it, with no limit on the goods.
+                entries: vec![
+                    toml::from_str::<ShopEntry>(&format!("item = {ITEM}\npage = 0\nplace = 0\nprice = 25"))
+                        .unwrap(),
+                ],
+                grant,
+            },
+        );
+        let registry = registry_for(&["shop"]);
+        let mut ui = WindowManager::new(registry.clone(), [800, 600], UiScale::default()).unwrap();
+        ui.insert_layout(
+            "ui/shop".into(),
+            layout::read(
+                b"format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+                  [[root.children]]\nid='shop_0'\nkind='area'\narea_kind='shop_cells'\nrect=[0,0,40,40]\n",
+            )
+            .unwrap(),
+        );
+        let mut windows = Windows::default();
+        windows.register(
+            &mut ui,
+            Layouts::new(fixture.profile.profile(), |name| fixture.tables.get(name)),
+            1,
+            &registry,
+        );
+        let id = windows.id("shop").unwrap();
+        ui.show(id, true);
+        let inventory = Inventory::default();
+        let loot = Loot::default();
+        let (lines, header, bar, rule) = {
+            let data = source::Data {
+                profile: Some(&fixture.profile),
+                tables: &fixture.tables,
+            };
+            let view = source::View {
+                sources: &sources,
+                carried: &carried,
+                data,
+                inventory: &inventory,
+                loot: &loot,
+                prices: None,
+            };
+            let hovered = view
+                .hover_on_page(
+                    &windows,
+                    &ui,
+                    (id, &[], &[]),
+                    CursorPosition { x: 20., y: 20. },
+                    &[],
+                    source::Pages {
+                        shop: Some(0),
+                        ..source::Pages::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(hovered.kind, Kind::ShopBuy);
+            assert_eq!(hovered.item.instance.is_some(), grant.is_some());
+            listed_tooltip(&fixture, &view, &hovered)
+        };
+        let case = format!("grant {}", grant.is_some());
+        assert_eq!(
+            lines,
+            ["Test armour", "Current Durability : 100", "Whole", "100/100"],
+            "{case}"
+        );
+        assert!(lines.iter().all(|line| !line.contains('{')), "{case}: {lines:?}");
+        assert_eq!(header.as_deref(), Some("100/100"), "{case}");
+        assert_eq!(bar, Some((100, 100)), "{case}");
+        assert_eq!(rule, Some(100), "{case}");
+    }
+}
+
+// IWN-051 (Q-2624): an item in the loot window is no instance: its tooltip reads the combined `durability_max` (100) as
+// `durability` alike, in the plain lines, the condition, the sectioned header's text and full bar, and the rule.
+#[test]
+fn iwn_051_q2624_a_loot_item_shows_its_maximum_durability() {
+    use crate::items::core::{Core, Player};
+    let mut fixture = Fixture::new(LISTED);
+    price_item(&mut fixture);
+    let (windows, mut ui) = loot_window(&fixture);
+    let id = windows.id("loot").unwrap();
+    let player = Player::default();
+    let options = Options::from_profile(fixture.profile.profile());
+    let data = item_data(&fixture, &player, &options);
+    let mut core = Core::default();
+    let mut loot = Loot::default();
+    let mut sources = source::Sources::default();
+    let mut carried = Carried::default();
+    loot.select(&mut core, &mut ui, &windows, 4);
+    let message = ServerMessage::LootContents {
+        bundle: 4,
+        money: 0,
+        entries: vec![LootEntry {
+            index: 0,
+            item: ITEM,
+            count: 1,
+        }],
+    };
+    core.observe(&mut ui, &data, &message, None);
+    loot.observe(&mut core, &mut ui, &windows, &data, &message, (None, None));
+    ui.move_to(id, [0, 0]);
+    sources.observe(&mut carried, &message);
+    let inventory = Inventory::default();
+    let view = source::View {
+        sources: &sources,
+        carried: &carried,
+        data: source::Data {
+            profile: Some(&fixture.profile),
+            tables: &fixture.tables,
+        },
+        inventory: &inventory,
+        loot: &loot,
+        prices: None,
+    };
+    let hovered = view
+        .hover_on_page(
+            &windows,
+            &ui,
+            (id, &[], &[]),
+            CursorPosition { x: 10., y: 10. },
+            &[],
+            source::Pages::default(),
+        )
+        .unwrap();
+    assert_eq!(hovered.kind, Kind::Loot);
+    let (lines, header, bar, rule) = listed_tooltip(&fixture, &view, &hovered);
+    assert_eq!(
+        lines,
+        ["Test armour", "Current Durability : 100", "Whole", "100/100"]
+    );
+    assert!(lines.iter().all(|line| !line.contains('{')), "{lines:?}");
+    assert_eq!(header.as_deref(), Some("100/100"));
+    assert_eq!(bar, Some((100, 100)));
+    assert_eq!(rule, Some(100));
+}
+
+// IWN-051 (Q-2624): a mall offer, whose instance the merchant window makes up with durability 0, is no instance yet
+// either: the shown tooltip says its combined `durability_max` (100).
+#[test]
+fn iwn_051_q2624_a_mall_offer_shows_its_maximum_durability() {
+    let mut fixture = Fixture::new(
+        "[tooltip]\nlines = [{text='{name}', style='title'}, {text='Current Durability : {durability}'}]\n",
+    );
+    price_item(&mut fixture);
+    let registry = registry_for(&["shop", "item_info"]);
+    let mut ui = WindowManager::new(registry.clone(), [800, 600], UiScale::default()).unwrap();
+    ui.insert_layout(
+        "ui/shop".into(),
+        layout::read(b"format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,100,100]\n")
+            .unwrap(),
+    );
+    ui.insert_layout("ui/item_info".into(), item_info_layout());
+    let mut windows = Windows::default();
+    windows.register(
+        &mut ui,
+        Layouts::new(fixture.profile.profile(), |name| fixture.tables.get(name)),
+        1,
+        &registry,
+    );
+    // The window the offer's cell is in; any item window serves.
+    let mall = windows.id("shop").unwrap();
+    ui.show(mall, true);
+    let offer = crate::m13::merchant_ui::Hovered {
+        item: ItemInst {
+            item: ITEM,
+            count: 1,
+            state: 0,
+            serial: 0,
+            durability: 0,
+            expires: None,
+            props: Vec::new(),
+        },
+        kind: Kind::Mall,
+        fields: WindowFields::default(),
+        lifetime: 0,
+    };
+    let mut tooltip = Tooltip::new(fixture.profile.profile());
+    let profile = fixture.profile.profile();
+    let status = Status::default();
+    let player = status.values(&fixture.character, &fixture.tables, profile, 0, 0, 0);
+    tooltip.present(
+        &windows,
+        &mut ui,
+        &mut Mono,
+        Presentation {
+            rows: &fixture.rows,
+            settings: &fixture.settings,
+            text: Text {
+                profile,
+                catalog: &fixture.catalog,
+                language: "en",
+            },
+        },
+        HoverFrame {
+            data: source::Data {
+                profile: Some(&fixture.profile),
+                tables: &fixture.tables,
+            },
+            player: &player,
+            familiar_records: &BTreeMap::new(),
+            cursor: Some(CursorPosition { x: 20., y: 20. }),
+            view_items: [None, None],
+            merchant: Some((mall, &offer)),
+            pages: source::Pages::default(),
+            seals: &HashMap::new(),
+            inventory: &Inventory::default(),
+            loot: &Loot::default(),
+            rules: None,
+            prices: None,
+            drawn_cells: None,
+        },
+    );
+    let info = ui.window(windows.id("item_info").unwrap()).unwrap();
+    assert!(info.visible());
+    let shown: Vec<String> = (0..LINE_COUNT)
+        .filter_map(|index| {
+            let node = windows.control(&ui, "item_info", &format!("string_{index}"))?;
+            let node = info.tree.node(node).filter(|node| !node.hidden)?;
+            node.text.clone()
+        })
+        .collect();
+    assert_eq!(shown, ["Test armour", "Current Durability : 100"]);
+}
+
+// IWN-051 (Q-2624): a placeholder's name never reaches the screen: a row whose text names a value that is absent (a
+// name no value has, a column the item leaves null, a seal value without a record) adds no line, and a header row
+// naming one writes nothing; a rule line whose string names an argument the rule did not give is left out. A row with
+// empty text still adds its blank line, and a value shown blank on purpose (`{stall_price}` without a price) still
+// adds its row. No line holds a `{`.
+#[test]
+fn iwn_051_q2624_a_row_naming_an_absent_value_adds_no_line() {
+    let mut fixture = Fixture::new(
+        r#"
+[tooltip]
+lines = [
+    {text='{name}', style='title', section=1},
+    {text='Gone {level}', section=1},
+    {text='Gone {description}', section=1},
+    {text='Gone {sealed_name}', section=1},
+    {text='', section=1},
+    {text='Kept [{stall_price}]', section=1},
+    {rule=true, section=1},
+    {text='{sealed_level}', to='grade'},
+    {text='Ring', to='kind'},
+]
+[tooltip.sections]
+lines = ['line_0', 'line_1', 'line_2', 'line_3', 'line_4', 'line_5']
+width = { narrow = 100, wide = 160, chars = 20 }
+"#,
+    );
+    let status = Status::default();
+    let player = status.values(
+        &fixture.character,
+        &fixture.tables,
+        fixture.profile.profile(),
+        0,
+        0,
+        0,
+    );
+    let data = source::Data {
+        profile: Some(&fixture.profile),
+        tables: &fixture.tables,
+    };
+    let slot = entry(BAG, 1);
+    let window = WindowFields::default();
+    let ctx = ItemContext {
+        item: data.item(&slot.inst),
+        kind: Kind::Stall,
+        window: &window,
+        player: &player,
+        now: 0,
+    };
+    let mut composer = Composer {
+        strings: Strings {
+            text: Text {
+                profile: fixture.profile.profile(),
+                catalog: &fixture.catalog,
+                language: "en",
+            },
+            formats: &mut fixture.formats,
+        },
+        settings: &fixture.settings,
+        rows: &fixture.rows,
+        body_limit: None,
+        money_items: &[],
+        extras_at: None,
+    };
+    let rule = |_: Item<'_>, _: &str| {
+        vec![
+            extra("items.attack_power", Some(RuleArgument::Integer(5))),
+            extra("items.attack_power", None),
+        ]
+    };
+    let lines: Vec<String> = composer
+        .item(&ctx, None, rule)
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    // Without sections the `to` rows are lines too: the one naming an absent value adds none.
+    assert_eq!(lines, ["Test armour", "", "Kept []", "Attack Power : 5", "Ring"]);
+    assert!(lines.iter().all(|line| !line.contains('{')), "{lines:?}");
+    let composed = composer.compose(&ctx, None, rule, Some(6));
+    assert_eq!(composed.header.get(HeaderField::Grade), None);
+    assert_eq!(
+        composed.header.get(HeaderField::Kind),
+        Some(&("Ring".to_owned(), None))
     );
 }
