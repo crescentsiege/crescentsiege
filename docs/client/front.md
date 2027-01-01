@@ -53,6 +53,19 @@ with a platform adapter and obtain draw commands with `draw_ui`. The C1
 headless screens exercise the runtime transitions. The windowed screen
 controllers, select-scene rendering and capture driver build on them.
 
+`create_points_left` gives the stat points the open create screen's row leaves
+unspent, the number its `points` text shows (GST-117). The playtest smoke spends
+them before it presses `create`, because `points_left` refuses a create while
+any remain (GST-121). It presses `stat_up` for each creation stat in `order`,
+one point at a time to each stat in turn, within `creation_stat_limits`, and reads
+`create_points_left` after every press. A stat at its limit takes no more, and
+the next stat takes the points. When a press spends nothing, it tries other places
+on the button, those with no other control over them first. If the button still
+spends nothing while its stat is below its limit, the create step fails, because a
+player would meet the same button (Q-2642). The failure names the button, the
+places pressed and what lies over them. A box posted after `create` also fails the
+step at once and names the box.
+
 Control paths come from the validated profile and fall back to the spec defaults.
 An unmapped window has an empty tree, an empty control path binds nothing, and
 the first unresolved nonempty path for a window is logged. Login, select and

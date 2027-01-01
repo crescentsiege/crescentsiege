@@ -3123,3 +3123,23 @@ async fn sks_039_q_2536_a_cancel_after_the_fire_and_basic_strikes_are_unchanged(
     own_attack(&mut a).await;
     a.server.shutdown().await.unwrap();
 }
+
+/// WLD-080, SKS-039 (Q-1293): under the default `skills.auto_attack_on_fail` (`stop`) the reach
+/// test applies to automatic casts: with the monster 9.5 m away (out of reach, still in view)
+/// auto-attack waits, no automatic cast tried or refused, and once it is back within reach the
+/// first one starts.
+#[tokio::test]
+async fn sks_039_q_1293_an_automatic_cast_out_of_reach_waits_under_stop() {
+    let _timed = Timed::start("sks_039_q_1293_reach");
+    let mut a = timed_automatic_arena("", "").await;
+    let npc = a.npc;
+    a.command(Command::MoveNpc(npc, [15.5, 0.0, 4.0])).await;
+    a.caster.attack_start(npc).unwrap();
+    zone_barrier(&mut a.caster, npc, automatic_cast).await;
+    a.tick(25).await;
+    zone_barrier(&mut a.caster, npc, automatic_cast).await;
+    a.command(Command::MoveNpc(npc, [7.0, 0.0, 4.0])).await;
+    a.tick(1).await;
+    automatic_start(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}

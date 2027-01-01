@@ -302,6 +302,21 @@ impl Beat {
             .checked_add(period.checked_mul(ticks)?)?
             .checked_add(self.offset)
     }
+
+    /// Whether it comes before `at` on the zone clock, also from a tick before the current one.
+    fn before(self, at: Instant, ctx: &Zone) -> bool {
+        let moment = match ctx.tick.checked_sub(self.tick) {
+            Some(back) => {
+                let period = Duration::from_secs_f64(1.0 / f64::from(ctx.hz.max(1)));
+                u32::try_from(back)
+                    .ok()
+                    .and_then(|back| ctx.tick_due.checked_sub(period.checked_mul(back)?))
+                    .and_then(|boundary| boundary.checked_add(self.offset))
+            }
+            None => self.instant(ctx),
+        };
+        moment.is_some_and(|moment| moment < at)
+    }
 }
 
 /// WLD-080, SKS-039 (Q-2435, Q-2553): a chain of swings, basic strikes or automatic casts: the
@@ -310,8 +325,9 @@ impl Beat {
 /// the rounding of one never adds to the next; with another (a weapon change, Q-2463) one such
 /// interval after its last swing, at the first moment + (`count` − 1) × its own interval. A swing
 /// taken on the first tick at or after its due moment counts from that moment and goes on with the
-/// chain; one later than that (a pause, a target out of reach), and a first swing while an
-/// `AttackStart` is handled, count from their own moment and start a new chain.
+/// chain; one later than that (a pause, a target out of reach), a shot that fell due while the last
+/// one was still casting (SKS-039, Q-2640), and a first swing while an `AttackStart` is handled,
+/// count from their own moment and start a new chain.
 #[derive(Clone, Copy, Debug)]
 struct Chain {
     first: Beat,
@@ -324,6 +340,10 @@ struct Chain {
     /// The last swing was an automatic cast: a main skill sent behind it may be held (SKS-039,
     /// Q-2565).
     shot: bool,
+    /// The next swing fell due while the last one, an automatic cast, was still casting, before
+    /// its fire's own moment: it starts right after that fire and counts from its own start
+    /// (SKS-039, Q-2640).
+    due_in_cast: bool,
 }
 
 /// What a swing was (WLD-080, SKS-039).
@@ -346,6 +366,7 @@ impl Chain {
             count: 1,
             played: swung == Swung::Strike,
             shot: swung == Swung::Shot,
+            due_in_cast: false,
         }
     }
 
@@ -453,14 +474,18 @@ impl Targeting {
     /// `due` (`None` for one that counts from its own moment, as the first while an `AttackStart`
     /// is handled does). Taken by the first tick boundary at or after its due moment, it counts
     /// from that moment, and with the chain's interval it is the chain's next; otherwise it
-    /// starts a new chain.
+    /// starts a new chain. One that fell due while the last shot was still casting counts from
+    /// its own moment, right after that shot's fire (Q-2640).
     fn swung(&mut self, now: Beat, due: Option<Beat>, interval: f64, swung: Swung, hz: u16) {
+        let in_cast = self.chain.is_some_and(|chain| chain.due_in_cast);
         let counted = due
             .filter(|due| {
-                now <= Beat {
-                    tick: due.boundary(),
-                    offset: Duration::ZERO,
-                }
+                !in_cast
+                    && now
+                        <= Beat {
+                            tick: due.boundary(),
+                            offset: Duration::ZERO,
+                        }
             })
             .unwrap_or(now);
         let next = self.chain.filter(|chain| {
@@ -469,10 +494,9 @@ impl Targeting {
         let fresh = Chain::new(counted, interval, swung);
         self.chain = Some(match next {
             Some(chain) => Chain {
+                first: chain.first,
                 count: chain.count.saturating_add(1),
-                played: fresh.played,
-                shot: fresh.shot,
-                ..chain
+                ..fresh
             },
             None => fresh,
         });
@@ -1280,7 +1304,7 @@ async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId, at: SwingAt) {
         );
         disarm_shot(ctx, id);
         ctx.cast_held(id, input).await;
-        rearm_shot(ctx, id);
+        rearm_shot(ctx, id, None);
         return;
     }
     if let Some(Automatic { skill, .. }) = automatic {
@@ -1297,7 +1321,7 @@ async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId, at: SwingAt) {
         );
         disarm_shot(ctx, id);
         ctx.cast_automatic(id, skill, target).await;
-        rearm_shot(ctx, id);
+        rearm_shot(ctx, id, None);
         return;
     }
     resolve_strike(
@@ -1346,9 +1370,11 @@ pub(in crate::zone) async fn start_due_shot(
     true
 }
 
-/// SKS-039 (Q-2553): `caster`'s automatic cast fired: its action plays, so the next one counts
-/// the interval held to the shot's action (Q-2543), and the zone's timer waits for that.
-pub(in crate::zone) fn shot_fired(ctx: &mut Zone, caster: EntityId) {
+/// SKS-039 (Q-2553): `caster`'s automatic cast, whose fire was due at `fire_due`, fired: its
+/// action plays, so the next one counts the interval held to the shot's action (Q-2543), and the
+/// zone's timer waits for that; a next one that fell due before `fire_due` starts right after
+/// this fire (Q-2640).
+pub(in crate::zone) fn shot_fired(ctx: &mut Zone, caster: EntityId, fire_due: Option<Instant>) {
     let Some(chain) = ctx
         .residents
         .get_mut(&caster)
@@ -1357,7 +1383,7 @@ pub(in crate::zone) fn shot_fired(ctx: &mut Zone, caster: EntityId) {
         return;
     };
     chain.played = true;
-    rearm_shot(ctx, caster);
+    rearm_shot(ctx, caster, fire_due);
 }
 
 /// SKS-039 (Q-2553): sets the zone's timer for `id`'s next automatic cast, due at `due`.
@@ -1386,23 +1412,68 @@ fn disarm_shot(ctx: &mut Zone, id: EntityId) {
     }
 }
 
-/// SKS-039 (Q-2553): after an automatic cast, sets the zone's timer for the next one, while
-/// auto-attack is on and that one is still to come.
-pub(in crate::zone) fn rearm_shot(ctx: &mut Zone, id: EntityId) {
-    let Some(player) = ctx.residents.get(&id) else {
+/// SKS-039 (Q-2641): `caster`'s automatic shot, whose fire was due at `fire_due`, was refused at
+/// its fire: a next one already due then starts right away, as after a fire (Q-2640); the run
+/// that fired it goes on to that start, and in a tick the tick's swing takes it.
+pub(in crate::zone) fn shot_refused(ctx: &mut Zone, caster: EntityId, fire_due: Option<Instant>) {
+    rearm_shot(ctx, caster, fire_due);
+}
+
+/// SKS-039 (Q-2641): `caster`'s automatic shot, whose fire was due at `fire_due`, was cancelled
+/// before it by the `SkillCancel` being handled: a next one already due starts right away, at
+/// that request's moment, and counts from that start.
+pub(in crate::zone) async fn shot_cancelled(ctx: &mut Zone, caster: EntityId, fire_due: Option<Instant>) {
+    if !rearm_shot(ctx, caster, fire_due) {
         return;
+    }
+    let Some((at, _)) = ctx
+        .residents
+        .get(&caster)
+        .and_then(|player| player.targeting.armed)
+    else {
+        return;
+    };
+    let offset = ctx.request_offset;
+    start_due_shot(ctx, caster, at, at).await;
+    ctx.request_offset = offset;
+}
+
+/// SKS-039 (Q-2553): after an automatic cast, sets the zone's timer for the next one, while
+/// auto-attack is on and that one is still to come. After the fire of a shot due at `fire_due`, a
+/// next one that fell due before that moment, while the shot was still casting, starts right
+/// after the fire, between ticks, and counts from its start (Q-2640); so after a refusal at that
+/// fire or a cancel before it (Q-2641). Whether it set the timer for the moment being handled.
+fn rearm_shot(ctx: &mut Zone, id: EntityId, fire_due: Option<Instant>) -> bool {
+    let Some(player) = ctx.residents.get(&id) else {
+        return false;
     };
     if player.targeting.attack_target().is_none() {
-        return;
+        return false;
     }
     let Some(automatic) = ctx.automatic_skill(player) else {
-        return;
+        return false;
     };
     let (seconds, due) = next_start(ctx, player, automatic);
-    let due = due.filter(|&due| seconds.is_finite() && Beat::now(ctx) < due);
-    if let Some(due) = due {
+    let Some(due) = due.filter(|_| seconds.is_finite()) else {
+        return false;
+    };
+    let now = Beat::now(ctx);
+    if now < due {
         arm_shot(ctx, id, due);
+        return false;
     }
+    if !fire_due.is_some_and(|fire| due.before(fire, ctx)) {
+        return false;
+    }
+    if let Some(chain) = ctx
+        .residents
+        .get_mut(&id)
+        .and_then(|player| player.targeting.chain.as_mut())
+    {
+        chain.due_in_cast = true;
+    }
+    arm_shot(ctx, id, now);
+    true
 }
 
 /// SKS-039 (Q-2553, Q-2565): the next automatic start of `player`, whose matching row gives
@@ -2479,6 +2550,27 @@ mod shot_chain_tests {
         assert_eq!(chain.shot_interval(automatic), 1.0, "behind a shot not played");
         assert_eq!(chain.next_due(1.0, 20), Some(beat(140, 17)), "the same chain");
         assert_eq!(chain.held_due(0.5, automatic, false, 20), Some(beat(130, 17)));
+    }
+
+    /// SKS-039 (Q-2640): a shot that fell due while the last one was still casting counts from its
+    /// own start, right after that fire, though taken before the boundary after its due moment: in
+    /// a 0.5 s chain from 17 ms into tick 100 the next is due 17 ms after 110; started 40 ms after
+    /// it, the one after is due 40 ms after 120. That one, taken on time, counts from its due
+    /// moment again.
+    #[test]
+    fn sks_039_q_2640_a_shot_due_in_the_last_cast_counts_from_its_start() {
+        let mut shots = Targeting::default();
+        shots.swung(beat(100, 17), None, 0.5, Swung::Shot, 20);
+        if let Some(chain) = shots.chain.as_mut() {
+            chain.due_in_cast = true;
+        }
+        let due = shots.next_due(0.5, 20);
+        assert_eq!(due, Some(beat(110, 17)));
+        shots.swung(beat(110, 40), due, 0.5, Swung::Shot, 20);
+        let due = shots.next_due(0.5, 20);
+        assert_eq!(due, Some(beat(120, 40)));
+        shots.swung(beat(120, 45), due, 0.5, Swung::Shot, 20);
+        assert_eq!(shots.next_due(0.5, 20), Some(beat(130, 40)));
     }
 
     /// WLD-080, SKS-039 (Q-2435, Q-2553): the slack that puts a moment on a boundary is 10 µs, or a

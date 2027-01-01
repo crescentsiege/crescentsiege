@@ -303,9 +303,15 @@ impl Zone {
                     .residents
                     .get(&caster)
                     .is_some_and(|player| player.casts.own_main_casting());
+                // SKS-039 (Q-2641): an automatic shot cancelled before its fire lets a next one
+                // already due start right away.
+                let shot = self.main_cast(caster).filter(|cast| cast.input.automatic);
                 self.interrupt_main(caster, Reason::Cancelled);
                 if own {
                     combat::own_cast_cancelled(self, caster);
+                }
+                if let Some(shot) = shot {
+                    combat::shot_cancelled(self, caster, shot.due).await;
                 }
             }
             Request::Hit(report) => self.projectile_hit(caster, report).await,
@@ -771,9 +777,10 @@ impl Zone {
                     if cast.duration > 0.0 && !cast.input.automatic && !cast.input.gm {
                         combat::count_cast_fire(self, cast.caster);
                     }
-                    // SKS-039 (Q-2553): an automatic shot that fires plays its action.
+                    // SKS-039 (Q-2553, Q-2640): an automatic shot that fires plays its action,
+                    // and a next one that fell due before its fire's own moment starts after it.
                     if cast.input.automatic {
-                        combat::shot_fired(self, cast.caster);
+                        combat::shot_fired(self, cast.caster, cast.due);
                     }
                     plan
                 }
@@ -788,6 +795,10 @@ impl Zone {
                         self.send_interrupted(cast, Reason::Failed);
                     }
                     self.finish_npc_cast(cast.caster, cast.input, false);
+                    // SKS-039 (Q-2641): a next shot already due starts right away.
+                    if cast.input.automatic {
+                        combat::shot_refused(self, cast.caster, cast.due);
+                    }
                     return false;
                 }
             };

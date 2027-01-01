@@ -527,6 +527,205 @@ fn tst_042_create_names_the_layout_that_lacks_the_race_button() {
     });
 }
 
+/// GST-110, GST-117, GST-121 (#252): gives the synthetic release two creation stats, `grit` then `wits`, and 3 points
+/// to spend on each creation row, so the default `front.create.checks` refuse create while points remain. The create
+/// window gets a `stat_up` button and a help area (`stat_area`) for each. A stat's area lies below its button, except
+/// for the stats in `covered`, whose area is laid over the whole button after it, so a press there reaches the area
+/// and not the button, as a help area drawn across a stat's row does.
+fn use_stat_points(input: &Path, covered: &[&str]) {
+    use cs_formats::layout::{self, AreaKind, NodeKind};
+
+    let stats = input.join(smoke::STATS);
+    let text = fs::read_to_string(&stats).unwrap();
+    fs::write(
+        &stats,
+        format!("{text}\n[[row]]\nid=11\nkey='grit'\n[[row]]\nid=12\nkey='wits'\n"),
+    )
+    .unwrap();
+    fs::write(
+        input.join("tables/creation_stats.toml"),
+        "[[row]]\nid=11\nname='playtest.class'\nui_key='grit'\norder=1\n\
+         [[row]]\nid=12\nname='playtest.class'\nui_key='wits'\norder=2\n",
+    )
+    .unwrap();
+    let creation = input.join(smoke::CREATION);
+    let text = fs::read_to_string(&creation).unwrap();
+    assert_eq!(text.matches("base=[]\npoints=0").count(), 2, "{text}");
+    fs::write(
+        &creation,
+        text.replace("base=[]\npoints=0", "base=[5,5]\npoints=3"),
+    )
+    .unwrap();
+    let screens = input.join(cs_profile::engine::front::SCREENS_FILE);
+    let text = fs::read_to_string(&screens).unwrap();
+    fs::write(
+        &screens,
+        text.replacen(
+            "[character_create]\n",
+            "[character_create]\n'stat_up.{key}'='stat_{key}_up'\n'stat_area.{key}'='stat_{key}_area'\n\
+             'stat_down.{key}'=''\n'stat_value.{key}'=''\n'stat_plain.{key}'=''\n'stat_favoured.{key}'=''\n",
+            1,
+        ),
+    )
+    .unwrap();
+
+    let path = input.join("ui/smoke/character_create.cslayout");
+    let mut create = layout::read(&fs::read(&path).unwrap()).unwrap();
+    let template = create
+        .root
+        .children
+        .iter()
+        .find(|node| node.id == "create")
+        .unwrap()
+        .clone();
+    for (key, left) in [("grit", 110), ("wits", 190)] {
+        let mut button = template.clone();
+        button.id = format!("stat_{key}_up");
+        button.rect = [left, 60, left + 30, 90];
+        let mut area = template.clone();
+        area.id = format!("stat_{key}_area");
+        area.kind = NodeKind::Area {
+            area_kind: AreaKind::Name("help".into()),
+        };
+        area.children.clear();
+        area.rect = if covered.contains(&key) {
+            [left - 5, 55, left + 35, 95]
+        } else {
+            [left, 92, left + 30, 104]
+        };
+        create.root.children.extend([button, area]);
+    }
+    fs::write(&path, layout::write(&create).unwrap()).unwrap();
+}
+
+/// TST-042 step 1, GST-117, GST-121, Q-2642 (#252): on a release whose create screen refuses while stat points remain,
+/// the create step spends them with the stats' `stat_up` buttons before `create`, one at a time over the stats in
+/// `order` within `creation_stat_limits`: grit may take at most 1 and wits needs at least 1, so of the 3 points grit
+/// takes 1 and wits 2, and the character is created.
+#[test]
+fn tst_042_gst_121_create_spends_the_stat_points_before_create() {
+    with_gpu(|gpu| {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("data");
+        smoke::generate(&input).unwrap();
+        use_stat_points(&input, &[]);
+        fs::write(
+            input.join("tables/creation_stat_limits.toml"),
+            "[[row]]\nid=11\nmax_points=1\n[[row]]\nid=12\nmin_points=1\n",
+        )
+        .unwrap();
+
+        let release = build_release(&input, &temp.path().join("store"));
+        let report = run_smoke_create(&release, &temp.path().join("report"), gpu).unwrap();
+        eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
+        let [create] = report.steps.as_slice() else {
+            panic!("{report:#?}");
+        };
+        assert!(create.passed, "{:#}", create.measured);
+        assert_eq!(
+            create.measured["stat_points"],
+            json!({"points": 3, "spent": {"grit": 1, "wits": 2}}),
+            "{:#}",
+            create.measured
+        );
+    });
+}
+
+/// The create step's error, for a step that failed with one.
+fn create_error(report: &cs_client::capture::SmokeReport) -> &str {
+    let [create] = report.steps.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert!(!create.passed);
+    create.measured["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{:#}", create.measured))
+}
+
+/// TST-042 step 1, Q-2642 (#252): a press on grit's button reaches the help area laid over it, so the button spends
+/// nothing while grit is below its limit and points are left. The step fails at once, naming the button, the places
+/// pressed and the area over each, and wits, whose button works, takes none of grit's share.
+#[test]
+fn tst_042_q2642_create_fails_on_a_dead_stat_button_while_another_works() {
+    with_gpu(|gpu| {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("data");
+        smoke::generate(&input).unwrap();
+        use_stat_points(&input, &["grit"]);
+
+        let release = build_release(&input, &temp.path().join("store"));
+        let report = run_smoke_create(&release, &temp.path().join("report"), gpu).unwrap();
+        let error = create_error(&report);
+        assert!(
+            error.contains(
+                "stat_up.grit spent nothing while grit was below its limit and 3 of the row's 3 stat points remained"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            error.matches("\"under\":[\"stat_grit_area\"]").count(),
+            3,
+            "{error}"
+        );
+        assert!(error.ends_with("spent {\"grit\":0,\"wits\":0}"), "{error}");
+        assert!(!error.contains("stat_up.wits"), "{error}");
+        assert!(!error.contains("timed out"), "{error}");
+    });
+}
+
+/// TST-042 step 1, GST-121, Q-2642 (#252): with no `stat_up` press spending anything, the create step fails on the
+/// first stat's button, naming the points left and what lies over the button, instead of pressing `create` and
+/// waiting out the slot.
+#[test]
+fn tst_042_gst_121_create_names_the_stat_buttons_that_spend_nothing() {
+    with_gpu(|gpu| {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("data");
+        smoke::generate(&input).unwrap();
+        use_stat_points(&input, &["grit", "wits"]);
+
+        let release = build_release(&input, &temp.path().join("store"));
+        let report = run_smoke_create(&release, &temp.path().join("report"), gpu).unwrap();
+        let error = create_error(&report);
+        assert!(
+            error.contains("stat_up.grit spent nothing while grit was below its limit and 3 of the row's 3"),
+            "{error}"
+        );
+        assert!(error.contains("stat_grit_area"), "{error}");
+        assert!(!error.contains("stat_up.wits"), "{error}");
+        assert!(!error.contains("timed out"), "{error}");
+    });
+}
+
+/// TST-042 step 1, GST-121, GST-123 (#252): a create the client refuses with a box fails the create step at once,
+/// naming the box, rather than after the wait for the character in its slot. Here the profile's name rule forbids a
+/// letter of the step's character name.
+#[test]
+fn tst_042_gst_121_create_names_the_box_that_refuses_it() {
+    with_gpu(|gpu| {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("data");
+        smoke::generate(&input).unwrap();
+        let strings = input.join("profile/strings.toml");
+        assert!(!strings.exists());
+        fs::write(strings, "[name]\nforbidden = 'y'\n").unwrap();
+        enable_profile_part(&input, "strings");
+
+        let release = build_release(&input, &temp.path().join("store"));
+        let report = run_smoke_create(&release, &temp.path().join("report"), gpu).unwrap();
+        let [create] = report.steps.as_slice() else {
+            panic!("{report:#?}");
+        };
+        assert!(!create.passed);
+        let measured = create.measured.to_string();
+        assert!(
+            measured.contains("create was refused with the \\\"create.name_forbidden\\\" box"),
+            "{measured}"
+        );
+        assert!(!measured.contains("timed out"), "{measured}");
+    });
+}
+
 /// TST-042A, LAY-040: a task bar whose registry entry gives a layout per nation is the character's nation's window;
 /// the bottom bar step finds and measures it.
 #[test]

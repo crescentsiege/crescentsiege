@@ -713,3 +713,141 @@ async fn effect_after(a: &mut Arena, cast: u32) {
     step_to(until).await;
     effect(&mut a.caster, cast).await;
 }
+
+/// The clocked cast arena (as [`arena_on`]) with `row` added to the automatic skill 34, `settings`
+/// added to the skill settings, the monster 1 m from the caster and the bow (kind 77, whose
+/// `skills.auto_attack` row casts skill 34) in the right hand.
+async fn clocked_bow(row: &str, settings: &str) -> Arena {
+    let skills = format!(
+        "{}\n{}\n{SKILLS}",
+        include_str!("../../zone/skills_cast.toml")
+            .replace("name = \"test.auto\"\n", &format!("name = \"test.auto\"\n{row}")),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{EFFECTS}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+    ];
+    let extras = ArenaExtras {
+        settings,
+        files: &files,
+        clocked: true,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 80,
+            from: Pos { area: 1, index: 4 },
+            to: Pos { area: 0, index: 0 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 80).await;
+    a
+}
+
+/// The caster's messages up to the reply to a `TargetHp` request on `barrier`.
+async fn before_reply(bot: &mut Bot, barrier: EntityId) -> Vec<ServerMessage> {
+    bot.target_hp(barrier).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = bot.recv_without_social_notices().await.unwrap();
+        if matches!(&message, ServerMessage::TargetHp(reply) if reply.id == barrier) {
+            return seen;
+        }
+        seen.push(message);
+    }
+}
+
+/// SKS-039 (Q-2553): a step before the timer's millisecond, for an automatic cast. The bow's
+/// instant skill 34 runs at the 0.5 s gap: the `AttackStart` on a whole millisecond of the wheel
+/// and a half fires the first shot at once, and the next one, due 0.5 ms after a millisecond,
+/// fires at its due moment before the request of a step 0.2 ms after it, though its timer has not
+/// woken yet, as a cast due there does (above).
+#[tokio::test]
+async fn sks_039_q_2553_a_step_before_the_timer_s_millisecond_comes_after_the_shot() {
+    let _timed = Timed::start("sks_039_q_2553_sub_ms_shot");
+    let mut a = clocked_bow("", "").await;
+    let (npc, passive) = (a.npc, a.passive);
+    crate::held_clock::paused(WATCHDOG, async {
+        let boundary = zone_clock(&a).await;
+        let millisecond = timer_millisecond().await;
+        // The `AttackStart` on a whole millisecond of the wheel and a half, the next shot due 2 to
+        // 48 ms into a tick period, clear of the boundaries.
+        let mut asked = millisecond + Duration::from_micros(500) + PERIOD * 2;
+        loop {
+            let phase = (asked + Duration::from_millis(500))
+                .duration_since(boundary)
+                .as_nanos()
+                % PERIOD.as_nanos();
+            if (2_000_000..48_000_000).contains(&phase) {
+                break;
+            }
+            asked += Duration::from_millis(1);
+        }
+        step_to(asked).await;
+        a.caster.attack_start(npc).unwrap();
+        fire(&mut a.caster, 34).await;
+        step_to(asked + Duration::from_millis(500) + Duration::from_micros(200)).await;
+        let seen = before_reply(&mut a.caster, passive).await;
+        assert!(
+            seen.iter()
+                .any(|message| matches!(message, ServerMessage::SkillFire(fire) if fire.skill == 34)),
+            "the shot before the step's request: {seen:?}"
+        );
+    })
+    .await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-034, SKS-039 (Q-2553, Q-2565): what a run between ticks right after a tick sets for the
+/// end of a request goes out then, before the next request is answered. The bow's skill 34 with
+/// a 0.5 s cast time is due to fire 3 ms after a boundary the clock jumps across (from 5 ms before
+/// the fire to 5 ms after), so it fires at its moment right after that tick; the monster moved
+/// 9.5 m away meanwhile, it is refused `too_far`, which ends auto-attack and drops instant skill
+/// 31, held behind the shot: its `busy` comes before the reply to the step's request.
+#[tokio::test]
+async fn sks_039_q_2565_a_held_skill_dropped_right_after_a_tick_is_answered_then() {
+    let _timed = Timed::start("sks_039_q_2565_after_tick");
+    let mut a = clocked_bow("cast_time = 0.5\n", "queue_classes = [1]\n").await;
+    let (npc, passive) = (a.npc, a.passive);
+    crate::held_clock::paused(WATCHDOG, async {
+        let boundary = zone_clock(&a).await;
+        let asked = boundary + PERIOD * 2 + Duration::from_millis(3);
+        step_to(asked).await;
+        a.caster.attack_start(npc).unwrap();
+        start(&mut a.caster, 34).await;
+        step_to(asked + Duration::from_millis(100)).await;
+        a.caster.skill_cast(request(31, None, None)).unwrap();
+        a.command(Command::MoveNpc(npc, [15.5, 0.0, 4.0])).await;
+        let held = before_reply(&mut a.caster, passive).await;
+        assert!(
+            !held
+                .iter()
+                .any(|message| matches!(message, ServerMessage::SkillFailed(_))),
+            "skill 31 is held: {held:?}"
+        );
+        let due = asked + Duration::from_millis(500);
+        step_to(due - Duration::from_millis(5)).await;
+        jump_to(due + Duration::from_millis(5)).await;
+        let seen = before_reply(&mut a.caster, passive).await;
+        let refused = |skill: u32, code: SkillCode| {
+            seen.iter().any(|message| {
+                matches!(message, ServerMessage::SkillFailed(failed)
+                    if failed.skill == skill && failed.code == code)
+            })
+        };
+        assert!(refused(34, SkillCode::TooFar), "{seen:?}");
+        assert!(refused(31, SkillCode::Busy), "{seen:?}");
+    })
+    .await;
+    a.server.shutdown().await.unwrap();
+}

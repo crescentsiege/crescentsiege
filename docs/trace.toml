@@ -22792,6 +22792,14 @@ implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "cra
 tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/timing.rs::sks_036_038_wld_080_late_damage_bow_weapon_change_and_instant_shot", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_a_ground_cast_that_meets_an_enemy_lands_on_it_alone", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_with_aim_a_ground_cast_ignores_a_report_naming_an_enemy", "cs-server::sks_038_q_2464_the_distance_off_a_ground_line_is_to_its_nearest_point", "cs-server::sks_038_a_flight_lands_its_distance_over_its_speed_after_the_fire_within_60_s", "cs-server::sks_038_q_2464_a_hit_report_from_another_player_is_ignored", "cs-server::sks_038_a_report_naming_the_target_lands_a_targeted_flight_early", "cs-server::sks_038_q_2464_a_report_naming_an_enemy_off_the_line_is_ignored_when_due", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks"]
 
 [id."SKS-039"]
+# Q-2640: a shot that falls due while the last one is still casting (no `busy_through_action`, the interval shorter
+# than the time to the fire) starts right after that fire, between ticks: the fire (`shot_fired`, with the cast's own
+# due moment) arms the zone's timer at its own moment for a next one due before that moment (`rearm_shot`,
+# `Beat::before`), and that start counts the chain from itself (`Chain::due_in_cast`, `Targeting::swung`); its fire
+# counts from that start. One due at or after the fire's own moment, taken late, still counts from its due moment.
+# Q-2641: so when the last shot is refused at its fire (`shot_refused`) or cancelled before it (`shot_cancelled`,
+# started while the `SkillCancel` is handled): a shot already due starts right away and counts from its start.
+# "Still casting" ends at the fire's due moment; a fire that only runs late in a busy zone moves no count.
 # Q-2565: a `SkillCast` of a main skill that finds an automatic cast casting, or its action or the interval behind it
 # running (`Targeting::behind_shot`), is held when the class is in `skills.queue_classes` and the skill is not `no_queue`,
 # not the one being cast and not cooling down (`Zone::holdable`); nothing answers it. It starts instead of the next shot,
@@ -22928,6 +22936,16 @@ tested = [
     "cs-server/tests/unit_world/skills/held_skill.rs::sks_039_q_2565_a_held_skill_s_checks_run_at_its_start",
     "cs-server/tests/unit_world/skills/held_skill.rs::sks_039_q_2565_a_held_skill_is_dropped_with_auto_attack_death_or_the_row",
     "cs-server/tests/unit_world/skills/held_skill.rs::sks_039_q_2565_only_a_holdable_skill_is_held",
+    "cs-server::sks_039_q_2640_a_shot_due_in_the_last_cast_counts_from_its_start",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2640_a_shot_due_during_the_last_cast_starts_right_after_its_fire",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2640_a_shot_due_after_the_fire_s_moment_counts_from_its_due_moment",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2553_a_shot_due_within_the_tick_starts_at_its_moment",
+    "cs-server/tests/unit_world/skills/held_skill.rs::sks_039_q_2565_a_held_skill_s_interval_counts_the_attack_speed",
+    "cs-server/tests/unit_world/skills/held_skill.rs::sks_039_q_2565_a_skill_sent_during_the_own_cast_is_not_held",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_1293_an_automatic_cast_out_of_reach_waits_under_stop",
+    "cs-server/tests/unit_world/skills/fire_due.rs::sks_039_q_2553_a_step_before_the_timer_s_millisecond_comes_after_the_shot",
+    "cs-server/tests/unit_world/skills/fire_due.rs::sks_039_q_2565_a_held_skill_dropped_right_after_a_tick_is_answered_then",
+    "cs-server/tests/unit_world/skills/timing.rs::sks_039_q_2641_a_shot_due_when_the_last_is_refused_or_cancelled_starts_right_away",
 ]
 
 [id."SKS-040"]
@@ -22968,7 +22986,7 @@ tested = ["cs-server::t_sks_054_hp_pushes_follow_skill_effects_including_periodi
 # at the fire's own moment (`Schedule.lead`, `LiveStatus::new`); a payload without it reads as on the boundary.
 file = "47-skills-server.md"
 implemented = ["crates/cs-server/src/zone/skills/effects.rs::periodic_effect", "crates/cs-server/src/zone/skills/statuses.rs::Schedule", "crates/cs-server/src/zone/skills/statuses.rs::tick_status", "crates/cs-server/src/zone/skills/statuses.rs::offset", "crates/cs-server/src/zone/skills/statuses.rs::new", "crates/cs-server/src/zone/skills/effects.rs::apply_effects"]
-tested = ["cs-server::t_sks_07_over_time_ticks_without_input_fractional_and_long_interval", "cs-server::t_sks_13_overtime_draws_rng_for_each_application_once", "cs-server::t_sks_054_hp_pushes_follow_skill_effects_including_periodic_ticks", "cs-server/tests/unit_world/skills/effects.rs::sks_054_068_over_time_ticks_fractions_cap_and_killer", "cs-server/tests/unit_world/skills/effects.rs::sks_053_054_hp_changed_by_a_spell_names_its_caster_and_pushes_target_hp", "cs-server/tests/unit_world/skills/effects.rs::sks_054_only_a_harmful_tick_on_a_protected_player_is_immune", "cs-server/tests/unit_world/skills/npc.rs::sks_054_wld_084_an_npc_over_time_tick_credits_its_hp_change", "cs-server::zone::skills::statuses::tests::sks_054_restored_schedules_keep_the_over_time_bounds", "cs-server::zone::skills::statuses::tests::sks_054_over_time_ticks_fall_at_the_ceiling_of_their_offset", "cs-server::zone::skills::statuses::tests::sks_054_091_real_time_restore_skips_the_elapsed_ticks", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_054_q_2534_periodic_ticks_count_from_the_fire_moment", "cs-server::sks_034_q_2534_a_status_counts_from_the_moment_it_is_put_on"]
+tested = ["cs-server::t_sks_07_over_time_ticks_without_input_fractional_and_long_interval", "cs-server::t_sks_13_overtime_draws_rng_for_each_application_once", "cs-server::t_sks_054_hp_pushes_follow_skill_effects_including_periodic_ticks", "cs-server/tests/unit_world/skills/effects.rs::sks_054_068_over_time_ticks_fractions_cap_and_killer", "cs-server/tests/unit_world/skills/effects.rs::sks_053_054_hp_changed_by_a_spell_names_its_caster_and_pushes_target_hp", "cs-server/tests/unit_world/skills/effects.rs::sks_054_only_a_harmful_tick_on_a_protected_player_is_immune", "cs-server/tests/unit_world/skills/npc.rs::sks_054_wld_084_an_npc_over_time_tick_credits_its_hp_change", "cs-server::zone::skills::statuses::tests::sks_054_restored_schedules_keep_the_over_time_bounds", "cs-server::zone::skills::statuses::tests::sks_054_over_time_ticks_fall_at_the_ceiling_of_their_offset", "cs-server::zone::skills::statuses::tests::sks_054_q_2435_a_periodic_tick_just_over_a_boundary_falls_on_it", "cs-server::zone::skills::statuses::tests::sks_054_091_real_time_restore_skips_the_elapsed_ticks", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_054_q_2534_periodic_ticks_count_from_the_fire_moment", "cs-server::sks_034_q_2534_a_status_counts_from_the_moment_it_is_put_on"]
 
 [id."SKS-055"]
 # Q-2534: a status's duration counts from the moment it is put on, a landing at its fire at the fire's own moment.
@@ -25741,6 +25759,11 @@ implemented = [
     "crates/cs-client/src/capture/session/smoke/mod.rs::Creation", # specs/60 §6, smoke per nation
     "crates/cs-client/src/capture/session/smoke/mod.rs::run_smoke_world_entry", # specs/60 §6, smoke per nation
     "crates/cs-client/src/capture/session/smoke/motion.rs::await_entered", # specs/60 §6, smoke per nation
+    "crates/cs-client/src/capture/session/smoke/points.rs", # #252, Q-2642: step 1 spends the stat points before create
+    "crates/cs-client/src/capture/session/smoke/points.rs::spend", # #252, Q-2642: each press checked; a dead button fails
+    "crates/cs-client/src/capture/session/smoke/points.rs::share", # #252, Q-2642: within creation_stat_limits (GST-112)
+    "crates/cs-client/src/capture/session/smoke/mod.rs::create_character", # #252: a refusal box fails at once
+    "crates/cs-client/src/front/screens/create.rs::create_points_left", # #252: the points the screen shows left
 ]
 tested = [
     "cs-client::capture::session::smoke::tests::step_five_fails_when_the_first_run_cell_is_missing",
@@ -25805,6 +25828,12 @@ tested = [
     "cs-client/tests/smoke_session.rs::tst_042_world_entry_enters_each_nation_by_enter_and_by_a_start_region_click", # specs/60 §6, smoke per nation
     "cs-client/tests/smoke_session.rs::tst_042_world_entry_clicks_the_start_control_and_the_start_region", # specs/60 §6, smoke per nation
     "cs-client::capture::session::smoke::entry::tests::tst_042_world_entry_starts_swap_between_neighbouring_nations", # specs/60 §6, smoke per nation
+    "cs-client::capture::session::smoke::points::tests::tst_042_stat_points_are_shared_in_turn_within_the_limits", # #252, Q-2642
+    "cs-client::capture::session::smoke::points::tests::tst_042_stat_points_without_a_split_give_none", # #252, Q-2642
+    "cs-client/tests/smoke_session.rs::tst_042_gst_121_create_spends_the_stat_points_before_create", # #252, Q-2642
+    "cs-client/tests/smoke_session.rs::tst_042_q2642_create_fails_on_a_dead_stat_button_while_another_works", # #252, Q-2642
+    "cs-client/tests/smoke_session.rs::tst_042_gst_121_create_names_the_stat_buttons_that_spend_nothing", # #252, Q-2642
+    "cs-client/tests/smoke_session.rs::tst_042_gst_121_create_names_the_box_that_refuses_it", # #252
 ]
 
 [id."TST-042A"]
@@ -26630,6 +26659,7 @@ implemented = [
     "crates/cs-client/src/capture/session/smoke/two_players/steps/duel.rs",
     "crates/cs-testdata/src/smoke/two_players.rs::generate_two_players",
     "crates/cs-testdata/src/smoke/two_players/social.rs",
+    "crates/cs-client/src/capture/session/smoke/points.rs::spend", # #252, Q-2642: both players are created by TST-042 step 1's path
 ]
 tested = [
     "cs-testdata::smoke::two_players::tests::tst_056_two_player_package_registers_its_windows_and_the_client_set_styles",

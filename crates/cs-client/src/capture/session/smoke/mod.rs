@@ -6,6 +6,7 @@ mod front_end;
 mod heading;
 mod hud_checks;
 mod motion;
+mod points;
 mod prepare;
 mod two_players;
 mod walk;
@@ -48,7 +49,7 @@ const SELECT: &str = "character_select";
 const STEPS: [(&str, &str); 14] = [
     (
         "create",
-        "One character per offered race: the creation model within 10° of the slot's create_heading (the preview's turn on the create screen) and the select model within 10° of facing the camera",
+        "One character per offered race, the creation row's stat points spent with the stat buttons first: the creation model within 10° of the slot's create_heading (the preview's turn on the create screen) and the select model within 10° of facing the camera",
     ),
     (
         "walk and run",
@@ -769,7 +770,8 @@ fn create_character(live: &mut Live<'_>, index: usize, race: u32, will_enter_wor
     } else {
         Vec::new()
     };
-    let (nation, class_slot, points, stat) = creation_choices(&live.front.content.profile, race, &classes)?;
+    let (nation, class_slot, points) = creation_choices(&live.front.content.profile, race, &classes)?;
+    let stats = points::stats(&live.front.content.profile, points);
     live.until("nation or character select", |front| {
         matches!(front.screen(), Screen::NationSelect | Screen::CharacterSelect)
     })?;
@@ -808,9 +810,8 @@ fn create_character(live: &mut Live<'_>, index: usize, race: u32, will_enter_wor
     let slot = live.front.active_slot();
     rest_create_screen_model(live)?;
     let creation = headings(live, slot, true);
-    for _ in 0..points {
-        click_role(live, CREATE, &format!("stat_up.{stat}"))?;
-    }
+    // GST-117, GST-121 (#252): the row's stat points first, or `points_left` refuses create.
+    let stat_points = points::spend(live, &stats, points)?;
     click_role(live, CREATE, "name")?;
     // Use letters so names also fit profiles which disallow digits.
     let suffix = format!("{index:x}")
@@ -821,19 +822,37 @@ fn create_character(live: &mut Live<'_>, index: usize, race: u32, will_enter_wor
         .queue_input(InputEvent::Text(TextEvent::Chars(format!("Playtest{suffix}"))));
     live.step()?;
     click_role(live, CREATE, "create")?;
+    // GST-121, GST-123: a refusal posts a box and leaves create open; the step names it rather than waiting out the
+    // slot.
+    let mut refused = None;
     live.until("created character in its slot", |front| {
-        front
-            .state()
+        let state = front.state();
+        let created = state
             .slots
             .get(usize::from(slot))
             .and_then(Option::as_ref)
-            .is_some_and(|row| u32::from(row.race) == race)
+            .is_some_and(|row| u32::from(row.race) == race);
+        refused = if created {
+            None
+        } else {
+            state
+                .boxes
+                .first()
+                .map(|posted| (posted.role.clone(), posted.text.clone()))
+        };
+        created || refused.is_some()
     })?;
+    if let Some((role, text)) = refused {
+        return Err(format!(
+            "create was refused with the {role:?} box instead of filling slot {slot}: {text:?}"
+        )
+        .into());
+    }
     let selected = headings(live, slot, false);
     // GST-080 (Q-2111): a nation without a select scene draws no slot or preview models, so the heading checks
     // cannot run; TST-042 logs a check a release cannot run with its reason (Q-1958) and the creation still counts.
     let headings_checked = scene;
-    let mut measured = json!({"slot": slot, "opened_by": opened_by, "creation": heading_json(creation), "select": heading_json(selected)});
+    let mut measured = json!({"slot": slot, "opened_by": opened_by, "stat_points": stat_points, "creation": heading_json(creation), "select": heading_json(selected)});
     if !headings_checked && let Some(fields) = measured.as_object_mut() {
         fields.insert(
             "headings_skipped".into(),
@@ -1011,7 +1030,7 @@ fn race_nation(profile: &Profile, race: u32) -> Option<u32> {
         .or_else(|| tables.default_nation(profile))
 }
 
-fn creation_choices(profile: &Profile, race: u32, classes: &[u32]) -> Result<(u32, u32, u16, String)> {
+fn creation_choices(profile: &Profile, race: u32, classes: &[u32]) -> Result<(u32, u32, u16)> {
     let tables = &profile.front_data().creation;
     let nation = race_nation(profile, race).ok_or("race has no nation")?;
     let class_slot = |class| {
@@ -1032,15 +1051,7 @@ fn creation_choices(profile: &Profile, race: u32, classes: &[u32]) -> Result<(u3
         .creation(race, class)
         .ok_or("missing race/class creation row")?
         .points;
-    let stat = tables
-        .table("creation_stats")
-        .and_then(|table| {
-            table
-                .rows()
-                .find_map(|row| Some(string(row, "ui_key")?.to_owned()))
-        })
-        .unwrap_or_default();
-    Ok((nation, slot, points, stat))
+    Ok((nation, slot, points))
 }
 
 fn quit(live: &mut Live<'_>) -> Result<Reading> {

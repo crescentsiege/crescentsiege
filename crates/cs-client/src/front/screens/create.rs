@@ -575,6 +575,15 @@ impl FrontRuntime {
         self.create.as_ref().map_or(0.0, |draft| draft.heading_turn)
     }
 
+    /// GST-117: the points the row in use leaves unspent, as the `points` text shows them; `None` with create closed
+    /// or before a race is chosen.
+    pub fn create_points_left(&self) -> Option<u16> {
+        let draft = self.create.as_ref()?;
+        let tables = &self.content.profile.front_data().creation;
+        draft.race?;
+        Some(draft.points_left(tables))
+    }
+
     /// GST-114A: the create screen's `preview_area` and the angle its model is turned to, once a race is chosen
     /// (nothing is drawn before); `None` in the overlay form, or while the area is not bound or hidden.
     pub fn create_screen_preview(&self) -> Option<CreateArea> {

@@ -116,19 +116,11 @@ impl Schedule {
 
     /// The ticks from the tick it was put on to its `index`th periodic tick: the first boundary
     /// at or after its start + `index` intervals (SKS-054; from the fire's own moment, SKS-034,
-    /// Q-2534).
+    /// Q-2534), a time over a boundary by less than 10 µs, or by less than a millionth of itself,
+    /// counting as on it, as in every rule that turns seconds into ticks (SKS-039, Q-2435).
     fn offset(self, index: u16, hz: u16) -> u32 {
-        if self.lead > 0.0 {
-            let ticks = super::super::npc::ticks(self.lead + self.interval * f64::from(index), hz);
-            return u32::try_from(ticks).unwrap_or(u32::MAX);
-        }
-        let ticks = self.interval * f64::from(hz) * f64::from(index);
-        let nearest = ticks.round();
-        if (ticks - nearest).abs() <= ticks * f64::EPSILON * 2.0 {
-            nearest as u32
-        } else {
-            ticks.ceil() as u32
-        }
+        let ticks = super::super::npc::ticks(self.lead + self.interval * f64::from(index), hz);
+        u32::try_from(ticks).unwrap_or(u32::MAX)
     }
 
     pub(super) fn duration(self) -> f64 {
@@ -1279,6 +1271,17 @@ mod tests {
         assert_eq!(schedule(0.5, 4, 1).offset(3, 20), 30);
         assert!((schedule(0.5, 4, 1).duration() - 2.0).abs() < 1e-9);
         assert!((schedule(3.0, 5, 1).duration() - 15.0).abs() < 1e-9);
+    }
+
+    /// SKS-054, SKS-039 (Q-2435): a periodic tick over a boundary by less than 10 µs (or a
+    /// millionth of its time) falls on that boundary, also for a status put on in a tick: 0.500005
+    /// s is 10 ticks at 20 Hz, an interval of 1.35 s read as `f32` (1.350000024 s) 27; 0.50002 s
+    /// (20 µs over) is 11.
+    #[test]
+    fn sks_054_q_2435_a_periodic_tick_just_over_a_boundary_falls_on_it() {
+        assert_eq!(schedule(0.500_005, 4, 1).offset(1, 20), 10);
+        assert_eq!(schedule(f64::from(1.35_f32), 4, 1).offset(1, 20), 27);
+        assert_eq!(schedule(0.500_02, 4, 1).offset(1, 20), 11);
     }
 
     /// SKS-034, SKS-054 (Q-2534): a status put on part-way into a tick (at a fire's own moment)

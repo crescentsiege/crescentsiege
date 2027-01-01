@@ -504,3 +504,81 @@ async fn sks_050_q_2570_a_held_ground_skill_fires_at_the_whole_point() {
         a.server.shutdown().await.unwrap();
     }
 }
+
+/// SKS-039 (Q-2565): the held skill's own interval is divided by the `attack_speed` modifier, as
+/// the shot's is. Under a 150 % attack speed status skill 400 (1 s cast time), sent during the
+/// shot's draw, starts (1 + 0.5) / 1.5 = 1 s after the shot's start, at 1017 ms, past the shot's
+/// action (817 ms, where the next shot, at 0.667 s held to that action, would have been due).
+#[tokio::test]
+async fn sks_039_q_2565_a_held_skill_s_interval_counts_the_attack_speed() {
+    let _timed = Timed::start("sks_039_q_2565_held_speed");
+    let settings = "busy_through_action = true\nqueue_classes = [1]\n";
+    let shots = Shots {
+        settings,
+        rules: HELD_RULES,
+        attack_speed: Some(150),
+        skills: HELD_SKILLS,
+    };
+    let mut a = timing_arena_with("cast_time = 0.5\n", shots).await;
+    wield(&a, 4, 14, 96);
+    item_ok(&mut a.caster, 96).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    let npc = a.npc;
+    shoot(&mut a).await;
+    let mut clock = Clock::default();
+    assert!(
+        clock.send(&mut a, 267, cast(400, 71, Some(npc))).await.is_empty(),
+        "held"
+    );
+    assert_eq!(clock.after(&mut a, 517).await, [Cast::Fire(34, None)]);
+    assert!(
+        clock.after(&mut a, 817).await.is_empty(),
+        "nothing when the shot's action ends"
+    );
+    assert!(clock.before(&mut a, 1017).await.is_empty());
+    assert_eq!(clock.after(&mut a, 1017).await, [Cast::Start(400, Some(71))]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039 (Q-2565): a skill sent while the caster's own main cast is casting is not held, though
+/// the interval behind the last shot still runs: it is answered `busy` at once, as before. In the
+/// gap behind the shot (fired at 517 ms, the next one due at 1017 ms) the `no_queue` skill 405
+/// (1 s cast time) starts at once at 867 ms; skill 400 sent at 917 ms, during that cast, is
+/// refused `busy`.
+#[tokio::test]
+async fn sks_039_q_2565_a_skill_sent_during_the_own_cast_is_not_held() {
+    let _timed = Timed::start("sks_039_q_2565_own_cast");
+    let skills = format!(
+        "{HELD_SKILLS}\n[[row]]\nid = 405\nname = \"test.held_no_queue_cast\"\naim = \"self\"\n\
+         affects = \"self\"\ncast_time = 1\nflags = [\"no_queue\"]\n"
+    );
+    let shots = Shots {
+        settings: "busy_through_action = true\nqueue_classes = [1]\n",
+        rules: HELD_RULES,
+        attack_speed: None,
+        skills: &skills,
+    };
+    let mut a = timing_arena_with("cast_time = 0.5\n", shots).await;
+    wield(&a, 4, 14, 96);
+    item_ok(&mut a.caster, 96).await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    let npc = a.npc;
+    shoot(&mut a).await;
+    let mut clock = Clock::default();
+    assert_eq!(clock.after(&mut a, 517).await, [Cast::Fire(34, None)]);
+    assert_eq!(
+        clock.send(&mut a, 867, cast(405, 72, None)).await,
+        [Cast::Start(405, Some(72))],
+        "a no_queue skill starts as before"
+    );
+    assert_eq!(
+        clock.send(&mut a, 917, cast(400, 73, Some(npc))).await,
+        [Cast::Failed(400, SkillCode::Busy, Some(73))],
+        "not held during the own cast"
+    );
+    a.server.shutdown().await.unwrap();
+}

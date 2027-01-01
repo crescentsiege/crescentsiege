@@ -821,6 +821,37 @@ async fn sks_039_q_2553_automatic_casts_start_between_ticks_at_their_due_moments
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-039 (Q-2553): an automatic cast due before the next boundary starts at its own moment
+/// within the tick, as the zone's timer is set for it when the one before starts. Under a 1500 %
+/// attack speed status the bow's instant skill 34 runs at 0.5 / 15 s: started 2 ms into tick 0,
+/// the next is due 35.333 ms into it, before boundary 1, and the zone's run between ticks 0.3 ms
+/// before that does not start it, 0.3 ms after it does. (A shot with a cast time cannot be due
+/// within its tick and after its own fire: a main cast fires 0.05 s after its start at the
+/// earliest, SKS-034.)
+#[tokio::test]
+async fn sks_039_q_2553_a_shot_due_within_the_tick_starts_at_its_moment() {
+    let _timed = Timed::start("sks_039_q_2553_within_tick");
+    let shots = Shots {
+        attack_speed: Some(1500),
+        ..Shots::default()
+    };
+    let mut a = timing_arena_with("", shots).await;
+    wield(&a, 4, 14, 96);
+    item_ok(&mut a.caster, 96).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.command(Command::RequestOffset(Duration::from_millis(2))).await;
+    a.caster.attack_start(a.npc).unwrap();
+    assert_eq!(automatic_events(&mut a).await, [("fire", 34)]);
+    let due = Duration::from_micros(2_000 + 33_333);
+    let margin = Duration::from_micros(300);
+    a.command(Command::FireDue(due - margin)).await;
+    assert!(automatic_events(&mut a).await.is_empty(), "early");
+    a.command(Command::FireDue(due + margin)).await;
+    assert_eq!(automatic_events(&mut a).await, [("fire", 34)], "at its moment");
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-034, SKS-039 (Q-2553): what falls due at one moment runs in order, a cast's fire before a
 /// start due with it. Under a 200 % attack speed status the bow's skill 34 with a 0.5 s cast time
 /// runs at (0.5 + 0.5) / 2 s: the shot started 17 ms into tick 0 fires 517 ms after boundary 0,
@@ -846,6 +877,206 @@ async fn sks_039_q_2553_a_fire_comes_before_a_shot_due_with_it() {
     let into = Duration::from_millis(OFFSET_MS) + Duration::from_micros(300);
     a.command(Command::FireDue(into)).await;
     assert_eq!(shot_events(&mut a).await, ["fire", "start"]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// The starts and fires of automatic casts (skills 34 and 402) the caster got before a zone round
+/// trip, with their skills.
+async fn automatic_events(a: &mut Arena) -> Vec<(&'static str, u32)> {
+    let barrier = a.passive;
+    drain(&mut a.caster, barrier)
+        .await
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::SkillCastStart(start) if [34, 402].contains(&start.skill) => {
+                Some(("start", start.skill))
+            }
+            ServerMessage::SkillFire(fire) if [34, 402].contains(&fire.skill) => Some(("fire", fire.skill)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// SKS-039 (Q-2640): a shot that falls due while the last one is still casting starts right after
+/// that fire, between ticks, and the following ones count from its start. Without
+/// `busy_through_action`, under a 200 % attack speed status, the bow's skill 34 with a 0.55 s
+/// cast time runs at (0.55 + 0.5) / 2 = 0.525 s, shorter than its 0.55 s to the fire. The first
+/// shot starts with the `AttackStart` 27 ms into tick 0 and fires at 577 ms; the next one, due at
+/// 552 ms (2 ms into tick 11), waits for that fire and starts with it, 27.3 ms into tick 11 (the
+/// zone's run between ticks there), not on boundary 12; its own fire is 0.55 s after that start,
+/// at 1127.3 ms. The weapon of skill 402 (1 s cast time: 0.75 s) worn meanwhile makes the next one
+/// due one such interval after that start, at 1327.3 ms: counted from the passed due moment it
+/// would be 1302 ms. Old code started the second shot on boundary 12.
+#[tokio::test]
+async fn sks_039_q_2640_a_shot_due_during_the_last_cast_starts_right_after_its_fire() {
+    let _timed = Timed::start("sks_039_q_2640_after_fire");
+    let shots = Shots {
+        settings: "busy_through_action = false\n",
+        attack_speed: Some(200),
+        ..Shots::default()
+    };
+    let mut a = timing_arena_with("cast_time = 0.55\n", shots).await;
+    wield(&a, 4, 14, 96);
+    item_ok(&mut a.caster, 96).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.command(Command::RequestOffset(Duration::from_millis(27))).await;
+    a.caster.attack_start(a.npc).unwrap();
+    assert_eq!(automatic_events(&mut a).await, [("start", 34)]);
+    let at = |micros: u64| Duration::from_micros(micros);
+    a.tick(11).await;
+    // The next shot's due moment passes while the first one casts: nothing starts.
+    a.command(Command::FireDue(at(2_300))).await;
+    assert!(automatic_events(&mut a).await.is_empty(), "due while casting");
+    a.command(Command::FireDue(at(26_700))).await;
+    assert!(automatic_events(&mut a).await.is_empty(), "before the fire");
+    a.command(Command::FireDue(at(27_300))).await;
+    assert_eq!(
+        automatic_events(&mut a).await,
+        [("fire", 34), ("start", 34)],
+        "right after the fire"
+    );
+    a.tick(4).await;
+    wield(&a, 1, 11, 97);
+    item_ok(&mut a.caster, 97).await;
+    a.tick(7).await;
+    a.command(Command::FireDue(at(27_000))).await;
+    assert!(automatic_events(&mut a).await.is_empty(), "its fire, early");
+    a.command(Command::FireDue(at(27_600))).await;
+    assert_eq!(
+        automatic_events(&mut a).await,
+        [("fire", 34)],
+        "its fire counts from its start"
+    );
+    a.tick(4).await;
+    a.command(Command::FireDue(at(27_000))).await;
+    assert!(
+        automatic_events(&mut a).await.is_empty(),
+        "counted from its start, not from the passed due moment"
+    );
+    a.command(Command::FireDue(at(27_600))).await;
+    assert_eq!(automatic_events(&mut a).await, [("start", 402)]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// The cast messages of the caster's automatic casts (skills 34 and 402) before a zone round
+/// trip: starts, fires, refusals and interruptions.
+async fn shot_outcomes(a: &mut Arena) -> Vec<String> {
+    let barrier = a.passive;
+    drain(&mut a.caster, barrier)
+        .await
+        .iter()
+        .filter_map(|message| label(message, barrier))
+        .filter(|line| {
+            ["SkillCastStart", "SkillFire", "SkillFailed", "SkillInterrupted"]
+                .iter()
+                .any(|kind| line.starts_with(kind))
+        })
+        .collect()
+}
+
+/// SKS-039 (Q-2641): a shot already due when the last one is refused at its fire, or cancelled
+/// before it, starts right away, not on the next boundary. Without `busy_through_action`:
+/// - Refused (under `auto_attack_on_fail = continue`, which keeps auto-attack on after a refusal):
+///   under a 400 % attack speed status the bow's skill 34 (0.55 s cast time, the bow's
+///   kind only) starts 27 ms into tick 0 and is due to fire at 577 ms. The weapon of skill 402
+///   worn meanwhile, the next shot is skill 402's, due one plain interval of it, (1 + 0.5) / 4 s,
+///   after that start: at 402 ms, while skill 34 still casts. Skill 34's fire at 577 ms is
+///   refused `weapon`, and skill 402 starts with it, 27.3 ms into tick 11.
+/// - Cancelled: under a 200 % status skill 34 runs at (0.55 + 0.5) / 2 = 0.525 s, so the next one
+///   is due at 552 ms; a `SkillCancel` 10 ms into tick 11 (560 ms), before the fire, ends it and
+///   the next one starts while the cancel is handled.
+///
+/// Old code started each on boundary 12.
+#[tokio::test]
+async fn sks_039_q_2641_a_shot_due_when_the_last_is_refused_or_cancelled_starts_right_away() {
+    let _timed = Timed::start("sks_039_q_2641_refused");
+    let arena = async |speed: u32, skill_34: &str, settings: &str| {
+        let shots = Shots {
+            settings,
+            attack_speed: Some(speed),
+            ..Shots::default()
+        };
+        let mut a = timing_arena_with(skill_34, shots).await;
+        wield(&a, 4, 14, 96);
+        item_ok(&mut a.caster, 96).await;
+        let owner = a.owner;
+        own_status(&mut a.caster, 104, owner).await;
+        a.command(Command::RequestOffset(Duration::from_millis(27))).await;
+        a.caster.attack_start(a.npc).unwrap();
+        assert_eq!(automatic_events(&mut a).await, [("start", 34)]);
+        a
+    };
+
+    // Refused at its fire.
+    let continuing = "busy_through_action = false\nauto_attack_on_fail = 'continue'\n";
+    let mut a = arena(400, "cast_time = 0.55\nweapon = [77]\n", continuing).await;
+    a.tick(5).await;
+    wield(&a, 1, 11, 97);
+    item_ok(&mut a.caster, 97).await;
+    a.tick(6).await;
+    a.command(Command::FireDue(Duration::from_micros(26_700))).await;
+    assert!(shot_outcomes(&mut a).await.is_empty(), "before the fire");
+    a.command(Command::FireDue(Duration::from_micros(27_300))).await;
+    assert_eq!(
+        shot_outcomes(&mut a).await,
+        [
+            "SkillFailed skill 34 Weapon",
+            "SkillInterrupted Failed",
+            "SkillCastStart skill 402 cast_time 1"
+        ],
+        "the due shot starts with the refusal"
+    );
+    a.server.shutdown().await.unwrap();
+
+    // Cancelled before its fire.
+    let mut a = arena(200, "cast_time = 0.55\n", "busy_through_action = false\n").await;
+    a.tick(11).await;
+    a.command(Command::RequestOffset(Duration::from_millis(10))).await;
+    a.caster.skill_cancel().unwrap();
+    assert_eq!(
+        shot_outcomes(&mut a).await,
+        [
+            "SkillInterrupted Cancelled",
+            "SkillCastStart skill 34 cast_time 0.55"
+        ],
+        "the due shot starts with the cancel"
+    );
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039 (Q-2553, Q-2640): only a shot due before the last one's fire was due counts from its
+/// own start; one due after that moment, whose start waits for a fire taken late, on the boundary
+/// (a zone busy through it: here no run between ticks), still counts from its due moment. Under a
+/// 190 % attack speed status the bow's skill 34 with a 0.5 s cast time runs at 1 / 1.9 s: the
+/// shot started 17 ms into tick 0 is due to fire at 517 ms and fires on boundary 11; the next,
+/// due at 543.3 ms, starts on that boundary too, counted from its due moment, so the one after is
+/// due at 1069.6 ms, 19.6 ms into tick 21, where the zone's run between ticks starts it, not at
+/// 1076.3 ms (counted from boundary 11).
+#[tokio::test]
+async fn sks_039_q_2640_a_shot_due_after_the_fire_s_moment_counts_from_its_due_moment() {
+    let _timed = Timed::start("sks_039_q_2640_late_fire");
+    let shots = Shots {
+        attack_speed: Some(190),
+        ..Shots::default()
+    };
+    let mut a = timing_arena_with("cast_time = 0.5\n", shots).await;
+    wield(&a, 4, 14, 96);
+    item_ok(&mut a.caster, 96).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    a.caster.attack_start(a.npc).unwrap();
+    assert_eq!(automatic_events(&mut a).await, [("start", 34)]);
+    a.tick(11).await;
+    assert_eq!(automatic_events(&mut a).await, [("fire", 34), ("start", 34)]);
+    a.tick(10).await;
+    assert_eq!(automatic_events(&mut a).await, [("fire", 34)]);
+    a.command(Command::FireDue(Duration::from_micros(19_300))).await;
+    assert!(automatic_events(&mut a).await.is_empty(), "early");
+    a.command(Command::FireDue(Duration::from_micros(19_900))).await;
+    assert_eq!(automatic_events(&mut a).await, [("start", 34)]);
     a.server.shutdown().await.unwrap();
 }
 
