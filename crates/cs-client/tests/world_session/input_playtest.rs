@@ -1035,6 +1035,48 @@ fn t_inp_08_main_cast_pauses_chase_and_turning() {
     assert_close(mover.heading, to_target.x.atan2(to_target.z));
 }
 
+/// INP-062, HUD-051, SKC-057 (Q-2644): during the own main cast the nearest-enemy key's selection is refused, so the
+/// selection stays as it was and no `Target` goes out, but the character still turns smoothly toward the enemy the key
+/// found, as it does when the key selects.
+#[test]
+fn t_inp_06_q2644_the_nearest_enemy_key_turns_under_the_cast_lock() {
+    const NEARER: u32 = 12;
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 6.0, 2, 0))
+        .on_send(
+            ClientMessage::Emote { action: 1 },
+            [(0, target_spawn(NEARER, EntityKind::Monster, 3.0, 0.0, 2, 0))],
+        );
+    let (mut front, mut clock, recording) =
+        movement_session_from(script, &attack_source("orbit"), npc_templates);
+    let mut picks = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    assert_eq!(front.world_target(), Some(Selection::Entity(OTHER)));
+    let heading = front.world_controls().unwrap().mover.heading;
+    assert_close(heading, 0.0);
+    front.set_main_cast_pending(true);
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    target_step(&mut front, &mut clock, &mut picks);
+    assert!(store(&front).get(NEARER).is_some());
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    assert_eq!(front.world_target(), Some(Selection::Entity(OTHER)));
+    let turning = front.world_controls().unwrap().mover.heading;
+    assert!(turning > heading + 0.01, "{turning} after {heading}");
+    for _ in 0..20 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    let mover = &front.world_controls().unwrap().mover;
+    let to_nearer = store(&front).get(NEARER).unwrap().motion.displayed.position - mover.position;
+    assert_close(mover.heading, to_nearer.x.atan2(to_nearer.z));
+    assert_eq!(front.world_target(), Some(Selection::Entity(OTHER)));
+    assert!(
+        !target_messages(&recording).contains(&ClientMessage::Target { target: Some(NEARER) }),
+        "{:?}",
+        target_messages(&recording)
+    );
+    front.set_main_cast_pending(false);
+}
+
 #[test]
 fn t_inp_06_near_presses_ignore_facing_at_activation_but_respect_protection() {
     for (ctrl, protected) in [(true, false), (false, false), (true, true), (false, true)] {

@@ -23,7 +23,15 @@ pub struct Rng(Arc<Mutex<Xoshiro256>>);
 #[derive(Clone)]
 struct Xoshiro256 {
     s: [u64; 4],
+    /// The seed the state was filled from and the draws taken since: what [`RNG_TRACE`] names a draw by.
+    seed: u64,
+    draws: u64,
 }
+
+/// The `tracing` target of the line each draw logs at trace level: the generator's seed, the draw's index and the
+/// drawn bits. A diagnostic for comparing two runs that should repeat (a capture replay's server, #255); off unless a
+/// log filter enables the target, and then one line per draw.
+pub const RNG_TRACE: &str = "cs_script::rng_trace";
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -42,7 +50,7 @@ impl Xoshiro256 {
             splitmix64(&mut sm),
             splitmix64(&mut sm),
         ];
-        Xoshiro256 { s }
+        Xoshiro256 { s, seed, draws: 0 }
     }
 
     fn next(&mut self) -> u64 {
@@ -55,6 +63,8 @@ impl Xoshiro256 {
         *s0 ^= *s3;
         *s2 ^= t;
         *s3 = s3.rotate_left(45);
+        self.draws = self.draws.wrapping_add(1);
+        tracing::trace!(target: RNG_TRACE, seed = self.seed, draw = self.draws, value = result);
         result
     }
 }
@@ -136,6 +146,25 @@ impl Rng {
     #[must_use]
     pub fn same_source(&self, other: &Rng) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// A digest of the generator's state, without drawing: two generators with equal digests give the same next
+    /// draws (barring a collision). A diagnostic for comparing two runs that should repeat (#255).
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        self.with(|g| {
+            let [s0, s1, s2, s3] = g.s;
+            [s1, s2, s3].into_iter().fold(s0, |mix, word| {
+                let mut state = mix ^ word;
+                splitmix64(&mut state)
+            })
+        })
+    }
+
+    /// How many 64-bit draws the generator has given since it was seeded, over all its handles.
+    #[must_use]
+    pub fn draws(&self) -> u64 {
+        self.with(|g| g.draws)
     }
 }
 
@@ -229,6 +258,26 @@ mod tests {
         let r = Rng::seeded(3);
         let got: Vec<i64> = (0..8).map(|_| r.int_in(1, 100).unwrap()).collect();
         assert_eq!(got, [70, 65, 22, 54, 43, 40, 22, 72]);
+    }
+
+    /// #255: the digest follows the state alone: equal for one seed's generators until one draws, equal again once
+    /// both have drawn the same, shared by clones, and unchanged by reading it; `draws` counts every 64-bit draw.
+    #[test]
+    fn digest_and_draws_follow_the_state_without_drawing() {
+        let (a, b) = (Rng::seeded(9), Rng::seeded(9));
+        assert_eq!(a.digest(), b.digest());
+        assert_eq!(a.digest(), a.digest(), "reading the digest draws nothing");
+        assert_ne!(a.digest(), Rng::seeded(10).digest());
+        let first = a.next_u64();
+        assert_ne!(a.digest(), b.digest(), "one draw apart");
+        assert_eq!((a.draws(), b.draws()), (1, 0));
+        assert_eq!(b.next_u64(), first, "the digest left b's sequence as it was");
+        assert_eq!(a.digest(), b.digest());
+        let shared = a.clone();
+        let _ = shared.int_in(1, 6);
+        assert_eq!(shared.digest(), a.digest());
+        assert!(a.draws() >= 2);
+        assert_eq!(shared.draws(), a.draws());
     }
 
     #[test]

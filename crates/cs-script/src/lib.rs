@@ -91,7 +91,7 @@ pub use error::{CallError, LoadError, LoadProblem};
 pub use host::{
     Failure, HostOptions, MAX_RULE_DEPTH, PRINT_LIMIT, REMOVED_GLOBALS, REMOVED_MATH, ScriptHost,
 };
-pub use rng::Rng;
+pub use rng::{RNG_TRACE, Rng};
 pub use signature::{DefaultRule, RuleSignature, Side, is_valid_rule_name};
 pub use tables::{CompiledTable, CompiledTables, NoTables, ScriptTable, TableSource};
 pub use value::{

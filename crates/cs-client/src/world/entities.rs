@@ -899,6 +899,14 @@ impl<W: MovementWorld> MovementWorld for EntityGeometry<'_, W> {
     fn probe(&self, from: Vec3, direction: Vec3, metres: f32, height: Option<f32>) -> Option<Hit> {
         self.world.probe(from, direction, metres, height)
     }
+    fn line_of_sight(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        objects: bool,
+    ) -> Option<(Hit, Option<cs_world::collision::SightSource>)> {
+        self.world.line_of_sight(from, to, objects)
+    }
     fn cover(&self, point: Vec2, lower: f32, upper: f32) -> Option<f32> {
         self.world.cover(point, lower, upper)
     }

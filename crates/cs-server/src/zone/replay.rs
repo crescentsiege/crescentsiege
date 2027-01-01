@@ -1,4 +1,4 @@
-use cs_proto::{EntityId, Role, ServerMessage};
+use cs_proto::{EntityId, MoveMode, Role, ServerMessage};
 use cs_storage::CharId;
 
 use super::{Command, Placement, Zone, ZoneError, ZoneHandle, entity::EntityRef, kills::KillCause, npc};
@@ -49,9 +49,12 @@ pub(crate) enum CharacterAction {
 
 pub(crate) enum NpcAction {
     Release,
+    /// A move to `to` at `speed`, sent with `mode` (`npc_move_for_test` runs; Q-2645's walk steps walk, run or
+    /// stop by their speed).
     Move {
         to: [f32; 3],
         speed: Option<f32>,
+        mode: MoveMode,
     },
     Turn(f32),
     Emote(u16),

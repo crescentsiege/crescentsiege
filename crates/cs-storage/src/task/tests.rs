@@ -109,6 +109,64 @@ fn arch_081_storage_writes_queue_to_the_storage_task_and_a_full_queue_refuses_wi
     worker.join().unwrap();
 }
 
+/// Q-2023: `is_idle` stays false while the worker is inside a request it already took from the queue (where
+/// `queue_len` is back to 0) and turns true once the reply is sent; `submitted` grows with every request, refused
+/// ones included, so a caller can tell whether storage work began between two readings.
+#[test]
+fn ref_q2023_storage_is_idle_only_once_every_submitted_request_is_answered() {
+    let (reached, held) = mpsc::sync_channel(1);
+    let clock = Arc::new(GatedClock {
+        open: Mutex::new(true),
+        changed: Condvar::new(),
+        reached,
+    });
+    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock.clone()).unwrap();
+    let (handle, worker) = spawn_storage_task(
+        sqlite,
+        StorageTaskConfig {
+            queue_capacity: 1,
+            max_write_retries: 0,
+            ..StorageTaskConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(handle.is_idle());
+    assert_eq!(handle.submitted(), 0);
+    let hash = password::hash(
+        "a long password",
+        &PasswordHashConfig {
+            memory_kib: 64,
+            iterations: 1,
+            ..PasswordHashConfig::default()
+        },
+    )
+    .unwrap();
+    clock.set(false);
+    let first = handle.create_account("Account0", hash.clone()).unwrap();
+    held.recv().unwrap();
+    assert_eq!(handle.queue_len(), 0, "the worker took the write from the queue");
+    assert!(!handle.is_idle(), "a write in progress is not idle");
+    let queued = handle.create_account("Account1", hash.clone()).unwrap();
+    assert!(matches!(
+        handle.create_account("Account2", hash),
+        Err(EnqueueError::QueueFull)
+    ));
+    assert_eq!(handle.submitted(), 3, "a refused request counts as submitted");
+    assert!(!handle.is_idle());
+    clock.set(true);
+    assert_eq!(first.recv_blocking().unwrap().name, "Account0");
+    assert_eq!(queued.recv_blocking().unwrap().name, "Account1");
+    // The worker counts a request finished right after sending its reply.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle.is_idle() {
+        assert!(Instant::now() < deadline, "the answered storage never went idle");
+        thread::yield_now();
+    }
+    assert_eq!(handle.submitted(), 3);
+    drop(handle);
+    worker.join().unwrap();
+}
+
 /// A storage clock that panics with [`PANIC_MARKER`] while armed: a backend bug in the middle of
 /// a request.
 #[derive(Debug, Default)]

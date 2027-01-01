@@ -208,6 +208,23 @@ impl Hud {
         if choice.is_none() {
             self.target.mark = None;
         }
+        if crate::world::client_trace::on() {
+            crate::world::client_trace::changed(
+                "bar",
+                format!(
+                    "{} for selected {:?} object {:?}: life {:?} hidden {:?} zone object {:?} relation {:?}; HUD \
+                     hidden {}",
+                    if display.is_some() { "shown" } else { "not shown" },
+                    view.selected,
+                    object,
+                    entity.map(|entity| entity.life),
+                    entity.map(|entity| view.rules.hidden(entity)),
+                    entity.and_then(|entity| entity.zone_object),
+                    entity.and_then(|entity| view.rules.relation(entity, RelationUse::Target)),
+                    view.hidden
+                ),
+            );
+        }
         let role = WindowRole::TargetBar;
         let root = self.windows.tree(ui, role).and_then(|tree| tree.root());
         let replaced = self.target.root != root;

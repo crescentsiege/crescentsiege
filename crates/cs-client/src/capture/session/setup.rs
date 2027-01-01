@@ -223,9 +223,21 @@ pub(super) struct Placement {
     /// out, a played start's `target` placement takes true (TST-050, [`default_played_selection`]) and every other
     /// placement false.
     pub selected: Option<bool>,
+    /// Q-2645 (REF-020A): a monster's or npc's recorded path, timed points `[t, x, z]` in the capture's time and the
+    /// placement's coordinates ([`super::walk`]). Such a placement is held: it has no AI of its own.
+    pub walk: Option<Vec<Vec<f64>>>,
 }
 
 impl Placement {
+    /// Q-2645 (REF-020A): the placement's `walk` points; `None` without a walk. Checked by [`Self::validate`].
+    pub fn walk_points(&self) -> Result<Option<Vec<super::walk::WalkPoint>>> {
+        Ok(self
+            .walk
+            .as_deref()
+            .map(|raw| super::walk::points(&self.id, raw))
+            .transpose()?)
+    }
+
     /// REF-020A (Q-2349): whether the placement starts selected.
     pub fn selected(&self) -> bool {
         self.selected == Some(true)
@@ -409,6 +421,7 @@ impl Placement {
             ("loot", self.loot.is_some()),
             ("peaceful", self.peaceful),
             ("selected", self.selected.is_some()),
+            ("walk", self.walk.is_some()),
         ]
         .into_iter()
         .find_map(|(key, given)| given.then_some(key))
@@ -476,6 +489,21 @@ impl Placement {
                 self.id
             )
             .into());
+        }
+        // Q-2645: `walk` is a monster's or an npc's, never beside `hold`, and its points are checked.
+        if self.walk.is_some() {
+            if !matches!(self.kind, PlacementKind::Monster | PlacementKind::Npc) {
+                return Err(format!(
+                    "{} placement {:?}: walk is taken only by a monster or npc placement (Q-2645)",
+                    self.kind.name(),
+                    self.id
+                )
+                .into());
+            }
+            if self.hold {
+                return Err(format!("placement {:?}: hold beside walk is an error (Q-2645)", self.id).into());
+            }
+            self.walk_points()?;
         }
         // TST-050: `peaceful` is a monster's.
         if self.peaceful && self.kind != PlacementKind::Monster {
@@ -2011,6 +2039,67 @@ entity = "guard"
         }
     }
 
+    /// Q-2645 (REF-020A): a monster or npc placement takes a `walk` of `[t, x, z]` points and a recorded id such as
+    /// `"902d"`; a walk on a player, beside `hold`, or with a point of the wrong arity or a time that does not rise is
+    /// refused with a message naming the placement and the rule.
+    #[test]
+    fn ref_020a_q2645_walk_is_a_monster_or_npc_key_with_rising_points() {
+        let walker = |kind: &str, fields: &str| {
+            format!(
+                "[[placements]]\nid = \"902d\"\nkind = \"{kind}\"\ntemplate = 2\nground = [5, 6]\n{fields}"
+            )
+        };
+        for kind in ["monster", "npc"] {
+            let start = parse(&walker(kind, "walk = [[1.5, 6, 6], [3, 8, 6.5]]\n")).unwrap();
+            let [placement] = start.placements.as_slice() else {
+                panic!("one placement");
+            };
+            assert_eq!(placement.id, "902d");
+            let points = placement.walk_points().unwrap().unwrap();
+            assert_eq!(
+                points.iter().map(|point| (point.t, point.at)).collect::<Vec<_>>(),
+                [(1.5, [6.0, 6.0]), (3.0, [8.0, 6.5])],
+                "{kind}"
+            );
+        }
+        // Without a walk, a placement has none.
+        let start = parse(&walker("monster", "")).unwrap();
+        assert!(start.placements[0].walk_points().unwrap().is_none());
+        for (fields, message) in [
+            (
+                "walk = [[1, 6], [2, 8, 6]]\n",
+                "placement \"902d\": walk point 1 has 2 numbers; each point is [t, x, z] (Q-2645)",
+            ),
+            (
+                "walk = [[2, 6, 6], [2, 8, 6]]\n",
+                "placement \"902d\": walk point 2's t 2 is not above point 1's t 2 (Q-2645)",
+            ),
+            (
+                "walk = [[3, 6, 6], [2, 8, 6]]\n",
+                "placement \"902d\": walk point 2's t 2 is not above point 1's t 3 (Q-2645)",
+            ),
+            (
+                "walk = [[0, 6, 6]]\n",
+                "placement \"902d\": walk point 1's t 0 is not above 0 (Q-2645)",
+            ),
+            (
+                "walk = []\n",
+                "placement \"902d\": walk needs at least one [t, x, z] point (Q-2645)",
+            ),
+            (
+                "hold = true\nwalk = [[1, 6, 6]]\n",
+                "placement \"902d\": hold beside walk is an error (Q-2645)",
+            ),
+        ] {
+            assert_eq!(refusal(&walker("npc", fields)), message, "{fields}");
+        }
+        let player = "[[placements]]\nid = \"902d\"\nkind = \"player\"\nahead = 1\nwalk = [[1, 6, 6]]\n";
+        assert_eq!(
+            refusal(player),
+            "player placement \"902d\": walk is taken only by a monster or npc placement (Q-2645)"
+        );
+    }
+
     /// REF-020A (Q-2349): `selected` is taken by a monster, an npc or a player; outside a played start a `target`
     /// placement keeps the default false, so existing captures do not change.
     #[test]
@@ -2725,6 +2814,7 @@ entity = "guard"
                 ("mp_fraction", "mp_fraction = 0.5"),
                 ("loot", "loot = \"none\""),
                 ("peaceful", "peaceful = true"),
+                ("walk", "walk = [[1, 5, 6]]"),
             ]
             .map(|(key, line)| {
                 (

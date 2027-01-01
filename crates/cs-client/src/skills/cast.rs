@@ -30,6 +30,7 @@ use crate::{
 
 use super::checks::{self, Picking, Skill, Trigger};
 use super::cooldown::OwnCast;
+use crate::world::client_trace::client_trace;
 pub(crate) use visuals::SkillEffects;
 pub use visuals::{CastVisual, FireVisual};
 
@@ -308,6 +309,65 @@ impl Casts {
     }
 
     /// SKC-035 (Q-2319, Q-2385): auto-attack switching on empties the queue.
+    /// The developer client trace: the own casts under way (token, skill, target, phase, automatic, predicted), the
+    /// triggers waiting, the queued use, the held use and the pick under way.
+    pub(crate) fn trace_view(&self, store: &EntityStore) -> String {
+        let own = store.own();
+        let casts: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(_, cast)| Some(cast.caster) == own)
+            .map(|(token, cast)| {
+                format!(
+                    "#{token} skill {} target {:?} point {:?} phase {:?} automatic {} main {} predicted {} seq {:?} id \
+                     {:?} fire at {:?}",
+                    cast.skill,
+                    cast.target,
+                    cast.point.map(|point| point.to_array()),
+                    cast.phase,
+                    cast.automatic,
+                    cast.main,
+                    cast.predicted,
+                    cast.seq,
+                    cast.id,
+                    cast.fire_at.map(|at| (at * 1000.0).round())
+                )
+            })
+            .collect();
+        let trigger = |trigger: &Trigger| format!("skill {} target {:?}", trigger.skill, trigger.target);
+        let waiting: Vec<_> = self.triggers.iter().map(trigger).collect();
+        let picking = self.picking.as_ref().map(|picking| match picking {
+            Picking::Ground(waiting) => format!("ground: {}", trigger(waiting)),
+            Picking::Status(waiting) => format!("status: {}", trigger(waiting)),
+        });
+        format!(
+            "own casts [{}]; waiting [{}]; queued {:?}; held seq {:?}; picking {:?}",
+            casts.join("; "),
+            waiting.join("; "),
+            self.queued.as_ref().map(trigger),
+            self.held,
+            picking
+        )
+    }
+
+    /// The developer client trace: the targets the skills hold apart from the selection: the own casts', the
+    /// queued use's and the party pick's.
+    pub(crate) fn trace_targets(&self) -> String {
+        let casts: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(_, cast)| cast.phase != Phase::Cancelled)
+            .filter_map(|(token, cast)| cast.target.map(|target| format!("#{token} -> {target}")))
+            .collect();
+        format!(
+            "cast targets [{}]; queued use target {:?}; party target {:?}; buddy {:?}",
+            casts.join(", "),
+            self.queued.as_ref().map(|trigger| trigger.target),
+            self.party_target,
+            self.selected_buddy
+        )
+    }
+
     pub(crate) fn empty_queue(&mut self) {
         self.queued = None;
         if let Some(seq) = self.held.take() {
@@ -487,6 +547,12 @@ impl FrontRuntime {
         if self.send_world(message).is_err() {
             return;
         }
+        client_trace!(
+            "skill",
+            "held use sent: SkillCast seq {seq} skill {} target {:?} (SKC-035, the server holds it)",
+            trigger.skill,
+            trigger.target
+        );
         if let Some(world) = &mut self.world_entities {
             world.skills.hold(seq);
         }
@@ -588,6 +654,15 @@ impl FrontRuntime {
         }
         #[cfg(feature = "dev")]
         self.note_hotkey_skill("checks passed; SkillCast sent".into());
+        client_trace!(
+            "skill",
+            "cast started: SkillCast seq {seq} skill {} target {:?} point {:?}; main {main} cast time {cast_time:.3} s \
+             predicted {}",
+            trigger.skill,
+            trigger.target,
+            trigger.point.map(|point| point.to_array()),
+            predict && main
+        );
         let Some(world) = &mut self.world_entities else {
             return;
         };
@@ -887,6 +962,20 @@ impl FrontRuntime {
             world.store.track_stance_target(announced.caster, target);
         }
         let active = world.skills.active.get_mut(&token)?;
+        if own {
+            client_trace!(
+                "skill",
+                "the server announces own cast {} of skill {} on {:?} (seq {:?}, automatic {}): token #{token} {}, \
+                 its target was {:?}",
+                announced.cast,
+                announced.skill,
+                announced.target,
+                announced.seq,
+                active.automatic,
+                if existing.is_some() { "known" } else { "new" },
+                active.target
+            );
+        }
         active.id = Some(announced.cast);
         active.target = announced.target;
         active.point = announced.point.map(Vec3::from_array);
@@ -1006,6 +1095,20 @@ impl FrontRuntime {
         active.confirmed_fire = landing.is_some();
         let (caster, skill_id, main, instant) = (active.caster, active.skill, active.main, !active.prepared);
         let own = world.store.own() == Some(caster);
+        if own && first {
+            client_trace!(
+                "skill",
+                "own cast #{token} skill {skill_id} fires on {:?} ({}, automatic {})",
+                active.target,
+                if landing.is_some() {
+                    "the server's SkillFire"
+                } else {
+                    "predicted"
+                },
+                active.automatic
+            );
+            crate::world::client_trace::own_fire(skill_id, active.automatic);
+        }
         let target = active.target;
         let point = active.point;
         let announce = own && !std::mem::replace(&mut active.using_announced, true);
@@ -1216,6 +1319,19 @@ impl FrontRuntime {
                 && let Some(controls) = &mut self.world_controls
                 && let Some(heading) = heading
             {
+                if let Some(active) = world.skills.active.get(&token) {
+                    client_trace!(
+                        "skill",
+                        "own cast #{token} skill {} turns the player to {:?} at {:.2?} (SKC-051, ENT-034): heading \
+                         {heading:.4}, automatic {}",
+                        active.skill,
+                        active
+                            .point
+                            .map_or_else(|| format!("{:?}", active.target), |_| "its point".to_owned()),
+                        target.to_array(),
+                        active.automatic
+                    );
+                }
                 controls.turn_now(heading);
             }
         }
@@ -1272,6 +1388,15 @@ impl FrontRuntime {
             return;
         };
         let caster = active.caster;
+        if world.store.own() == Some(caster) {
+            client_trace!(
+                "skill",
+                "own cast #{token} skill {} stops in phase {:?} (automatic {})",
+                active.skill,
+                active.phase,
+                active.automatic
+            );
+        }
         if let Some(serial) = active.overlay.take() {
             world.store.end_skill_action(caster, serial);
         }

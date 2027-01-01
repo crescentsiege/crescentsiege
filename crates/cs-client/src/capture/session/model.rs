@@ -561,11 +561,20 @@ pub(super) struct Recording {
     /// REF-014 (Q-2063): a sequence capture's `chase_stop`, its target a placement of the start.
     pub chase_stop: Option<ChaseStop>,
     /// TST-050: whether the start is a played sequence's ([`Recording::read_sequence`]); Q-2355: its server then
-    /// begins without the protection on entry.
+    /// begins without the protection on entry, as every replay whose recording begins in the world does
+    /// ([`Recording::begins_in_world`]).
     pub played: bool,
 }
 
 impl Recording {
+    /// Q-2355, Q-2644 (REF-020A): whether the recording begins in the world: a played start, or a setup (a recorded
+    /// session's included) that does not start at character select ([`starts_at_select`]). Its replay's server begins
+    /// without the protection on entry; a recording that starts at character select enters the world in its own
+    /// steps, as the recorded client did.
+    pub fn begins_in_world(&self) -> bool {
+        self.played || !starts_at_select(&self.manifest.session.start, &self.steps, &self.traffic)
+    }
+
     pub fn read(folder: &Path, record: bool) -> Result<Self> {
         let mut manifest: Manifest = read_toml(&folder.join("capture.toml"))?;
         let start = &mut manifest.session.start;

@@ -556,6 +556,28 @@ impl Npcs {
         self.deaths.get(&id).is_some_and(death::NpcDeath::hidden)
     }
 
+    /// #255: a digest of every NPC's id, place, heading, HP, state and target, in `EntityId` order, for comparing
+    /// two runs that should repeat ([`super::REPLAY_TRACE`]).
+    pub(super) fn trace_digest(&self) -> u64 {
+        self.entities.values().fold(super::TRACE_SEED, |hash, npc| {
+            let [x, y, z] = npc.position.map(f32::to_bits);
+            [
+                u64::from(npc.id),
+                u64::from(x),
+                u64::from(y),
+                u64::from(z),
+                u64::from(npc.heading.to_bits()),
+                u64::from(npc.vitals.hp),
+                npc.state as u64,
+                npc.target
+                    .as_ref()
+                    .map_or(u64::MAX, |target| u64::from(target.id)),
+            ]
+            .into_iter()
+            .fold(hash, super::trace_mix)
+        })
+    }
+
     /// WLD-051. With activity regions disabled, searches are unrestricted.
     pub(super) fn active_at(&self, position: [f32; 3]) -> bool {
         self.activity

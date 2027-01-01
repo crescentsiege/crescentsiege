@@ -1369,6 +1369,12 @@ impl FrontRuntime {
 
     fn begin(&mut self, time: FrameTime, placement_world: Option<PlacementWorld<'_>>) {
         self.time = time;
+        crate::world::client_trace::begin_frame(
+            self.options.startup.developer && self.screen == Screen::World,
+            time.now,
+            time.number,
+            time.dt,
+        );
         if let Some(entities) = &mut self.world_entities {
             entities.begin_frame(time);
         }

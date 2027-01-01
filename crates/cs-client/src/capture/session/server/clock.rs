@@ -10,6 +10,13 @@
 //! runtime's blocking pool, a reply to a placed player) is done before the next tick, however fast or slowly the
 //! harness runs.
 //!
+//! Settling runs to a fixpoint (#255, Q-2643): the server's work outside its runtime (storage, password hashing, the
+//! blocking pool) is waited for, and what its answers wake is run, again and again until a pass starts no new outside
+//! work and moves no message between the server and the placed players' connections on its runtime. A chain of such
+//! work of any length (a world entry's storage reads one after another, each answer starting the next) therefore ends
+//! at the clock's time it began at, as Q-2023 has server work take no time on the clock; with a fixed number of
+//! passes, how far such a chain got before the clock moved on depended on how fast the storage thread ran.
+//!
 //! The smoke run's server ([`ServerRuntime::real`]) keeps real time.
 
 use std::{
@@ -17,7 +24,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
     thread,
@@ -50,10 +57,33 @@ const QUIET_ROUNDS: usize = 3;
 /// the harness thread, it returns once all of it queued so far is done.
 pub(in crate::capture::session) type Barrier = Box<dyn Fn() -> Result<()> + Send + Sync>;
 
+/// A reading of the server's work a settling pass waits for or runs (#255, Q-2643), for telling whether the pass
+/// started any: two equal readings with no job pending mean none began between them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::capture::session) struct Outside {
+    /// The storage requests submitted so far, a count that only grows ([`Barrier`] waits for them).
+    pub storage: u64,
+    /// The messages the placed players' connections on the server's runtime have taken from the server or sent to it
+    /// so far, a count that only grows: a pass whose quiet rounds moved it may have left a message on its way over a
+    /// loopback socket, which the next pass's rounds take.
+    pub placed: u64,
+    /// The password hashing jobs still pending ([`Barrier`] waits for them).
+    pub pending_jobs: usize,
+}
+
+/// Reads [`Outside`] for the server the clock runs.
+pub(in crate::capture::session) type Activity = Box<dyn Fn() -> Outside + Send + Sync>;
+
+/// How many settling passes a settle may make before it reports that the server's work never settles: each pass
+/// waits for all the outside work started so far, so only a server that keeps starting more exhausts it.
+const SETTLE_PASSES: usize = 100_000;
+
 pub(in crate::capture::session) struct ServerRuntime {
     kind: Kind,
     /// Set once the server runs; [`Self::settle`] waits for its outside work.
     barrier: Mutex<Option<Barrier>>,
+    /// Set with the barrier; [`Self::settle`] reads it to find its fixpoint.
+    activity: Mutex<Option<Activity>>,
 }
 
 enum Kind {
@@ -70,6 +100,7 @@ impl ServerRuntime {
                 started: Instant::now(),
             },
             barrier: Mutex::new(None),
+            activity: Mutex::new(None),
         }
     }
 
@@ -78,6 +109,7 @@ impl ServerRuntime {
         Ok(Self {
             kind: Kind::Virtual(Virtual::start()?),
             barrier: Mutex::new(None),
+            activity: Mutex::new(None),
         })
     }
 
@@ -85,13 +117,16 @@ impl ServerRuntime {
         matches!(self.kind, Kind::Virtual(_))
     }
 
-    pub fn set_barrier(&self, barrier: Barrier) {
+    pub fn set_barrier(&self, barrier: Barrier, activity: Activity) {
         *lock(&self.barrier) = Some(barrier);
+        *lock(&self.activity) = Some(activity);
     }
 
     pub fn clear_barrier(&self) {
         let barrier = lock(&self.barrier).take();
         drop(barrier);
+        let activity = lock(&self.activity).take();
+        drop(activity);
     }
 
     /// Runs `future` to completion on the server's runtime. On the virtual clock, while the future waits and the
@@ -122,19 +157,43 @@ impl ServerRuntime {
     }
 
     /// Lets the server take what reached it and finish its work at the clock's time: its runtime runs until it has
-    /// nothing to do, and its storage, password and blocking-pool work queued so far is done. Real time: nothing to
-    /// do.
+    /// nothing to do, and its storage, password and blocking-pool work is done, with what that work's answers start,
+    /// to a fixpoint ([`Self::settle_work`]). Real time: nothing to do.
     pub fn settle(&self) -> Result<()> {
         let Kind::Virtual(clock) = &self.kind else {
             return Ok(());
         };
+        self.settle_work(clock)
+    }
+
+    /// #255 (Q-2023): runs the server's runtime until it is quiet, then, pass after pass, waits for all its outside
+    /// work started so far and runs what the answers woke, until a pass starts no new outside work (a storage request,
+    /// a password hashing job or a blocking-pool task) and moves no message between the server and a placed player
+    /// (Q-2643). However long that work takes in real time, and however many times an answer starts more, it all
+    /// happens at the clock's present time.
+    fn settle_work(&self, clock: &Virtual) -> Result<()> {
         clock.quiet()?;
-        // A storage reply may start more storage work (a read, then its commit): a second round takes that too.
-        for _ in 0..2 {
+        for _ in 0..SETTLE_PASSES {
+            let before = self.activity(clock);
             self.wait_barrier()?;
             clock.quiet()?;
+            let after = self.activity(clock);
+            if after == before && after.outside.pending_jobs == 0 {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err("the replay server's work outside its runtime never settled".into())
+    }
+
+    /// The reading of the server's outside work a settling pass compares ([`Activity`]), with the blocking-pool tasks
+    /// the runtime started threads for.
+    fn activity(&self, clock: &Virtual) -> WorkReading {
+        WorkReading {
+            outside: lock(&self.activity)
+                .as_ref()
+                .map_or_else(Outside::default, |read| read()),
+            blocking: clock.blocking.spawned(),
+        }
     }
 
     /// Before a client step whose time on the replay's clock is `front` (Q-2023): runs the server's simulation to the
@@ -179,9 +238,7 @@ impl ServerRuntime {
                 return Ok(());
             }
             clock.advance((target - now).min(TICK));
-            clock.quiet()?;
-            self.wait_barrier()?;
-            clock.quiet()?;
+            self.settle_work(clock)?;
         }
     }
 
@@ -222,6 +279,12 @@ impl ServerRuntime {
             if wake.woken.load(Ordering::SeqCst) {
                 continue;
             }
+            // #255: a socket the last quiet round's writes made ready (a placed player's answer to the harness) is
+            // found by the runtime's poll right after that round; one more round has it wake the future, so the clock
+            // never moves on because the poll came a moment late.
+            if clock.quiet().is_ok() && wake.woken.load(Ordering::SeqCst) {
+                continue;
+            }
             // Still waiting: the answer needs time on the server's clock.
             if self.run_to(clock, clock.elapsed() + QUANTUM).is_err() {
                 thread::park_timeout(Duration::from_millis(10));
@@ -244,6 +307,8 @@ impl Drop for ServerRuntime {
 struct Virtual {
     handle: Handle,
     parks: Arc<Parks>,
+    /// The blocking pool's threads, started and stopped ([`BlockingThreads`]).
+    blocking: Arc<BlockingThreads>,
     /// Tokio's clock when the runtime started.
     origin: tokio::time::Instant,
     /// How far the server's clock is ahead of the client's ([`ServerRuntime::advance_to`]).
@@ -258,11 +323,23 @@ impl Virtual {
     fn start() -> Result<Self> {
         let parks = Arc::new(Parks::default());
         let parked = Arc::clone(&parks);
+        let blocking = Arc::new(BlockingThreads::default());
+        let (spawning, stopping) = (Arc::clone(&blocking), Arc::clone(&blocking));
         let runtime = Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
             .on_thread_park(move || parked.parked())
             .max_blocking_threads(BLOCKING_THREADS)
+            // #255: a blocking thread leaves as soon as it has nothing to run, so a task spawned while the pool is
+            // idle always starts a thread, which the pool names (and counts) at once, on the spawning thread.
+            .thread_keep_alive(Duration::ZERO)
+            .thread_name_fn(move || {
+                spawning.spawned.fetch_add(1, Ordering::SeqCst);
+                "replay-server-blocking".to_owned()
+            })
+            .on_thread_stop(move || {
+                stopping.stopped.fetch_add(1, Ordering::SeqCst);
+            })
             .build()?;
         let handle = runtime.handle().clone();
         let origin = {
@@ -277,11 +354,12 @@ impl Virtual {
             .spawn(move || {
                 runtime.block_on(async move {
                     // Tokio advances a paused clock by itself only while no blocking task runs, so while this one
-                    // waits, the clock moves only when the harness advances it.
+                    // waits, the clock moves only when the harness advances it. It reports from its own thread, so
+                    // that thread is counted before the harness looks at the pool.
                     let hold = tokio::task::spawn_blocking(move || {
+                        let _ = held.send(());
                         let _ = released.recv();
                     });
-                    let _ = held.send(());
                     let _ = hold.await;
                     let _ = exited.await;
                 });
@@ -293,6 +371,7 @@ impl Virtual {
         Ok(Self {
             handle,
             parks,
+            blocking,
             origin,
             ahead: Mutex::new(Duration::ZERO),
             release: Mutex::new(Some(release)),
@@ -311,16 +390,17 @@ impl Virtual {
     }
 
     /// Waits until every task spawned on the runtime's blocking pool so far has finished, so the task awaiting it has
-    /// been woken (Q-2023): the pool runs one task at a time in order ([`BLOCKING_THREADS`]), so a task spawned now
-    /// runs after them.
+    /// been woken (Q-2023): until no thread but the one holding the clock is left, since a thread finishes its task,
+    /// waking whoever awaits it, before it leaves ([`BlockingThreads`]). No task of the harness's own is spawned, so
+    /// the pool's count of started threads is the server's alone (#255).
     fn finish_blocking(&self) -> Result<()> {
-        let (done, finished) = std::sync::mpsc::channel();
-        drop(self.handle.spawn_blocking(move || {
-            let _ = done.send(());
-        }));
-        finished
-            .recv_timeout(IDLE_WAIT)
-            .map_err(|_| "the replay server's blocking work did not finish")?;
+        let deadline = Instant::now() + IDLE_WAIT;
+        while self.blocking.running() > HELD_THREADS {
+            if Instant::now() >= deadline {
+                return Err("the replay server's blocking work did not finish".into());
+            }
+            thread::sleep(Duration::from_micros(20));
+        }
         Ok(())
     }
 
@@ -349,6 +429,37 @@ impl Virtual {
             tracing::error!("the replay server's runtime thread failed");
         }
     }
+}
+
+/// The blocking pool's threads that are not the server's work: the one the clock's hold occupies.
+const HELD_THREADS: u64 = 1;
+
+/// The virtual clock runtime's blocking-pool threads (#255): how many the pool has started, counted on the spawning
+/// thread as it names each one, and how many have stopped. The pool lets a thread go as soon as it has nothing to run,
+/// so a thread beyond the hold's means server work still running or just done, and a task spawned while none is left
+/// starts a thread: the started count grows whenever the server starts blocking work after the pool went idle.
+#[derive(Debug, Default)]
+struct BlockingThreads {
+    spawned: AtomicU64,
+    stopped: AtomicU64,
+}
+
+impl BlockingThreads {
+    fn spawned(&self) -> u64 {
+        self.spawned.load(Ordering::SeqCst)
+    }
+
+    fn running(&self) -> u64 {
+        let stopped = self.stopped.load(Ordering::SeqCst);
+        self.spawned().saturating_sub(stopped)
+    }
+}
+
+/// A settling pass's reading of the server's work ([`Activity`] and the blocking pool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkReading {
+    outside: Outside,
+    blocking: u64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

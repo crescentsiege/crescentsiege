@@ -77,6 +77,17 @@ pub struct MovementProbe {
     pub blocked: bool,
 }
 
+/// What blocked a line of sight (ZON-049): a zone collision face, or a part-collision object's triangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SightSource {
+    /// A face of the zone's collision mesh: its index in [`ZoneCollision::faces`] and its [`Face`] flags.
+    ZoneFace { index: usize, flags: u8 },
+    /// A triangle of the caller's part-collision object: the object's index in the caller's list (a zone's
+    /// [`crate::movement::ZoneGeometry`] gives its index among the zone's placed objects) and the triangle's
+    /// index in its `triangles`.
+    Object { object: usize, triangle: usize },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GroundPick {
     Zone(Hit),
@@ -107,6 +118,11 @@ pub struct ObjectPick {
 
 impl ZoneCollision {
     fn faces_in(&self, cell: SubCell, layer: FaceLayer) -> impl Iterator<Item = &Face> {
+        self.indexed_faces_in(cell, layer).map(|(_, face)| face)
+    }
+
+    /// [`Self::faces_in`], each face with its index in its layer's face list.
+    fn indexed_faces_in(&self, cell: SubCell, layer: FaceLayer) -> impl Iterator<Item = (usize, &Face)> {
         let list = self.cell_and_list(cell).and_then(|(cell, slot)| {
             if cell.kind == CellKind::Absent {
                 return None;
@@ -118,8 +134,11 @@ impl ZoneCollision {
                 }
             }
         });
-        list.into_iter()
-            .flat_map(|(indices, faces)| indices.iter().filter_map(|&index| faces.get(index as usize)))
+        list.into_iter().flat_map(|(indices, faces)| {
+            indices
+                .iter()
+                .filter_map(|&index| faces.get(index as usize).map(|face| (index as usize, face)))
+        })
     }
 
     fn faces_along(
@@ -133,6 +152,20 @@ impl ZoneCollision {
         self.walk_sub_cells(a, b, skip_no_camera, max_cells)
             .into_iter()
             .flat_map(move |cell| self.faces_in(cell, layer))
+    }
+
+    /// [`Self::faces_along`], each face with its index in its layer's face list.
+    fn indexed_faces_along(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        skip_no_camera: bool,
+        max_cells: usize,
+        layer: FaceLayer,
+    ) -> impl Iterator<Item = (usize, &Face)> {
+        self.walk_sub_cells(a, b, skip_no_camera, max_cells)
+            .into_iter()
+            .flat_map(move |cell| self.indexed_faces_in(cell, layer))
     }
 
     /// Finds the highest and nearest eligible upward-facing surfaces (ZON-043).
@@ -346,11 +379,69 @@ impl ZoneCollision {
         }
     }
 
-    /// Tests only the zone grid, with two-sided faces and `no_camera` cells included (ZON-049).
+    /// ZON-049 without objects: whether the segment from `a` to `b` meets a face of the zone grid.
     pub fn line_of_sight_blocked(&self, a: Vec3, b: Vec3, settings: &CollisionSettings) -> bool {
-        Segment::new(a, b).is_some_and(|segment| {
-            self.faces_along(a, b, false, settings.max_cells, FaceLayer::Ordinary)
-                .any(|face| segment.hit(face.vertices, FaceTest::TwoSided, 0.0).is_some())
+        self.line_of_sight(a, b, settings, &[]).is_some()
+    }
+
+    /// ZON-049 (Q-2646): what blocks the line of sight from `a` to `b`, or `None` when it is free. First the faces of
+    /// the sub-cells along the segment, `no_camera` cells included, with a front test: the nearest hit. If no face is
+    /// hit, each of `objects` whose distance from `a` is at most its world bounding radius (ZON-045's fallback with
+    /// c = `a`) is tested along the same segment against its triangles (its part collision), with a front test: the
+    /// nearest hit of all of them, so the answer never depends on a camera. The caller passes only objects with part
+    /// collision, and none when it leaves objects out; nothing drawn is tested.
+    pub fn line_of_sight(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        settings: &CollisionSettings,
+        objects: &[MovementObject<'_>],
+    ) -> Option<(Hit, SightSource)> {
+        let segment = Segment::new(a, b)?;
+        let nearest = |hits: &mut dyn Iterator<Item = (Hit, SightSource)>| {
+            hits.min_by(|(x, _), (y, _)| x.t.total_cmp(&y.t))
+        };
+        nearest(
+            &mut self
+                .indexed_faces_along(a, b, false, settings.max_cells, FaceLayer::Ordinary)
+                .filter_map(|(index, face)| {
+                    segment.hit(face.vertices, FaceTest::Front, 0.0).map(|hit| {
+                        (
+                            hit,
+                            SightSource::ZoneFace {
+                                index,
+                                flags: face.flags,
+                            },
+                        )
+                    })
+                }),
+        )
+        .or_else(|| {
+            nearest(
+                &mut objects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, object)| {
+                        distance_squared(object.position, a).sqrt() <= f64::from(object.world_radius)
+                    })
+                    .flat_map(|(index, object)| {
+                        object
+                            .triangles
+                            .iter()
+                            .enumerate()
+                            .filter_map(move |(triangle, &vertices)| {
+                                segment.hit(vertices, FaceTest::Front, 0.0).map(|hit| {
+                                    (
+                                        hit,
+                                        SightSource::Object {
+                                            object: index,
+                                            triangle,
+                                        },
+                                    )
+                                })
+                            })
+                    }),
+            )
         })
     }
 

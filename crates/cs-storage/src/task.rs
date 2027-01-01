@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvError, RecvTimeoutError, TryRecvError as MpscTryRecvError, TrySendError},
     },
     task::{Context, Poll},
@@ -137,7 +137,18 @@ pub struct StorageHandle {
     max_pending_retries: usize,
     queue_len: Arc<AtomicUsize>,
     pending_retries: Arc<AtomicUsize>,
+    /// Requests submitted and requests the worker has finished handling, since the task started.
+    work: Arc<WorkCounts>,
     limits: StorageLimits,
+}
+
+/// How many requests were submitted to the storage task and how many it has finished: a request refused at the
+/// queue counts as finished at once; one the worker put back for a retry counts as finished and waits in the retry
+/// backlog ([`StorageHandle::pending_retries_len`]), and counts once more, submitted and finished, when the retry runs.
+#[derive(Debug, Default)]
+struct WorkCounts {
+    submitted: AtomicU64,
+    finished: AtomicU64,
 }
 
 impl StorageHandle {
@@ -163,6 +174,21 @@ impl StorageHandle {
     #[must_use]
     pub fn pending_retries_len(&self) -> usize {
         self.pending_retries.load(Ordering::SeqCst)
+    }
+
+    /// How many requests were submitted since the task started, refused ones and retry runs included. It only grows,
+    /// so a caller that reads it twice learns whether any storage work began in between (a capture replay settling
+    /// its server, Q-2023).
+    #[must_use]
+    pub fn submitted(&self) -> u64 {
+        self.work.submitted.load(Ordering::SeqCst)
+    }
+
+    /// Whether every request submitted so far has been handled, its reply sent, and no write waits for a retry.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        let finished = self.work.finished.load(Ordering::SeqCst);
+        finished >= self.work.submitted.load(Ordering::SeqCst) && self.pending_retries_len() == 0
     }
 
     /// Input size limits shared with the underlying [`Storage`].
@@ -199,14 +225,18 @@ impl StorageHandle {
 
         // Increment before try_send so the worker can never observe an underflow when popping.
         self.queue_len.fetch_add(1, Ordering::SeqCst);
+        // Counted before the worker can take it, so `is_idle` never sees it finished before it was submitted.
+        self.work.submitted.fetch_add(1, Ordering::SeqCst);
         match self.tx.try_send(req) {
             Ok(()) => Ok(StorageReply::new(reply_rx)),
             Err(TrySendError::Full(_)) => {
                 self.queue_len.fetch_sub(1, Ordering::SeqCst);
+                self.work.finished.fetch_add(1, Ordering::SeqCst);
                 Err(EnqueueError::QueueFull)
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.queue_len.fetch_sub(1, Ordering::SeqCst);
+                self.work.finished.fetch_add(1, Ordering::SeqCst);
                 Err(EnqueueError::Closed)
             }
         }
@@ -838,12 +868,21 @@ where
     let pending_retries = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = mpsc::sync_channel(capacity);
 
+    let work = Arc::new(WorkCounts::default());
     let worker_queue_len = queue_len.clone();
     let worker_pending_retries = pending_retries.clone();
+    let worker_work = work.clone();
     let join_handle = thread::Builder::new()
         .name("cs-storage".to_owned())
         .spawn(move || {
-            run_worker_loop(storage, rx, config, worker_queue_len, worker_pending_retries);
+            run_worker_loop(
+                storage,
+                rx,
+                config,
+                worker_queue_len,
+                worker_pending_retries,
+                &worker_work,
+            );
         })
         .map_err(|err| StorageError::non_retryable(format!("failed to spawn storage thread: {err}")))?;
 
@@ -854,6 +893,7 @@ where
             max_pending_retries,
             queue_len,
             pending_retries,
+            work,
             limits,
         },
         StorageWorker { join_handle },
@@ -1139,6 +1179,7 @@ fn run_worker_loop<S: Storage>(
     config: StorageTaskConfig,
     queue_len: Arc<AtomicUsize>,
     pending_retries: Arc<AtomicUsize>,
+    work: &WorkCounts,
 ) {
     let mut retries = RetryQueue::new(pending_retries);
     let mut disconnected = false;
@@ -1147,7 +1188,14 @@ fn run_worker_loop<S: Storage>(
         let mut did_work = false;
 
         // 1. Interleave fairly: run AT MOST ONE due retry (or promoted per-key waiter).
-        if let Some(pending) = retries.pop_due(Instant::now()) {
+        let now = Instant::now();
+        // A retry counts as submitted work again while it runs, so `is_idle` never finds it between the backlog
+        // and its reply.
+        let retrying = retries.next_due().is_some_and(|due| due <= now);
+        if retrying {
+            work.submitted.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(pending) = retries.pop_due(now) {
             did_work = true;
             execute_head_request(
                 &storage,
@@ -1159,6 +1207,9 @@ fn run_worker_loop<S: Storage>(
                 &mut retries,
             );
         }
+        if retrying {
+            work.finished.fetch_add(1, Ordering::SeqCst);
+        }
 
         // 2. Serve AT MOST ONE waiting incoming request so due retries cannot starve new work.
         if !disconnected {
@@ -1167,6 +1218,7 @@ fn run_worker_loop<S: Storage>(
                     queue_len.fetch_sub(1, Ordering::SeqCst);
                     did_work = true;
                     handle_incoming(&storage, request, &config, &mut retries);
+                    work.finished.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(MpscTryRecvError::Empty) => {}
                 Err(MpscTryRecvError::Disconnected) => {
@@ -1200,6 +1252,7 @@ fn run_worker_loop<S: Storage>(
                 Ok(request) => {
                     queue_len.fetch_sub(1, Ordering::SeqCst);
                     handle_incoming(&storage, request, &config, &mut retries);
+                    work.finished.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(RecvError) => {
                     disconnected = true;
@@ -1211,6 +1264,7 @@ fn run_worker_loop<S: Storage>(
                     Ok(request) => {
                         queue_len.fetch_sub(1, Ordering::SeqCst);
                         handle_incoming(&storage, request, &config, &mut retries);
+                        work.finished.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {

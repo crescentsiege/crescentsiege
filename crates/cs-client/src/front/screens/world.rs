@@ -237,6 +237,9 @@ impl FrontRuntime {
 
     /// Returns false when the world inbox should suppress an echo of our own motion.
     pub(in crate::front) fn observe_world_controls(&mut self, message: &WorldMessage) -> bool {
+        if crate::world::client_trace::on() {
+            self.trace_server_message(message);
+        }
         let Some(controls) = &self.world_controls else {
             return true;
         };
@@ -293,6 +296,54 @@ impl FrontRuntime {
             self.update_target_bar(false);
         }
         true
+    }
+
+    /// The developer client trace: a server message that touches the target, the own facing, auto-attack, the own
+    /// skills or the ammunition, as it arrives (the line holds the frame's step and time).
+    fn trace_server_message(&self, message: &WorldMessage) {
+        let Some(entities) = &self.world_entities else {
+            return;
+        };
+        let own = entities.store.own();
+        let mine =
+            |id: &crate::session::messages::EntityId| Some(*id) == own || Some(*id) == entities.selected;
+        let relevant = match message {
+            WorldMessage::MoveCorrection { .. }
+            | WorldMessage::Teleport { .. }
+            | WorldMessage::ZoneChange { .. }
+            | WorldMessage::Respawn { .. }
+            | WorldMessage::SelfStats { .. }
+            | WorldMessage::Cooldowns { .. }
+            | WorldMessage::Inventory { .. }
+            | WorldMessage::InventoryUpdate { .. }
+            | WorldMessage::ItemResult { .. }
+            | WorldMessage::TargetHp { .. } => true,
+            WorldMessage::AttackResult { attacker, target, .. } => mine(attacker) || mine(target),
+            WorldMessage::Death { id, .. }
+            | WorldMessage::EntityDespawn { id, .. }
+            | WorldMessage::EntitySpawn { id, .. }
+            | WorldMessage::EntityState { id, .. }
+            | WorldMessage::EntityAction { id, .. }
+            | WorldMessage::EntityStatuses { id, .. } => mine(id),
+            WorldMessage::SkillCastStart { caster, target, .. }
+            | WorldMessage::SkillFire { caster, target, .. } => {
+                mine(caster) || target.as_ref().is_some_and(mine)
+            }
+            WorldMessage::SkillEffect { caster, .. } | WorldMessage::SkillFailed { caster, .. } => {
+                caster.as_ref().is_none_or(mine)
+            }
+            WorldMessage::SkillInterrupted { caster, .. } => mine(caster),
+            _ => false,
+        };
+        if relevant {
+            let mut text = format!("{message:?}");
+            if text.len() > 600 {
+                let cut = (0..=600).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0);
+                text.truncate(cut);
+                text.push_str(" ...");
+            }
+            crate::world::client_trace::line("recv", format_args!("{text}"));
+        }
     }
 
     /// The active world session's entity and interest state, available during zone loading.
@@ -1264,6 +1315,7 @@ impl PlaceholderWorld {
         }
         front.advance_skill_casts();
         front.advance_skill_landings();
+        front.trace_client_frame(&self.camera);
         self.trace_own_animation(front);
         let crowding_view = self
             .scene

@@ -5,8 +5,8 @@ use std::f64::consts::FRAC_PI_6;
 use cs_profile::{MemorySource, Profile, engine};
 use cs_world::collision::{
     ArrivalSettings, CellKind, CollisionSettings, DrawnObject, DrawnTriangle, Face, FaceTest, Grid,
-    GroundHeight, GroundPick, HIT_EPSILON, MainCell, MovementObject, MovementObjects, Ray, SubCell, Surfaces,
-    ZoneCollision, object_pick, segment_hit,
+    GroundHeight, GroundPick, HIT_EPSILON, MainCell, MovementObject, MovementObjects, Ray, SightSource,
+    SubCell, Surfaces, ZoneCollision, object_pick, segment_hit,
 };
 use glam::{Vec2, Vec3};
 
@@ -536,9 +536,99 @@ fn t_zon_05_probe_camera_and_line_of_sight() {
     zone.cells.first_mut().unwrap().kind = CellKind::NoCamera;
     assert_point(zone.camera_eye(look, far, 0.5, &settings, |_| None), far);
     assert!(zone.line_of_sight_blocked(look, far, &settings));
-    assert!(zone.line_of_sight_blocked(far, look, &settings));
+    // Q-2646: a front test, so the wall's back lets the line through.
+    assert!(!zone.line_of_sight_blocked(far, look, &settings));
     assert!(!zone.line_of_sight_blocked(look, look + Vec3::X, &settings));
     assert!(!zone.line_of_sight_blocked(look, look, &settings));
+}
+
+/// ZON-049 (Q-2646): a wall's front blocks the line of sight, `no_camera` cells included, and names its face; with no
+/// face on the segment, a part-collision object counts only when the line starts within its world bounding radius
+/// (ZON-045's fallback with c = a), the nearest hit of all such objects whatever their order; a face beyond the
+/// segment's end does not keep the objects from being tested, and objects left out never block.
+#[test]
+fn t_zon_05_q2646_line_of_sight_faces_then_part_collision_beside_the_caster() {
+    let mut zone = single_cell();
+    let settings = settings();
+    let a = Vec3::Y * 0.5;
+    let b = a + 3.0 * Vec3::X;
+    set_faces(&mut zone, vec![wall(Vec3::X, Vec3::NEG_X, Face::WALL)]);
+    zone.cells.first_mut().unwrap().kind = CellKind::NoCamera;
+    let (hit, source) = zone.line_of_sight(a, b, &settings, &[]).unwrap();
+    assert_eq!(hit.t, 1.0);
+    assert_eq!(
+        source,
+        SightSource::ZoneFace {
+            index: 0,
+            flags: Face::WALL
+        }
+    );
+    assert!(
+        zone.line_of_sight(b, a, &settings, &[]).is_none(),
+        "the wall's back"
+    );
+
+    // Part collision: a triangle 2 m along the line, of an object centred 0.5 m from a (radius 1) or 5 m away.
+    set_faces(&mut zone, Vec::new());
+    let post = [wall(2.0 * Vec3::X, Vec3::NEG_X, 0).vertices];
+    let object = |x: f32| MovementObject {
+        position: Vec3::new(x, 0.5, 0.0),
+        world_radius: 1.0,
+        triangles: &post,
+    };
+    let (hit, source) = zone.line_of_sight(a, b, &settings, &[object(0.5)]).unwrap();
+    assert_eq!(hit.t, 2.0);
+    assert_eq!(
+        source,
+        SightSource::Object {
+            object: 0,
+            triangle: 0
+        }
+    );
+    assert!(
+        zone.line_of_sight(a, b, &settings, &[object(5.0)]).is_none(),
+        "the caster outside the object's radius"
+    );
+    assert!(
+        zone.line_of_sight(a, b, &settings, &[]).is_none(),
+        "objects left out"
+    );
+
+    // The nearest hit of all the objects within reach, whatever their order.
+    let near = [wall(1.2 * Vec3::X, Vec3::NEG_X, 0).vertices];
+    let far = [wall(1.8 * Vec3::X, Vec3::NEG_X, 0).vertices];
+    let objects = [
+        MovementObject {
+            position: a,
+            world_radius: 2.0,
+            triangles: &far,
+        },
+        MovementObject {
+            position: a,
+            world_radius: 2.0,
+            triangles: &near,
+        },
+    ];
+    let (hit, source) = zone.line_of_sight(a, b, &settings, &objects).unwrap();
+    assert!((hit.t - 1.2).abs() < 1e-6, "{}", hit.t);
+    assert_eq!(
+        source,
+        SightSource::Object {
+            object: 1,
+            triangle: 0
+        }
+    );
+
+    // A face beyond the segment's end is no hit, so the objects are still tested.
+    set_faces(&mut zone, vec![wall(2.5 * Vec3::X, Vec3::NEG_X, Face::WALL)]);
+    let short = a + 2.2 * Vec3::X;
+    let (hit, source) = zone.line_of_sight(a, short, &settings, &[object(0.5)]).unwrap();
+    assert_eq!(hit.t, 2.0);
+    assert!(
+        matches!(source, SightSource::Object { object: 0, .. }),
+        "{source:?}"
+    );
+    assert!(zone.line_of_sight(a, short, &settings, &[]).is_none());
 }
 
 #[test]

@@ -2,8 +2,8 @@ use super::settings::BlockPlayers;
 use super::{Blocked, MovementSettings, Refusal, Step, Vec2, Vec3, steep};
 use crate::{
     collision::{
-        CollisionSettings, FaceTest, GroundPick, Hit, MovementObject, MovementObjects, Ray, ZoneCollision,
-        camera_order, nearest_hit, segment_hit,
+        CollisionSettings, FaceTest, GroundPick, Hit, MovementObject, MovementObjects, Ray, SightSource,
+        ZoneCollision, camera_order, nearest_hit, segment_hit,
     },
     terrain::Terrain,
     zone::PlacedObjects,
@@ -45,6 +45,20 @@ pub trait MovementWorld {
             .filter(|hit| hit.point.y > lower && hit.point.y < upper)
     }
     fn probe(&self, from: Vec3, direction: Vec3, metres: f32, height: Option<f32>) -> Option<Hit>;
+
+    /// ZON-049 (Q-2646): what blocks the line of sight from `from` to `to`, or `None` when it is free: the zone's
+    /// collision faces along it, then, with `objects`, the part collision of the placed objects whose bounding
+    /// sphere holds `from`; never a drawn triangle, never by a camera. A [`SightSource::Object`] names the object by
+    /// its index among the zone's placed objects. Worlds without a zone's geometry use the default: their movement
+    /// probe along the line with no probe height, a hit nearer than `to`, with no source.
+    fn line_of_sight(&self, from: Vec3, to: Vec3, _objects: bool) -> Option<(Hit, Option<SightSource>)> {
+        let delta = to - from;
+        let length = delta.length();
+        let direction = delta.try_normalize()?;
+        self.probe(from, direction, length, Some(0.0))
+            .filter(|hit| hit.point.distance(from) < length)
+            .map(|hit| (hit, None))
+    }
 
     /// The height of the first collision face a test straight down at `point`, from `upper` to `lower` (both
     /// excluded), meets with the front-face test the walk's surfaces use (a face whose front looks up), or none. The
@@ -169,6 +183,54 @@ impl MovementWorld for ZoneGeometry<'_> {
 
     fn probe_height(&self) -> f32 {
         self.settings.probe_height
+    }
+
+    fn line_of_sight(&self, from: Vec3, to: Vec3, objects: bool) -> Option<(Hit, Option<SightSource>)> {
+        // ZON-045's candidates with c = `from`: shown objects with part collision whose bounding sphere holds it.
+        let candidates: Vec<_> = if objects {
+            self.objects
+                .objects()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, object)| {
+                    let position = Vec3::from_array(object.placement().position);
+                    let radius = object.bounding_radius();
+                    (object.is_visible()
+                        && object.placement().flags.part_collision
+                        && from.distance_squared(position) <= radius * radius)
+                        .then(|| {
+                            (
+                                index,
+                                position,
+                                radius,
+                                self.objects.collision_triangles(index).collect::<Vec<_>>(),
+                            )
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tested: Vec<_> = candidates
+            .iter()
+            .map(|(_, position, radius, triangles)| MovementObject {
+                position: *position,
+                world_radius: *radius,
+                triangles,
+            })
+            .collect();
+        self.collision
+            .line_of_sight(from, to, self.settings, &tested)
+            .map(|(hit, source)| {
+                let source = match source {
+                    SightSource::Object { object, triangle } => SightSource::Object {
+                        object: candidates.get(object).map_or(object, |(index, ..)| *index),
+                        triangle,
+                    },
+                    face => face,
+                };
+                (hit, Some(source))
+            })
     }
 
     fn probe(&self, from: Vec3, direction: Vec3, metres: f32, height: Option<f32>) -> Option<Hit> {

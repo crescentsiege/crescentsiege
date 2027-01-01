@@ -107,6 +107,7 @@ min_score = 2
             tls: cs_bot::BotTls::pinned(&[&pin]).unwrap(),
             secret: endpoint.password.as_deref().unwrap(),
             inviter: local.replay.unwrap().0,
+            traffic: Default::default(),
         };
         let bot = local
             .runtime

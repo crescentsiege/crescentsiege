@@ -1719,6 +1719,22 @@ impl MovementAudit {
     }
 }
 
+/// #255: the `tracing` target of a zone's deterministic trace at debug level, for comparing two runs that should
+/// repeat line for line (a capture replay's server on its virtual clock, REF-030 Q-2023): one line per tick with its
+/// time on the zone clock, the zone's random sources and digests of its NPCs and players, and one line per command
+/// with its arrival on the zone clock. Off unless a log filter enables the target; no wall-clock value is logged.
+pub(crate) const REPLAY_TRACE: &str = "cs_server::zone::replay_trace";
+
+/// The starting value of [`trace_mix`]'s digests (FNV-1a's offset basis).
+const TRACE_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Folds `word` into the digest `hash`, FNV-1a style, a byte at a time.
+fn trace_mix(hash: u64, word: u64) -> u64 {
+    word.to_le_bytes().into_iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 impl ZoneSupervisor {
     pub(crate) fn start(
         &mut self,
@@ -2073,6 +2089,9 @@ impl Zone {
                     phases.commands = command_work;
                     let duration = self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
                     simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period, &phases);
+                    if tracing::enabled!(target: REPLAY_TRACE, tracing::Level::DEBUG) {
+                        self.trace_tick();
+                    }
                     // What fell due after the boundary while the zone still waited comes right
                     // after the tick, at its own moment (Q-2553).
                     let after = Instant::now();
@@ -2124,6 +2143,9 @@ impl Zone {
             // SKS-034 (Q-2553): a client step at or after a due moment comes after it.
             self.run_waited(waiting, period).await;
             self.request_offset = self.arrival_offset(began);
+            if tracing::enabled!(target: REPLAY_TRACE, tracing::Level::DEBUG) {
+                self.trace_command(began);
+            }
             if let Some(character) = command.moves_first()
                 && let Ok(entity) = self.entity(character)
             {
@@ -2735,6 +2757,57 @@ impl Zone {
             self.complete_quest_inventory_updates();
         }
         self.request_offset = Duration::ZERO;
+    }
+
+    /// #255 ([`REPLAY_TRACE`]): the tick just simulated, on the zone clock, with the zone's random sources (digest
+    /// and draws so far) and digests of its NPCs and of its players' place, heading, HP and MP.
+    fn trace_tick(&self) {
+        let players = self.residents.iter().fold(TRACE_SEED, |hash, (&id, player)| {
+            let [x, y, z] = player.spawn.position.map(f32::to_bits);
+            [
+                u64::from(id),
+                u64::from(x),
+                u64::from(y),
+                u64::from(z),
+                u64::from(player.spawn.heading.to_bits()),
+                u64::from(player.character.state.hp),
+                u64::from(player.character.state.mp),
+                u64::from(player.spawn.state),
+            ]
+            .into_iter()
+            .fold(hash, trace_mix)
+        });
+        debug!(
+            target: REPLAY_TRACE,
+            world = self.world,
+            zone = self.map.server.id,
+            tick = self.tick,
+            at = format_args!("{:.6}", self.clock_seconds(self.tick_due)),
+            rng = format_args!("{:016x}", self.npcs.rng.digest()),
+            draws = self.npcs.rng.draws(),
+            service_draws = self.service_rng.draws(),
+            fortune_draws = self.fortune_rng.draws(),
+            npcs = format_args!("{:016x}", self.npcs.trace_digest()),
+            npc_count = self.npcs.entities.len(),
+            players = format_args!("{players:016x}"),
+            player_count = self.residents.len(),
+            "zone tick"
+        );
+    }
+
+    /// #255 ([`REPLAY_TRACE`]): a command taken at `began` on the zone clock, how far after the tick boundary it
+    /// arrived (a requested cast counts from there, SKS-034), and the draws so far before it runs.
+    fn trace_command(&self, began: Instant) {
+        debug!(
+            target: REPLAY_TRACE,
+            world = self.world,
+            zone = self.map.server.id,
+            tick = self.tick,
+            at = format_args!("{:.6}", self.clock_seconds(began)),
+            offset_us = self.request_offset.as_micros(),
+            draws = self.npcs.rng.draws(),
+            "zone command"
+        );
     }
 
     /// How long after the current tick's boundary a command handled at `now` arrived (Q-2367):

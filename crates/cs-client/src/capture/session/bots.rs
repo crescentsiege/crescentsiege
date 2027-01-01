@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -212,6 +212,10 @@ pub(super) struct Login<'a> {
     /// The start party's leader, whose invitations the placed party members accept: the replay's character, or the
     /// placed member `party.leader` names (Q-1890).
     pub inviter: CharId,
+    /// #255 (Q-2643): how many messages the placed players' connection tasks have taken from the server or sent to
+    /// it, a count that only grows, which the replay's clock reads to settle the traffic between the server and the
+    /// placed players, all on the server's runtime, before it moves on.
+    pub traffic: Arc<AtomicU64>,
 }
 
 impl Login<'_> {
@@ -273,6 +277,7 @@ impl Login<'_> {
         let accepts_party = seed.party;
         let actor = enter.entity;
         let watched = seen.clone();
+        let traffic = Arc::clone(&self.traffic);
         tokio::spawn(async move {
             let mut attack = None;
             loop {
@@ -285,9 +290,11 @@ impl Login<'_> {
                         if bot.send(message).is_err() {
                             return;
                         }
+                        traffic.fetch_add(1, Ordering::SeqCst);
                     }
                     incoming = bot.recv() => {
                         let Ok(message) = incoming else { return };
+                        traffic.fetch_add(1, Ordering::SeqCst);
                         let reply = match &message {
                             ServerMessage::PartyInvited(invite) if accepts_party && invite.from == inviter => {
                                 Some(ClientMessage::PartyAnswer(PartyAnswer {
@@ -308,6 +315,7 @@ impl Login<'_> {
                                 if bot.attack_stop().is_err() {
                                     return;
                                 }
+                                traffic.fetch_add(1, Ordering::SeqCst);
                                 None
                             }
                             ServerMessage::TradeState(state) => {
@@ -316,10 +324,11 @@ impl Login<'_> {
                             }
                             _ => None,
                         };
-                        if let Some(reply) = reply
-                            && bot.send(reply).is_err()
-                        {
-                            return;
+                        if let Some(reply) = reply {
+                            if bot.send(reply).is_err() {
+                                return;
+                            }
+                            traffic.fetch_add(1, Ordering::SeqCst);
                         }
                         if let Some(refused) = refusal(&message) {
                             watched.refusals.lock().unwrap_or_else(PoisonError::into_inner).push(refused);

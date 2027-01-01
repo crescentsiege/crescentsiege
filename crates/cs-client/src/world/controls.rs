@@ -20,6 +20,7 @@ use crate::{
 };
 
 use super::camera::{Anchor, FollowCamera};
+use super::client_trace::client_trace;
 
 /// `controls.marker_feet_time`: how long the feet marker stays (INP-083, INP-093), and a move marker after the stop
 /// (INP-081, Q-2339).
@@ -74,6 +75,8 @@ pub struct WorldControls {
     follow_positions: BTreeMap<EntityId, Vec3>,
     follow: Option<Follow>,
     facing: Option<f32>,
+    /// What asked for [`Self::facing`], for the developer client trace.
+    facing_origin: &'static str,
     approach_facing: Option<f32>,
     stop_for_target: bool,
     /// REF-014 (Q-2063): a capture replay's `chase_stop`: a chase or follow of this entity ends at this horizontal
@@ -208,6 +211,7 @@ impl WorldControls {
             follow_positions: BTreeMap::new(),
             follow: None,
             facing: None,
+            facing_origin: "",
             approach_facing: None,
             stop_for_target: false,
             #[cfg(feature = "dev")]
@@ -253,6 +257,7 @@ impl WorldControls {
         }
         self.zone = zone;
         self.mover.place(position.into(), heading, zone_change);
+        self.trace_heading(format_args!("placement (zone change {zone_change})"));
         if zone_change {
             self.set_form(0, None);
             self.follow_positions.clear();
@@ -327,6 +332,7 @@ impl WorldControls {
                 heading,
             } if valid_placement(*position, *heading) && self.reports.accept_correction(*seq) => {
                 self.mover.correct((*position).into(), *heading);
+                self.trace_heading(format_args!("server correction (MoveCorrection seq {seq})"));
                 self.follow = None;
                 // INP-073 (Q-2294): the corrected heading is an immediate turn.
                 self.facing = None;
@@ -526,9 +532,24 @@ impl WorldControls {
     }
 
     pub(crate) fn face(&mut self, position: Vec3) {
+        self.face_from(position, "a facing request");
+    }
+
+    /// [`Self::face`], with what asked for the turn (`origin`) kept for the developer client trace.
+    pub(crate) fn face_from(&mut self, position: Vec3, origin: &'static str) {
         let delta = xz(position - self.mover.position);
         if delta.length_squared() > 0.0 {
-            self.facing = Some(delta.x.atan2(delta.y));
+            let heading = delta.x.atan2(delta.y);
+            self.facing = Some(heading);
+            self.facing_origin = origin;
+            client_trace!(
+                "facing",
+                "smooth turn requested by {origin}: toward {:.4} ({:.1} deg), point {:.2?}, from heading {:.4}",
+                heading,
+                heading.to_degrees(),
+                position.to_array(),
+                self.mover.heading
+            );
         }
     }
 
@@ -536,15 +557,48 @@ impl WorldControls {
     /// requested one, so no earlier smooth turn resumes after it.
     pub(crate) fn turn_now(&mut self, heading: f32) {
         self.mover.heading = heading;
-        self.facing = None;
+        self.trace_heading(format_args!("an immediate turn (turn_now)"));
+        if let Some(dropped) = self.facing.take() {
+            client_trace!(
+                "facing",
+                "the request by {} toward {dropped:.4} is dropped by an immediate turn",
+                self.facing_origin
+            );
+        }
     }
 
     pub(crate) fn face_for_approach(&mut self, position: Vec3) {
         let delta = xz(position - self.mover.position);
         if delta.length_squared() > 0.0 {
             self.facing = None;
-            self.approach_facing = Some(delta.x.atan2(delta.y));
+            let heading = delta.x.atan2(delta.y);
+            self.approach_facing = Some(heading);
+            client_trace!(
+                "facing",
+                "approach turn (INP-063) toward {heading:.4} ({:.1} deg), point {:.2?}",
+                heading.to_degrees(),
+                position.to_array()
+            );
         }
+    }
+
+    /// The developer client trace: the own heading now, with what last changed it (`cause`).
+    fn trace_heading(&self, cause: std::fmt::Arguments<'_>) {
+        if crate::world::client_trace::on() {
+            crate::world::client_trace::heading(self.mover.heading, cause);
+        }
+    }
+
+    /// The developer client trace: the requested smooth turn and what asked for it, and the approach turn.
+    pub(crate) fn trace_facing(&self) -> String {
+        format!(
+            "request {:?} by {:?}, approach {:?}, follow {:?}",
+            self.facing.map(|heading| (heading * 10_000.0).round() / 10_000.0),
+            self.facing.map(|_| self.facing_origin),
+            self.approach_facing,
+            self.follow
+                .map(|follow| (follow.target, follow.chase, follow.distance))
+        )
     }
 
     /// A left press in a click-to-move view that INP-060 handled without reaching `click` (a
@@ -671,6 +725,9 @@ impl WorldControls {
     ) -> FrameResult {
         let mut result = FrameResult::default();
         self.passed_moving = None;
+        self.trace_heading(format_args!(
+            "a change before the movement step that no traced site saw"
+        ));
         if std::mem::take(&mut self.clear_target) {
             result.messages.push(ClientMessage::Target { target: None });
         }
@@ -743,19 +800,40 @@ impl WorldControls {
             body: self.body,
         };
         self.apply_keys(world, profile, actions, step, yaw, &mut result);
+        self.trace_heading(format_args!(
+            "camera or keys (mouse yaw {yaw:.4}, turn keys left {} right {})",
+            actions.left, actions.right
+        ));
         let approach_facing = self.approach_facing.take();
         if actions.left || actions.right || yaw != 0.0 {
-            self.facing = None;
+            if let Some(dropped) = self.facing.take() {
+                client_trace!(
+                    "facing",
+                    "the request by {} toward {dropped:.4} is dropped by the camera or turn keys",
+                    self.facing_origin
+                );
+            }
         } else if self.follow.is_none() {
             // The smooth turns apply only while standing; INP-084 turns a follow (a chase
             // included) immediately each frame (INP-063, INP-085, Q-1560).
             if let Some(heading) = approach_facing.filter(|_| self.mover.destination.is_none()) {
                 self.mover.turn_toward(heading, world, &self.settings, step);
-            } else if let Some(heading) = self.facing
-                && (!self.mover.turn_toward(heading, world, &self.settings, step)
-                    || angle_delta(heading, self.mover.heading).abs() < 0.000_001)
-            {
-                self.facing = None;
+                self.trace_heading(format_args!("the approach turn toward {heading:.4} (INP-063)"));
+            } else if let Some(heading) = self.facing {
+                let turned = self.mover.turn_toward(heading, world, &self.settings, step);
+                self.trace_heading(format_args!(
+                    "the smooth turn toward {heading:.4} requested by {}",
+                    self.facing_origin
+                ));
+                if !turned || angle_delta(heading, self.mover.heading).abs() < 0.000_001 {
+                    self.facing = None;
+                    client_trace!(
+                        "facing",
+                        "the request by {} toward {heading:.4} ends ({})",
+                        self.facing_origin,
+                        if turned { "reached" } else { "refused" }
+                    );
+                }
             }
         }
         let forced_stop = std::mem::take(&mut self.stop_for_target);
@@ -763,6 +841,7 @@ impl WorldControls {
             self.reports
                 .send(&self.mover, 0.0, frame.now, &mut result.messages);
         }
+        let following = self.follow.map(|follow| (follow.target, follow.chase));
         let outcome = self.move_input(
             world,
             profile,
@@ -773,6 +852,9 @@ impl WorldControls {
             actions,
             &mut result,
         );
+        self.trace_heading(format_args!(
+            "the movement command (follow or chase {following:?}: INP-084's turn; else click-to-move or keys)"
+        ));
         result.apply(outcome);
 
         let speed = self.mover.speed(&self.settings, step);
@@ -793,6 +875,7 @@ impl WorldControls {
         }
 
         let advanced = self.mover.advance(world, &self.settings, step);
+        self.trace_heading(format_args!("the movement step"));
         result.movement_changed |= advanced.stop;
         self.blocked_step = outcome.blocked || advanced.blocked;
         if advanced.blocked {
@@ -826,6 +909,10 @@ impl WorldControls {
             } else if delta.length_squared() > 0.0 && self.body.turns {
                 self.mover
                     .turn(delta.x.atan2(delta.y), world, &self.settings, step);
+                self.trace_heading(format_args!(
+                    "the follow turn toward entity {} (INP-084)",
+                    follow.target
+                ));
             }
         }
         let stopped = self.mover.mode == Mode::Stopped;

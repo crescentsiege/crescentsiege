@@ -26,6 +26,11 @@ pub(crate) fn set_step(step: u64) {
     STEP.store(step, Ordering::Relaxed);
 }
 
+/// The replay step the client is at (0 outside a replay), for other developer traces' lines.
+pub(crate) fn step() -> u64 {
+    STEP.load(Ordering::Relaxed)
+}
+
 /// Whether the diagnostic is wanted: nothing is gathered otherwise. Only a replay on its virtual clock asks, through
 /// the console log's single filter: with per-layer filters, asking without logging leaves the thread's next event
 /// skipped by the layers that declined.

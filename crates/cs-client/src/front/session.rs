@@ -294,6 +294,20 @@ impl FrontRuntime {
                 _ => None,
             };
             let reply = ItemRequest::World(&message).reply_key();
+            if crate::world::client_trace::on()
+                && matches!(
+                    message,
+                    WorldRequest::Target { .. }
+                        | WorldRequest::AttackStart { .. }
+                        | WorldRequest::AttackStop
+                        | WorldRequest::SkillCast { .. }
+                        | WorldRequest::SkillCancel
+                        | WorldRequest::ProjectileHit { .. }
+                        | WorldRequest::MoveInput { .. }
+                )
+            {
+                crate::world::client_trace::line("send", format_args!("{message:?}"));
+            }
             self.queue_message(OutboxMessage::World(message))?;
             self.track_item_reply(reply);
             if let Some(text) = keyword {
@@ -321,6 +335,13 @@ impl FrontRuntime {
             if let Some(target) = target
                 && let Some(entities) = &mut self.world_entities
             {
+                if entities.selected != target {
+                    crate::world::client_trace::client_trace!(
+                        "select",
+                        "{:?} -> {target:?} by the Target request sent",
+                        entities.selected
+                    );
+                }
                 entities.selected = target;
             }
             Ok(())

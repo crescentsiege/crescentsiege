@@ -1,5 +1,6 @@
 //! The zone side of the capture replay's state hooks (REF-020A): a party member's status layer,
-//! a quest list, the fortune and the form chooser, each through the zone's own rule.
+//! a quest list, the fortune and the form chooser, each through the zone's own rule, and the
+//! spawn rows a start clears (Q-2645).
 
 use cs_proto::EntityId;
 use cs_storage::CharId;
@@ -26,6 +27,9 @@ pub(crate) enum StateAction {
     /// Opens IXS-002's form chooser of `skill` for the character, as the skill's landing does:
     /// `open_form_choice` with each `choice` effect's `choice_list`, in effect order (Q-2187).
     FormChoice { character: CharId, skill: u32 },
+    /// Q-2645 (REF-020A `clear_spawns`): removes the NPCs of these spawn rows (indexes into the
+    /// zone server file's spawn list), so they create nothing for the capture.
+    ClearSpawns { rows: Vec<usize> },
 }
 
 impl ZoneHandle {
@@ -97,6 +101,7 @@ impl Zone {
                 }
                 Ok(true)
             }
+            StateAction::ClearSpawns { rows } => Ok(self.clear_replay_spawns(&rows) > 0),
         }
     }
 

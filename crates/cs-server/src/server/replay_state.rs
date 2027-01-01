@@ -1,5 +1,6 @@
 //! Capture replay hooks for party status, the quest menu, the fortune and the form chooser
-//! (REF-020A). Each runs the zone's own rule, which sends its normal messages.
+//! (REF-020A). Each runs the zone's own rule, which sends its normal messages. A start's
+//! `clear_spawns` removes spawn rows' NPCs (Q-2645).
 //!
 //! A war's provisions have no hook: no provisions state or message exists (specs/32 has none,
 //! and no operator or GM command sets one; Q-171, Q-850).
@@ -131,6 +132,23 @@ impl Server {
         self.replay_state(world, zone, StateAction::FormChoice { character, skill })
             .await
             .map(|_| ())
+    }
+
+    /// Q-2645 (REF-020A `clear_spawns`): removes from `zone` every NPC its spawn table placed from
+    /// the spawn rows `rows` (indexes into the zone server file's spawn list), alive or dead: no
+    /// death, reward, corpse or respawn follows, so those rows create nothing more until the zone
+    /// restarts. Viewers get each removal as a despawn of one that left; the replay calls it before
+    /// anyone enters, so no one sees them. Returns true when an NPC was removed.
+    ///
+    /// Errors: `ZoneUnavailable` for an unknown or closed zone.
+    pub async fn clear_zone_spawns_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        rows: Vec<usize>,
+    ) -> Result<bool, ReplayHookError> {
+        self.replay_state(world, zone, StateAction::ClearSpawns { rows })
+            .await
     }
 
     async fn replay_state(

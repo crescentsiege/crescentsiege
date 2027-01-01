@@ -574,6 +574,97 @@ async fn npc_move_for_test() {
     replay.server.shutdown().await.unwrap();
 }
 
+/// Q-2645 (REF-020A `walk`): a walk step moves a held replay NPC as its own steps are sent, with
+/// the step's speed and mode, facing from where it stood toward the step's end; a stop step too.
+/// A dead NPC's step is refused with `NoEntity`, so its walk ends.
+#[tokio::test]
+async fn npc_step_for_test() {
+    let mut replay = Replay::start().await;
+    let npc = replay.spawn().await;
+    let server = &replay.server;
+    let to = [8.0, 3.5, NPC_POSITION[2]];
+    assert_eq!(
+        failure(
+            server
+                .npc_step_for_test(WORLD, 1, npc, to, 101.0, MoveMode::Walk)
+                .await
+        ),
+        ReplayHookErrorKind::Refused
+    );
+    server
+        .npc_step_for_test(WORLD, 1, npc, to, 1.5, MoveMode::Walk)
+        .await
+        .unwrap();
+    advance_ticks(server, 4).await;
+    let seen = movement_seen(&mut replay.watcher.bot, npc).await;
+    assert_eq!(
+        (seen.position, seen.heading, seen.mode, seen.speed),
+        (to, std::f32::consts::FRAC_PI_2, MoveMode::Walk, Some(1.5))
+    );
+    let on = [8.0, 3.5, NPC_POSITION[2] + 1.0];
+    server
+        .npc_step_for_test(WORLD, 1, npc, on, 0.5, MoveMode::Stop)
+        .await
+        .unwrap();
+    advance_ticks(server, 4).await;
+    let seen = movement_seen(&mut replay.watcher.bot, npc).await;
+    assert_eq!(
+        (seen.position, seen.heading, seen.mode, seen.speed),
+        (on, 0.0, MoveMode::Stop, Some(0.5))
+    );
+    server.kill_npc_for_test(WORLD, 1, npc, None).await.unwrap();
+    assert_eq!(
+        failure(
+            server
+                .npc_step_for_test(WORLD, 1, npc, to, 1.5, MoveMode::Walk)
+                .await
+        ),
+        ReplayHookErrorKind::NoEntity
+    );
+    replay.server.shutdown().await.unwrap();
+}
+
+/// Q-2645 (REF-020A `clear_spawns`): clearing a spawn row removes its NPC as one that left, with
+/// no death, and nothing respawns from it; clearing it again removes nothing, and an unknown zone
+/// is unavailable.
+#[tokio::test]
+async fn clear_zone_spawns_for_test() {
+    let mut replay = Replay::with_zone_spawn().await;
+    let server = &replay.server;
+    let (npc, _) = spawned_npc(server, ZONE_TEMPLATE).await.unwrap();
+    assert_eq!(
+        failure(server.clear_zone_spawns_for_test(WORLD, 99, vec![0]).await),
+        ReplayHookErrorKind::ZoneUnavailable
+    );
+    assert!(
+        !server
+            .clear_zone_spawns_for_test(WORLD, 1, vec![1])
+            .await
+            .unwrap()
+    );
+    assert!(spawned_npc(server, ZONE_TEMPLATE).await.is_some());
+    assert!(
+        server
+            .clear_zone_spawns_for_test(WORLD, 1, vec![0])
+            .await
+            .unwrap()
+    );
+    receive_matching(&mut replay.watcher.bot, "EntityDespawn", |msg| {
+        matches!(msg, ServerMessage::EntityDespawn(despawn) if despawn.id == npc && despawn.reason == EntityDespawnReason::Left)
+    })
+    .await;
+    // Longer than the row's respawn time: nothing comes back.
+    advance_ticks(server, 40).await;
+    assert!(spawned_npc(server, ZONE_TEMPLATE).await.is_none());
+    assert!(
+        !server
+            .clear_zone_spawns_for_test(WORLD, 1, vec![0])
+            .await
+            .unwrap()
+    );
+    replay.server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn npc_turn_for_test() {
     let mut replay = Replay::start().await;

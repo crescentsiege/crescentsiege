@@ -3105,6 +3105,27 @@ fn q1802_replay_server_runs_with_a_fixed_simulation_seed() {
     assert!(smoke.worlds.iter().all(|world| world.simulation_seed.is_none()));
 }
 
+/// #255 (REF-030, Q-2023): the replay's server runs its rule scripts with the largest wall-clock limit, so no damage
+/// roll or monster decision falls back to its default rule because the machine was busy; the smoke server keeps the
+/// default limit, as a default server does.
+#[test]
+fn ref_030_replay_server_rules_do_not_depend_on_wall_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = replay(temp.path(), &session_start("", "grade = 3\n")).unwrap();
+    assert_eq!(
+        local.server.config().content.script.time_limit_ms,
+        cs_script::MAX_TIME_LIMIT_MS
+    );
+    assert_eq!(REPLAY_SCRIPT_TIME_LIMIT_MS, cs_script::MAX_TIME_LIMIT_MS);
+    local.shutdown().unwrap();
+    let smoke = replay_config(1, false).unwrap();
+    assert_eq!(
+        smoke.content.script.time_limit_ms,
+        cs_script::ScriptConfig::default().time_limit_ms
+    );
+    assert!(smoke.content.script.time_limit_ms < cs_script::MAX_TIME_LIMIT_MS);
+}
+
 /// Writes a synthetic `width` × `height` RGBA PNG under the reference repository `root` at `path`, giving its pixels.
 fn symbol_png(root: &Path, path: &str, width: u32, height: u32) -> Vec<u8> {
     let rgba: Vec<u8> = (0..width * height)
@@ -8095,28 +8116,64 @@ const PROTECT_ON_ENTRY: (&str, &str) = (
     "sources = ['start']\nprotect_time = 15.0\nprotect_on = ['respawn', 'enter', 'zone_change']\n",
 );
 
-/// Starts the replay's server for `start` on the [`PROTECT_ON_ENTRY`] release, as a played sequence's start (read by
-/// `read_sequence`) when `played` and as a setup's otherwise, logs the character in, and returns whether the server
-/// protects it on entry, with the replay's setup notes.
-fn protected_on_entry(start: &str, played: bool) -> (bool, Vec<String>) {
+/// Which recording [`protected_on_entry`] replays a start as.
+#[derive(Clone, Copy)]
+enum EntryStart {
+    /// A played sequence's start, read by `read_sequence` (TST-050).
+    Played,
+    /// A screenshot setup's sidecar start (REF-020A).
+    Setup,
+    /// A recorded session's start (`kind = "session"`, REF-030), in its `capture.toml`.
+    Session,
+}
+
+/// Starts the replay's server for `start` on the [`PROTECT_ON_ENTRY`] release, as the recording `kind`'s start, logs
+/// the character in, and returns whether the server protects it on entry, with the replay's setup notes.
+fn protected_on_entry(start: &str, kind: EntryStart) -> (bool, Vec<String>) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let release = release(&root.join("content"), None, "per_level", &[PROTECT_ON_ENTRY], &[]);
-    let local = if played {
-        let folder = root.join("sequences/warrior/entry");
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("start.toml"), start).unwrap();
-        fs::write(
-            folder.join("steps.toml"),
-            "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'wait'\n",
-        )
-        .unwrap();
-        let (recording, _) = Recording::read_sequence(&folder, "entry".into()).unwrap();
-        assert!(recording.played);
-        let source = Content::open(&release).unwrap();
-        Embedded::start(&recording, &source, &release, root).unwrap()
-    } else {
-        replay_release(root, start, &release).unwrap()
+    let source = || Content::open(&release).unwrap();
+    let local = match kind {
+        EntryStart::Played => {
+            let folder = root.join("sequences/warrior/entry");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("start.toml"), start).unwrap();
+            fs::write(
+                folder.join("steps.toml"),
+                "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'wait'\n",
+            )
+            .unwrap();
+            let (recording, _) = Recording::read_sequence(&folder, "entry".into()).unwrap();
+            assert!(recording.played);
+            Embedded::start(&recording, &source(), &release, root).unwrap()
+        }
+        EntryStart::Setup => replay_release(root, start, &release).unwrap(),
+        EntryStart::Session => {
+            let folder = root.join("session/entry");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("capture.toml"),
+                format!(
+                    "id = \"entry\"\nkind = \"session\"\n[session]\nrate = 20\nsteps = \"steps.toml\"\n\
+                     video = \"frames/frame-%05d.png\"\n{start}"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                folder.join("checkpoints.csv"),
+                "name,t,frame,kind,settle,draw_rate\nafter,1.0,20,still,0,20\n",
+            )
+            .unwrap();
+            fs::write(
+                folder.join("steps.toml"),
+                "[[step]]\nt = 1.0\naction = 'mark'\nname = 'after'\n",
+            )
+            .unwrap();
+            let recording = Recording::read(&folder, true).unwrap();
+            assert!(!recording.played);
+            Embedded::start(&recording, &source(), &release, root).unwrap()
+        }
     };
     let own = Own::enter(&local);
     let (_, zone) = local.replay.unwrap();
@@ -8141,12 +8198,12 @@ fn protected_on_entry(start: &str, played: bool) -> (bool, Vec<String>) {
 /// enters unprotected, and the start needs no note of its own for it; the replay's notes say so.
 #[test]
 fn tst_050_q2355_a_played_start_begins_without_the_protection_on_entry() {
-    let (protected, notes) = protected_on_entry(&format!("[session.start]\n{CHARACTER}"), true);
+    let (protected, notes) = protected_on_entry(&format!("[session.start]\n{CHARACTER}"), EntryStart::Played);
     assert!(!protected, "{notes:?}");
     assert!(
         notes
             .iter()
-            .any(|note| note.starts_with("respawn.protect_on = ") && note.ends_with("(Q-2355)")),
+            .any(|note| note.starts_with("respawn.protect_on = ") && note.ends_with("(Q-2355, Q-2644)")),
         "{notes:?}"
     );
 }
@@ -8159,7 +8216,7 @@ fn tst_050_q2355_a_played_start_that_sets_protect_on_keeps_its_own_value() {
         "[session.start]\n{CHARACTER}[session.start.server]\n\"respawn.protect_on\" = ['respawn', 'enter']\n\
          server_notes = 'the recorded server protected the character on entry'\n"
     );
-    let (protected, notes) = protected_on_entry(&start, true);
+    let (protected, notes) = protected_on_entry(&start, EntryStart::Played);
     assert!(protected, "{notes:?}");
     assert!(!notes.iter().any(|note| note.contains("Q-2355")), "{notes:?}");
 }
@@ -8225,12 +8282,47 @@ fn tst_050_q2388_a_played_start_s_own_server_value_wins() {
     assert!(!notes.iter().any(|note| note.contains("Q-2388")), "{notes:?}");
 }
 
-/// Q-2355: a start that is not a played sequence's runs with the release's protection on entry.
+/// Q-2644 (REF-020A, REF-030): a recorded session whose recording begins in the world begins without the protection
+/// on entry, as a played start does, and so does a setup's start in the world; the replay's notes say so.
 #[test]
-fn tst_050_q2355_a_setup_start_keeps_the_protection_on_entry() {
-    let (protected, notes) = protected_on_entry(&placement_start("", ""), false);
-    assert!(protected, "{notes:?}");
-    assert!(!notes.iter().any(|note| note.contains("Q-2355")), "{notes:?}");
+fn ref_020a_q2644_a_recorded_session_in_the_world_begins_without_the_protection_on_entry() {
+    for (start, kind) in [
+        (format!("[session.start]\n{CHARACTER}"), EntryStart::Session),
+        (
+            format!("[session.start]\nscreen = 'world'\n{CHARACTER}"),
+            EntryStart::Session,
+        ),
+        (placement_start("", ""), EntryStart::Setup),
+    ] {
+        let (protected, notes) = protected_on_entry(&start, kind);
+        assert!(!protected, "{start}: {notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.starts_with("respawn.protect_on = ") && note.ends_with("(Q-2355, Q-2644)")),
+            "{start}: {notes:?}"
+        );
+    }
+}
+
+/// Q-2644: a recorded session whose own `[session.start.server]` sets `respawn.protect_on` keeps its value, and one
+/// that starts at character select enters the world in its own steps and keeps the release's protection on entry.
+#[test]
+fn ref_020a_q2644_a_session_that_sets_protect_on_or_starts_at_select_keeps_the_protection() {
+    for start in [
+        format!(
+            "[session.start]\n{CHARACTER}[session.start.server]\n\"respawn.protect_on\" = ['respawn', 'enter']\n\
+             server_notes = 'the recorded server protected the character on entry'\n"
+        ),
+        format!("[session.start]\nscreen = 'character_select'\n{CHARACTER}"),
+    ] {
+        let (protected, notes) = protected_on_entry(&start, EntryStart::Session);
+        assert!(protected, "{start}: {notes:?}");
+        assert!(
+            !notes.iter().any(|note| note.contains("Q-2355")),
+            "{start}: {notes:?}"
+        );
+    }
 }
 
 /// The text of the played entry release's status warning box and quest pop-up (`hud.fixture.zone`).
@@ -8509,4 +8601,291 @@ fn tst_050_q2136_a_first_session_played_start_keeps_the_warning_box_which_takes_
         !events.iter().any(|event| event.kind == "skill_used"),
         "{events:?}"
     );
+}
+
+/// Q-2645: the recorded id and walk of the walking placement the tests below place beside the character at [5, 5]: a
+/// stop until 1.5 s, a leg of 5 m to [9, 9] arriving at 3.5 s, a stop until 4.5 s and a leg of 1 m to [10, 9] arriving
+/// at 5 s.
+const WALKER: &str = "id = '902d'\nkind = 'monster'\ntemplate = 2\nground = [6, 5]\n\
+                      walk = [[1.5, 6, 5], [3.5, 9, 9], [4.5, 9, 9], [5.0, 10, 9]]\n";
+
+/// Q-2645: the start of a setup that places `placement` (its keys) and the placement itself.
+fn walker_start(placement: &str) -> (String, Placement) {
+    (
+        placement_start(&format!("[[session.start.placements]]\n{placement}"), ""),
+        toml::from_str(placement).unwrap(),
+    )
+}
+
+/// Q-2645: each `EntityMove` of the entity `id` among `seen`.
+fn moves_of(seen: Vec<ServerMessage>, id: EntityId) -> Vec<cs_proto::EntityMove> {
+    seen.into_iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntityMove(movement) if movement.id == id => Some(movement),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Q-2645: sends `steps` of the placed walker `placed` at their times, starting at the present virtual time as the
+/// capture's t = 0, and returns whether each was sent (false once the NPC is dead) with the walker's moves that the
+/// character's client got, up to `tail` after the last.
+fn walk_steps(
+    local: &Embedded,
+    own: &mut Own,
+    placed: &mut Placed,
+    steps: &[WalkStep],
+    tail: Duration,
+) -> (Vec<bool>, Vec<cs_proto::EntityMove>) {
+    let id = placed.id;
+    let (mut now, mut sent, mut moves) = (0.0, Vec::new(), Vec::new());
+    for step in steps {
+        moves.extend(moves_of(
+            own.during(local, Duration::from_secs_f64(step.t - now)),
+            id,
+        ));
+        now = step.t;
+        sent.push(local.walk_step(placed, step).unwrap());
+    }
+    moves.extend(moves_of(own.during(local, tail), id));
+    (sent, moves)
+}
+
+/// Q-2645 (REF-020A): a placement with a `walk` and the recorded id `"902d"` goes straight from point to point at the
+/// even speed that arrives at each `t`: the character's client gets its moves as an NPC's own steps, one each
+/// `npc.step_time` of a moving leg, each at the leg's speed and facing the leg, walking below the run threshold and
+/// stopping at each leg's end; a stop sends nothing, and drawn at their speeds the moves reach [9, 9] at 3.5 s and
+/// [10, 9] at 5 s. Nothing else moves it: no move follows the last step.
+#[test]
+fn ref_020a_q2645_a_walking_placement_reaches_its_points_at_their_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let (start, placement) = walker_start(WALKER);
+    let local = hook_replay(temp.path(), &start).unwrap();
+    let mut own = Own::enter(&local);
+    let origin = [5.0, 0.0, 5.0];
+    let mut placed = local.spawn(&placement, origin, 0.0).unwrap();
+    let id = placed.id;
+    let steps = local.walk(&placement, origin, &placed).unwrap();
+    let step_time = local.content().profile.float("npc.step_time").unwrap();
+    let run_threshold =
+        cs_profile::engine::entities::EntitySettings::from_profile(&local.content().profile).run_threshold;
+    assert!(2.5 < run_threshold, "{run_threshold}");
+    // The first leg is a stop: the first step leaves at 1.5 s.
+    assert_eq!(steps.first().map(|step| step.t), Some(1.5));
+    own.during(&local, Duration::from_millis(300));
+    let (sent, moves) = walk_steps(&local, &mut own, &mut placed, &steps, Duration::from_secs(3));
+    assert!(sent.iter().all(|&sent| sent));
+    assert_eq!(moves.len(), steps.len(), "{moves:?}");
+    let leg = |[x, z]: [f32; 2]| x.atan2(z);
+    let mut from = [6.0_f32, 5.0];
+    let mut arrivals = Vec::new();
+    for (movement, step) in moves.iter().zip(&steps) {
+        let [x, _, z] = movement.position;
+        assert_eq!(movement.position, step.to);
+        assert_eq!(movement.speed, Some(step.speed));
+        let (speed, heading) = if step.t >= 4.5 {
+            (2.0, leg([1.0, 0.0]))
+        } else {
+            (2.5, leg([3.0, 4.0]))
+        };
+        assert!((step.speed - speed).abs() < 1e-5, "{step:?}");
+        assert!((movement.heading - heading).abs() < 1e-5, "{movement:?}");
+        // Below the run threshold it walks; the step that ends each leg stops.
+        let stops = [x, z] == [9.0, 9.0] || [x, z] == [10.0, 9.0];
+        let mode = if stops {
+            cs_proto::MoveMode::Stop
+        } else {
+            cs_proto::MoveMode::Walk
+        };
+        assert_eq!(movement.mode, mode, "{movement:?}");
+        // Drawn at its speed from where the last move ended, the move ends here at this time.
+        let distance = (x - from[0]).hypot(z - from[1]);
+        arrivals.push(([x, z], step.t + f64::from(distance / step.speed)));
+        from = [x, z];
+    }
+    for (point, t) in [([9.0, 9.0], 3.5), ([10.0, 9.0], 5.0)] {
+        let (_, arrival) = arrivals.iter().find(|(at, _)| *at == point).unwrap();
+        assert!((arrival - t).abs() < 1e-4, "{point:?}: {arrival} s, not {t} s");
+    }
+    // The leg to [9, 9] takes ceil(2 s / step time) steps, each sent one step time after the last.
+    let leg_steps: Vec<_> = steps.iter().filter(|step| step.t < 3.5).collect();
+    assert_eq!(leg_steps.len(), (2.0 / step_time - 1e-9).ceil() as usize);
+    for (index, step) in leg_steps.iter().enumerate() {
+        assert!(
+            (step.t - (1.5 + index as f64 * step_time)).abs() < 1e-9,
+            "{step:?}"
+        );
+    }
+    assert_eq!((placed.id, placed.position), (id, steps.last().unwrap().to));
+    local.shutdown().unwrap();
+}
+
+/// Q-2645 (REF-020A): a walking placement is an ordinary NPC to the character: its client is shown it as a monster,
+/// the character's strike hits it, and it dies as any other (`die`). Death ends its walk: the later steps send
+/// nothing and its client gets no move after the death.
+#[test]
+fn ref_020a_q2645_a_walking_placement_can_be_struck_and_dies_which_ends_its_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let (start, placement) = walker_start(&WALKER.replace("ground = [6, 5]", "ground = [5.5, 5]"));
+    let local = hook_replay(temp.path(), &start).unwrap();
+    let mut own = Own::enter(&local);
+    let character = own.entity;
+    let origin = [5.0, 0.0, 5.0];
+    let mut placed = local.spawn(&placement, origin, 0.0).unwrap();
+    let id = placed.id;
+    let kind = own.receives(&local, "the walker's spawn", |message| match message {
+        ServerMessage::EntitySpawn(spawn) if spawn.id == id => Some(spawn.kind),
+        _ => None,
+    });
+    assert_eq!(kind, cs_proto::EntityKind::Monster);
+    own.send(cs_proto::ClientMessage::AttackStart(cs_proto::AttackStart {
+        target: id,
+    }));
+    own.receives(&local, "the character's strike at the walker", |message| {
+        matches!(message, ServerMessage::AttackResult(hit) if hit.attacker == character && hit.target == id)
+            .then_some(())
+    });
+    own.send(cs_proto::ClientMessage::AttackStop(cs_proto::AttackStop {}));
+    let steps = local.walk(&placement, origin, &placed).unwrap();
+    let (first, later) = steps.split_at(2);
+    let (sent, moves) = walk_steps(&local, &mut own, &mut placed, first, Duration::from_millis(200));
+    assert_eq!((sent, moves.len()), (vec![true, true], 2));
+    let mut npcs = BTreeMap::from([("902d".to_owned(), placed)]);
+    own.fire_with(
+        &local,
+        &mut npcs,
+        Event::Die {
+            killer: None,
+            entity: Some("902d".into()),
+            hp: None,
+        },
+    )
+    .unwrap();
+    own.death(&local, id);
+    let mut placed = npcs.remove("902d").unwrap();
+    let later: Vec<_> = later
+        .iter()
+        .map(|step| WalkStep {
+            t: step.t - first[1].t,
+            ..*step
+        })
+        .collect();
+    let (sent, moves) = walk_steps(&local, &mut own, &mut placed, &later, Duration::from_secs(1));
+    assert!(sent.iter().all(|&sent| !sent), "{sent:?}");
+    assert!(moves.is_empty(), "{moves:?}");
+    local.shutdown().unwrap();
+}
+
+/// Q-2645 (REF-020A): a walking placement is passive: an `npc` placement with a walk, of a template that attacks
+/// whoever comes near, strikes nothing beside the character (a placed npc without `hold` runs its AI, so only the walk
+/// holds it); a walking monster strikes only when a `remote_attack` gives its recorded blow.
+#[test]
+fn ref_020a_q2645_a_walking_placement_strikes_only_by_remote_attack() {
+    let temp = tempfile::tempdir().unwrap();
+    let passive = "experience = 20\naggression = 'passive'";
+    let files = NPC_HOOKS.map(|(path, text)| {
+        let text = if path == "tables/npc_combat.toml" {
+            text.replace(
+                passive,
+                "experience = 20\naggression = 'aggressive'\nsearch_range = 6.0\nattack_interval = 0.4",
+            )
+        } else {
+            text.to_owned()
+        };
+        (path, text)
+    });
+    let files = files.each_ref().map(|(path, text)| (*path, text.as_str()));
+    let biter = "id = 'biter'\nkind = 'npc'\ntemplate = 2\nground = [6, 5]\nwalk = [[20, 6, 5]]\n";
+    let start = placement_start(
+        &format!("[[session.start.placements]]\n{WALKER}[[session.start.placements]]\n{biter}"),
+        "",
+    );
+    let local = replay_files(temp.path(), &start, (None, "per_level"), &files).unwrap();
+    let mut own = Own::enter(&local);
+    let character = own.entity;
+    let origin = [5.0, 0.0, 5.0];
+    let biter: Placement = toml::from_str(biter).unwrap();
+    let biter = local.spawn(&biter, origin, 0.0).unwrap().id;
+    let walker: Placement = toml::from_str(&WALKER.replace("ground = [6, 5]", "ground = [5, 6]")).unwrap();
+    let walker = local.spawn(&walker, origin, 0.0).unwrap();
+    let walker_id = walker.id;
+    let strike = |attacker: EntityId| {
+        move |message: &ServerMessage| {
+            matches!(message, ServerMessage::AttackResult(hit) if hit.attacker == attacker && hit.target == character)
+                .then_some(())
+        }
+    };
+    let seen = own.during(&local, Duration::from_millis(2000));
+    for attacker in [biter, walker_id] {
+        assert!(
+            !seen.iter().any(|message| strike(attacker)(message).is_some()),
+            "{seen:?}"
+        );
+    }
+    let mut npcs = BTreeMap::from([("902d".to_owned(), walker)]);
+    own.fire_with(
+        &local,
+        &mut npcs,
+        Event::RemoteAttack {
+            entity: "902d".into(),
+            target: "character".into(),
+        },
+    )
+    .unwrap();
+    own.receives(&local, "the walker's recorded blow", strike(walker_id));
+    local.shutdown().unwrap();
+}
+
+/// Q-2645 (REF-020A): `clear_spawns` keeps the zone's own monsters out of its circles: the monster spawn row inside
+/// the circle creates nothing the character's client is shown, the monster row outside it and an npc row inside it
+/// stay, and a placement inside it is still placed. The report notes the cleared row.
+#[test]
+fn ref_020a_q2645_clear_spawns_keeps_a_zone_monster_out_of_its_circle() {
+    let temp = tempfile::tempdir().unwrap();
+    let zone = "format = 1\nstart = { position = [7.0, 0.25, 7.0], heading = 0.0 }\n\
+                [[spawn]]\ntemplate = 2\nposition = [9.0, 0.0, 8.0]\nmove = 'stand'\n\
+                [[spawn]]\ntemplate = 2\nposition = [4.0, 0.0, 8.0]\nmove = 'stand'\n\
+                [[spawn]]\ntemplate = 1\nposition = [9.5, 0.0, 8.0]\nmove = 'stand'\n";
+    let files = NPC_HOOKS.map(|(path, text)| {
+        (
+            path,
+            if path == "zones/synthetic.cszsrv" {
+                zone
+            } else {
+                text
+            },
+        )
+    });
+    let start = format!(
+        "[session.start]\nclear_spawns = [[9, 8, 2]]\n{CHARACTER}\n[[session.start.placements]]\nid = 'inside'\n\
+         kind = 'monster'\ntemplate = 2\nground = [9, 7]\n"
+    );
+    let local = replay_files(temp.path(), &start, (None, "per_level"), &files).unwrap();
+    assert!(
+        local.notes.contains(
+            &"clear_spawns: zone 1's monster spawn rows 1 create nothing for the capture (Q-2645)".to_owned()
+        ),
+        "{:#?}",
+        local.notes
+    );
+    let (entry, _) = enter_own(&local);
+    let shown: Vec<_> = entry
+        .entities
+        .iter()
+        .filter(|spawn| spawn.kind != cs_proto::EntityKind::Player)
+        .map(|spawn| (spawn.kind, [spawn.position[0], spawn.position[2]]))
+        .collect();
+    assert!(
+        shown.contains(&(cs_proto::EntityKind::Monster, [4.0, 8.0])),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&(cs_proto::EntityKind::Npc, [9.5, 8.0])),
+        "{shown:?}"
+    );
+    assert!(!shown.iter().any(|&(_, at)| at == [9.0, 8.0]), "{shown:?}");
+    let inside: Placement =
+        toml::from_str("id = 'inside'\nkind = 'monster'\ntemplate = 2\nground = [9, 7]\n").unwrap();
+    local.spawn(&inside, [5.0, 0.0, 5.0], 0.0).unwrap();
+    local.shutdown().unwrap();
 }

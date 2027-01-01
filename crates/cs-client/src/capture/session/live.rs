@@ -69,6 +69,7 @@ use super::{
     setup::{self, Event, PlacementKind, SelectedWindow, TimedEvent},
     start::{Camera, Equipment, Hotkey, Slot, Start, WeatherChange, Zone, clockwise_radians},
     traffic::{self, Connection, Deadline, EntryScene, HiddenPlayers, Link, Port},
+    walk::WalkStep,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -111,6 +112,8 @@ pub(super) struct Live<'a> {
     /// REF-020A (Q-1764): the `dead` placements still alive, by the recorded time the replay kills each, in setup
     /// order.
     corpses: Vec<(f64, String)>,
+    /// Q-2645 (REF-020A): the walking placements' steps not yet sent, by placement ID, in time order.
+    walks: Vec<(String, WalkStep)>,
     /// Q-1898 (REF-030): the recorded time at which the replay sends the start's `notices`, while they wait for a
     /// `notices_at` after entry; `None` once sent, and for a start that sends them at entry or has none.
     notices_due: Option<f64>,
@@ -331,6 +334,7 @@ impl<'a> Live<'a> {
             placed: BTreeMap::new(),
             objects: BTreeMap::new(),
             corpses: Vec::new(),
+            walks: Vec::new(),
             notices_due: None,
             first_session: start.is_some_and(|start| start.character.first_session == Some(true)),
             first_session_boxes: BTreeSet::new(),
@@ -1121,6 +1125,10 @@ impl<'a> Live<'a> {
                     let npc = server
                         .spawn(placement, position, heading)
                         .map_err(|error| format!("placement {:?}: {error}", placement.id))?;
+                    // Q-2645: a walking placement's steps, on the clock of the steps and server events.
+                    let steps = server.walk(placement, position, &npc)?;
+                    self.walks
+                        .extend(steps.into_iter().map(|step| (placement.id.clone(), step)));
                     self.placed.insert(placement.id.clone(), npc);
                     if placement.dead {
                         match corpse_kill_time(&placement.id, &recording.steps, remain, t) {
@@ -1129,6 +1137,7 @@ impl<'a> Live<'a> {
                         }
                     }
                 }
+                self.walks.sort_by(|(_, a), (_, b)| a.t.total_cmp(&b.t));
                 // REF-014 (Q-2063): the watcher's chase of the capture's `chase_stop` target ends at its distance.
                 if let Some(stop) = chase_stop_entity(recording.chase_stop.as_ref(), |id| {
                     self.placed.get(id).map(|placed| placed.id)
@@ -1611,6 +1620,28 @@ impl<'a> Live<'a> {
         Ok(())
     }
 
+    /// Q-2645 (REF-020A): sends the walk step `step` of the placement `id`. A placement that is no longer alive has
+    /// ended its walk: its other steps are dropped, with a note, and this returns false.
+    fn walk_step(&mut self, server: &Embedded, id: &str, step: &WalkStep) -> Result<bool> {
+        if !self.placed.contains_key(id) {
+            return Err(format!("placement {id:?} was not placed").into());
+        }
+        self.flush_server()?;
+        let placed = self
+            .placed
+            .get_mut(id)
+            .ok_or_else(|| format!("placement {id:?} was not placed"))?;
+        if server.walk_step(placed, step)? {
+            return Ok(true);
+        }
+        self.walks.retain(|(walker, _)| walker != id);
+        self.notes.push(format!(
+            "placement {id:?}'s walk ends at its death ({:.1} s) (Q-2645)",
+            step.t
+        ));
+        Ok(false)
+    }
+
     /// REF-020A (Q-1764): kills the `dead` placement `id`. Q-1749: the corpse is in place once the character's client
     /// has its death, which it gets only when the corpse is within the character's view range; one beyond it is
     /// noted.
@@ -1982,6 +2013,19 @@ impl<'a> Live<'a> {
                 for (t, id) in due_corpses(&mut self.corpses, &clock, tick) {
                     self.kill_corpse(server, &id)
                         .map_err(|error| format!("the corpse kill at t={t}: {error}"))?;
+                }
+                // Q-2645 (REF-020A): the walking placements' steps due at this tick, on the same clock.
+                let mut ended = BTreeSet::new();
+                for (id, step) in due_walk_steps(&mut self.walks, &clock, tick) {
+                    if ended.contains(&id) {
+                        continue;
+                    }
+                    let walking = self
+                        .walk_step(server, &id, &step)
+                        .map_err(|error| format!("placement {id:?}'s walk step at t={}: {error}", step.t))?;
+                    if !walking {
+                        ended.insert(id);
+                    }
                 }
                 // Q-1898 (REF-030): the start's notices `notices_at` after entry, on the same clock. A zone change
                 // still loading holds the timeline at this tick, as for a timed server event.
@@ -2932,6 +2976,20 @@ fn due_corpses(corpses: &mut Vec<(f64, String)>, clock: &arrive::Clock, tick: u6
         .partition(|(t, _)| clock.tick(*t).is_some_and(|due| due <= tick));
     *corpses = later;
     due
+}
+
+/// Q-2645 (REF-020A): takes from `walks` (in time order) the steps due at `tick`, on the clock of the steps and server
+/// events, as a timed server event at the same time would be.
+fn due_walk_steps(
+    walks: &mut Vec<(String, WalkStep)>,
+    clock: &arrive::Clock,
+    tick: u64,
+) -> Vec<(String, WalkStep)> {
+    let due = walks
+        .iter()
+        .take_while(|(_, step)| clock.tick(step.t).is_some_and(|due| due <= tick))
+        .count();
+    walks.drain(..due).collect()
 }
 
 /// Q-1898 (REF-030): the recorded time at which the start's notices are sent for an entry at recorded time `entry`:
@@ -3920,6 +3978,51 @@ mod tests {
         assert_eq!(
             due_corpses(&mut corpses, &clock, 312),
             [(20.0, "corpse".to_owned())]
+        );
+    }
+
+    /// Q-2645 (REF-020A): a walk step is due at the first tick at or after its time on the replay's clock, in time
+    /// order, as a timed server event is; after an `arrive` step its time follows the run's own arrival.
+    #[test]
+    fn ref_020a_q2645_a_walk_step_is_due_at_its_time_on_the_replay_clock() {
+        let step = |t: f64| WalkStep {
+            t,
+            to: [1.0, 0.0, 2.0],
+            speed: 2.0,
+            stop: false,
+        };
+        let steps = script("[[step]]\nt = 30.0\naction = 'key'\nname = 'W'\n");
+        let clock = arrive::Clock::new(&steps, 20.0, arrive::ARRIVE_WAIT);
+        let mut walks = vec![
+            ("mob".to_owned(), step(0.0)),
+            ("mob".to_owned(), step(1.5)),
+            ("902d".to_owned(), step(1.5)),
+            ("mob".to_owned(), step(2.0)),
+        ];
+        assert_eq!(
+            due_walk_steps(&mut walks, &clock, 0),
+            [("mob".to_owned(), step(0.0))]
+        );
+        assert!(due_walk_steps(&mut walks, &clock, 29).is_empty());
+        assert_eq!(
+            due_walk_steps(&mut walks, &clock, 30),
+            [("mob".to_owned(), step(1.5)), ("902d".to_owned(), step(1.5))]
+        );
+        assert_eq!(walks, [("mob".to_owned(), step(2.0))]);
+
+        // The recording arrives at 5 s; the run arrives at tick 12, so 20 s is 15 s (300 ticks) later.
+        let steps = script(
+            "[[step]]\nt = 5.0\naction = 'arrive'\nwhat = 'world'\n\
+             [[step]]\nt = 30.0\naction = 'key'\nname = 'W'\n",
+        );
+        let mut clock = arrive::Clock::new(&steps, 20.0, arrive::ARRIVE_WAIT);
+        let mut walks = vec![("mob".to_owned(), step(20.0))];
+        assert!(due_walk_steps(&mut walks, &clock, 1000).is_empty());
+        clock.arrive(ArrivalKind::World, 12).unwrap();
+        assert!(due_walk_steps(&mut walks, &clock, 311).is_empty());
+        assert_eq!(
+            due_walk_steps(&mut walks, &clock, 312),
+            [("mob".to_owned(), step(20.0))]
         );
     }
 

@@ -21,6 +21,8 @@ mod session;
 #[cfg(feature = "dev")]
 mod settle;
 #[cfg(feature = "dev")]
+mod sight_check;
+#[cfg(feature = "dev")]
 mod timeline;
 
 #[cfg(feature = "dev")]
@@ -56,12 +58,23 @@ pub fn command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCode> {
             || arg == "--run-session"
             || arg == "--run-sequences"
             || arg == "--smoke"
+            || arg == "--sight-check"
     };
     if !args.iter().any(|arg| is_capture(arg)) {
         return None;
     }
     #[cfg(feature = "dev")]
     {
+        // The developer sight check (SKC-043 on a release's zone, without a session).
+        if args.iter().any(|arg| arg == sight_check::FLAG) {
+            return Some(match sight_check::run(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("cs-client: {error}");
+                    ExitCode::from(2)
+                }
+            });
+        }
         match runner::Command::parse(args) {
             Ok(command) => match command.execute() {
                 Ok(true) => Some(ExitCode::SUCCESS),

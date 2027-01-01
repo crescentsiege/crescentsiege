@@ -459,20 +459,46 @@ fn sks_031_no_form_skill_with_a_form_list_casts_outside_the_form() {
 
 #[test]
 fn t_skc_05_sight_ignore_and_ground_pick() {
-    for (ignore, expected) in [(false, 0), (true, 1)] {
-        let source = source(if ignore { "sight_ignore_zones=[14]" } else { "" });
-        let (mut front, mut clock, log) = movement_session_from(world(), &source, |content| {
-            content
-                .tables
-                .insert("skills".into(), table("skills", vec![row(1)]));
-        });
-        let mut picks = PickFixture::default();
-        picks.object_at(80, 0.5);
-        front.request_cast(1, Some(OTHER));
-        target_step(&mut front, &mut clock, &mut picks);
-        assert_eq!(casts(&log).len(), expected);
-        if !ignore {
-            assert_eq!(posted(&front), Some("Sight Fixture"));
+    // SKC-043, ZON-049 (Q-2646): only collision blocks a shot. A drawn object alone never does; a wall face does,
+    // also in a zone of `sight_ignore_zones`, which leaves out only the objects: a part-collision object beside the
+    // caster blocks elsewhere and not there.
+    for ignore in [false, true] {
+        for (world_geometry, drawn, blocked) in [
+            (SightWorld::default(), true, false),
+            (
+                SightWorld {
+                    wall: true,
+                    ..SightWorld::default()
+                },
+                false,
+                true,
+            ),
+            (
+                SightWorld {
+                    post: true,
+                    ..SightWorld::default()
+                },
+                false,
+                !ignore,
+            ),
+        ] {
+            let at = format!("ignore {ignore}, {world_geometry:?}, drawn {drawn}");
+            let source = source(if ignore { "sight_ignore_zones=[14]" } else { "" });
+            let (mut front, mut clock, log) = movement_session_from(world(), &source, |content| {
+                content
+                    .tables
+                    .insert("skills".into(), table("skills", vec![row(1)]));
+            });
+            let mut picks = PickFixture::default();
+            if drawn {
+                picks.object_at(80, 0.5);
+            }
+            front.request_cast(1, Some(OTHER));
+            sight_step(&mut front, &mut clock, &mut picks, &world_geometry);
+            assert_eq!(casts(&log).len(), usize::from(!blocked), "{at}");
+            if blocked {
+                assert_eq!(posted(&front), Some("Sight Fixture"), "{at}");
+            }
         }
     }
 
@@ -511,6 +537,81 @@ fn t_skc_05_sight_ignore_and_ground_pick() {
             ..
         }
     )));
+}
+
+/// Flat ground whose movement probes meet nothing, and whose line of sight (ZON-049) meets, with `wall`, a zone wall
+/// face 0.1 m from its start, else, with `post` and the objects tested, a part-collision object there.
+#[derive(Debug, Default)]
+struct SightWorld {
+    wall: bool,
+    post: bool,
+}
+
+impl cs_world::movement::MovementWorld for SightWorld {
+    fn inside(&self, _: cs_world::movement::Vec2) -> bool {
+        true
+    }
+    fn terrain_height(&self, _: cs_world::movement::Vec2) -> Option<f32> {
+        Some(0.0)
+    }
+    fn terrain_allows(&self, _: cs_world::movement::Vec2, _: cs_world::movement::Vec2) -> bool {
+        true
+    }
+    fn surface(&self, _: cs_world::movement::Vec2, _: f32) -> Option<cs_world::collision::Hit> {
+        None
+    }
+    fn probe(&self, _: Vec3, _: Vec3, _: f32, _: Option<f32>) -> Option<cs_world::collision::Hit> {
+        None
+    }
+    fn line_of_sight(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        objects: bool,
+    ) -> Option<(cs_world::collision::Hit, Option<cs_world::collision::SightSource>)> {
+        use cs_world::collision::{Face, SightSource};
+
+        let source = if self.wall {
+            SightSource::ZoneFace {
+                index: 0,
+                flags: Face::WALL,
+            }
+        } else if self.post && objects {
+            SightSource::Object {
+                object: 0,
+                triangle: 0,
+            }
+        } else {
+            return None;
+        };
+        let direction = (to - from).normalize();
+        Some((
+            cs_world::collision::Hit {
+                t: 0.1,
+                point: from + direction * 0.1,
+                normal: -direction,
+            },
+            Some(source),
+        ))
+    }
+}
+
+/// [`target_step`] against `geometry` in place of flat open ground.
+fn sight_step(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    picks: &mut PickFixture,
+    geometry: &SightWorld,
+) {
+    clock.run(front);
+    let camera = Camera {
+        target: Vec3::new(0.0, 0.0, 2.0),
+        distance: 7.0,
+        yaw: 0.0,
+        pitch: -0.4,
+        ..Camera::default()
+    };
+    front.step_world_with_picks(geometry, picks, VIEWPORT, Some(&camera));
 }
 
 /// Flat ground whose probes, with `wall`, hit an object 0.1 m from their start: every sight ray is blocked.
@@ -5724,19 +5825,27 @@ fn inp_063_q_2441_a_blocked_automatic_shot_holds_attack_start_and_tries_once_per
     step_player(&mut front, &mut clock);
     let mut picks = PickFixture::default();
     press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    // Q-2646: the wall is a zone collision face; a drawn object stands on the line throughout and never blocks.
     picks.object_at(80, 0.5);
+    let walled = SightWorld {
+        wall: true,
+        ..SightWorld::default()
+    };
+    let open = SightWorld::default();
     key(&mut front, KeyCode::KeyR, true);
-    target_step(&mut front, &mut clock, &mut picks);
+    sight_step(&mut front, &mut clock, &mut picks, &walled);
     key(&mut front, KeyCode::KeyR, false);
     let switched = front.front_time().now;
     assert!(front.world_auto_attack());
     assert_eq!(count(&log, false), 0, "held back at the switch-on");
     assert_eq!(lines_reading(&front, "Sight Fixture"), 1);
     while front.front_time().now - switched < 0.95 {
-        if front.front_time().now - switched >= 0.5 {
-            picks.object = None;
-        }
-        target_step(&mut front, &mut clock, &mut picks);
+        let geometry = if front.front_time().now - switched >= 0.5 {
+            &open
+        } else {
+            &walled
+        };
+        sight_step(&mut front, &mut clock, &mut picks, geometry);
         assert_eq!(
             count(&log, false),
             0,
@@ -5746,11 +5855,10 @@ fn inp_063_q_2441_a_blocked_automatic_shot_holds_attack_start_and_tries_once_per
     }
     assert_eq!(lines_reading(&front, "Sight Fixture"), 1, "one line per try");
     while front.front_time().now - switched < 1.05 {
-        target_step(&mut front, &mut clock, &mut picks);
+        sight_step(&mut front, &mut clock, &mut picks, &open);
     }
     assert_eq!(count(&log, false), 1, "the try at 1 s finds the way free");
-    picks.object_at(80, 0.5);
-    target_step(&mut front, &mut clock, &mut picks);
+    sight_step(&mut front, &mut clock, &mut picks, &walled);
     let blocked = front.front_time().now;
     assert_eq!(
         count(&log, true),
@@ -5760,11 +5868,11 @@ fn inp_063_q_2441_a_blocked_automatic_shot_holds_attack_start_and_tries_once_per
     assert!(front.world_auto_attack(), "auto-attack stays on");
     assert_eq!(lines_reading(&front, "Sight Fixture"), 1, "no line for the stop");
     while front.front_time().now - blocked < 0.95 {
-        target_step(&mut front, &mut clock, &mut picks);
+        sight_step(&mut front, &mut clock, &mut picks, &walled);
     }
     assert_eq!(lines_reading(&front, "Sight Fixture"), 1);
     while front.front_time().now - blocked < 1.05 {
-        target_step(&mut front, &mut clock, &mut picks);
+        sight_step(&mut front, &mut clock, &mut picks, &walled);
     }
     assert_eq!(
         lines_reading(&front, "Sight Fixture"),

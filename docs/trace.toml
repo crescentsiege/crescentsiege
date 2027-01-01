@@ -2075,9 +2075,16 @@ tested = [
 source = "auto"
 
 [id."ZON-049"]
+# Q-2646: faces with a front test, then part collision beside the caster; never drawn triangles, never the camera.
 file = "17-zones.md"
-implemented = ["crates/cs-world/src/collision/mod.rs"]
-tested = ["cs-world/tests/collision.rs::t_zon_05_probe_camera_and_line_of_sight"]
+implemented = [
+    "crates/cs-world/src/collision/mod.rs::line_of_sight",
+    "crates/cs-world/src/movement/geometry.rs::line_of_sight",
+]
+tested = [
+    "cs-world/tests/collision.rs::t_zon_05_probe_camera_and_line_of_sight",
+    "cs-world/tests/collision.rs::t_zon_05_q2646_line_of_sight_faces_then_part_collision_beside_the_caster",
+]
 
 [id."ZON-050"]
 file = "17-zones.md"
@@ -9475,9 +9482,10 @@ implemented = ["crates/cs-client/src/world/pick.rs::select", "crates/cs-client/s
 tested = ["cs-client/tests/world_session.rs::t_inp_06_activation_in_each_view_aiming_and_lifecycle"]
 
 [id."INP-062"]
+# Q-2644: under the own main cast's lock the nearest-enemy and nearest-party keys select nothing but still turn.
 file = "27-input-camera.md"
-implemented = ["crates/cs-client/src/world/pick.rs::key_target"]
-tested = ["cs-client/tests/world_session.rs::t_inp_06_target_key_ties_and_wkc_060_zone_fallback", "cs-client/tests/world_session.rs::t_inp_06_each_missed_target_key_can_keep_or_clear_selection", "cs-client/tests/world_session/m10/party.rs::t_inp_06_nearest_party_key_targets_dead_members_and_turns"]
+implemented = ["crates/cs-client/src/world/pick.rs::key_target", "crates/cs-client/src/world/pick.rs::target_input"]
+tested = ["cs-client/tests/world_session.rs::t_inp_06_target_key_ties_and_wkc_060_zone_fallback", "cs-client/tests/world_session.rs::t_inp_06_each_missed_target_key_can_keep_or_clear_selection", "cs-client/tests/world_session/m10/party.rs::t_inp_06_nearest_party_key_targets_dead_members_and_turns", "cs-client/tests/world_session/input_playtest.rs::t_inp_06_q2644_the_nearest_enemy_key_turns_under_the_cast_lock"]
 
 [id."INP-063"]
 # Q-2441: the automatic skill's sight is the client's: `AttackStart` waits while SKC-043's test fails, a try at the
@@ -15396,9 +15404,12 @@ implemented = [
     "crates/cs-client/src/skills/checks.rs::checks_sight", # skills.sight_ground, Q-2563
     "crates/cs-client/src/skills/checks.rs::sight_blocked",
     "crates/cs-client/src/skills/checks.rs::automatic_sight",
+    "crates/cs-client/src/skills/sight.rs::test_sight", # the test and what blocked it (#255)
     "crates/cs-profile/src/engine/skills_ui/mod.rs", # skills.sight_ground, Q-2563
 ]
 tested = [
+    "cs-client::skills::sight::tests::skc_043_q2646_a_wall_between_blocks_also_where_objects_are_left_out", # Q-2646
+    "cs-client::skills::sight::tests::skc_043_q2646_a_drawn_object_never_blocks_and_part_collision_counts_only_with_objects", # Q-2646
     "cs-client/tests/world_session/casting.rs::t_skc_05_sight_ignore_and_ground_pick",
     "cs-client/tests/world_session/casting.rs::inp_063_q_2441_a_blocked_automatic_shot_holds_attack_start_and_tries_once_per_interval",
     "cs-client/tests/world_session/casting.rs::skc_043_q2563_a_placed_skill_without_the_ground_sight_test_is_tested_for_range_only", # Q-2563
@@ -27150,17 +27161,31 @@ implemented = [
     "crates/cs-client/src/capture/session/setup.rs::MONSTER_BLOW_HP", # Q-2352: a monster's `remote_attack` at the character
     "crates/cs-server/src/server/replay.rs::npc_blow_for_test", # Q-2352: one blow that always lands, of a fixed HP
     "crates/cs-server/src/zone/npc/combat.rs::resolve_fixed_strike", # Q-2352
-    "crates/cs-client/src/capture/session/server.rs::played_protection", # Q-2355: a played start enters unprotected
+    "crates/cs-client/src/capture/session/server.rs::world_start_protection", # Q-2355, Q-2644: a replay whose recording begins in the world enters unprotected
+    "crates/cs-client/src/capture/session/model.rs::Recording::begins_in_world", # Q-2644: a played start, or a setup not at character select
     "crates/cs-client/src/capture/session/server.rs::PLAYED_DEFAULTS", # Q-2388: skills.miss_resets_cooldown false until the release gives it; a start's own [server] wins
     "crates/cs-client/src/capture/session/server.rs::played_defaults", # Q-2388
     "crates/cs-client/src/capture/session/live.rs::close_entry_before_play", # Q-1745: a played start's entry boxes closed before t = 0
+    "crates/cs-client/src/capture/session/walk.rs::points", # Q-2645: a walk's [t, x, z] points, t above 0 and rising
+    "crates/cs-client/src/capture/session/walk.rs::steps", # Q-2645: each moving leg sent as steps of npc.step_time
+    "crates/cs-client/src/capture/session/setup.rs::Placement::walk_points", # Q-2645: walk on a monster or npc, never beside hold
+    "crates/cs-client/src/capture/session/server.rs::Embedded::walk", # Q-2645: the walk's steps at ZON-044's ground height
+    "crates/cs-client/src/capture/session/server.rs::Embedded::walk_step", # Q-2645: the ordinary movement message; death ends the walk
+    "crates/cs-client/src/capture/session/live.rs::due_walk_steps", # Q-2645: walk times on the clock of the steps and server events
+    "crates/cs-client/src/capture/session/clear_spawns.rs::circles", # Q-2645: at most 8 circles, radius up to 200 m
+    "crates/cs-client/src/capture/session/clear_spawns.rs::cleared_rows", # Q-2645: monster rows whose area, widened by its roaming distance, touches a circle
+    "crates/cs-client/src/capture/session/server.rs::cleared_spawns", # Q-2645: the start zone's cleared rows, removed before anyone enters
+    "crates/cs-server/src/server/replay.rs::npc_step_for_test", # Q-2645: a walk step with its mode
+    "crates/cs-server/src/server/replay_state.rs::clear_zone_spawns_for_test", # Q-2645
+    "crates/cs-server/src/zone/npc/replay.rs::clear_replay_spawns", # Q-2645: no death, corpse or respawn
 ]
 tested = [
     "cs-server/tests/unit_world/npc.rs::q_2054_replay_npc_hp_fraction_and_loot",
     "cs-server/tests/zone/replay.rs::npc_blow_for_test", # Q-2352
     "cs-client::capture::session::server::setup_tests::tst_050_q2355_a_played_start_begins_without_the_protection_on_entry", # Q-2355
     "cs-client::capture::session::server::setup_tests::tst_050_q2355_a_played_start_that_sets_protect_on_keeps_its_own_value", # Q-2355
-    "cs-client::capture::session::server::setup_tests::tst_050_q2355_a_setup_start_keeps_the_protection_on_entry", # Q-2355
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2644_a_recorded_session_in_the_world_begins_without_the_protection_on_entry", # Q-2644
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2644_a_session_that_sets_protect_on_or_starts_at_select_keeps_the_protection", # Q-2644
     "cs-client::capture::session::server::setup_tests::tst_050_q2388_a_played_start_s_server_keeps_a_missed_skill_s_cooldown", # Q-2388
     "cs-client::capture::session::server::setup_tests::tst_050_q2388_a_played_start_s_own_server_value_wins", # Q-2388
     "cs-client::capture::session::setup::tests::ref_020a_q2352_a_monster_remote_attack_strikes_only_the_character", # Q-2352
@@ -27420,6 +27445,19 @@ tested = [
     "cs-client::capture::session::server::setup_tests::ref_020a_a_played_fight_needs_no_selecting_step",
     "cs-client::capture::session::server::setup_tests::tst_050_q1745_a_played_start_closes_its_entry_pop_ups_before_its_first_step", # Q-1745
     "cs-client::capture::session::server::setup_tests::tst_050_q2136_a_first_session_played_start_keeps_the_warning_box_which_takes_the_press", # Q-2136
+    "cs-server/tests/zone/replay.rs::npc_step_for_test", # Q-2645
+    "cs-server/tests/zone/replay.rs::clear_zone_spawns_for_test", # Q-2645
+    "cs-client::capture::session::walk::tests::ref_020a_q2645_walk_points_need_three_numbers_and_rising_times", # Q-2645
+    "cs-client::capture::session::walk::tests::ref_020a_q2645_a_walk_reaches_each_point_at_its_time", # Q-2645
+    "cs-client::capture::session::walk::tests::ref_020a_q2645_a_walk_is_sent_as_steps_of_the_step_time", # Q-2645
+    "cs-client::capture::session::setup::tests::ref_020a_q2645_walk_is_a_monster_or_npc_key_with_rising_points", # Q-2645
+    "cs-client::capture::session::live::tests::ref_020a_q2645_a_walk_step_is_due_at_its_time_on_the_replay_clock", # Q-2645
+    "cs-client::capture::session::clear_spawns::tests::ref_020a_q2645_clear_spawns_are_at_most_8_circles_up_to_200_m", # Q-2645
+    "cs-client::capture::session::clear_spawns::tests::ref_020a_q2645_a_monster_spawn_whose_reach_touches_a_circle_is_cleared", # Q-2645
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2645_a_walking_placement_reaches_its_points_at_their_times", # Q-2645
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2645_a_walking_placement_can_be_struck_and_dies_which_ends_its_walk", # Q-2645
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2645_a_walking_placement_strikes_only_by_remote_attack", # Q-2645
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2645_clear_spawns_keeps_a_zone_monster_out_of_its_circle", # Q-2645
 ]
 
 [id."REF-021"]

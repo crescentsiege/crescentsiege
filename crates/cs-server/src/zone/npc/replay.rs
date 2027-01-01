@@ -135,7 +135,7 @@ impl Zone {
                 vitals.hp = hp.clamp(1, vitals.hp_max.max(1));
                 super::combat::set_npc_vitals(self, entity, vitals);
             }
-            NpcAction::Move { to, speed } => {
+            NpcAction::Move { to, speed, mode } => {
                 if !to.into_iter().all(f32::is_finite) || !self.map.contains(to) {
                     return Err(ZoneError::Placement);
                 }
@@ -154,7 +154,7 @@ impl Zone {
                         tick: self.tick as u32,
                         position: to,
                         heading,
-                        mode: MoveMode::Run,
+                        mode,
                         speed,
                     },
                 );
@@ -195,6 +195,25 @@ impl Zone {
             }
         }
         Ok(())
+    }
+
+    /// Q-2645 (REF-020A `clear_spawns`): removes every NPC that the zone's spawn table placed from
+    /// the spawn rows `rows` (indexes into the zone server file's spawn list), alive or dead, with
+    /// no death, reward, corpse or respawn, so those rows create nothing more for the capture.
+    /// Viewers get each one's despawn as one that left. Returns how many were removed.
+    pub(in crate::zone) fn clear_replay_spawns(&mut self, rows: &[usize]) -> usize {
+        let ids: Vec<EntityId> = self
+            .npcs
+            .entities
+            .values()
+            .filter(|npc| npc.spawn_index.is_some_and(|row| rows.contains(&row)))
+            .map(|npc| npc.id)
+            .collect();
+        for &id in &ids {
+            self.npcs.deaths.remove(&id);
+            self.despawn_companion_npc(id, EntityDespawnReason::Left);
+        }
+        ids.len()
     }
 
     /// Q-2343 (REF-020A `despawn`): a live replay spawn (not an adopted zone spawn) leaves the world without dying:

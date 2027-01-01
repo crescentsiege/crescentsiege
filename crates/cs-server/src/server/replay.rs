@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cs_proto::{EntityId, ServerMessage};
+use cs_proto::{EntityId, MoveMode, ServerMessage};
 use cs_storage::{CharId, CharacterState, WorldId, ZoneId};
 
 use super::Server;
@@ -425,8 +425,46 @@ impl Server {
         to: [f32; 3],
         speed: Option<f32>,
     ) -> Result<(), ReplayHookError> {
-        self.replay_npc(world, zone, entity, NpcAction::Move { to, speed })
-            .await
+        self.replay_npc(
+            world,
+            zone,
+            entity,
+            NpcAction::Move {
+                to,
+                speed,
+                mode: MoveMode::Run,
+            },
+        )
+        .await
+    }
+
+    /// Q-2645 (REF-020A placement `walk`): one step of a replay NPC's recorded walk, as the NPC's own
+    /// steps are sent: a move to an exact position in metres at `speed` m/s with `mode` (walk or
+    /// run by the step's speed, stop on the step that ends a leg), facing from its position toward
+    /// `to` (its heading when `to` is its position). The zone's NPC AI is not involved: a held NPC
+    /// stays held. Fails as `npc_move_for_test` does: `NoEntity` for a dead, unknown or
+    /// non-replay NPC (so a walk ends at its death), `Refused` for a destination off the map or a
+    /// speed outside 0 to 100.
+    pub async fn npc_step_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        entity: EntityId,
+        to: [f32; 3],
+        speed: f32,
+        mode: MoveMode,
+    ) -> Result<(), ReplayHookError> {
+        self.replay_npc(
+            world,
+            zone,
+            entity,
+            NpcAction::Move {
+                to,
+                speed: Some(speed),
+                mode,
+            },
+        )
+        .await
     }
 
     /// Turns a replay NPC in place to a heading in radians.

@@ -59,6 +59,7 @@ use crate::{
     input::routing::RoutedInput,
     session::messages::{ClientMessage, EntityKind, ServerMessage, state_bits::PROTECTED},
     world::{
+        client_trace::client_trace,
         controls::{MoveMarker, WorldControls},
         entities::{EntityGeometry, WorldEntities},
         hostility::Hostility,
@@ -251,6 +252,15 @@ pub trait PickScene {
         None
     }
     fn object(&self, ray: Ray, event: Option<u32>, events_only: bool) -> Option<EventObjectHit>;
+    /// Developer diagnostics: the zone's placed object `index` in a few words, where the scene can tell.
+    fn describe_object(&self, _: usize) -> Option<String> {
+        None
+    }
+    /// Developer diagnostics: the placed objects whose bounding sphere holds `point`, described: the objects a zone
+    /// collision face there may have been built from.
+    fn objects_around(&self, _: Vec3) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub(crate) struct NoScene;
@@ -686,6 +696,77 @@ pub(crate) fn nearest_key_target(
         .map(|entity| entity.id)
 }
 
+/// The developer client trace: the remote characters nearest to `position` (at most 8), each with its 3-D distance and
+/// whether the nearest-target key `action` may choose it (INP-062), or why not.
+fn nearest_candidates(
+    action: &str,
+    rules: &Rules<'_>,
+    store: &EntityStore,
+    party: &[EntityId],
+    position: Vec3,
+) -> String {
+    let excluded = rules
+        .content
+        .profile
+        .list("targeting.nearest_npc_exclude")
+        .unwrap_or_default();
+    let mut near: Vec<_> = store
+        .remote()
+        .filter(|entity| entity.kind.is_character())
+        .map(|entity| (entity.motion.displayed.position.distance(position), entity))
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    let lines: Vec<_> = near
+        .iter()
+        .take(8)
+        .map(|(distance, entity)| {
+            let why = if entity.life != Life::Alive {
+                Some(format!("life {:?}", entity.life))
+            } else if entity.state & state::GM != 0 {
+                Some("gm".to_owned())
+            } else if rules.hidden(entity) {
+                Some("hidden".to_owned())
+            } else if !rules.look_selectable(entity) {
+                Some("look not selectable".to_owned())
+            } else {
+                match action {
+                    "target_nearest_enemy" if !rules.combat_target(store, entity, party) => {
+                        Some("not hostile".to_owned())
+                    }
+                    "target_nearest_npc" if entity.kind != Kind::Npc => Some("not an npc".to_owned()),
+                    "target_nearest_npc"
+                        if excluded.iter().any(|kind| {
+                            *kind == cs_profile::ProfileValue::Int(i64::from(rules.npc_type(entity)))
+                        }) =>
+                    {
+                        Some("excluded npc type".to_owned())
+                    }
+                    _ => None,
+                }
+            };
+            format!(
+                "{} {:?} at {distance:.2} m hp {}% {}",
+                entity.id,
+                entity.kind,
+                entity.hp_pct,
+                why.map_or_else(|| "candidate".to_owned(), |why| format!("not a candidate: {why}"))
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        "none near".to_owned()
+    } else {
+        format!("[{}]", lines.join("; "))
+    }
+}
+
+/// The developer client trace: the automatic skill's sight gate (INP-063, SKC-043), logged when its answer changes.
+fn trace_sight(answer: std::fmt::Arguments<'_>) {
+    if crate::world::client_trace::on() {
+        crate::world::client_trace::changed("sight", answer.to_string());
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Targeting {
     pub object: Option<EventObject>,
@@ -772,6 +853,13 @@ impl Targeting {
     /// whether it was on.
     fn switch_off(&mut self) -> bool {
         let was = std::mem::take(&mut self.attacking);
+        if was {
+            client_trace!(
+                "auto",
+                "auto-attack goes off (AttackStop in force on {:?})",
+                self.attack_sent
+            );
+        }
         self.swing_cut |= was;
         self.action_cut |= was;
         self.vanished = None;
@@ -790,6 +878,10 @@ impl Targeting {
             return Some(target);
         };
         if sight.target != Some(target) {
+            trace_sight(format_args!(
+                "AttackStart on {target} waits: this frame's sight test was for {:?}",
+                sight.target
+            ));
             return None;
         }
         let interval = sight.interval.max(0.0);
@@ -797,8 +889,13 @@ impl Targeting {
         if !sight.blocked {
             if self.attack_sent == Some(target) || due {
                 self.sight_retry = None;
+                trace_sight(format_args!("the way to {target} is free"));
                 return Some(target);
             }
+            trace_sight(format_args!(
+                "AttackStart on {target} waits for the next try at {:?}",
+                self.sight_retry
+            ));
             return None;
         }
         if self.attack_sent.is_some() {
@@ -811,6 +908,10 @@ impl Targeting {
             effects.sight_refused = true;
             self.sight_retry = Some(now + interval);
         }
+        trace_sight(format_args!(
+            "the way to {target} is blocked (SKC-043): AttackStart held, next try at {:?}",
+            self.sight_retry
+        ));
         None
     }
 
@@ -830,6 +931,11 @@ impl Targeting {
     /// ([`WorldEntities::notice_vanished`]), so nothing cancels the cast; otherwise it acts now: HUD-050's clear with
     /// `clear`, else a plain switch-off.
     fn vanish(&mut self, profile: &Profile, playing: bool, clear: bool) {
+        client_trace!(
+            "auto",
+            "the target vanished (clear {clear}, own skill action playing {playing}, auto-attack on {})",
+            self.attacking
+        );
         if playing && self.attacking {
             self.vanished = Some(self.vanished.unwrap_or(false) | clear);
             if clear {
@@ -843,6 +949,12 @@ impl Targeting {
     }
 
     pub fn stop(&mut self, effects: &mut Effects) {
+        client_trace!(
+            "auto",
+            "stop (on {}, AttackStart in force on {:?})",
+            self.attacking,
+            self.attack_sent
+        );
         if self.switch_off() {
             effects.lines.push(("attack_stop", None));
             self.attack_sent = None;
@@ -861,6 +973,15 @@ impl Targeting {
         {
             return;
         }
+        client_trace!(
+            "auto",
+            "{} (was in force on {:?}, immediate {immediate})",
+            target.map_or_else(
+                || "AttackStop goes out".to_owned(),
+                |id| format!("AttackStart on {id} goes out")
+            ),
+            self.attack_sent
+        );
         self.attack_sent = target;
         self.last_attack_change = Some(now);
         self.stall_since = None;
@@ -875,6 +996,35 @@ impl Targeting {
 
     pub fn change_zone(&mut self) {
         *self = Self::default();
+    }
+
+    /// The developer client trace: auto-attack's state and queue. The automatic shot is next due an interval after the
+    /// last automatic cast's start (SKS-039).
+    pub(crate) fn trace_view(&self) -> String {
+        let sight = self.sight.map(|sight| {
+            let due = sight.last_shot.map(|last| last + sight.interval);
+            format!(
+                "sight target {:?} blocked {} interval {:.3} s last shot {:?} next due {:?}",
+                sight.target,
+                sight.blocked,
+                sight.interval,
+                sight.last_shot.map(|at| (at * 1000.0).round()),
+                due.map(|at| (at * 1000.0).round())
+            )
+        });
+        format!(
+            "on {} AttackStart in force on {:?} last change {:?} stall since {:?} sight retry {:?} vanished {:?} \
+             object {:?} confirmation {:?}; {}",
+            self.attacking,
+            self.attack_sent,
+            self.last_attack_change.map(|at| (at * 1000.0).round()),
+            self.stall_since.map(|at| (at * 1000.0).round()),
+            self.sight_retry.map(|at| (at * 1000.0).round()),
+            self.vanished,
+            self.object.map(|object| object.id),
+            self.confirmation,
+            sight.unwrap_or_else(|| "no automatic skill".to_owned())
+        )
     }
 
     /// INP-063 (Q-1753): an `AttackResult` with the player as attacker restarts the stall span.
@@ -905,6 +1055,7 @@ impl Targeting {
             return false;
         }
         self.stall_since = Some(now);
+        client_trace!("auto", "stall: AttackStart on {target} goes out again (INP-063)");
         effects.messages.push(ClientMessage::AttackStart { target });
         true
     }
@@ -913,6 +1064,11 @@ impl Targeting {
     /// switches off without `AttackStop`, and `attack_stop` prints with
     /// `controls.attack_stop_on_loss` as INP-063's switch-off does (Q-1606).
     fn lose_target(&mut self, profile: &Profile) {
+        client_trace!(
+            "auto",
+            "the target is lost (HUD-050): auto-attack on {}",
+            self.attacking
+        );
         if self.switch_off() {
             self.attack_sent = None;
             self.loss_line |= profile.bool("controls.attack_stop_on_loss") == Some(true);
@@ -942,6 +1098,39 @@ impl Targeting {
                 .get(id)
                 .is_some_and(|entity| kept_while_dying(profile, entity))
         };
+        let before = *selected;
+        self.lifecycle_message(
+            selected,
+            store,
+            profile,
+            message,
+            action_playing,
+            keep_dead,
+            dying_kept,
+        );
+        if *selected != before {
+            client_trace!(
+                "select",
+                "{before:?} -> {selected:?} by the server message {} (HUD-050)",
+                crate::world::client_trace::message_name(message)
+            );
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the lifecycle's message and the rules it reads"
+    )]
+    fn lifecycle_message(
+        &mut self,
+        selected: &mut Option<EntityId>,
+        store: &EntityStore,
+        profile: &Profile,
+        message: &ServerMessage,
+        action_playing: bool,
+        keep_dead: bool,
+        dying_kept: impl Fn(EntityId) -> bool,
+    ) {
         match message {
             // SKC-057 (Q-2328): while the own skill action plays, the target's death clears the selection at once,
             // but auto-attack notices it only when the action has ended.
@@ -1098,6 +1287,14 @@ impl WorldEntities {
                 .is_none_or(|entity| entity.hidden_enemy() || entity.life == Life::Removing)
         }) {
             let playing = self.own_action_playing(profile);
+            client_trace!(
+                "select",
+                "{:?} -> None: gone, hidden or removing (HUD-050), life {:?}",
+                self.selected,
+                self.selected
+                    .and_then(|id| self.store.get(id))
+                    .map(|entity| entity.life)
+            );
             self.selected = None;
             self.targeting.vanish(profile, playing, false);
             self.targeting.confirmation = None;
@@ -1158,6 +1355,11 @@ impl WorldEntities {
             })
         {
             let playing = self.own_action_playing(profile);
+            client_trace!(
+                "select",
+                "{:?} -> None: a corpse (HUD-050, clear_dead = corpse)",
+                self.selected
+            );
             self.selected = None;
             self.targeting.vanish(profile, playing, true);
             self.targeting.confirmation = None;
@@ -1172,8 +1374,13 @@ impl WorldEntities {
             .map(Selection::Entity)
             .or_else(|| self.targeting.object.map(|object| Selection::Object(object.id)));
         if old == selection {
+            client_trace!("select", "{selection:?} again: unchanged, nothing sent");
             return;
         }
+        client_trace!(
+            "select",
+            "{old:?} -> {selection:?}: Target goes out, auto-attack stops (INP-061)"
+        );
         self.targeting.stop(effects);
         self.selected = match selection {
             Some(Selection::Entity(id)) => Some(id),
@@ -1206,7 +1413,10 @@ impl WorldEntities {
         }
         effects.close_move_windows = true;
         if !rules.combat_target(&self.store, entity, &self.targeting.party) {
-            controls.face(entity.motion.displayed.position);
+            controls.face_from(
+                entity.motion.displayed.position,
+                "auto-attack on a non-hostile target (INP-063)",
+            );
         } else if !self.targeting.attacking {
             let target = entity.id;
             let distance = self.attack_distance(entity, scene, rules);
@@ -1217,6 +1427,12 @@ impl WorldEntities {
             // SKC-035 (Q-2319, Q-2385): switching auto-attack on empties the skill queue.
             self.skills.empty_queue();
             self.targeting.battle_music = true;
+            client_trace!(
+                "auto",
+                "auto-attack switches on against {target} (attackable {attackable}, automatic skill {:?}, distance \
+                 limit {distance:.2})",
+                auto_attack_skill(rules.content, &self.store)
+            );
             effects.lines.push(("attack_start", Some(target)));
             if !attackable {
                 self.targeting.unreachable_reports += 1;
@@ -1227,7 +1443,10 @@ impl WorldEntities {
                 let sent = self.targeting.sight_gate(target, now, effects);
                 self.targeting.sync_attack(sent, now, true, effects);
             } else if attackable && controls.camera.click_to_move(&rules.content.profile) {
-                controls.face(entity.motion.displayed.position);
+                controls.face_from(
+                    entity.motion.displayed.position,
+                    "auto-attack switching on in a click-to-move view (INP-063)",
+                );
             }
             self.store.judge_own_base_action();
         }
@@ -1474,10 +1693,47 @@ impl WorldEntities {
         let casting = controls.mover.locks.casting;
         let click_move = controls.camera.click_to_move(&rules.content.profile);
         for &name in TARGET_ACTIONS {
+            if action(name) && crate::world::client_trace::on() {
+                let refused = [
+                    (controls.blinded, "blinded"),
+                    (controls.mover.form.disables(name), "the form disables it"),
+                    (
+                        casting,
+                        "the own main cast holds the cast lock (HUD-051, SKC-057): the selection is refused, the \
+                         nearest-enemy and nearest-party keys still turn (Q-2644)",
+                    ),
+                    (controls.mover.locks.dead, "dead"),
+                ]
+                .into_iter()
+                .filter_map(|(refused, why)| refused.then_some(why))
+                .collect::<Vec<_>>();
+                crate::world::client_trace::line(
+                    "nearest",
+                    format_args!(
+                        "{name} pressed; selected {:?}; {}; candidates from {:.2?}: {}",
+                        self.selected,
+                        if refused.is_empty() {
+                            "not refused".to_owned()
+                        } else {
+                            format!("refused: {}", refused.join(", "))
+                        },
+                        controls.mover.position.to_array(),
+                        nearest_candidates(
+                            name,
+                            rules,
+                            &self.store,
+                            &self.targeting.party,
+                            controls.mover.position
+                        )
+                    ),
+                );
+            }
+            // INP-062, HUD-051, SKC-057 (Q-2644): the own main cast's lock refuses the key's selection, but the
+            // nearest-enemy and nearest-party keys still look for their candidate and turn the player smoothly toward
+            // it; the selection stays as it was. Blindness, the form and death refuse the key whole.
             if action(name)
                 && !controls.blinded
                 && !controls.mover.form.disables(name)
-                && !casting
                 && !controls.mover.locks.dead
             {
                 let candidate = key_target(
@@ -1488,15 +1744,31 @@ impl WorldEntities {
                     self.selected,
                     controls.mover.position,
                 );
-                if candidate.is_some()
-                    || targeting_miss_clears(&rules.content.profile).any(|action| action == name)
-                {
+                let miss_clears = targeting_miss_clears(&rules.content.profile).any(|action| action == name);
+                client_trace!(
+                    "nearest",
+                    "{name} chose {candidate:?} (INP-062){}",
+                    match (candidate, miss_clears) {
+                        _ if casting => ": the cast lock keeps the selection as it was (Q-2644)",
+                        (Some(_), _) => "",
+                        (None, true) => ": none found, the selection is cleared (targeting.miss_clears)",
+                        (None, false) => ": none found, the selection is kept",
+                    }
+                );
+                if !casting && (candidate.is_some() || miss_clears) {
                     self.select(candidate.map(Selection::Entity), &mut effects);
                 }
                 if matches!(name, "target_nearest_enemy" | "target_nearest_party")
                     && let Some(entity) = candidate.and_then(|id| self.store.get(id))
                 {
-                    controls.face(entity.motion.displayed.position);
+                    controls.face_from(
+                        entity.motion.displayed.position,
+                        if casting {
+                            "the nearest-target key under the cast lock (INP-062, Q-2644)"
+                        } else {
+                            "the nearest-target key (INP-062)"
+                        },
+                    );
                 }
             }
         }
@@ -2742,6 +3014,12 @@ impl FrontRuntime {
             if matches!(message, ClientMessage::Target { target: None })
                 && let Some(entities) = &mut self.world_entities
             {
+                client_trace!(
+                    "select",
+                    "the movement step sends Target {{ none }} (a teleport's clear); selected {:?}, object {:?}",
+                    entities.selected,
+                    entities.targeting.object.map(|object| object.id)
+                );
                 entities.targeting.stop(&mut effects);
                 entities.targeting.object = None;
             }
@@ -2805,6 +3083,91 @@ impl FrontRuntime {
             controls.show_marker(&self.content.profile, marker, self.time.now);
         }
         marker
+    }
+
+    /// The developer client trace at the end of a world frame, after its skill casts: the player's position and heading
+    /// with the drawn `camera`'s yaw, the selection and the other held targets, auto-attack's state and queue, the
+    /// own casts and queued uses, and the carried ammunition; each group logged when it changed.
+    pub(crate) fn trace_client_frame(&mut self, camera: &Camera) {
+        use crate::world::client_trace as trace;
+
+        if !trace::on() {
+            return;
+        }
+        let (Some(entities), Some(controls)) = (&self.world_entities, &self.world_controls) else {
+            return;
+        };
+        trace::heading(
+            controls.mover.heading,
+            format_args!("a change after the movement step that no traced site saw"),
+        );
+        let own = entities.store.own_entity();
+        trace::changed(
+            "player",
+            format!(
+                "position {:.2?} heading {:.4} ({:.1} deg) mode {:?}; own figure heading {:?} goal {:?}; camera {:?} \
+                 yaw {:.4} ({:.1} deg); facing {}; locks casting {} dead {} stunned {}",
+                controls.mover.position.to_array(),
+                controls.mover.heading,
+                controls.mover.heading.to_degrees(),
+                controls.mover.mode,
+                own.map(|own| (own.motion.displayed.heading * 10_000.0).round() / 10_000.0),
+                own.map(|own| (own.motion.goal_heading * 10_000.0).round() / 10_000.0),
+                controls.camera.view(),
+                camera.yaw,
+                camera.yaw.to_degrees(),
+                controls.trace_facing(),
+                controls.mover.locks.casting,
+                controls.mover.locks.dead,
+                controls.mover.locks.stunned
+            ),
+        );
+        let selected = entities.selected.map(|id| {
+            entities.store.get(id).map_or_else(
+                || format!("{id} (not known)"),
+                |entity| {
+                    format!(
+                        "{id} {:?} life {:?} hp {}% hidden {} zone object {:?} at {:.2?} ({:.2} m)",
+                        entity.kind,
+                        entity.life,
+                        entity.hp_pct,
+                        entity.hidden_enemy(),
+                        entity.zone_object,
+                        entity.motion.displayed.position.to_array(),
+                        entity.motion.displayed.position.distance(controls.mover.position)
+                    )
+                },
+            )
+        });
+        trace::changed(
+            "target",
+            format!(
+                "selected {}; world target {:?}; chase {:?}; {}",
+                selected.unwrap_or_else(|| "none".to_owned()),
+                self.world_target(),
+                controls.chasing(),
+                entities.skills.trace_targets()
+            ),
+        );
+        trace::changed(
+            "attack",
+            format!(
+                "{}; automatic skill {:?}; attack interval {:?}; automatic cast started {:?}",
+                entities.targeting.trace_view(),
+                auto_attack_skill(&self.content, &entities.store),
+                entities.attack_interval,
+                entities.skills.automatic_started.map(|at| (at * 1000.0).round())
+            ),
+        );
+        trace::changed("skills", entities.skills.trace_view(&entities.store));
+        if let Some(skill) = auto_attack_skill(&self.content, &entities.store) {
+            trace::watch_ammo(self.trace_skill_items(skill));
+        }
+        let counts: Vec<_> = trace::ammo_items()
+            .into_iter()
+            .map(|item| (item, self.trace_carried(item)))
+            .collect();
+        trace::ammo_counts(counts);
     }
 
     fn toggle_target_window(&mut self, name: &str) {
@@ -3029,6 +3392,82 @@ impl PickScene for RenderedPicks<'_> {
         };
         pick_object(self.scene.zone_objects(), ray, event, events_only)
     }
+
+    fn describe_object(&self, index: usize) -> Option<String> {
+        describe_placed_object(self.scene, index)
+    }
+
+    fn objects_around(&self, point: Vec3) -> Vec<String> {
+        placed_objects_around(self.scene, point)
+    }
+}
+
+/// A zone's placed objects, named for the developer sight check's report; no character, and no object pick: the
+/// sight test tests no drawn object (ZON-049, Q-2646).
+#[cfg(feature = "dev")]
+pub(crate) struct SceneObjects<'a> {
+    pub scene: &'a cs_engine::scene::WorldScene,
+}
+
+#[cfg(feature = "dev")]
+impl PickScene for SceneObjects<'_> {
+    fn character(&mut self, _: &Entity, _: Ray, _: bool) -> Option<PickHits> {
+        None
+    }
+
+    fn object(&self, _: Ray, _: Option<u32>, _: bool) -> Option<EventObjectHit> {
+        None
+    }
+
+    fn describe_object(&self, index: usize) -> Option<String> {
+        describe_placed_object(self.scene, index)
+    }
+
+    fn objects_around(&self, point: Vec3) -> Vec<String> {
+        placed_objects_around(self.scene, point)
+    }
+}
+
+/// Developer diagnostics: the zone's placed object `index` in a few words: its shape resource, placement, event and
+/// flags, and whether it is shown.
+pub(crate) fn describe_placed_object(scene: &cs_engine::scene::WorldScene, index: usize) -> Option<String> {
+    let zone = scene.zone_asset();
+    let object = zone.objects.get(index)?;
+    let shape = zone.shapes.get(object.shape as usize).map_or("?", String::as_str);
+    let objects = scene.zone_objects();
+    let placed = objects.placements().objects().get(index);
+    Some(format!(
+        "placed object #{index} shape {shape:?} at {:.2?} event {} kind {} nation {} part collision {} never culled \
+         {} shown {:?} radius {:.2?}",
+        object.position,
+        object.event_id,
+        object.event_kind,
+        object.nation,
+        object.flags.part_collision,
+        object.flags.never_culled,
+        placed.map(cs_world::zone::PlacedObject::is_visible),
+        placed.map(cs_world::zone::PlacedObject::bounding_radius),
+    ))
+}
+
+/// Developer diagnostics: the placed objects whose bounding sphere holds `point`, described, nearest first.
+pub(crate) fn placed_objects_around(scene: &cs_engine::scene::WorldScene, point: Vec3) -> Vec<String> {
+    let mut around: Vec<_> = scene
+        .zone_objects()
+        .placements()
+        .objects()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, object)| {
+            let distance = Vec3::from_array(object.placement().position).distance(point);
+            (distance <= object.bounding_radius()).then_some((distance, index))
+        })
+        .collect();
+    around.sort_by(|a, b| a.0.total_cmp(&b.0));
+    around
+        .into_iter()
+        .filter_map(|(_, index)| describe_placed_object(scene, index))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]

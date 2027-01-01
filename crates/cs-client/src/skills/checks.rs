@@ -15,7 +15,6 @@ use cs_profile::engine::{
     skills_ui::{AimRetrigger, Check, Options, Rows, Settings, SkillString},
 };
 use cs_world::{
-    collision::Ray,
     entities::{Entity, Kind, Life},
     movement::{MovementWorld, Vec3},
 };
@@ -26,6 +25,7 @@ use crate::{
         pick::{PickScene, auto_attack_row_matches},
     },
     session::messages::{ClientMessage, EntityId, state_bits},
+    world::client_trace::client_trace,
 };
 
 #[derive(Debug)]
@@ -416,6 +416,12 @@ impl FrontRuntime {
                         return;
                     }
                     Err(CheckResult::Refused(refusal)) => {
+                        client_trace!(
+                            "skill",
+                            "skill {} refused while aiming ({}); the aiming goes on",
+                            trigger.skill,
+                            refusal_note(&refusal)
+                        );
                         #[cfg(feature = "dev")]
                         self.note_hotkey_skill("refused while aiming; the aiming goes on".into());
                         self.skill_refusal(trigger.skill, refusal);
@@ -432,13 +438,31 @@ impl FrontRuntime {
                 }
             }
             Some(_) => {
+                client_trace!(
+                    "skill",
+                    "skill {} only cancels the skill pick under way",
+                    trigger.skill
+                );
                 self.cancel_skill_pick();
                 #[cfg(feature = "dev")]
                 self.note_hotkey_skill("a skill pick was pending; the press cancelled it".into());
                 return;
             }
         }
+        if crate::world::client_trace::on() {
+            crate::world::client_trace::watch_ammo(self.trace_skill_items(trigger.skill));
+        }
         let checked = self.run_skill_checks(&mut trigger, geometry);
+        client_trace!(
+            "skill",
+            "trigger skill {} target {:?} point {:?} (selected {:?}, item {}): {}",
+            trigger.skill,
+            trigger.target,
+            trigger.point.map(|point| point.to_array()),
+            self.world_entities.as_ref().and_then(|world| world.selected),
+            trigger.item.is_some(),
+            check_note(&checked)
+        );
         #[cfg(feature = "dev")]
         self.note_hotkey_skill(check_note(&checked));
         match checked {
@@ -491,6 +515,12 @@ impl FrontRuntime {
                         self.note_hotkey_skill("busy behind the shot; sent for the server to hold".into());
                         self.send_held_skill(trigger);
                     } else {
+                        client_trace!(
+                            "skill",
+                            "skill {} target {:?} queued behind the cast under way (SKC-035)",
+                            trigger.skill,
+                            trigger.target
+                        );
                         #[cfg(feature = "dev")]
                         self.note_hotkey_skill("refused as busy; queued behind the swing".into());
                         if let Some(world) = &mut self.world_entities {
@@ -498,10 +528,43 @@ impl FrontRuntime {
                         }
                     }
                 } else {
+                    client_trace!(
+                        "skill",
+                        "skill {} refused: {}",
+                        trigger.skill,
+                        refusal_note(&refusal)
+                    );
                     self.skill_refusal(trigger.skill, refusal);
                 }
             }
         }
+    }
+
+    /// The developer client trace: the items `skill` consumes or requires (its `item` and `require_item`).
+    pub(crate) fn trace_skill_items(&self, skill: u32) -> Vec<u32> {
+        self.skill(skill)
+            .map(|skill| {
+                [skill.number("item"), skill.number("require_item")]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&id| id != 0)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The developer client trace: how many of item `id` the player carries (ISV-034's carried places).
+    pub(crate) fn trace_carried(&self, id: u32) -> u64 {
+        let Some(hud) = &self.hud else { return 0 };
+        let options = cs_profile::engine::items_ui::Options::from_profile(&self.content.profile);
+        let data = item_runtime::data(
+            &self.content,
+            &self.options.language,
+            &hud.items.player,
+            &hud.items.rows,
+            &options,
+        );
+        super::hotbar::carried_count(&hud.items.core.copy, &data, id)
     }
 
     /// TST-050 (dev, a played sequence's notes): what a press of `skill` would do now, by the client's own checks (no
@@ -608,7 +671,7 @@ impl FrontRuntime {
                         let Some((world, scene)) = geometry else {
                             return Err(CheckResult::Geometry);
                         };
-                        if ctx.sight_blocked(selected, trigger.point, world, scene) {
+                        if ctx.sight_blocked(selected, trigger.point, world, scene, Sighted::Pressed) {
                             return Err(SkillString::Sight.into());
                         }
                     }
@@ -709,7 +772,7 @@ impl FrontRuntime {
                     Check::Range => ctx.range(target, selected, point)?,
                     Check::Sight
                         if ctx.checks_sight(&rows, target, point)
-                            && ctx.sight_blocked(target, point, geometry, scene) =>
+                            && ctx.sight_blocked(target, point, geometry, scene, Sighted::Familiar) =>
                     {
                         return Err(SkillString::Sight.into());
                     }
@@ -879,7 +942,7 @@ impl FrontRuntime {
         let rows = Rows::from_profile(&self.content.profile);
         let blocked = target.is_some()
             && ctx.checks_sight(&rows, target, None)
-            && ctx.sight_blocked(target, None, geometry, scene);
+            && ctx.sight_blocked(target, None, geometry, scene, Sighted::Automatic);
         let gap = self
             .content
             .profile
@@ -943,6 +1006,27 @@ impl FrontRuntime {
     }
 }
 
+/// Which cast a sight test is for, for the developer client trace.
+#[derive(Clone, Copy)]
+enum Sighted {
+    /// A pressed skill's checks (SKC-040).
+    Pressed,
+    /// The own familiar's skill (FAM-052).
+    Familiar,
+    /// The automatic skill's sight test before the frame's input (INP-063, Q-2441).
+    Automatic,
+}
+
+impl Sighted {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pressed => "pressed",
+            Self::Familiar => "by the familiar",
+            Self::Automatic => "automatic",
+        }
+    }
+}
+
 /// An own cast's predicted timing (SKS-034, SKS-037).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct CastTiming {
@@ -964,8 +1048,8 @@ enum CheckResult {
     Status,
 }
 
-/// TST-050 (dev): the outcome of the client's skill checks in a few words, for a played sequence's notes.
-#[cfg(feature = "dev")]
+/// TST-050 (dev): the outcome of the client's skill checks in a few words, for a played sequence's notes and the
+/// developer client trace.
 fn check_note(checked: &Result<(), CheckResult>) -> String {
     match checked {
         Ok(()) => "checks passed".into(),
@@ -977,7 +1061,6 @@ fn check_note(checked: &Result<(), CheckResult>) -> String {
 }
 
 /// TST-050 (dev): a refusal in a few words: the check's message key, the rule's text, or a silent refusal.
-#[cfg(feature = "dev")]
 fn refusal_note(refusal: &Refusal) -> String {
     match refusal {
         Refusal::Code(code) => format!(
@@ -1433,7 +1516,8 @@ impl<'a> Context<'a> {
     }
 
     /// SKC-043: whether this cast is tested for its sight. A ground cast is, from mid-height to the aim point, only
-    /// while `skills.sight_ground` holds; without it only its range is tested (Q-2563).
+    /// while `skills.sight_ground` holds; without it only its range is tested (Q-2563). A zone in
+    /// `skills.sight_ignore_zones` still tests it, without the objects ([`Self::sight_objects`], Q-2646).
     fn checks_sight(&self, rows: &Rows, target: Option<EntityId>, point: Option<Vec3>) -> bool {
         let profile = &self.front.content.profile;
         let ground = point.is_some();
@@ -1445,17 +1529,28 @@ impl<'a> Context<'a> {
                 .sight_affects
                 .iter()
                 .any(|affects| Some(affects.name()) == self.skill.name("affects"))
-            && !Options::from_profile(profile)
-                .sight_ignore_zones
-                .contains(&self.zone)
     }
 
+    /// SKC-043, ZON-049 (Q-2646): whether the sight test tests the placed objects' part collision: not in a zone of
+    /// `skills.sight_ignore_zones`, where only the zone's collision faces block.
+    fn sight_objects(&self) -> bool {
+        !Options::from_profile(&self.front.content.profile)
+            .sight_ignore_zones
+            .contains(&self.zone)
+    }
+
+    /// SKC-043: whether the line of sight from the caster's mid-height to the target's mid-height (or the aim
+    /// point), `skills.sight_short` short of it, is blocked by collision (ZON-049, [`super::sight::test_sight`];
+    /// Q-2646: never by a drawn object, never by the camera). `scene` only names what blocked it: the developer
+    /// client trace logs each blocked test of a pressed or familiar skill in full, and the automatic skill's when its
+    /// answer changes.
     fn sight_blocked(
         &self,
         target: Option<EntityId>,
         point: Option<Vec3>,
         geometry: &dyn MovementWorld,
         scene: &dyn PickScene,
+        sighted: Sighted,
     ) -> bool {
         let middle =
             |entity: &Entity| entity.motion.displayed.position + Vec3::Y * (entity.traits.height * 0.5);
@@ -1467,23 +1562,36 @@ impl<'a> Context<'a> {
             return false;
         };
         let origin = middle(self.own);
-        let delta = destination - origin;
         let short = self
             .front
             .content
             .profile
             .float("skills.sight_short")
             .unwrap_or(0.2) as f32;
-        let length = delta.length() - short;
-        let Some(direction) = delta.try_normalize().filter(|_| length > 0.0) else {
+        let Some(test) = super::sight::test_sight(origin, destination, short, self.sight_objects(), geometry)
+        else {
             return false;
         };
-        geometry
-            .probe(origin, direction, length, Some(0.0))
-            .is_some_and(|hit| hit.point.distance(origin) < length)
-            || scene
-                .object(Ray { origin, direction }, None, false)
-                .is_some_and(|hit| hit.point.distance(origin) < length)
+        if crate::world::client_trace::on() {
+            let heights = format!(
+                "skill {} {} on {target:?}{}: caster {} height {:.2}, target height {:?}",
+                self.skill.id(),
+                sighted.name(),
+                point.map_or_else(String::new, |point| format!(" point {:.2?}", point.to_array())),
+                self.own.id,
+                self.own.traits.height,
+                target
+                    .and_then(|id| self.front.world_entities()?.get(id))
+                    .map(|entity| entity.traits.height),
+            );
+            let line = format!("{heights}: {}", test.describe(scene));
+            match sighted {
+                Sighted::Automatic => crate::world::client_trace::changed("sight_test", line),
+                _ if test.blocked() => crate::world::client_trace::line("sight_test", format_args!("{line}")),
+                _ => {}
+            }
+        }
+        test.blocked()
     }
 
     fn effects(&self, skill: u32) -> impl Iterator<Item = Skill<'_>> {

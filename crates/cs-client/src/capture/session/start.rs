@@ -124,6 +124,10 @@ pub(super) struct Start {
     /// before the client starts.
     #[serde(default)]
     pub symbol_files: Vec<super::symbol_files::SymbolFile>,
+    /// Q-2645 (REF-020A): circles `[x, z, radius]` in the start zone that the zone's own monsters stay out of for the
+    /// capture ([`Start::clear_circles`], [`super::clear_spawns`]).
+    #[serde(default)]
+    clear_spawns: Vec<Vec<f64>>,
 }
 
 /// Q-1993 (REF-030): one `[[npc_facing]]` entry: the NPC's template, its spawn position `at` = [x, z] (metres, CS
@@ -241,6 +245,11 @@ impl Start {
             }
         }
         Ok(())
+    }
+
+    /// Q-2645 (REF-020A): the start's `clear_spawns` circles, checked ([`super::clear_spawns::circles`]).
+    pub fn clear_circles(&self) -> Result<Vec<super::clear_spawns::ClearCircle>> {
+        Ok(super::clear_spawns::circles(&self.clear_spawns)?)
     }
 
     /// Q-1965, Q-1966 (REF-020A): what can be checked without the release: each key given with entries carries its
@@ -1384,6 +1393,7 @@ impl Start {
         }
         self.validate_taxes()?;
         self.validate_quests_held()?;
+        self.clear_circles()?;
         for (index, facing) in self.npc_facing.iter().enumerate() {
             if !facing.at.iter().all(|x| x.is_finite()) || !facing.heading.is_finite() {
                 return Err(format!(

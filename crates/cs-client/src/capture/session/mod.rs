@@ -2,6 +2,7 @@
 
 mod arrive;
 mod bots;
+mod clear_spawns;
 pub(super) mod cloud;
 mod constants;
 mod facing;
@@ -23,6 +24,7 @@ mod start;
 mod symbol_files;
 mod tax;
 mod traffic;
+mod walk;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -50,6 +50,7 @@ use super::{
     },
     start::{Equipment, Id, Inventory, Nation, ServerProfile, Slot, Start, UNSPENT, Zone},
     traffic::{Pump, SYNC_MARK},
+    walk::WalkStep,
 };
 
 pub(super) struct Embedded {
@@ -304,10 +305,11 @@ impl Embedded {
         // Q-2064, Q-2066 (REF-035): a shared-setup recording's server reports nation 2 as the realm's last war winner
         // in `CharacterList`; the replay's server starts with that `war.start_last_winner` through the same copy.
         let last_winner = shared_last_winner(recording.is_some_and(|recording| recording.shared), server);
-        // Q-2355 (TST-050): a played start's server begins without the protection on entry.
-        let protection = played_protection(
+        // Q-2355, Q-2644 (REF-020A, TST-050): the server of a replay whose recording begins in the world (a played
+        // start, a recorded session's) begins without the protection on entry.
+        let protection = world_start_protection(
             &content,
-            recording.is_some_and(|recording| recording.played),
+            recording.is_some_and(Recording::begins_in_world),
             server,
         );
         // Q-2388 (TST-050): and with the played defaults the release does not give yet.
@@ -418,6 +420,8 @@ impl Embedded {
         }
         // REF-030 (Q-1987): the start's `rank_mark`, which the running server takes as the character's tag mark.
         let mut rank_mark = None;
+        // Q-2645 (REF-020A): the start zone's spawn rows the start's `clear_spawns` clear.
+        let mut cleared_rows = Vec::new();
         let (replay, zone_ground, seeded, gm) = if let Some((recording, reference)) = replay {
             let start = &recording.manifest.session.start;
             let character = seed(
@@ -447,6 +451,9 @@ impl Embedded {
                 clock.now_unix_secs(),
             )?;
             let zone = character.state.zone;
+            let (rows, note) = cleared_spawns(&content, zone, start)?;
+            cleared_rows = rows;
+            notes.extend(note);
             let needs_ground =
                 !start.placements.is_empty() || start.party.as_ref().is_some_and(|party| party.size > 1);
             let ground = needs_ground
@@ -531,8 +538,13 @@ impl Embedded {
         replay_limits(&mut config.limits, accounts.len().saturating_add(seeded.len()));
         // The server starts at its clock's time 0, whatever its start-up takes in real time.
         let server = Arc::new(runtime.block_on_held(Server::start(config))?);
+        // #255 (Q-2643): the placed players' traffic with the server, which the clock settles with the server's work.
+        let placed_traffic = Arc::new(std::sync::atomic::AtomicU64::new(0));
         if runtime.is_virtual() {
-            runtime.set_barrier(server_barrier(Arc::clone(&server)));
+            runtime.set_barrier(
+                server_barrier(Arc::clone(&server)),
+                server_activity(Arc::clone(&server), Arc::clone(&placed_traffic)),
+            );
         }
         // Q-1770 (REF-020A): the replay's server offers the premium store unless the start gives `mall = false`,
         // whatever the package's own `mall.enabled`; set before anyone enters. The smoke server keeps the package's.
@@ -568,6 +580,14 @@ impl Embedded {
         {
             let _ = stop(&runtime, server);
             return Err(error);
+        }
+        // Q-2645 (REF-020A): the cleared rows' monsters are removed before anyone enters, so no client is shown them.
+        if let Some((_, zone)) = replay
+            && !cleared_rows.is_empty()
+            && let Err(error) = runtime.block_on(server.clear_zone_spawns_for_test(world, zone, cleared_rows))
+        {
+            let _ = stop(&runtime, server);
+            return Err(hook_refusal("session.start.clear_spawns", &error, "no such zone spawn").into());
         }
         // Q-1801 (REF-020A): a quest the start gives as `none` counts as already offered for the replay's login, so
         // the entry does not offer it automatically (NQS-051) and it keeps having no record.
@@ -611,6 +631,7 @@ impl Embedded {
                 tls: cs_bot::BotTls::pinned(&[&pin_base64])?,
                 secret: &secret,
                 inviter: inviter.ok_or("missing replay character")?,
+                traffic: placed_traffic,
             };
             let logged_in: Result<_> = runtime.block_on(async {
                 let mut players = BTreeMap::new();
@@ -751,12 +772,71 @@ impl Embedded {
     /// then gives it that routing feature (Q-1819, `set_npc_feature_for_test`); a `dead`
     /// placement is a corpse to be: the NPC is held and stays alive until [`Self::kill_corpse`] (Q-1764). Q-1761: a
     /// `monster` placement is always held, so it does not attack on its own; only the events (`remote_attack`,
-    /// `die`) drive its fight.
+    /// `die`) drive its fight. Q-2645: a placement with a `walk` is held too, and [`Self::walk_step`] moves it.
     pub fn spawn(&self, placement: &Placement, origin: [f32; 3], heading: f32) -> Result<Placed> {
         if is_zone_spawn(placement) {
             self.runtime.block_on(self.bind_zone_spawn(placement))
         } else {
             self.spawn_new(placement, origin, heading)
+        }
+    }
+
+    /// Q-2645 (REF-020A): the steps the replay's server sends for `placement`'s `walk` ([`super::walk::steps`]) from
+    /// where `placed` stands, one each `npc.step_time` seconds of the server's profile, each at ZON-044's ground height
+    /// with `origin`'s y (the start's) as the reference height, as the placement itself stands (Q-2236). Empty without
+    /// a walk.
+    pub fn walk(&self, placement: &Placement, origin: [f32; 3], placed: &Placed) -> Result<Vec<WalkStep>> {
+        let Some(points) = placement.walk_points()? else {
+            return Ok(Vec::new());
+        };
+        let ground = self
+            .zone_ground
+            .as_ref()
+            .ok_or("the replay zone has no ground for a walk (Q-2645)")?;
+        let step_time = self
+            .content()
+            .profile
+            .float("npc.step_time")
+            .ok_or("the server profile has no npc.step_time for a walk (Q-2645)")?;
+        let [x, _, z] = placed.position;
+        super::walk::steps(&placement.id, [x, z], &points, step_time, |at| {
+            ground.height(at, origin[1])
+        })
+    }
+
+    /// Q-2645 (REF-020A): sends the walk step `step` of the placed NPC `placed` as the NPC's own steps are sent
+    /// (`npc_step_for_test`): a move at the step's speed that faces the way it goes, in the walk mode below the
+    /// client's `entities.run_threshold` and the run mode from it, so the walk or run clip follows from the speed, and
+    /// the stop mode on the step after which it stands. False when the NPC is no longer alive: its death ends the walk.
+    pub fn walk_step(&self, placed: &mut Placed, step: &WalkStep) -> Result<bool> {
+        let zone = self.replay.ok_or("missing replay zone")?.1;
+        let run_threshold =
+            cs_profile::engine::entities::EntitySettings::from_profile(&self.content().profile).run_threshold;
+        let mode = if step.stop {
+            cs_proto::MoveMode::Stop
+        } else if step.speed < run_threshold {
+            cs_proto::MoveMode::Walk
+        } else {
+            cs_proto::MoveMode::Run
+        };
+        let sent = self.runtime.block_on(
+            self.server
+                .npc_step_for_test(self.world, zone, placed.id, step.to, step.speed, mode),
+        );
+        match sent {
+            Ok(()) => {
+                let [from_x, _, from_z] = placed.position;
+                let [x, _, z] = step.to;
+                if (x, z) != (from_x, from_z) {
+                    placed.heading = (x - from_x).atan2(z - from_z);
+                }
+                placed.position = step.to;
+                Ok(true)
+            }
+            Err(error) if error.kind() == ReplayHookErrorKind::NoEntity => Ok(false),
+            Err(error) => {
+                Err(hook_refusal("the walk step", &error, "the NPC is not alive in the replay zone").into())
+            }
         }
     }
 
@@ -802,8 +882,10 @@ impl Embedded {
         let zone = self.replay.ok_or("missing replay zone")?.1;
         // A corpse is held, so its corpse stays. Q-1761: a placed monster is held, so it never attacks on its own (a
         // held NPC runs no AI: no search, pursuit or reaction to a strike); the events drive any fight. TST-050: so is
-        // a `peaceful` one, which takes hits and never strikes back.
+        // a `peaceful` one, which takes hits and never strikes back. Q-2645: and a walking monster or npc, which has
+        // no AI of its own: only its walk moves it.
         let hold = placement.hold
+            || placement.walk.is_some()
             || placement.peaceful
             || placement.dead
             || placement.kind == PlacementKind::Monster;
@@ -942,8 +1024,8 @@ impl Embedded {
             }
             None => own,
         };
-        // A corpse stays held (`kill_corpse`).
-        if !placement.hold && !placement.dead {
+        // A corpse stays held (`kill_corpse`), and so does a walking NPC (Q-2645).
+        if !placement.hold && !placement.dead && placement.walk.is_none() {
             self.server.release_npc_for_test(world, zone, id).await?;
         }
         Ok(Placed {
@@ -1931,8 +2013,9 @@ fn stop(runtime: &ServerRuntime, server: Arc<Server>) -> Result<()> {
 }
 
 /// Q-2023: the server's work outside its runtime that its virtual clock waits for before it moves on: the password
-/// hashing of a login, and the storage thread's queue (a read issued behind every request queued so far returns once
-/// they are done).
+/// hashing of a login, and every request submitted to the storage thread, answered, with no write waiting for a retry
+/// (a write put back after a busy database waits out a delay in real time). The wait submits nothing of its own, so
+/// the storage's submitted count ([`server_activity`]) moves only with the server's own work (#255).
 fn server_barrier(server: Arc<Server>) -> clock::Barrier {
     const WAIT: Duration = Duration::from_secs(30);
     Box::new(move || {
@@ -1943,18 +2026,26 @@ fn server_barrier(server: Arc<Server>) -> clock::Barrier {
             }
             std::thread::sleep(Duration::from_micros(100));
         }
-        server
-            .storage()
-            .kv_get(SETTLE_KEY)
-            .map_err(|error| format!("the embedded server's storage refused a read: {error}"))?
-            .recv_blocking()
-            .map_err(|error| format!("the embedded server's storage did not answer: {error}"))?;
+        while !server.storage().is_idle() {
+            if std::time::Instant::now() >= deadline {
+                return Err("the embedded server's storage work did not finish".into());
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
         Ok(())
     })
 }
 
-/// The storage key [`server_barrier`] reads; nothing writes it.
-const SETTLE_KEY: &str = "capture.replay.settle";
+/// #255 (Q-2023, Q-2643): the reading of the server's work its virtual clock compares between settling passes: the
+/// storage requests submitted so far, the messages the placed players' connections have taken or sent so far
+/// (`placed`, [`Login::traffic`]) and the password hashing jobs pending.
+fn server_activity(server: Arc<Server>, placed: Arc<std::sync::atomic::AtomicU64>) -> clock::Activity {
+    Box::new(move || clock::Outside {
+        storage: server.storage().submitted(),
+        placed: placed.load(std::sync::atomic::Ordering::SeqCst),
+        pending_jobs: server.password_jobs_for_test(),
+    })
+}
 
 /// Q-2023 (REF-030): the replay server's virtual clock as the replay's client runs it ([`Pump`]).
 struct ReplayClock {
@@ -2379,6 +2470,41 @@ fn object_placements(
         objects.insert(id.clone(), object);
     }
     Ok((objects, notes))
+}
+
+/// Q-2645 (REF-020A): the rows of the start zone `zone`'s spawn list that `start`'s `clear_spawns` clear
+/// ([`super::clear_spawns::cleared_rows`]): monster rows whose area, widened by the profile's `wander.max_from_home`
+/// for a wandering row, touches a circle; with the setup note naming them. None without circles.
+fn cleared_spawns(content: &ContentBundle, zone: u16, start: &Start) -> Result<(Vec<usize>, Option<String>)> {
+    let circles = start.clear_circles()?;
+    if circles.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let hosted = content
+        .hosted_zones
+        .get(&zone)
+        .ok_or("session.start.clear_spawns: the replay's server does not host the start zone (Q-2645)")?;
+    let [x, _, z] = hosted.data.start.position;
+    let wander = content.profile.float("wander.max_from_home").unwrap_or(0.0) as f32;
+    let is_monster = |template| {
+        content
+            .server_data
+            .npc(template)
+            .is_some_and(|npc| npc.template.kind == cs_server::data::NpcKind::Monster)
+    };
+    let rows = super::clear_spawns::cleared_rows(&hosted.data.spawns, [x, z], wander, is_monster, &circles);
+    let note = if rows.is_empty() {
+        format!("clear_spawns: no monster spawn row of zone {zone} reaches a circle (Q-2645)")
+    } else {
+        format!(
+            "clear_spawns: zone {zone}'s monster spawn rows {} create nothing for the capture (Q-2645)",
+            rows.iter()
+                .map(|row| (row + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Ok((rows, Some(note)))
 }
 
 /// Q-1731: an npc placement with a template and no position stands for the zone's own spawn of that template.
@@ -3907,11 +4033,19 @@ fn seed_social(
 /// weather among them) repeat from run to run. It fits the setting's signed range.
 pub(super) const REPLAY_SIMULATION_SEED: u64 = 0x5eed_1802;
 
+/// REF-030 (Q-2023, #255): the rule scripts' wall-clock limit a replay's server runs with, the largest the setting
+/// takes. A call over the limit falls back to its default rule (ARCH-052), and the limit is the one failure that
+/// depends on the host rather than the script and its inputs; at the default 50 ms a busy machine could change a
+/// replay's damage rolls and monster decisions run to run. The instruction budget still bounds every call.
+pub(super) const REPLAY_SCRIPT_TIME_LIMIT_MS: u32 = cs_script::MAX_TIME_LIMIT_MS;
+
 /// The embedded server's loopback configuration for `world`. A `replay` (a run with a recording) runs with
-/// [`REPLAY_SIMULATION_SEED`] (Q-1802); the smoke server draws its seed at startup as a default server does.
+/// [`REPLAY_SIMULATION_SEED`] (Q-1802) and [`REPLAY_SCRIPT_TIME_LIMIT_MS`]; the smoke server draws its seed at startup
+/// and keeps the default limit, as a default server does.
 fn replay_config(world: u16, replay: bool) -> Result<ServerConfig> {
     let world_setting = format!("world.id={world}");
     let seed_setting = format!("world.simulation_seed={REPLAY_SIMULATION_SEED}");
+    let time_limit_setting = format!("script.time_limit_ms={REPLAY_SCRIPT_TIME_LIMIT_MS}");
     let mut settings = vec![
         OsStr::new("login.address=127.0.0.1"),
         OsStr::new("login.port=0"),
@@ -3924,6 +4058,7 @@ fn replay_config(world: u16, replay: bool) -> Result<ServerConfig> {
     ];
     if replay {
         settings.push(OsStr::new(&seed_setting));
+        settings.push(OsStr::new(&time_limit_setting));
     }
     Ok(ServerConfig::load_with_env(None, &BTreeMap::new(), &settings)?)
 }
@@ -4491,7 +4626,8 @@ fn release_items(content: &ContentBundle) -> Result<ItemProfile> {
 }
 
 /// What [`server_profile`] writes into the copy: the start's `[server]` values, its NPC facings, its held quests, the
-/// shared setup's last war winner, (Q-2355) the played start's `respawn.protect_on` with its file and (Q-2388) the
+/// shared setup's last war winner, (Q-2355, Q-2644) the `respawn.protect_on` with its file of a replay whose recording
+/// begins in the world and (Q-2388) the
 /// played defaults that change the release's values.
 type CopyInputs<'a> = (
     Option<&'a ServerProfile>,
@@ -4525,7 +4661,7 @@ struct ProfileCopy {
 /// `[[npc_facing]]` headings on the spawn rows they match. Q-2002: with `held`, the copy's `quests` table gives each
 /// held quest `auto_offer = none` and its `quest_scripts` table has no row for one. Q-2066: with `last_winner`, the
 /// copy's `profile/war.toml` sets `war.start_last_winner` to it ([`set_start_last_winner`]). Q-2355: with
-/// `protection` ([`played_protection`]), the copy's file of `respawn.protect_on` holds that list. Q-2388: each of
+/// `protection` ([`world_start_protection`]), the copy's file of `respawn.protect_on` holds that list. Q-2388: each of
 /// `played` ([`played_defaults`]) is set in its file.
 fn server_profile(
     content: &ContentBundle,
@@ -4588,7 +4724,8 @@ fn server_profile(
             .get(PROTECT_ON)
             .map_or_else(|| "unset".to_owned(), ToString::to_string);
         notes.push(format!(
-            "{PROTECT_ON} = {given} (was {was}): a played start begins without the protection on entry (Q-2355)"
+            "{PROTECT_ON} = {given} (was {was}): a replay whose recording begins in the world begins without the \
+             protection on entry (Q-2355, Q-2644)"
         ));
         files.entry(file.clone()).or_default().push((PROTECT_ON, value));
         values.insert(PROTECT_ON.into(), given);
@@ -4795,15 +4932,18 @@ fn set_profile_value(doc: &mut toml::Table, key: &str, value: toml::Value) -> bo
 /// Q-2355 (WLD-097): the server profile key listing the arrivals that protect a character.
 const PROTECT_ON: &str = "respawn.protect_on";
 
-/// Q-2355 (TST-050): a played start's server begins without the protection on entry: when the release's profile file
-/// gives `respawn.protect_on` with `enter` and the start's own `[server]` does not set the key, the file and the list
-/// less `enter` that the replay's copy holds instead. `None` for any other start, which runs with the release's.
-fn played_protection(
+/// Q-2355, Q-2644 (REF-020A, TST-050): the server of a replay whose recording begins in the world (`in_world`: a played
+/// start, and every setup that does not start at character select, a recorded session's included,
+/// [`Recording::begins_in_world`]) begins without the protection on entry: when the release's profile file gives
+/// `respawn.protect_on` with `enter` and the start's own `[server]` does not set the key, the file and the list less
+/// `enter` that the replay's copy holds instead. `None` for a recording that enters the world itself (from character
+/// select, as the recorded client did), which runs with the release's.
+fn world_start_protection(
     content: &ContentBundle,
-    played: bool,
+    in_world: bool,
     server: Option<&ServerProfile>,
 ) -> Option<(String, toml::Value)> {
-    if !played || server.is_some_and(|server| server.values.contains_key(PROTECT_ON)) {
+    if !in_world || server.is_some_and(|server| server.values.contains_key(PROTECT_ON)) {
         return None;
     }
     let Some(cs_profile::Origin::File(file)) = content.profile.origin(PROTECT_ON) else {

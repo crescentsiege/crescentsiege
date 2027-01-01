@@ -6,6 +6,7 @@ pub mod checks;
 pub mod class_window;
 pub mod cooldown;
 pub mod hotbar;
+pub(crate) mod sight;
 pub mod window;
 
 use cs_profile::engine::{hud::WindowRole, skills_ui::Window};
