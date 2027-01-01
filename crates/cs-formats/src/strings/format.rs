@@ -308,8 +308,28 @@ impl Formatter {
 
     /// Format plain text. Use [Self::format_markup] when the control enables markup.
     pub fn format<'a>(&self, template: &str, args: impl FnMut(&str) -> Option<Value<'a>>) -> String {
+        self.format_string(None, template, args)
+    }
+
+    /// As [Self::format], for the text of the string `id`: the warning for a placeholder it cannot fill names the
+    /// string (STR-013).
+    pub fn format_text<'a>(
+        &self,
+        id: &str,
+        template: &str,
+        args: impl FnMut(&str) -> Option<Value<'a>>,
+    ) -> String {
+        self.format_string(Some(id), template, args)
+    }
+
+    fn format_string<'a>(
+        &self,
+        id: Option<&str>,
+        template: &str,
+        args: impl FnMut(&str) -> Option<Value<'a>>,
+    ) -> String {
         let mut output = String::with_capacity(template.len());
-        self.render(template, args, |text, _trusted| output.push_str(text));
+        self.render(id, template, args, |text, _trusted| output.push_str(text));
         output
     }
 
@@ -319,9 +339,29 @@ impl Formatter {
         template: &str,
         args: impl FnMut(&str) -> Option<Value<'a>>,
     ) -> Vec<Span> {
+        self.format_markup_string(None, template, args)
+    }
+
+    /// As [Self::format_markup], for the text of the string `id`, which the warning for a placeholder it cannot fill
+    /// names (STR-013).
+    pub fn format_markup_text<'a>(
+        &self,
+        id: &str,
+        template: &str,
+        args: impl FnMut(&str) -> Option<Value<'a>>,
+    ) -> Vec<Span> {
+        self.format_markup_string(Some(id), template, args)
+    }
+
+    fn format_markup_string<'a>(
+        &self,
+        id: Option<&str>,
+        template: &str,
+        args: impl FnMut(&str) -> Option<Value<'a>>,
+    ) -> Vec<Span> {
         let mut markup = Parser::new(self.unknown_tags);
         let mut content = String::new();
-        self.render(template, args, |text, trusted| {
+        self.render(id, template, args, |text, trusted| {
             if trusted {
                 content.push_str(text);
             } else {
@@ -336,31 +376,53 @@ impl Formatter {
 
     fn render<'a>(
         &self,
-        mut input: &str,
+        id: Option<&str>,
+        template: &str,
         mut args: impl FnMut(&str) -> Option<Value<'a>>,
         mut emit: impl FnMut(&str, bool),
     ) {
+        let mut input = template;
+        // STR-013: the malformed placeholders, warned about once for the text.
+        let mut malformed: Option<(&str, u64)> = None;
         while !input.is_empty() {
             let (token, rest) = next(input);
             input = rest;
             match token {
                 Token::Text(text) | Token::Brace(text) => emit(text, true),
-                Token::Invalid(raw) => emit(raw, false),
+                Token::Invalid(raw) => {
+                    malformed.get_or_insert((raw, 0)).1 += 1;
+                    emit(raw, false);
+                }
                 Token::Slot(raw, slot) => match args(slot.name) {
                     Some(Value::Blank) => {}
                     Some(value) if self.render_slot(value, slot.spec, &mut emit) => {}
                     value => {
+                        // STR-013: the text and, where the caller knows it, the string's id say which text kept its
+                        // placeholder; a test run fails on this warning (TST-057).
                         tracing::warn!(
                             argument = slot.name,
                             missing = value.is_none(),
                             placeholder = raw,
                             kind = value.map_or("none", |value| value.kind()),
+                            string_id = id,
+                            text = template,
                             "unusable string format argument"
                         );
                         emit(raw, false);
                     }
                 },
             }
+        }
+        if let Some((placeholder, count)) = malformed {
+            // STR-013: once per text, naming its first malformed placeholder and how many it has; a test run fails on
+            // this warning too (TST-057).
+            tracing::warn!(
+                placeholder,
+                malformed = count,
+                string_id = id,
+                text = template,
+                "malformed string format placeholder"
+            );
         }
     }
 
@@ -693,6 +755,143 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    /// STR-013: the warning for a placeholder the formatter cannot fill names the argument, the placeholder, the
+    /// text and, given one, the string's id: what a test run reports when it fails on it (TST-057). A malformed
+    /// placeholder warns once for its text, naming the first and their count. A filled placeholder and doubled braces
+    /// log nothing.
+    #[test]
+    fn str_013_the_unusable_argument_warning_names_the_placeholder_text_and_string() {
+        use std::{
+            collections::BTreeMap,
+            sync::{Arc, Mutex},
+        };
+
+        use tracing::{
+            Event, Level, Metadata, Subscriber,
+            field::{Field, Visit},
+            span,
+        };
+
+        type Fields = BTreeMap<String, String>;
+
+        #[derive(Clone, Default)]
+        struct Warnings(Arc<Mutex<Vec<Fields>>>);
+
+        struct Record<'a>(&'a mut Fields);
+
+        impl Visit for Record<'_> {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+
+        impl Subscriber for Warnings {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() == Level::WARN
+            }
+
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields::new();
+                event.record(&mut Record(&mut fields));
+                self.0.lock().unwrap().push(fields);
+            }
+
+            fn enter(&self, _: &span::Id) {}
+
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let warnings = Warnings::default();
+        let dispatch = tracing::Dispatch::new(warnings.clone());
+        // `tracing` caches whether a call site is wanted when a thread first reaches it; with a single dispatcher
+        // registered it asks only that thread's own, so another test reaching the warning first would hide it from
+        // this one. With two registered, it asks both.
+        let _second = tracing::Dispatch::new(Warnings::default());
+        let en = Formatter::new("en");
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert_eq!(
+                en.format_text("hud.synthetic.arrows", "{count:int} arrows", |_| Some(
+                    Value::Text("many")
+                )),
+                "{count:int} arrows"
+            );
+            assert_eq!(en.format("left: {left}", |_| None), "left: {left}");
+            let spans = en.format_markup_text("hud.synthetic.gold", "<b>{gold}</b>", |_| None);
+            assert_eq!(
+                spans.iter().map(|span| span.text.as_str()).collect::<String>(),
+                "{gold}"
+            );
+            assert_eq!(
+                en.format_text("hud.synthetic.arrows", "{count:int} arrows", |_| Some(
+                    Value::UInt(3)
+                )),
+                "3 arrows"
+            );
+            assert_eq!(
+                en.format_text("hud.synthetic.cost", "{cost:} gold} for {n}", |_| Some(
+                    Value::UInt(2)
+                )),
+                "{cost:} gold} for 2"
+            );
+            assert_eq!(en.format("{{braces}} stay", |_| None), "{braces} stay");
+        });
+        let warning = |message: &str, pairs: &[(&str, &str)]| -> Fields {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .chain([("message".to_owned(), message.to_owned())])
+                .collect()
+        };
+        let fields = |pairs: &[(&str, &str)]| warning("unusable string format argument", pairs);
+        let malformed = |pairs: &[(&str, &str)]| warning("malformed string format placeholder", pairs);
+        assert_eq!(
+            *warnings.0.lock().unwrap(),
+            [
+                fields(&[
+                    ("argument", "count"),
+                    ("missing", "false"),
+                    ("placeholder", "{count:int}"),
+                    ("kind", "text"),
+                    ("string_id", "hud.synthetic.arrows"),
+                    ("text", "{count:int} arrows"),
+                ]),
+                fields(&[
+                    ("argument", "left"),
+                    ("missing", "true"),
+                    ("placeholder", "{left}"),
+                    ("kind", "none"),
+                    ("text", "left: {left}"),
+                ]),
+                fields(&[
+                    ("argument", "gold"),
+                    ("missing", "true"),
+                    ("placeholder", "{gold}"),
+                    ("kind", "none"),
+                    ("string_id", "hud.synthetic.gold"),
+                    ("text", "<b>{gold}</b>"),
+                ]),
+                malformed(&[
+                    ("placeholder", "{cost:}"),
+                    ("malformed", "2"),
+                    ("string_id", "hud.synthetic.cost"),
+                    ("text", "{cost:} gold} for {n}"),
+                ]),
+            ]
+        );
     }
 
     // Message arguments arrive as text (32-messages `Args`): numeric text fills typed slots, keeping leading zeros.

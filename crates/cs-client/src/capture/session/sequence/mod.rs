@@ -43,6 +43,7 @@ use super::{
     Target, live,
     model::{self, Action, Recording},
     report, server,
+    smoke::warnings::{self, RawPlaceholder, Warnings},
 };
 
 /// The seconds a sequence plays after its last step when its `steps.toml` gives no `[session] tail`.
@@ -240,6 +241,29 @@ struct RowReport {
     /// names its clips: the play the row's verdict and outcome are from.
     #[serde(skip_serializing_if = "Option::is_none")]
     ordered: Option<Ordered>,
+    /// TST-057, STR-013: the texts that kept a placeholder while the row's sequence played, which fail the row.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    raw_placeholders: Vec<RawPlaceholder>,
+}
+
+/// TST-057, STR-013: the verdict of a row whose sequence's plays left texts with raw placeholders, `found`: a failure
+/// naming each before any `reason` the row had; without any, the row's own `status` and `reason`.
+fn raw_placeholder_verdict(
+    status: &'static str,
+    reason: Option<String>,
+    found: &[RawPlaceholder],
+) -> (&'static str, Option<String>) {
+    if found.is_empty() {
+        return (status, reason);
+    }
+    let why = warnings::reason(found);
+    (
+        "fail",
+        Some(match reason {
+            Some(earlier) => format!("{why}; {earlier}"),
+            None => why,
+        }),
+    )
 }
 
 /// TST-051 (Q-2562): a row played again with each order of the weapon's swing clips for its swings: "the row passes
@@ -587,6 +611,11 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
     let mut sequences = Vec::new();
     let mut source = None;
     let mut gpu = None;
+    // TST-057, STR-013: the texts that kept a placeholder while each sequence played, by its folder.
+    let raw = Warnings::raw_placeholders();
+    let dispatch = raw.run_dispatch();
+    let _log = tracing::dispatcher::set_default(&dispatch);
+    let mut placeholders: BTreeMap<String, Vec<RawPlaceholder>> = BTreeMap::new();
     for row in rows.iter().filter(|row| row.recorded()) {
         let folder = row.folder();
         if played.contains_key(&folder) {
@@ -607,7 +636,7 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
             ))
         } else {
             let id = format!("{}-{}", row.line, row.sequence);
-            let read = match lines {
+            let (read, found) = raw.watch(|| match lines {
                 Lines::Again(earlier) => EventFile::read(&reference).and_then(|reference| {
                     let (events, steps) = saved(earlier, &folder, &path, id)?;
                     Ok((reference, events, steps))
@@ -636,7 +665,8 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                         Ok((reference, events, steps))
                     })
                 }
-            };
+            });
+            warnings::merge(placeholders.entry(folder.clone()).or_default(), found);
             match read {
                 Ok((reference, events, steps)) => {
                     report.reference_header.clone_from(&reference.header);
@@ -724,14 +754,17 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                             let name = order_name(&clips);
                             let replay = replays.entry((row.folder(), name.clone())).or_insert_with(|| {
                                 let mut notes = Vec::new();
-                                let replay = replay_sequence(
-                                    lines,
-                                    (root, out),
-                                    &row,
-                                    (name.as_str(), clips.as_slice()),
-                                    (&mut source, &mut gpu),
-                                    &mut notes,
-                                );
+                                let (replay, found) = raw.watch(|| {
+                                    replay_sequence(
+                                        lines,
+                                        (root, out),
+                                        &row,
+                                        (name.as_str(), clips.as_slice()),
+                                        (&mut source, &mut gpu),
+                                        &mut notes,
+                                    )
+                                });
+                                warnings::merge(placeholders.entry(row.folder()).or_default(), found);
                                 if let Some(sequence) = sequences
                                     .iter_mut()
                                     .find(|sequence| sequence.sequence == row.folder())
@@ -790,14 +823,17 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                         let name = replay_name(asked.run);
                         let replay = replays.entry((row.folder(), name.clone())).or_insert_with(|| {
                             let mut notes = Vec::new();
-                            let replay = replay_sequence(
-                                lines,
-                                (root, out),
-                                &row,
-                                (name.as_str(), asked.clips.as_slice()),
-                                (&mut source, &mut gpu),
-                                &mut notes,
-                            );
+                            let (replay, found) = raw.watch(|| {
+                                replay_sequence(
+                                    lines,
+                                    (root, out),
+                                    &row,
+                                    (name.as_str(), asked.clips.as_slice()),
+                                    (&mut source, &mut gpu),
+                                    &mut notes,
+                                )
+                            });
+                            warnings::merge(placeholders.entry(row.folder()).or_default(), found);
                             if let Some(sequence) = sequences
                                 .iter_mut()
                                 .find(|sequence| sequence.sequence == row.folder())
@@ -838,6 +874,10 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                 }
             }
         };
+        // TST-057, STR-013: a text that kept a placeholder while the row's sequence played (its first play, or a play
+        // again for this row or an earlier one) fails the row.
+        let raw_placeholders = placeholders.get(&row.folder()).cloned().unwrap_or_default();
+        let (status, reason) = raw_placeholder_verdict(status, reason, &raw_placeholders);
         match status {
             "pass" => report.passed += 1,
             "not run" => report.not_run += 1,
@@ -859,6 +899,7 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
             outcome,
             replayed,
             ordered,
+            raw_placeholders,
         });
     }
     report.sequences = sequences;
@@ -1401,6 +1442,77 @@ mod tests {
                 "missing skill_used \"Pierce used\" (reference run 1): CS -, reference 1.100 s",
                 "extra skill_used \"Slash used\" (reference run 1): CS 1.100 s, reference -",
             ]
+        );
+    }
+
+    /// TST-057, STR-013: a row whose sequence's plays left a text with a placeholder the formatter could not fill
+    /// fails, `report.json` and its reason naming the placeholder, the argument and the string before any reason the
+    /// row had; the sightings of two plays add up. A row whose plays filled every placeholder keeps its verdict.
+    #[test]
+    fn tst_057_str_013_a_raw_placeholder_fails_the_row() {
+        // The formatter's warning is reached by other tests too (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::tst_057_str_013_a_raw_placeholder_fails_the_row"
+        )) {
+            return;
+        }
+        use cs_formats::strings::format::{Formatter, Value as Argument};
+
+        let en = Formatter::new("en");
+        let raw = Warnings::raw_placeholders();
+        let dispatch = raw.run_dispatch();
+        let _log = tracing::dispatcher::set_default(&dispatch);
+        // A play of the sequence that shows a synthetic text, whose `{gold}` it gives `gold`.
+        let play = |gold: Option<Argument<'static>>| {
+            raw.watch(|| en.format_text("hud.synthetic.gold", "{gold} gold", |_| gold))
+                .1
+        };
+        let why = "raw placeholder (STR-013): {gold} (argument gold, missing) in string hud.synthetic.gold, 2 times";
+        let mut found = play(None);
+        warnings::merge(&mut found, play(None));
+        assert_eq!(
+            raw_placeholder_verdict("pass", None, &found),
+            ("fail", Some(why.to_owned()))
+        );
+        assert_eq!(
+            raw_placeholder_verdict("fail", Some("the sequence did not play: boom".into()), &found),
+            ("fail", Some(format!("{why}; the sequence did not play: boom")))
+        );
+        let matrix: Matrix =
+            toml::from_str("[[row]]\nid = 'one'\nline = 'warrior'\nsequence = 'rr'\nwindow = [0, 2]\n")
+                .unwrap();
+        let (status, reason) = raw_placeholder_verdict("pass", None, &found);
+        let json = serde_json::to_value(RowReport {
+            row: matrix.rows[0].clone(),
+            status,
+            reason,
+            outcome: None,
+            replayed: None,
+            ordered: None,
+            raw_placeholders: found,
+        })
+        .unwrap();
+        assert_eq!(json["status"], "fail", "{json}");
+        assert_eq!(
+            json["raw_placeholders"],
+            serde_json::json!([{
+                "argument": "gold",
+                "placeholder": "{gold}",
+                "kind": "none",
+                "string_id": "hud.synthetic.gold",
+                "text": "{gold} gold",
+                "count": 2,
+            }]),
+            "{json}"
+        );
+
+        let filled = play(Some(Argument::UInt(5)));
+        assert!(filled.is_empty(), "{filled:?}");
+        assert_eq!(raw_placeholder_verdict("pass", None, &filled), ("pass", None));
+        assert_eq!(
+            raw_placeholder_verdict("not covered", Some("late".into()), &filled),
+            ("not covered", Some("late".into()))
         );
     }
 

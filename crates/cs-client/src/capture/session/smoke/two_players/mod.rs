@@ -23,7 +23,7 @@ use cs_storage::{CharId, CharacterState, Clock, GmLevel, NewCharacter, SqliteSto
 use serde::Serialize;
 use serde_json::Value as Json;
 
-use super::{Content, Embedded, Live, RATE, create, motion, race_nation};
+use super::{Content, Embedded, Live, RATE, create, motion, race_nation, warnings::Warnings};
 use crate::session::messages::ClientMessage;
 
 /// The seeded clan chief's account, which never logs in.
@@ -141,6 +141,11 @@ pub fn run_two_players(
     feature: Feature,
 ) -> Result<TwoPlayerReport> {
     fs::create_dir_all(dir)?;
+    // TST-057 (Q-2627): a raw placeholder fails the step in which it was logged. Set before the server starts, so its
+    // threads take the same dispatch, as the smoke run's do.
+    let raw = Warnings::raw_placeholders();
+    let dispatch = raw.run_dispatch();
+    let _log = tracing::dispatcher::set_default(&dispatch);
     let start = Instant::now();
     let mut report = TwoPlayerReport {
         feature,
@@ -182,7 +187,7 @@ pub fn run_two_players(
     let pair = Pair::open(&source, &server, gpu, race, &mut report.setup);
     match pair {
         Ok(mut pair) => {
-            let mut run = steps::Run::new(&mut pair, &mut report.steps, dir);
+            let mut run = steps::Run::new(&mut pair, &mut report.steps, dir, &raw);
             let ran = steps::play(&mut run, &server, content, feature);
             if let Err(error) = ran {
                 report.setup_error = Some(error);

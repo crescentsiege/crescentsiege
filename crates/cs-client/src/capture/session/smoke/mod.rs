@@ -9,7 +9,8 @@ mod motion;
 mod prepare;
 mod two_players;
 mod walk;
-mod warnings;
+// Also the raw placeholder watch of capture, sequence, session and two-player runs (TST-057).
+pub(in crate::capture) mod warnings;
 mod windows;
 
 pub(crate) use windows::observe_item_icon;

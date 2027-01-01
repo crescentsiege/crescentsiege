@@ -1928,9 +1928,12 @@ impl<'a> Live<'a> {
         let mut armed = false;
         let frame_duration = Duration::from_secs_f64(1.0 / self.rate);
         self.link.borrow_mut().start();
+        // TST-057, STR-013: a raw placeholder the run reports carries the run time it was first seen at.
+        let run_time = super::smoke::warnings::RunTime::start();
         for tick in 0..=u64::from(cs_engine::capture::model::MAX_TICKS) {
             let next_frame = Instant::now() + frame_duration;
             let t = tick as f64 / self.rate;
+            run_time.at(t);
             self.link.borrow_mut().time(t);
             self.schedule_poses(tick, &clock, report.as_deref());
             if entry_scene_deadline

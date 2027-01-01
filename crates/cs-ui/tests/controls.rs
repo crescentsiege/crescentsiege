@@ -2725,6 +2725,89 @@ fn t_uis_04_multi_line_entry_breaks_wraps_and_follows_the_caret() {
     );
 }
 
+#[test] // T-UIS-04 (UIS-034, #257): every wrapped line of a multi-line entry starts at its left edge, and the
+// view never scrolls sideways; a click, the caret and a selection on the second line sit where it is drawn.
+fn t_uis_04_wrapped_lines_start_at_the_left_edge() {
+    let (mut fixture, id, [glyph, _, height]) =
+        sized_entry("multi_line = true\nauto_scroll = true", 3.3, 3.0);
+    let rect = fixture.tree().node(id).unwrap().rect;
+    let [left, top] = [rect[0] as f32, rect[1] as f32];
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 12.0]);
+    // "abcdefgh" wraps by whole graphemes, three to a line; with the caret at the end, past the right edge of where
+    // a sideways scroll would have put it.
+    fixture.keys(&mut ime, [typed("abcdefgh")]);
+    let lines = fixture.drawn_lines(rect);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(
+        lines.iter().map(|line| line[0]).collect::<Vec<_>>(),
+        [left; 3],
+        "every line starts at the left edge: {lines:?}"
+    );
+    assert_eq!(
+        lines.iter().map(|line| line[1]).collect::<Vec<_>>(),
+        [top, top + height, top + 2.0 * height]
+    );
+    assert_eq!(
+        lines.iter().map(|[l, _, r, _]| r - l).collect::<Vec<_>>(),
+        [3.0 * glyph, 3.0 * glyph, 2.0 * glyph]
+    );
+    // A click after the second line's first glyph puts the caret there, drawn there.
+    let second = f64::from(top + height + height / 2.0);
+    fixture.click(&mut ime, [f64::from(left + glyph) + 1.0, second]);
+    let caret = *ime.areas.last().unwrap();
+    assert_eq!(
+        [caret[0], caret[1]],
+        [(left + glyph).round() as i32, (top + height).round() as i32]
+    );
+    assert_eq!(
+        fixture.drawn_lines(rect)[1][0],
+        left,
+        "the click did not scroll the view"
+    );
+    // Shift+Right selects the second line's second glyph: the band covers exactly it.
+    fixture.keys(
+        &mut ime,
+        [
+            modifiers(true, false),
+            named(NamedKey::ArrowRight),
+            modifiers(false, false),
+        ],
+    );
+    let band: Vec<_> = fixture
+        .draw()
+        .quads
+        .iter()
+        .filter(|quad| quad.texture == UiTexture::Solid && quad.colour == 0xafff_ffff)
+        .map(|quad| quad.rect)
+        .collect();
+    assert_eq!(band.len(), 1, "{band:?}");
+    assert_eq!(
+        [band[0][0], band[0][1], band[0][2]],
+        [left + glyph, top + height, left + 2.0 * glyph]
+    );
+    // Typing replaces the selected "e".
+    fixture.keys(&mut ime, [typed("Z")]);
+    assert_eq!(fixture.value(id), "abcdZfgh");
+
+    // A last line that fills the entry exactly puts the caret on the right edge: it stays one pixel inside, and the
+    // view does not scroll sideways by that pixel.
+    let (mut fixture, id, [glyph, _, height]) =
+        sized_entry("multi_line = true\nauto_scroll = true", 3.0, 2.0);
+    let rect = fixture.tree().node(id).unwrap().rect;
+    assert_eq!(rect[2] - rect[0], (3.0 * glyph).ceil() as i32);
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 12.0]);
+    fixture.keys(&mut ime, [typed("abcdef")]);
+    let lines = fixture.drawn_lines(rect);
+    assert_eq!(
+        lines.iter().map(|line| [line[0], line[1]]).collect::<Vec<_>>(),
+        [[left, top], [left, top + height]],
+        "{lines:?}"
+    );
+    assert_eq!(ime.areas.last().unwrap()[0], rect[2] - 1);
+}
+
 #[test] // T-UIS-04 (UIS-034, UIS-061): an inline composition is drawn underlined at the caret and does not count
 // as text; Escape cancels it and drops its commit; ime_inline = false leaves it to a system window.
 fn t_uis_04_composition_is_inline_until_committed_and_escape_drops_it() {

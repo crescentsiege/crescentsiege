@@ -766,7 +766,11 @@ impl<'a> Viewport<'a> {
                         VerticalAlign::Bottom => spare,
                     }
                 };
-                x += measured.width;
+                // A single line's draw-limit chunks follow one another; a wrapped line starts at the left edge
+                // (UIS-034, #257).
+                if !self.spec.multi_line {
+                    x += measured.width;
+                }
                 lines.push(Line {
                     bytes: offset + start..offset + end,
                     measurement: measured,
@@ -801,7 +805,13 @@ impl<'a> Viewport<'a> {
         } else {
             0.0
         };
-        [(sx + dx).max(0.0), y]
+        // Only a single-line entry scrolls sideways (UIS-034); a multi-line one wraps instead (#257).
+        let x = if self.spec.multi_line {
+            0.0
+        } else {
+            (sx + dx).max(0.0)
+        };
+        [x, y]
     }
 }
 

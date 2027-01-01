@@ -328,8 +328,13 @@ dependencies = [
 name = "cs-bot"
 version = "0.2.0"
 dependencies = [
+ "cs-formats",
  "cs-net",
+ "cs-pack-core",
+ "cs-profile",
  "cs-proto",
+ "cs-world",
+ "glam",
  "thiserror",
 ]
 

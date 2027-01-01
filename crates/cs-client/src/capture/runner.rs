@@ -42,7 +42,10 @@ use super::{
     options::{self, Route},
     render::{Rendered, Renderer, UiOnly},
     replay::{self, Entry},
-    session::{self, Endpoint},
+    session::{
+        self, Endpoint,
+        smoke::warnings::{self, RawPlaceholder, Warnings},
+    },
     timeline::{self, CURRENT_MILESTONE, Run, Sample},
 };
 
@@ -359,17 +362,23 @@ impl Command {
                     EntryReport::new(input.file_name().unwrap_or_default().to_string_lossy().into());
                 let mount = Content::open(&self.source.ok_or("missing --content")?)?;
                 let mut gpu = None;
-                run_one(&input, &self.report, mount, &mut gpu, &mut entry, None, None)?;
-                entry.status = "passed";
-                write_report(
-                    &self.report,
-                    &Report {
-                        passed: 1,
-                        captures: vec![entry],
-                        ..Report::default()
-                    },
-                )?;
-                Ok(true)
+                // TST-057, STR-013: a text that kept a placeholder fails the capture.
+                let raw = Warnings::raw_placeholders();
+                let dispatch = raw.run_dispatch();
+                let _log = tracing::dispatcher::set_default(&dispatch);
+                let (run, found) =
+                    raw.watch(|| run_one(&input, &self.report, mount, &mut gpu, &mut entry, None, None));
+                run?;
+                let mut report = Report::default();
+                report.settle(&mut entry, Ok(()));
+                report.raw_placeholders(&mut entry, found);
+                let passed = report.failed == 0;
+                if !passed {
+                    println!("{}", entry.line());
+                }
+                report.captures = vec![entry];
+                write_report(&self.report, &report)?;
+                Ok(passed)
             }
             Mode::Captures => {
                 let root = self
@@ -417,23 +426,35 @@ impl Command {
             }
             Mode::Session => {
                 let mut warnings = Vec::new();
-                let run = session::execute(
-                    &self.input.ok_or("missing session directory")?,
-                    Content::open(&self.source.ok_or("missing --content")?)?,
-                    &self.server.ok_or("missing --server")?,
-                    &self.report,
-                    &mut None,
-                    self.record,
-                    &mut warnings,
-                );
+                let folder = self.input.ok_or("missing session directory")?;
+                let content = Content::open(&self.source.ok_or("missing --content")?)?;
+                let server = self.server.ok_or("missing --server")?;
+                // TST-057, STR-013: a text that kept a placeholder fails the session.
+                let raw = Warnings::raw_placeholders();
+                let dispatch = raw.run_dispatch();
+                let _log = tracing::dispatcher::set_default(&dispatch);
+                let (run, found) = raw.watch(|| {
+                    session::execute(
+                        &folder,
+                        content,
+                        &server,
+                        &self.report,
+                        &mut None,
+                        self.record,
+                        &mut warnings,
+                    )
+                });
                 // Q-1996: a capture's `NO_ARRIVE` warnings.
                 for warning in warnings {
                     eprintln!("WARNING {warning}");
                 }
+                if !found.is_empty() {
+                    println!("FAILED {}", warnings::reason(&found));
+                }
                 // A failing report is a run that did not match, not an error of the command.
                 match run {
                     Err(error) if error.is::<session::Exceeded>() => Ok(false),
-                    run => run,
+                    run => run.map(|matches| matches && found.is_empty()),
                 }
             }
         }
@@ -609,6 +630,10 @@ fn run_captures(
     let mount = Content::open(source)?;
     let release = client_version::release_client(mount.as_ref());
     let mut gpu = None;
+    // TST-057, STR-013: a text that kept a placeholder while a capture ran fails that capture.
+    let raw = Warnings::raw_placeholders();
+    let dispatch = raw.run_dispatch();
+    let _log = tracing::dispatcher::set_default(&dispatch);
     for (index, file) in files.iter().enumerate() {
         let full = file.strip_prefix(root)?;
         // REF-004: a version folder has the root's own layout.
@@ -618,7 +643,7 @@ fn run_captures(
         }
         let mut entry = EntryReport::new(full.display().to_string());
         let out = report_dir.join(format!("capture-{index:04}"));
-        let result = (|| {
+        let (result, found) = raw.watch(|| -> Result<()> {
             let folder = file.parent().ok_or("capture manifest has no parent directory")?;
             let client = client_version::capture_client(client_version::client_field(file).as_deref(), full);
             if !client_version::same_client(&client, &release.value) {
@@ -719,8 +744,9 @@ fn run_captures(
                 Some(root),
                 selection.fit,
             )
-        })();
+        });
         report.settle(&mut entry, result);
+        report.raw_placeholders(&mut entry, found);
         println!("{}", entry.line());
         report.captures.push(entry);
     }
@@ -813,6 +839,36 @@ impl Report {
             }
         }
     }
+
+    /// TST-057, STR-013: fails the capture `entry` whose run left texts with raw placeholders, `found`, whatever its
+    /// run gave otherwise; the reason names each before any earlier one. A text-edge failure (#67 19825) with them is
+    /// no longer one whose only failures are text edges.
+    fn raw_placeholders(&mut self, entry: &mut EntryReport, found: Vec<RawPlaceholder>) {
+        if found.is_empty() {
+            return;
+        }
+        let counted = match entry.status {
+            "passed" => Some(&mut self.passed),
+            "replayed" => Some(&mut self.replayed),
+            "skipped" => Some(&mut self.skipped),
+            _ => None,
+        };
+        if let Some(count) = counted {
+            *count -= 1;
+            self.failed += 1;
+        }
+        if !entry.only_text_edges.is_empty() {
+            self.text_edges_only -= 1;
+            entry.only_text_edges.clear();
+        }
+        entry.status = "failed";
+        let why = warnings::reason(&found);
+        entry.reason = Some(match entry.reason.take() {
+            Some(earlier) => format!("{why}; {earlier}"),
+            None => why,
+        });
+        entry.raw_placeholders = found;
+    }
 }
 
 #[derive(Serialize)]
@@ -833,6 +889,9 @@ struct EntryReport {
     /// REF-034 (#67 19825): for a capture whose only failures are text-edge regions, their names.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     only_text_edges: Vec<String>,
+    /// TST-057, STR-013: the texts that kept a placeholder while the capture ran, which fail it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    raw_placeholders: Vec<RawPlaceholder>,
 }
 
 impl EntryReport {
@@ -850,6 +909,7 @@ impl EntryReport {
             frames: Vec::new(),
             text_edge_regions: 0,
             only_text_edges: Vec::new(),
+            raw_placeholders: Vec::new(),
         }
     }
 
@@ -2059,6 +2119,81 @@ mod tests {
             serde_json::json!(["bar", "strip"])
         );
         assert!(captures[1].get("only_text_edges").is_none(), "{json}");
+    }
+
+    /// TST-057, STR-013: a capture whose run left a text with a placeholder the formatter could not fill fails,
+    /// whatever its run gave otherwise: its console line and `report.json` name the placeholder, the argument and the
+    /// string. A failure on text edges alone (#67 19825) with one is no longer counted apart. The same run whose text
+    /// fills its placeholder passes.
+    #[test]
+    fn tst_057_str_013_a_raw_placeholder_fails_the_capture() {
+        // The formatter's warning is reached by other tests too (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::tst_057_str_013_a_raw_placeholder_fails_the_capture"
+        )) {
+            return;
+        }
+        use cs_formats::strings::format::{Formatter, Value as Argument};
+
+        let en = Formatter::new("en");
+        let raw = Warnings::raw_placeholders();
+        let dispatch = raw.run_dispatch();
+        let _log = tracing::dispatcher::set_default(&dispatch);
+        // A capture's run that shows a synthetic text, whose `{count:int}` it gives `count`, and ends with `result`.
+        let run = |count: Argument<'static>, result: Result<()>| {
+            raw.watch(|| {
+                let shown =
+                    en.format_text("hud.synthetic.arrows", "{count:int} arrows left", |_| Some(count));
+                assert!(shown.ends_with(" arrows left"), "{shown}");
+                result
+            })
+        };
+        let why = "raw placeholder (STR-013): {count:int} (argument count, given text) in string hud.synthetic.arrows";
+        let mut report = Report::default();
+
+        let mut raw_text = EntryReport::new("front/raw".into());
+        let (result, found) = run(Argument::Text("many"), Ok(()));
+        report.settle(&mut raw_text, result);
+        report.raw_placeholders(&mut raw_text, found);
+        assert_eq!(raw_text.line(), format!("FAILED front/raw ({why})"));
+
+        let mut filled = EntryReport::new("front/filled".into());
+        let (result, found) = run(Argument::UInt(3), Ok(()));
+        report.settle(&mut filled, result);
+        report.raw_placeholders(&mut filled, found);
+        assert_eq!(filled.line(), "PASS front/filled");
+
+        let mut edges = EntryReport::new("session/edges".into());
+        let exceeded = session::Exceeded {
+            text_edge_regions: 1,
+            only_text_edges: vec!["bar".into()],
+        };
+        let (result, found) = run(Argument::Text("many"), Err(exceeded.into()));
+        report.settle(&mut edges, result);
+        report.raw_placeholders(&mut edges, found);
+        assert_eq!(
+            edges.line(),
+            format!("FAILED session/edges ({why}; checkpoint exceeded tolerance; see session summary)")
+        );
+
+        assert_eq!((report.passed, report.failed, report.text_edges_only), (1, 2, 0));
+        report.captures = vec![raw_text, filled, edges];
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["captures"][0]["raw_placeholders"],
+            serde_json::json!([{
+                "argument": "count",
+                "placeholder": "{count:int}",
+                "kind": "text",
+                "string_id": "hud.synthetic.arrows",
+                "text": "{count:int} arrows left",
+                "count": 1,
+            }]),
+            "{json}"
+        );
+        assert!(json["captures"][1].get("raw_placeholders").is_none(), "{json}");
+        assert!(json["captures"][2].get("only_text_edges").is_none(), "{json}");
     }
 
     /// TST-051A: `--run-sequences <root> --compare <report>` compares an earlier report's CS lines again in place of

@@ -4,6 +4,14 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Strings: `Formatter::format_text` and `Formatter::format_markup_text` format the text of a named string as
+  `format` and `format_markup` do (STR-013). The `unusable string format argument` warning for a placeholder that
+  cannot be filled now also carries `text`, the template, and `string_id`, the string's id when the caller gave one,
+  so a run that fails on the warning can name the text (TST-057). A text with malformed placeholders (a `{` or `}`
+  that is neither part of a slot nor doubled) now logs one `malformed string format placeholder` warning per
+  formatting, with `placeholder` (the first), `malformed` (how many), `text` and `string_id`; the output is
+  unchanged. Additive: the existing methods and fields are unchanged.
+
 - Window registry entries take `close_button` (LAY-040, Q-2471), an optional control path on the new
   `Window::close_button` (default none): a click on it does what Escape does with that window in front, also where
   the window ignores Escape. `read` refuses a value that is not a string. Breaking: `Window` has the new field

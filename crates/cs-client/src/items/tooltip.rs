@@ -1099,9 +1099,11 @@ struct Strings<'a, 'b> {
 }
 
 impl Strings<'_, '_> {
+    /// Formats `template` in `language`; `id` names the string it is the text of, for STR-013's warnings.
     fn fmt<'a>(
         &mut self,
         language: &str,
+        id: Option<&str>,
         template: &str,
         args: impl FnMut(&str) -> Option<Argument<'a>>,
     ) -> String {
@@ -1110,23 +1112,28 @@ impl Strings<'_, '_> {
         }
         self.formats
             .get(language)
-            .map_or_else(String::new, |formatter| formatter.format(template, args))
+            .map_or_else(String::new, |formatter| match id {
+                Some(id) => formatter.format_text(id, template, args),
+                None => formatter.format(template, args),
+            })
     }
 
     fn id<'a>(&mut self, id: &str, args: impl FnMut(&str) -> Option<Argument<'a>>) -> String {
         let resolved = self.text.catalog.resolve(self.text.language, id);
-        self.fmt(resolved.language, &resolved.text, args)
+        self.fmt(resolved.language, Some(id), &resolved.text, args)
     }
 
     fn optional<'a>(&mut self, id: ItemString, args: impl FnMut(&str) -> Option<Argument<'a>>) -> String {
         let Some(resolved) = id.resolve(self.text.profile, self.text.catalog, self.text.language) else {
             return String::new();
         };
-        self.fmt(resolved.language, &resolved.text, args)
+        self.fmt(resolved.language, None, &resolved.text, args)
     }
 
+    /// IWN-051 (Q-2626): a row's `text` by its form ([`row_string`]): a string the strings hold is looked up; a
+    /// literal, or an ID the strings lack, is formatted as written.
     fn row<'a>(&mut self, template: &str, args: impl FnMut(&str) -> Option<Argument<'a>>) -> String {
-        if template.contains('.') && is_valid_string_id(template) {
+        if row_string(self.text, template).is_some() {
             return self.id(template, args);
         }
         let language = if self.text.language.is_empty() {
@@ -1134,8 +1141,24 @@ impl Strings<'_, '_> {
         } else {
             self.text.language
         };
-        self.fmt(language, template, args)
+        self.fmt(language, None, template, args)
     }
+}
+
+/// IWN-051 (Q-2626): the string a tooltip row's `text` names, told by its form alone. A valid STR-002 ID with a dot is
+/// looked up, and one the strings lack warns once (the catalog's `string lookup fell back`, once per ID) and gives
+/// none, so the row draws it as written. Any other text (`{name}`, `*{description}*`, the empty text) is a literal:
+/// never looked up, never warned about.
+fn row_string<'a>(text: Text<'a>, template: &str) -> Option<cs_formats::strings::Resolved<'a>> {
+    if !(template.contains('.') && is_valid_string_id(template)) {
+        return None;
+    }
+    let found = text.optional_string(template);
+    if found.is_none() {
+        // The catalog logs an ID it lacks once.
+        let _ = text.catalog.resolve(text.language, template);
+    }
+    found
 }
 
 pub(super) struct ItemContext<'a> {
@@ -1334,8 +1357,13 @@ fn shown_name(strings: &mut Strings<'_, '_>, view: Option<ItemView<'_>>, player_
         .get(&language, "items.name_upgrade")
         .or_else(|| text.catalog.get(&default, "items.name_upgrade"))
     {
-        Some(resolved) => strings.fmt(resolved.language, &resolved.text, args),
-        None => strings.fmt(text.language, "{name} +{upgrade}", args),
+        Some(resolved) => strings.fmt(
+            resolved.language,
+            Some("items.name_upgrade"),
+            &resolved.text,
+            args,
+        ),
+        None => strings.fmt(text.language, None, "{name} +{upgrade}", args),
     }
 }
 
@@ -1872,13 +1900,11 @@ impl Composer<'_, '_> {
     }
 
     fn has_level_or_progress(&self, template: &str) -> bool {
-        let text = self.strings.text;
-        let resolved = text.catalog.resolve(text.language, template);
-        let template = if is_valid_string_id(template) {
-            &resolved.text
-        } else {
-            template
-        };
+        // IWN-051 (Q-2626): a literal is not looked up.
+        let resolved = row_string(self.strings.text, template);
+        let template = resolved
+            .as_ref()
+            .map_or(template, |resolved| resolved.text.as_ref());
         template
             .split('{')
             .skip(1)
@@ -1889,12 +1915,7 @@ impl Composer<'_, '_> {
         if !matches!(ctx.kind, Kind::View | Kind::Showcase | Kind::StallBoard) {
             return false;
         }
-        let resolved = (template.contains('.') && is_valid_string_id(template)).then(|| {
-            self.strings
-                .text
-                .catalog
-                .resolve(self.strings.text.language, template)
-        });
+        let resolved = row_string(self.strings.text, template);
         let template = resolved
             .as_ref()
             .map_or(template, |resolved| resolved.text.as_ref());

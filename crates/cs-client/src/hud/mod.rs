@@ -244,7 +244,7 @@ impl<'a> Text<'a> {
 
     pub fn format(self, id: &str, args: &[(&str, Value<'_>)]) -> String {
         let resolved = self.catalog.resolve(self.language, id);
-        Formatter::new(resolved.language).format(&resolved.text, |name| {
+        Formatter::new(resolved.language).format_text(id, &resolved.text, |name| {
             args.iter()
                 .find_map(|(key, value)| (*key == name).then_some(*value))
         })
@@ -252,10 +252,12 @@ impl<'a> Text<'a> {
 
     pub(crate) fn optional_format(self, id: &str, args: &[(&str, Value<'_>)]) -> Option<String> {
         let resolved = self.optional_string(id)?;
-        Some(Formatter::new(resolved.language).format(&resolved.text, |name| {
-            args.iter()
-                .find_map(|(key, value)| (*key == name).then_some(*value))
-        }))
+        Some(
+            Formatter::new(resolved.language).format_text(id, &resolved.text, |name| {
+                args.iter()
+                    .find_map(|(key, value)| (*key == name).then_some(*value))
+            }),
+        )
     }
 
     pub(crate) fn optional_string(self, id: &str) -> Option<cs_formats::strings::Resolved<'a>> {
@@ -278,7 +280,7 @@ impl<'a> Text<'a> {
     pub(crate) fn positional(self, id: &StringId, args: &[String]) -> String {
         let resolved = self.catalog.resolve(self.language, id.as_str());
         let mut values = arguments::Positional::new(self.profile, self.catalog, id.as_str(), args);
-        Formatter::new(resolved.language).format(&resolved.text, |name| {
+        Formatter::new(resolved.language).format_text(id.as_str(), &resolved.text, |name| {
             values
                 .get(name)
                 .map(|value| Value::Text(self.catalog.argument(self.language, value)))
@@ -292,7 +294,7 @@ impl<'a> Text<'a> {
         let resolved = self.catalog.resolve(self.language, id.as_str());
         let mut values = arguments::Positional::new(self.profile, self.catalog, id.as_str(), args);
         let mut used = false;
-        let text = Formatter::new(resolved.language).format(&resolved.text, |name| {
+        let text = Formatter::new(resolved.language).format_text(id.as_str(), &resolved.text, |name| {
             if name == "text" {
                 used = true;
                 return Some(Value::Text(literal));

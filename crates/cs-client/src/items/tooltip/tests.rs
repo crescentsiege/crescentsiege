@@ -452,6 +452,162 @@ lines=[
     );
 }
 
+/// IWN-051 (Q-2626): a row's `text` is told by its form. A string ID with a dot that the strings hold is looked up; one
+/// they lack warns once, however often it is composed, and draws as written; a literal (`*{name}*`, the empty text) is
+/// never looked up, so it warns nothing: not in an ordinary tooltip, nor where a seal's rows replace the level rows
+/// (IXC-049), nor in a view that leaves out suppressed fields.
+#[test]
+fn iwn_051_q2626_a_row_text_is_looked_up_only_when_it_is_a_string_id() {
+    // The catalog's fall-back warning is reached by other tests too (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::iwn_051_q2626_a_row_text_is_looked_up_only_when_it_is_a_string_id"
+    )) {
+        return;
+    }
+    use std::sync::{Arc, Mutex};
+
+    use tracing::{
+        Event, Level, Metadata, Subscriber,
+        field::{Field, Visit},
+        span,
+    };
+
+    /// The `id` of each `string lookup fell back` warning.
+    #[derive(Clone, Default)]
+    struct Fallbacks(Arc<Mutex<Vec<String>>>);
+
+    #[derive(Default)]
+    struct Fields {
+        message: String,
+        id: Option<String>,
+    }
+
+    impl Visit for Fields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "id" {
+                self.id = Some(value.to_owned());
+            }
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    impl Subscriber for Fallbacks {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() == Level::WARN
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            if fields.message == "string lookup fell back" {
+                self.0.lock().unwrap().push(fields.id.unwrap_or_default());
+            }
+        }
+
+        fn enter(&self, _: &span::Id) {}
+
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    let mut fixture = Fixture::with_seal_rows(
+        r#"
+[tooltip]
+lines=[
+    {text='items.detail'},
+    {text='items.not_there'},
+    {text='*{name}*'},
+    {text=''},
+]
+"#,
+        Some("[ixc.seal.tooltip]\nreplace=true\nrows=[{text='{sealed_name}'}]\n"),
+    );
+    let status = Status::default();
+    let player = status.values(
+        &fixture.character,
+        &fixture.tables,
+        fixture.profile.profile(),
+        0,
+        0,
+        0,
+    );
+    let data = source::Data {
+        profile: Some(&fixture.profile),
+        tables: &fixture.tables,
+    };
+    let listing = entry(BAG, 1);
+    let item = data.item(&listing.inst);
+    let window = WindowFields::default();
+    let mut composer = Composer {
+        strings: Strings {
+            text: Text {
+                profile: fixture.profile.profile(),
+                catalog: &fixture.catalog,
+                language: "en",
+            },
+            formats: &mut fixture.formats,
+        },
+        settings: &fixture.settings,
+        rows: &fixture.rows,
+        body_limit: None,
+        money_items: &[],
+        extras_at: None,
+    };
+    let ctx = ItemContext {
+        item,
+        kind: Kind::Inventory,
+        window: &window,
+        player: &player,
+        now: 0,
+    };
+    let fallbacks = Fallbacks::default();
+    let dispatch = tracing::Dispatch::new(fallbacks.clone());
+    let record = SealRecord {
+        serial: 1,
+        name: "Bound Sample".into(),
+        level: 12,
+        progress: 725,
+        race: 8,
+        class: 6,
+        nation: 1,
+    };
+    let view = ItemContext {
+        kind: Kind::View,
+        ..ctx
+    };
+    let texts = tracing::dispatcher::with_default(&dispatch, || {
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let lines = composer.item(&ctx, None, |_, _| vec![]);
+            texts.push(lines.into_iter().map(|line| line.text).collect::<Vec<_>>());
+        }
+        let sealed = composer.item(&ctx, Some(&record), |_, _| vec![]);
+        assert!(
+            sealed.iter().any(|line| line.text == "Bound Sample"),
+            "{sealed:?}"
+        );
+        assert!(!composer.item(&view, None, |_, _| vec![]).is_empty());
+        texts
+    });
+    for lines in &texts {
+        assert_eq!(lines, &["Last", "items.not_there", "*Test armour*", ""]);
+    }
+    assert_eq!(*fallbacks.0.lock().unwrap(), ["items.not_there"]);
+}
+
 /// IWN-051, IWN-053: a centred description whose text holds line breaks paints one centred line per part,
 /// stacked under the name, and the box is as wide as the longest part plus `tooltip.pad_width`; every line
 /// ends at the box's right edge − 8.

@@ -1185,12 +1185,19 @@ tested = [
 
 [id."STR-013"]
 file = "12-strings-fonts.md"
-implemented = ["crates/cs-formats/src/strings/format.rs"]
+implemented = [
+    "crates/cs-formats/src/strings/format.rs",
+    # Q-2627: each warning names the template and, given one, the string ID; a malformed placeholder warns once per text
+    "crates/cs-formats/src/strings/format.rs::Formatter::format_text",
+    "crates/cs-client/src/hud/mod.rs::Text::format",
+]
 tested = [
     "cs-formats::strings::format::tests::t_str_02_missing_arguments_and_malformed_placeholders",
     "cs-formats::strings::format::tests::t_str_02_numeric_text_fills_typed_slots",
     "cs-formats::strings::format::tests::t_str_02_padded_int",
     "cs-client::hud::tests::str_010_absent_format_arguments_are_blank_not_empty_text",
+    # Q-2627: the two warnings' fields; doubled braces and a filled placeholder warn nothing
+    "cs-formats::strings::format::tests::str_013_the_unusable_argument_warning_names_the_placeholder_text_and_string",
 ]
 
 [id."STR-020"]
@@ -8837,6 +8844,7 @@ tested = [
     "cs-testdata::front::entry::tests::t_uis_04_grapheme_limits_replace_and_scroll",
     "cs-client/tests/hud_core/chat_acceptance.rs::t_inp_13_box_priority_ime_always_bindings_escape_and_gm_templates",
     "cs-ui/tests/controls.rs::caret_is_visible_and_hidden_for_point_four_seconds_each",
+    "cs-ui/tests/controls.rs::t_uis_04_wrapped_lines_start_at_the_left_edge",  # #257
 ]
 
 [id."UIS-035"]
@@ -14513,6 +14521,7 @@ implemented = [
     "crates/cs-client/src/items/tooltip.rs::compose", # Q-2624: a row naming an absent value adds no line
     "crates/cs-client/src/items/tooltip/source.rs::listing", # Q-2624: shop goods and loot are listed
     "crates/cs-client/src/items/tooltip/source.rs::hover_on_page", # Q-2624: a granted good is listed too
+    "crates/cs-client/src/items/tooltip.rs::row_string", # Q-2626: an ID with a dot is looked up, a literal never
 ]
 tested = [
     "cs-client::items::tooltip::tests::t_iwn_06_extra_uses_instance_identity_language_and_tail_order",
@@ -14526,6 +14535,7 @@ tested = [
     "cs-client::items::tooltip::tests::iwn_051_q2624_a_mall_offer_shows_its_maximum_durability", # Q-2624: a mall offer
     "cs-client::items::tooltip::tests::iwn_051_q2624_a_row_naming_an_absent_value_adds_no_line", # Q-2624: no placeholder name reaches the screen
     "cs-client/tests/world_session/item_windows/merchants.rs::iwn_051_q2624_shop_goods_show_their_maximum_as_current_durability", # Q-2624: a live shop's goods, with and without a grant
+    "cs-client::items::tooltip::tests::iwn_051_q2626_a_row_text_is_looked_up_only_when_it_is_a_string_id", # Q-2626: an ID, a missing ID warned once, literals unwarned
 ]
 
 [id."IWN-052"]
@@ -23962,7 +23972,7 @@ tested = ["cs-server::t_css_14_mail_postage_transfers_read_and_ordered_delete", 
 [id."CSS-114"]
 file = "49-clans-social-server.md"
 implemented = ["crates/cs-server/src/social.rs::expire", "crates/cs-storage/src/sqlite/social.rs::expire", "crates/cs-server/src/world/mod.rs"]
-tested = ["cs-server::css_114_expiry_deletes_for_full_or_missing_senders_and_drops_system_letters", "cs-server::t_css_17_social_queued_writes_leave_ticks_live_and_rollback", "cs-server::css_114_expiry_returns_or_deletes_and_never_returns_twice", "cs-storage::sqlite::social_tests::css_114_expired_letters_return_once_to_a_sender_with_room_or_are_discarded"]
+tested = ["cs-server::css_114_expiry_deletes_for_full_or_missing_senders_and_drops_system_letters", "cs-server::t_css_17_social_queued_writes_leave_ticks_live_and_rollback", "cs-server::css_114_expiry_returns_or_deletes_and_never_returns_twice", "cs-storage::sqlite::social_tests::css_114_expired_letters_return_once_to_a_sender_with_room_or_are_discarded", "cs-server::social::expiry_tests::css_114_mail_expiry_warns_once_per_run_of_failures_and_stops_without_storage"]
 
 [id."CSS-115"]
 file = "49-clans-social-server.md"
@@ -26625,6 +26635,29 @@ tested = [
     "cs-client/tests/two_players.rs::tst_056_letters",
     "cs-client/tests/two_players.rs::tst_056_clan",
     "cs-client/tests/two_players.rs::tst_056_duel",
+]
+
+[id."TST-057"]
+file = "60-testing.md"
+# Q-2627: a run whose log holds one of STR-013's two placeholder warnings fails: a capture (passed or replayed; a
+# skipped one only when it logged one), every row of the sequence, the session, the smoke step and the two-player step.
+implemented = [
+    "crates/cs-client/src/capture/session/smoke/warnings.rs::Warnings::watch",
+    "crates/cs-client/src/capture/session/smoke/warnings.rs::Watched",
+    "crates/cs-client/src/capture/session/smoke/warnings.rs::measured_with",
+    "crates/cs-client/src/capture/session/live.rs::RunTime", # the run time a sighting carries
+    "crates/cs-client/src/capture/runner.rs::Report::raw_placeholders", # --capture, --run-captures
+    "crates/cs-client/src/capture/runner.rs::run_dispatch", # --run-session
+    "crates/cs-client/src/capture/session/sequence/mod.rs::raw_placeholder_verdict", # --run-sequences
+    "crates/cs-client/src/capture/session/smoke/two_players/steps.rs::Run::step", # TST-056
+]
+tested = [
+    "cs-client::capture::session::smoke::warnings::tests::tst_057_str_013_a_run_collects_its_raw_placeholders",
+    "cs-client::capture::session::smoke::warnings::tests::tst_057_tst_042_a_raw_placeholder_fails_the_smoke_step",
+    "cs-client::capture::session::smoke::warnings::tests::tst_057_tst_056_a_raw_placeholder_fails_the_two_player_step",
+    "cs-client::capture::runner::tests::tst_057_str_013_a_raw_placeholder_fails_the_capture",
+    "cs-client::capture::session::sequence::tests::tst_057_str_013_a_raw_placeholder_fails_the_row",
+    "cs-formats::strings::format::tests::str_013_the_unusable_argument_warning_names_the_placeholder_text_and_string",
 ]
 
 [file."61-reference-captures.md"]

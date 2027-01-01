@@ -506,12 +506,22 @@ impl Social {
         let service = Arc::downgrade(service);
         tokio::spawn(async move {
             let mut next = tokio::time::interval(Duration::from_secs(600));
+            let mut failing = false;
             // Clean up on startup and once per interval thereafter.
             loop {
                 next.tick().await;
                 let Some(service) = service.upgrade() else { break };
-                if let Err(code) = service.expire(crate::login::now()).await {
-                    tracing::warn!(?code, world = service.world, "mail expiry failed");
+                let result = if service.storage.strong_count() == 0 {
+                    None
+                } else {
+                    Some(service.expire(crate::login::now()).await.map(drop))
+                };
+                match expiry_step(result, &mut failing) {
+                    ExpiryStep::Stop => break,
+                    ExpiryStep::Warn(code) => {
+                        tracing::warn!(?code, world = service.world, "mail expiry failed");
+                    }
+                    ExpiryStep::Quiet => {}
                 }
             }
         });
@@ -705,5 +715,63 @@ pub(crate) fn head(letter: &Letter) -> LetterHead {
             item: item.item,
             count: item.count,
         }),
+    }
+}
+
+/// What the mail expiry loop does after one pass (`result`: `None` when storage is gone).
+#[derive(Debug, PartialEq, Eq)]
+enum ExpiryStep {
+    /// Storage is gone (the world is shutting down): the loop ends.
+    Stop,
+    /// The first failure of a run of failures: warn once.
+    Warn(SocialCode),
+    /// A pass that worked, or a failure already warned about.
+    Quiet,
+}
+
+/// A failed pass warns only when the one before it worked, so a storage that keeps refusing (or a
+/// clock that runs ahead, as in a replay) logs one line, not one per interval; the loop stops once
+/// storage is gone instead of warning on every tick until the service itself is dropped.
+fn expiry_step(result: Option<Result<(), SocialCode>>, failing: &mut bool) -> ExpiryStep {
+    match result {
+        None => ExpiryStep::Stop,
+        Some(Ok(())) => {
+            *failing = false;
+            ExpiryStep::Quiet
+        }
+        Some(Err(code)) if !*failing => {
+            *failing = true;
+            ExpiryStep::Warn(code)
+        }
+        Some(Err(_)) => ExpiryStep::Quiet,
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::{ExpiryStep, SocialCode, expiry_step};
+
+    /// CSS-114 (expiry and return): a run of failed passes warns once, a pass that works ends the run,
+    /// and the loop stops once storage is gone.
+    #[test]
+    fn css_114_mail_expiry_warns_once_per_run_of_failures_and_stops_without_storage() {
+        let mut failing = false;
+        assert_eq!(expiry_step(Some(Ok(())), &mut failing), ExpiryStep::Quiet);
+        assert_eq!(
+            expiry_step(Some(Err(SocialCode::Other)), &mut failing),
+            ExpiryStep::Warn(SocialCode::Other)
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                expiry_step(Some(Err(SocialCode::Other)), &mut failing),
+                ExpiryStep::Quiet
+            );
+        }
+        assert_eq!(expiry_step(Some(Ok(())), &mut failing), ExpiryStep::Quiet);
+        assert_eq!(
+            expiry_step(Some(Err(SocialCode::Other)), &mut failing),
+            ExpiryStep::Warn(SocialCode::Other)
+        );
+        assert_eq!(expiry_step(None, &mut failing), ExpiryStep::Stop);
     }
 }

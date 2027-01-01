@@ -14,6 +14,7 @@ use cs_storage::GmLevel;
 use serde_json::{Value as Json, json};
 
 use super::{
+    super::warnings::{self, Warnings},
     Embedded, Feature, Pair, Side, TwoPlayerContent, TwoPlayerStep, gm, save_frames,
     screen::{self, Look},
 };
@@ -35,19 +36,29 @@ pub(super) struct Run<'r, 'a> {
     steps: &'r mut Vec<TwoPlayerStep>,
     dir: &'r Path,
     stopped: bool,
+    /// TST-057: the raw placeholders logged since the last step, which fail the step.
+    warnings: &'r Warnings,
 }
 
 impl<'r, 'a> Run<'r, 'a> {
-    pub(super) fn new(pair: &'r mut Pair<'a>, steps: &'r mut Vec<TwoPlayerStep>, dir: &'r Path) -> Self {
+    pub(super) fn new(
+        pair: &'r mut Pair<'a>,
+        steps: &'r mut Vec<TwoPlayerStep>,
+        dir: &'r Path,
+        warnings: &'r Warnings,
+    ) -> Self {
         Self {
             pair,
             steps,
             dir,
             stopped: false,
+            warnings,
         }
     }
 
-    /// Plays `body` unless an earlier step failed, and records it; a failure saves both screens.
+    /// Plays `body` unless an earlier step failed, and records it; a failure saves both screens. A raw placeholder
+    /// logged during the step (or the setting-up before the first) fails it too, naming it (TST-057), but does not stop
+    /// the feature, as the step itself did what it should.
     fn step(
         &mut self,
         name: &'static str,
@@ -57,12 +68,33 @@ impl<'r, 'a> Run<'r, 'a> {
         if self.stopped {
             return;
         }
-        let (passed, failure, measured, frames) = match body(self.pair) {
-            Ok(measured) => (true, None, measured, Vec::new()),
-            Err(failure) => {
+        let outcome = body(self.pair);
+        let found = self.warnings.finish_step(|| {}).raw_placeholders();
+        let (passed, failure, measured, frames) = match (outcome, found.is_empty()) {
+            (Ok(measured), true) => (true, None, measured, Vec::new()),
+            (Ok(measured), false) => {
+                let frames = save_frames(self.pair, self.dir, self.steps.len());
+                (
+                    false,
+                    Some(warnings::reason(&found)),
+                    warnings::measured_with(measured, &found),
+                    frames,
+                )
+            }
+            (Err(failure), _) => {
                 self.stopped = true;
                 let frames = save_frames(self.pair, self.dir, self.steps.len());
-                (false, Some(failure), Json::Null, frames)
+                let failure = if found.is_empty() {
+                    failure
+                } else {
+                    format!("{}; {failure}", warnings::reason(&found))
+                };
+                (
+                    false,
+                    Some(failure),
+                    warnings::measured_with(Json::Null, &found),
+                    frames,
+                )
             }
         };
         self.steps.push(TwoPlayerStep {
