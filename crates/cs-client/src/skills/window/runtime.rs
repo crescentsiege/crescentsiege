@@ -463,6 +463,7 @@ impl FrontRuntime {
             return;
         };
         let args = price.map(price_arg);
+        crate::hud::arguments::check_kinds(string.id(), args.as_ref().map_or(&[], |args| &args[..]));
         let text = cs_formats::strings::format::Formatter::new(value.language).format(&value.text, |key| {
             args.as_ref()?
                 .iter()

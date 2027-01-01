@@ -347,9 +347,14 @@ async fn war_086_reports_list_votes_flag_durably_and_expire() {
 }
 
 /// WAR-086 (Q-2533): the target's `Reported` names the reporter and carries the stored report's
-/// date, the one `ReportList` shows for that report.
+/// date, the one `ReportList` shows for that report: the second it was filed, since 1970.
 #[tokio::test]
 async fn war_086_reported_names_the_reporter_and_the_stored_date() {
+    let unix_seconds = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+    };
     let _timed = Timed::start("war_086_reported");
     let world = World::start(Content::new()).await;
     let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
@@ -358,7 +363,9 @@ async fn war_086_reported_names_the_reporter_and_the_stored_date() {
     let (mut alice, _, _) = world.join("Alice", a).await;
     let (mut bobby, _, _) = world.join("Bobby", b).await;
     let (mut warden, _, _) = world.join("Warden", g).await;
+    let before = unix_seconds();
     report(&mut alice, "Bobby", "spams the market", p::WkcCode::Ok).await;
+    let filed = before..=unix_seconds();
     let S::Reported(reported) = next(&mut bobby, |m| matches!(m, S::Reported(_))).await else {
         unreachable!()
     };
@@ -374,7 +381,11 @@ async fn war_086_reported_names_the_reporter_and_the_stored_date() {
             date: row.date,
         }
     );
-    assert_ne!(reported.date, 0);
+    assert!(
+        filed.contains(&reported.date),
+        "filed at {filed:?}, dated {}",
+        reported.date
+    );
     drop((alice, bobby, warden));
     world.end().await;
 }

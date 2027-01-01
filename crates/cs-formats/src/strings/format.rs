@@ -152,6 +152,23 @@ pub fn placeholders(template: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Each well-formed placeholder of a template with its format, the text after the name's colon (`None` for a plain
+/// `{name}`), in order of appearance and with repeats. STR-005A's kinds (Q-2628) are checked against these.
+pub fn placeholder_formats(template: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut remaining = template;
+    std::iter::from_fn(move || {
+        while !remaining.is_empty() {
+            let (token, rest) = next(remaining);
+            remaining = rest;
+            if let Token::Slot(raw, slot) = token {
+                let tail = raw.get(1 + slot.name.len()..raw.len() - 1).unwrap_or_default();
+                return Some((slot.name, tail.strip_prefix(':')));
+            }
+        }
+        None
+    })
+}
+
 fn next(input: &str) -> (Token<'_>, &str) {
     if let Some(rest) = input.strip_prefix("{{") {
         return (Token::Brace("{"), rest);
@@ -588,12 +605,12 @@ impl DurationStyle {
 // ASCII decimal number: an optional `-`, digits and, for `float` and `plural` only, a fraction; `time` takes a
 // non-negative integer of seconds. Leading zeros are kept as minimum digits, so "05" fills `{mm:int}` as "05".
 // Other text in a typed slot is unusable (STR-013).
-fn is_integer_text(text: &str) -> bool {
+pub(super) fn is_integer_text(text: &str) -> bool {
     let digits = text.strip_prefix('-').unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn is_decimal_text(text: &str) -> bool {
+pub(super) fn is_decimal_text(text: &str) -> bool {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
     is_integer_text(whole) && is_integer_text(fraction) && !fraction.starts_with('-')
 }
@@ -618,6 +635,8 @@ impl Value<'_> {
             Self::Int(value) => Some(value.into()),
             Self::UInt(value) | Self::Shown { number: value, .. } => Some(value.into()),
             Self::WideUInt(value) => Some(value.into()),
+            // STR-005A (Q-2628): a `time` value takes what `int` takes, as whole seconds.
+            Self::Time(time) => Some(time.as_secs().into()),
             Self::Text(text) if is_integer_text(text) => text.parse().ok(),
             _ => None,
         }

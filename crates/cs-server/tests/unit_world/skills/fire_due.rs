@@ -229,6 +229,23 @@ async fn sks_034_q_2534_a_cast_fires_at_its_due_moment_between_ticks() {
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-034 (Q-2534): only a player's main cast fires between ticks. The background skill 2
+/// (0.5 s), requested 17 ms into tick 0, fires on boundary 11, the first at or after 517 ms: a
+/// run between ticks 18 ms into tick 10 fires nothing.
+#[tokio::test]
+async fn sks_034_q_2534_a_background_cast_fires_on_the_boundary() {
+    let _timed = Timed::start("sks_034_q_2534_background");
+    let mut a = arena(false, "").await;
+    let background = a.late_cast(2, None).await;
+    a.tick(10).await;
+    a.quiet_cast().await;
+    a.fire_due(LATE + Duration::from_millis(1)).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    assert_eq!(fire(&mut a.caster, 2).await.cast, background.cast);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-034 (Q-2534): when the zone is busy at the due moment the cast fires right after it, and
 /// at the latest on the first tick boundary at or after it, never before. The fire is never run
 /// early (16 ms after boundary 15 for a cast due 17 ms after it); a tick that comes first fires it

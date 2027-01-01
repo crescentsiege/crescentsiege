@@ -399,6 +399,61 @@ async fn sks_039_q_2565_only_a_holdable_skill_is_held() {
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-039 (Q-2565): a skill is held only while the last shot casts or its action or the interval
+/// behind it runs. The shot from 17 ms fires at 517 ms; the monster then stands 30 m away, out of
+/// reach, so the shot due at 1017 ms waits; instant skill 31 sent at 1567 ms, past that interval
+/// and the action (817 ms), finds no shot and fires at once with its `seq`.
+#[tokio::test]
+async fn sks_039_q_2565_a_skill_sent_after_the_shot_s_interval_is_not_held() {
+    let _timed = Timed::start("sks_039_q_2565_after_interval");
+    let mut a = held_arena("[1]").await;
+    let npc = a.npc;
+    shoot(&mut a).await;
+    let mut clock = Clock::default();
+    assert_eq!(clock.after(&mut a, 517).await, [Cast::Fire(34, None)]);
+    a.command(Command::MoveNpc(npc, [30.0, 0.0, 4.0])).await;
+    assert!(clock.after(&mut a, 1017).await.is_empty(), "out of reach");
+    assert_eq!(
+        clock.send(&mut a, 1567, cast(31, 60, None)).await,
+        [Cast::Fire(31, Some(60))]
+    );
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039 (Q-2565): a held skill never starts while the shot it waits behind still casts. Under
+/// a 150 % attack speed status the instant skill 31's own interval is 0.5 / 1.5 s: sent at 267 ms
+/// during the shot's draw (from 17 ms, its fire at 517 ms) it would be due at 350 ms, but it waits
+/// for the shot's action and fires at 817 ms with its `seq`; nothing happens at 367 ms.
+#[tokio::test]
+async fn sks_039_q_2565_a_held_skill_waits_for_a_casting_shot_s_action() {
+    let _timed = Timed::start("sks_039_q_2565_casting");
+    let settings = "busy_through_action = true\nqueue_classes = [1]\n";
+    let shots = Shots {
+        settings,
+        rules: HELD_RULES,
+        attack_speed: Some(150),
+        skills: HELD_SKILLS,
+    };
+    let mut a = timing_arena_with("cast_time = 0.5\n", shots).await;
+    wield(&a, 4, 14, 96);
+    item_ok(&mut a.caster, 96).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    shoot(&mut a).await;
+    let mut clock = Clock::default();
+    assert!(
+        clock.send(&mut a, 267, cast(31, 70, None)).await.is_empty(),
+        "held"
+    );
+    assert!(clock.after(&mut a, 367).await.is_empty(), "the shot still casts");
+    assert_eq!(clock.after(&mut a, 517).await, [Cast::Fire(34, None)]);
+    assert!(clock.before(&mut a, 817).await.is_empty());
+    assert_eq!(clock.after(&mut a, 817).await, [Cast::Fire(31, Some(70))]);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-039, SKS-050 (Q-2565, Q-2570): a ground skill held behind the shot keeps the point it was
 /// accepted with: sent at (9.7, 0, 5.6) during the draw (267 ms), instant skill 404 fires when the
 /// shot's action ends (817 ms) at (9, 0, 5) under `skills.whole_point`, and at the sent point by

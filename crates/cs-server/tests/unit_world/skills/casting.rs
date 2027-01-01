@@ -3010,6 +3010,83 @@ async fn sks_039_q_2536_a_switch_on_that_cancels_a_cast_loses_the_first_shot_in_
     }
 }
 
+/// SKS-039, SKC-057 (Q-2536): a `SkillCancel` and an `AttackStart` one tick period apart (17 ms
+/// into ticks 3 and 4) are no frame's pair: the cancel ends the own cast alone, and the
+/// `AttackStart` after it starts the first automatic cast at once (Q-2435), none lost.
+#[tokio::test]
+async fn sks_039_q_2536_a_cancel_a_tick_before_the_attack_start_loses_no_shot() {
+    let _timed = Timed::start("sks_039_q_2536_apart");
+    let offset = std::time::Duration::from_millis(17);
+    let mut a = timed_automatic_arena("", "").await;
+    let npc = a.npc;
+    let own = own_timed_cast(&mut a, 3).await;
+    a.command(Command::RequestOffset(offset)).await;
+    a.caster.skill_cancel().unwrap();
+    interrupted(&mut a.caster, own, SkillInterruptedReason::Cancelled).await;
+    a.tick(1).await;
+    a.command(Command::RequestOffset(offset)).await;
+    a.caster.attack_start(npc).unwrap();
+    automatic_start(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039, SKC-057 (Q-2536): an `AttackStart` while the own main cast casts (17 ms into tick 3)
+/// and a `SkillCancel` of that cast two ticks later are no frame's pair: the first automatic
+/// cast is not lost to the cast and starts within two ticks of the cancel, not one interval
+/// after the `AttackStart` (on 24).
+#[tokio::test]
+async fn sks_039_q_2536_an_attack_start_two_ticks_before_the_cancel_loses_no_shot() {
+    let _timed = Timed::start("sks_039_q_2536_started_apart");
+    let offset = std::time::Duration::from_millis(17);
+    let mut a = timed_automatic_arena("", "").await;
+    let npc = a.npc;
+    let own = own_timed_cast(&mut a, 3).await;
+    a.command(Command::RequestOffset(offset)).await;
+    a.caster.attack_start(npc).unwrap();
+    zone_barrier(&mut a.caster, npc, automatic_cast).await;
+    a.tick(2).await;
+    a.command(Command::RequestOffset(offset)).await;
+    a.caster.skill_cancel().unwrap();
+    interrupted(&mut a.caster, own, SkillInterruptedReason::Cancelled).await;
+    a.tick(2).await;
+    automatic_start(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039 (Q-2536): only a switch-on while the own main cast casts waits for a cancel. A chain
+/// started on tick 0 (1 s: next due on 20) is switched off on 12 and on again 17 ms into it, no
+/// own cast running, so its first automatic cast waits for the running interval; an own cast
+/// started 10 ms later and cancelled 10 ms after that, in the `AttackStart`'s frame, ends no cast
+/// the switch-on found, and the first one still starts on 20, none lost.
+#[tokio::test]
+async fn sks_039_q_2536_a_cast_started_after_the_switch_on_loses_no_shot() {
+    let _timed = Timed::start("sks_039_q_2536_after");
+    let at = std::time::Duration::from_millis;
+    let mut a = timed_automatic_arena("", "").await;
+    let npc = a.npc;
+    a.caster.attack_start(npc).unwrap();
+    automatic_start(&mut a).await;
+    a.tick(10).await;
+    automatic_fire(&mut a).await;
+    a.tick(2).await;
+    a.caster.attack_stop().unwrap();
+    zone_barrier(&mut a.caster, npc, automatic_cast).await;
+    a.command(Command::RequestOffset(at(17))).await;
+    a.caster.attack_start(npc).unwrap();
+    zone_barrier(&mut a.caster, npc, automatic_cast).await;
+    a.command(Command::RequestOffset(at(27))).await;
+    a.caster.skill_cast(request(33, None, None)).unwrap();
+    let own = start(&mut a.caster, 33).await;
+    a.command(Command::RequestOffset(at(37))).await;
+    a.caster.skill_cancel().unwrap();
+    interrupted(&mut a.caster, own.cast, SkillInterruptedReason::Cancelled).await;
+    a.tick(7).await;
+    zone_barrier(&mut a.caster, npc, automatic_cast).await;
+    a.tick(1).await;
+    automatic_start(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-039 (Q-2536): after the own cast's fire, and for basic strikes, nothing changes. A cancel
 /// with the `AttackStart` after the fire leaves the first automatic cast to start with the
 /// `AttackStart` (Q-2435); without an automatic row the first basic swing falls while the

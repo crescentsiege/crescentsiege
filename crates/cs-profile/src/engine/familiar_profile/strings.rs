@@ -1,5 +1,7 @@
 //! FAM-132 built-in strings and their named arguments.
 
+use cs_formats::strings::ArgKind;
+
 use crate::engine::hud::StringDescriptor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,12 +11,13 @@ pub struct FamiliarString {
 }
 
 macro_rules! strings {
-    ($($id:literal, [$($arg:literal),*], $english:literal;)*) => {
+    ($($id:literal, [$($arg:literal: $($kind:ident)|+),*], $english:literal;)*) => {
         pub const FAMILIAR_STRINGS: &[FamiliarString] = &[
             $(FamiliarString {
                 descriptor: StringDescriptor {
                     id: $id,
                     placeholders: &[$($arg),*],
+                    kinds: &[$(&[$(ArgKind::$kind),+]),*],
                     optional: true,
                 },
                 default_english: $english,
@@ -25,27 +28,27 @@ macro_rules! strings {
 
 strings! {
     // FAM-011
-    "fam.tooltip.name", ["name"], "Name: {name}";
-    "fam.tooltip.level", ["level"], "Level: {level}";
-    "fam.tooltip.progress", ["progress"], "Progress: {progress}";
-    "fam.tooltip.satiety", ["satiety"], "Satiety: {satiety}";
+    "fam.tooltip.name", ["name": Text], "Name: {name}";
+    "fam.tooltip.level", ["level": Int], "Level: {level}";
+    "fam.tooltip.progress", ["progress": Text], "Progress: {progress}";
+    "fam.tooltip.satiety", ["satiety": Text], "Satiety: {satiety}";
     // FAM-024
-    "fam.lines.hp_lost", ["value"], "Your familiar lost {value} health.";
-    "fam.lines.hp_gained", ["value"], "Your familiar gained {value} health.";
-    "fam.lines.mp_spent", ["value"], "Your familiar spent {value} mana.";
-    "fam.lines.mp_gained", ["value"], "Your familiar gained {value} mana.";
-    "fam.lines.hit", ["target", "value"], "Your familiar hit {target} for {value}.";
-    "fam.lines.healed", ["target", "value"], "Your familiar healed {target} for {value}.";
-    "fam.lines.experience", ["value"], "Your familiar gained {value} experience.";
-    "fam.lines.experience_lost", ["value"], "Your familiar lost {value} experience.";
+    "fam.lines.hp_lost", ["value": Int], "Your familiar lost {value} health.";
+    "fam.lines.hp_gained", ["value": Int], "Your familiar gained {value} health.";
+    "fam.lines.mp_spent", ["value": Int], "Your familiar spent {value} mana.";
+    "fam.lines.mp_gained", ["value": Int], "Your familiar gained {value} mana.";
+    "fam.lines.hit", ["target": Text, "value": Int], "Your familiar hit {target} for {value}.";
+    "fam.lines.healed", ["target": Text, "value": Int], "Your familiar healed {target} for {value}.";
+    "fam.lines.experience", ["value": Int], "Your familiar gained {value} experience.";
+    "fam.lines.experience_lost", ["value": Int], "Your familiar lost {value} experience.";
     // FAM-030, FAM-034, FAM-035 and FAM-050
     "fam.texts.none", [], "You have no summoned familiar.";
-    "fam.lines.fed", ["value"], "Your familiar gained {value} satiety.";
+    "fam.lines.fed", ["value": Text], "Your familiar gained {value} satiety.";
     "fam.skills.auto", [], "Supports automatic casts";
     "fam.skills.no_auto", [], "Manual casts only";
     "skills.tooltip.no_mp", [], "No mana cost";
-    "skills.tooltip.mp", ["value"], "Mana cost: {value}";
-    "skills.tooltip.level", ["value"], "Required level: {value}";
+    "skills.tooltip.mp", ["value": Int], "Mana cost: {value}";
+    "skills.tooltip.level", ["value": Int], "Required level: {value}";
     "fam.texts.not_familiar_skill", [], "This skill cannot be used by a familiar.";
     // FAM-056
     "fam.stance_lines.assist", [], "Your companion is assisting.";
@@ -80,6 +83,6 @@ strings! {
     "fam.stance_names.formation", [], "Formation";
     "fam.stance_names.rest", [], "Rest";
     "fam.stance_names.unknown", [], "Unknown";
-    "fam.commands.mode", ["stance"], "Mode: {stance}";
+    "fam.commands.mode", ["stance": Text], "Mode: {stance}";
     "fam.commands.dismiss", [], "Dismiss";
 }

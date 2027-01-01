@@ -5,11 +5,13 @@ use std::{borrow::Borrow, collections::BTreeMap, fmt, str::FromStr};
 use crate::table::ids::is_valid_string_id;
 
 pub mod format;
+pub mod kinds;
 mod language;
 pub mod markup;
 pub mod player;
 mod table;
 
+pub use kinds::ArgKind;
 pub use language::{DEFAULT_LANGUAGE, LanguageError, MAX_LANGUAGE_BYTES, language_key};
 pub use table::{
     ArgsError, Catalog, CompiledTable, MAX_ARGS, MAX_ENTRIES, MAX_FILE_BYTES, Resolved, TableError,

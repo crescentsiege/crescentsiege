@@ -35,6 +35,7 @@ pub mod settings;
 pub mod skill_server;
 pub mod skills_ui;
 pub mod sky;
+pub mod string_catalogues;
 pub mod terrain;
 pub mod terrain_render;
 pub mod ui;

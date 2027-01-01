@@ -243,6 +243,7 @@ impl<'a> Text<'a> {
     }
 
     pub fn format(self, id: &str, args: &[(&str, Value<'_>)]) -> String {
+        arguments::check_kinds(id, args);
         let resolved = self.catalog.resolve(self.language, id);
         Formatter::new(resolved.language).format_text(id, &resolved.text, |name| {
             args.iter()
@@ -251,6 +252,7 @@ impl<'a> Text<'a> {
     }
 
     pub(crate) fn optional_format(self, id: &str, args: &[(&str, Value<'_>)]) -> Option<String> {
+        arguments::check_kinds(id, args);
         let resolved = self.optional_string(id)?;
         Some(
             Formatter::new(resolved.language).format_text(id, &resolved.text, |name| {

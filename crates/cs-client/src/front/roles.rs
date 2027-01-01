@@ -653,6 +653,7 @@ impl FrontContent {
     }
 
     pub fn format<'a>(&self, language: &str, id: &str, args: &[(&str, FormatValue<'a>)]) -> String {
+        crate::hud::arguments::check_kinds(id, args);
         let resolved = self.strings.resolve(language, id);
         Formatter::new(resolved.language).format(&resolved.text, |name| {
             args.iter()

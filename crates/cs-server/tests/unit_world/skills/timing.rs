@@ -821,6 +821,34 @@ async fn sks_039_q_2553_automatic_casts_start_between_ticks_at_their_due_moments
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-034, SKS-039 (Q-2553): what falls due at one moment runs in order, a cast's fire before a
+/// start due with it. Under a 200 % attack speed status the bow's skill 34 with a 0.5 s cast time
+/// runs at (0.5 + 0.5) / 2 s: the shot started 17 ms into tick 0 fires 517 ms after boundary 0,
+/// the moment the next one is due, and the zone's run between ticks then fires the one and then
+/// starts the other.
+#[tokio::test]
+async fn sks_039_q_2553_a_fire_comes_before_a_shot_due_with_it() {
+    let _timed = Timed::start("sks_039_q_2553_fire_first");
+    let shots = Shots {
+        attack_speed: Some(200),
+        ..Shots::default()
+    };
+    let mut a = timing_arena_with("cast_time = 0.5\n", shots).await;
+    wield(&a, 4, 14, 96);
+    item_ok(&mut a.caster, 96).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.command(Command::RequestOffset(Duration::from_millis(OFFSET_MS)))
+        .await;
+    a.caster.attack_start(a.npc).unwrap();
+    assert_eq!(shot_events(&mut a).await, ["start"]);
+    a.tick(10).await;
+    let into = Duration::from_millis(OFFSET_MS) + Duration::from_micros(300);
+    a.command(Command::FireDue(into)).await;
+    assert_eq!(shot_events(&mut a).await, ["fire", "start"]);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-039 (Q-2553): an automatic cast that no run between ticks starts (a zone busy through its
 /// due moment) starts at the latest on the first boundary at or after it, never before, and the
 /// chain still counts from the due moments: at 1.02 s from 17 ms into tick 0 the casts start on

@@ -1113,8 +1113,21 @@ tested = ["cs-formats::strings::table::tests::t_str_06_exact_layout_and_lookup",
 
 [id."STR-005A"]
 file = "12-strings-fonts.md"
-implemented = ["crates/cs-formats/src/strings/table.rs::parse_source", "crates/cs-formats/src/strings/table.rs::write_with_limit", "crates/cs-formats/src/strings/table.rs::read", "crates/cs-formats/src/strings/table.rs::args", "crates/cs-formats/src/strings/format.rs::is_placeholder_name", "crates/cs-pack/src/validate/strings.rs::warn_undeclared", "crates/cs-pack/src/validate/strings.rs::check_declarations", "crates/cs-pack/src/releases.rs::validate_strings", "crates/cs-pack/src/build/strings.rs", "crates/cs-client/src/hud/arguments.rs::declared"]
+# Q-2628: the engine's catalogues give each declared name its kinds (`text`, `int`, `number`, `time`); a debug build
+# of the client asserts every value it gives an engine key is of one of them, so the existing formatting tests catch
+# drift; `cs-pack` warns when an engine key's text gives a name a format one of its kinds can't fill.
+implemented = ["crates/cs-formats/src/strings/table.rs::parse_source", "crates/cs-formats/src/strings/table.rs::write_with_limit", "crates/cs-formats/src/strings/table.rs::read", "crates/cs-formats/src/strings/table.rs::args", "crates/cs-formats/src/strings/format.rs::is_placeholder_name", "crates/cs-pack/src/validate/strings.rs::warn_undeclared", "crates/cs-pack/src/validate/strings.rs::check_declarations", "crates/cs-pack/src/releases.rs::validate_strings", "crates/cs-pack/src/build/strings.rs", "crates/cs-client/src/hud/arguments.rs::declared", "crates/cs-formats/src/strings/kinds.rs::ArgKind", "crates/cs-formats/src/strings/kinds.rs::unfilled_formats", "crates/cs-formats/src/strings/format.rs::placeholder_formats", "crates/cs-profile/src/engine/hud/strings.rs::StringDescriptor", "crates/cs-profile/src/engine/string_catalogues.rs::catalogues", "crates/cs-profile/src/engine/string_catalogues.rs::SERVER_NOTICES", "crates/cs-client/src/hud/arguments.rs::check_kinds", "crates/cs-pack/src/validate/strings.rs::warn_kinds"]
 tested = [
+    "cs-formats::strings::kinds::tests::str_005a_q2628_kinds_take_their_formats", # Q-2628
+    "cs-formats::strings::kinds::tests::str_005a_q2628_values_are_of_their_kinds", # Q-2628
+    "cs-formats::strings::kinds::tests::str_005a_q2628_values_fill_every_format_their_kind_takes", # Q-2628
+    "cs-formats::strings::kinds::tests::str_005a_q2628_unfilled_formats_name_the_placeholder_and_kind", # Q-2628
+    "cs-profile::engine::string_catalogues::tests::str_005a_q2628_every_declared_name_has_kinds", # Q-2628
+    "cs-profile::engine::string_catalogues::tests::str_005a_q2628_catalogue_kinds_follow_what_is_given", # Q-2628
+    "cs-client::hud::arguments::tests::str_005a_q2628_values_of_declared_kinds_pass_the_check", # Q-2628
+    "cs-client::hud::arguments::tests::str_005a_q2628_a_helper_value_of_an_undeclared_kind_fails", # Q-2628
+    "cs-client::hud::arguments::tests::str_005a_q2628_a_positional_value_of_an_undeclared_kind_fails", # Q-2628
+    "cs-pack/tests/cli.rs::str_005a_q2628_build_warns_for_formats_an_engine_keys_kinds_cannot_fill", # Q-2628
     "cs-formats::strings::table::tests::str_005a_sources_declare_arguments_as_table_entries",
     "cs-formats::strings::table::tests::str_005a_bad_declarations_are_refused_with_the_key",
     "cs-formats::strings::table::tests::str_005a_writer_checks_declarations",

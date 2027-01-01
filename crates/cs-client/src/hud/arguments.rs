@@ -2,18 +2,45 @@
 //! key declares, in declared order, never the order the placeholders appear in the text, so a translation may
 //! reorder them. STR-005A: the engine declares its own keys and the war profile's notices; any other key takes the
 //! declaration its package's strings carry (Q-1722), which belongs to the key, in the default language (Q-1723).
+//! The engine's catalogues also give the kinds of value each declared name carries (Q-2628); [`check_kinds`] holds
+//! the client to them.
 
-use cs_formats::strings::Catalog;
-use cs_profile::{Profile, ProfileValue};
+use cs_formats::strings::{Catalog, format::Value};
+use cs_profile::{
+    Profile, ProfileValue,
+    engine::{
+        hud::StringDescriptor,
+        string_catalogues::{SERVER_NOTICES, engine_string},
+    },
+};
 
 /// A key's declared argument names, in the order the sender fills them.
 type Names = &'static [&'static str];
 
-/// OPS-030A: the server notice strings every package set defines (SRV-003's countdown, GM-011's report).
-const ENGINE_KEYS: [(&str, Names); 2] = [
-    ("server.shutdown_countdown", &["seconds"]),
-    ("report.new", &["name", "reporter"]),
-];
+/// STR-005A (Q-2628): in a debug build, panics when a value given for a string of the engine's catalogues is not of
+/// a kind the catalogue declares for its name, so that the catalogue can't drift from what the client gives. A name
+/// the string does not declare, and a string outside the catalogues, is not checked. A release build checks nothing.
+pub(crate) fn check_kinds(id: &str, args: &[(&str, Value<'_>)]) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    if let Some(string) = engine_string(id) {
+        for (name, value) in args {
+            check_kind(&string, name, *value);
+        }
+    }
+}
+
+fn check_kind(string: &StringDescriptor, name: &str, value: Value<'_>) {
+    if let Some(kinds) = string.kinds_of(name) {
+        debug_assert!(
+            kinds.iter().any(|kind| kind.holds(value)),
+            "STR-005A (Q-2628): {} gives {{{name}}} the value {value:?}, of none of its declared kinds {:?}",
+            string.id,
+            kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>()
+        );
+    }
+}
 
 /// WAR-110's announcements, with WAR-030's `no_commanders`, WAR-102's siege `{clan}` on `capture` and BLS-034's
 /// additions. Every announcement gets `{war}` first.
@@ -67,8 +94,9 @@ pub(crate) fn declared<'c>(profile: &Profile, catalog: &'c Catalog, id: &str) ->
 
 /// The argument names the engine fixes for `id`, from its own keys or the profile's wars.
 fn engine(profile: &Profile, id: &str) -> Option<Engine> {
-    if let Some((_, names)) = ENGINE_KEYS.iter().find(|(key, _)| *key == id) {
-        return Some(Engine::Declared(names));
+    // OPS-030A: the server notice strings every package set defines (SRV-003's countdown, GM-011's report).
+    if let Some(notice) = SERVER_NOTICES.iter().find(|notice| notice.id == id) {
+        return Some(Engine::Declared(notice.placeholders));
     }
     let mut found = None;
     let mut agree = true;
@@ -143,6 +171,8 @@ pub(crate) struct Positional<'a> {
     values: &'a [String],
     declared: Option<Vec<&'a str>>,
     seen: Vec<String>,
+    /// The engine catalogue entry whose kinds each value is checked against (Q-2628), in a debug build.
+    engine: Option<StringDescriptor>,
 }
 
 impl<'a> Positional<'a> {
@@ -152,10 +182,12 @@ impl<'a> Positional<'a> {
             values,
             declared: declared(profile, catalog, id),
             seen: Vec::new(),
+            engine: engine_string(id).filter(|_| cfg!(debug_assertions)),
         }
     }
 
-    /// The raw value of placeholder `name`, before STR-012's `@` resolution.
+    /// The raw value of placeholder `name`, before STR-012's `@` resolution. Every such value is text: it is of a
+    /// numeric kind only as STR-013 lets it fill a numeric slot ([`check_kinds`]).
     pub(crate) fn get(&mut self, name: &str) -> Option<&'a str> {
         let index = match &self.declared {
             Some(names) => names.iter().position(|declared| *declared == name)?,
@@ -164,7 +196,11 @@ impl<'a> Positional<'a> {
                 self.seen.len() - 1
             }),
         };
-        self.values.get(index).map(String::as_str)
+        let value = self.values.get(index).map(String::as_str);
+        if let (Some(string), Some(value)) = (&self.engine, value) {
+            check_kind(string, name, Value::Text(value));
+        }
+        value
     }
 }
 
@@ -173,7 +209,7 @@ mod tests {
     use cs_formats::strings::{self, Catalog, StringId};
     use cs_profile::{
         MemorySource, Profile,
-        engine::{engine_tables, profile_schema},
+        engine::{engine_tables, hud::HudString, profile_schema},
     };
 
     use super::super::Text;
@@ -483,5 +519,89 @@ mod tests {
         };
         assert_eq!(render("en"), "X then Y, X again");
         assert_eq!(render("de"), "X vor Y");
+    }
+
+    /// A catalogue with one `server` table holding `source`, for OPS-030A's countdown.
+    fn server_catalog(source: &str) -> Catalog {
+        let table = strings::parse_source("en", "server", source.as_bytes()).unwrap();
+        let mut catalog = catalog(&[]);
+        catalog
+            .insert("strings/en/server.csstr", strings::write(&table).unwrap())
+            .unwrap();
+        catalog
+    }
+
+    // STR-005A (Q-2628): values of a declared kind pass the check, through the HUD's helpers and its positional
+    // paths: integers for `int` names, text for `text` ones, a server's whole seconds for `time`, a blank for any. A
+    // name the string does not declare and a key outside the engine's catalogues are not checked.
+    #[test]
+    fn str_005a_q2628_values_of_declared_kinds_pass_the_check() {
+        use cs_formats::strings::format::Value;
+
+        use super::check_kinds;
+
+        check_kinds(
+            "hud.vitals.hp_lost_from",
+            &[("name", Value::Text("Reed")), ("amount", Value::UInt(7))],
+        );
+        check_kinds("hud.exp.value", &[("percent", Value::Float(12.5))]);
+        check_kinds("ixc.seal.money", &[("money", Value::Blank)]);
+        check_kinds("hud.vitals.hp_lost", &[("extra", Value::Float(1.0))]);
+        check_kinds("notice.free", &[("amount", Value::Text("lots"))]);
+        let profile = profile("");
+        let catalog = server_catalog("server.shutdown_countdown = '{seconds:time} left'");
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        assert_eq!(
+            text.format(
+                HudString::TargetDamaged.id(),
+                &[("name", Value::Text("Reed")), ("amount", Value::UInt(3))]
+            ),
+            "[hud.target.damaged]"
+        );
+        assert_eq!(
+            text.positional(&id("server.shutdown_countdown"), &values(&["90"])),
+            "1:30 left"
+        );
+    }
+
+    // STR-005A (Q-2628): a value the client gives an engine key that is of none of the name's declared kinds fails the
+    // check in a debug build: here an integer for `hud.combat.missed`'s `text` name, through `Text::format`.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "STR-005A (Q-2628): hud.combat.missed gives {name} the value UInt(3)")]
+    fn str_005a_q2628_a_helper_value_of_an_undeclared_kind_fails() {
+        let profile = profile("");
+        let catalog = catalog(&[]);
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        text.format(
+            HudString::Missed.id(),
+            &[("name", cs_formats::strings::format::Value::UInt(3))],
+        );
+    }
+
+    // STR-005A (Q-2628): a positional value is text, of a numeric kind only as STR-013 lets it fill a numeric slot, so
+    // a countdown whose seconds are not a whole number of seconds fails the check of OPS-030A's `time` name.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(
+        expected = "STR-005A (Q-2628): server.shutdown_countdown gives {seconds} the value Text(\"soon\")"
+    )]
+    fn str_005a_q2628_a_positional_value_of_an_undeclared_kind_fails() {
+        let profile = profile("");
+        let catalog = server_catalog("server.shutdown_countdown = 'Closing in {seconds} s'");
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        text.positional(&id("server.shutdown_countdown"), &values(&["soon"]));
     }
 }

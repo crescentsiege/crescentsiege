@@ -10,7 +10,10 @@ use cs_formats::{
     },
     table,
 };
-use cs_profile::engine::{items_ui::builtin_english, ui_bindings::Kind as BindingKind};
+use cs_profile::engine::{
+    items_ui::{ItemExtraString, builtin_english},
+    ui_bindings::Kind as BindingKind,
+};
 use cs_ui::{
     UiFrame,
     controls::{ControlState, Controls},
@@ -80,6 +83,9 @@ const GREETING: &str = "base_card/str_greeting";
 /// spans stay behind; a template without tags is one plain span, drawn as the plain text was.
 fn set_greeting(ui: &mut Ui<'_, '_>) {
     let (profile, catalog, name) = (ui.data.profile, ui.data.catalog, ui.name);
+    // STR-005A (Q-2628): checked under the catalogue's ID, whichever string the profile names.
+    let argument = ("name", Value::Text(name));
+    crate::hud::arguments::check_kinds(ItemExtraString::FortuneGreeting.descriptor().id, &[argument]);
     let id = profile
         .str("ixc.fortune.greeting")
         .unwrap_or("ixc.fortune.greeting_text");
@@ -100,7 +106,7 @@ fn set_greeting(ui: &mut Ui<'_, '_>) {
     };
     let spans = Formatter::new(template.language)
         .with_unknown_tags(cs_profile::engine::ui::unknown_markup(profile))
-        .format_markup(&template.text, |key| (key == "name").then_some(Value::Text(name)));
+        .format_markup(&template.text, |key| (key == argument.0).then_some(argument.1));
     let text = spans.iter().map(|span| span.text.as_str()).collect();
     if let Some(node) = ui
         .control_as(NAME, GREETING, BindingKind::Text)

@@ -1,11 +1,11 @@
 //! IWN-100 fixed strings and the STR-010 arguments supplied by the windows.
 
-use cs_formats::strings::{self, Catalog, Resolved};
+use cs_formats::strings::{self, ArgKind, Catalog, Resolved};
 
 use crate::{Problem, ProblemKind, Profile, ProfileSource, engine::hud::StringDescriptor};
 
 macro_rules! strings {
-    ($name:ident { $($variant:ident, $id:literal, [$($arg:literal),*], $optional:literal;)* }) => {
+    ($name:ident { $($variant:ident, $id:literal, [$($arg:literal: $($kind:ident)|+),*], $optional:literal;)* }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name { $($variant,)* }
 
@@ -14,7 +14,12 @@ macro_rules! strings {
 
             pub const fn descriptor(self) -> StringDescriptor {
                 match self {
-                    $(Self::$variant => StringDescriptor { id: $id, placeholders: &[$($arg),*], optional: $optional },)*
+                    $(Self::$variant => StringDescriptor {
+                        id: $id,
+                        placeholders: &[$($arg),*],
+                        kinds: &[$(&[$(ArgKind::$kind),+]),*],
+                        optional: $optional,
+                    },)*
                 }
             }
         }
@@ -48,23 +53,23 @@ strings! { ItemString {
     CannotSell, "items.cannot_sell", [], true;
     DestroyConfirm, "items.destroy_confirm", [], false;
     BagConfirm, "items.bag_confirm", [], true;
-    WornOut, "items.worn_out", ["item"], true;
-    Expired, "items.expired", ["item"], true;
-    Broken, "items.broken", ["item"], true;
+    WornOut, "items.worn_out", ["item": Text], true;
+    Expired, "items.expired", ["item": Text], true;
+    Broken, "items.broken", ["item": Text], true;
     CannotDrop, "items.cannot_drop", [], true;
-    DropConfirm, "items.drop_confirm", ["item", "count"], true;
-    LootNotice, "items.loot.notice", ["taker", "receiver", "item", "count"], true;
-    LootSelf, "items.loot.self", ["taker", "receiver", "item", "count"], true;
-    LootNoticeMoney, "items.loot.notice_money", ["taker", "receiver", "count"], true;
+    DropConfirm, "items.drop_confirm", ["item": Text, "count": Int], true;
+    LootNotice, "items.loot.notice", ["taker": Text, "receiver": Text, "item": Text, "count": Int], true;
+    LootSelf, "items.loot.self", ["taker": Text, "receiver": Text, "item": Text, "count": Int], true;
+    LootNoticeMoney, "items.loot.notice_money", ["taker": Text, "receiver": Text, "count": Int], true;
     // IWN-097
-    MoneyGained, "items.money.gained", ["amount"], true;
-    MoneyLost, "items.money.lost", ["amount"], true;
+    MoneyGained, "items.money.gained", ["amount": Int], true;
+    MoneyLost, "items.money.lost", ["amount": Int], true;
     CountAmount, "items.count.amount", [], true;
     CountQuantity, "items.count.quantity", [], false;
-    ShopPage, "items.shop.page", ["page", "pages"], true;
-    ShopBought, "items.shop.bought", ["item", "count", "price"], true;
-    ShopSold, "items.shop.sold", ["item", "count", "price"], true;
-    ShopSellConfirm, "items.shop.sell_confirm", ["item"], true;
+    ShopPage, "items.shop.page", ["page": Int, "pages": Int], true;
+    ShopBought, "items.shop.bought", ["item": Text, "count": Int, "price": Int], true;
+    ShopSold, "items.shop.sold", ["item": Text, "count": Int, "price": Int], true;
+    ShopSellConfirm, "items.shop.sell_confirm", ["item": Text], true;
     ShopTooMany, "items.shop.too_many", [], true;
     // IWN-063A (Q-2413)
     ShopModeBuy, "items.shop.mode_buy", [], true;
@@ -78,27 +83,27 @@ strings! { ItemString {
     ShopCommitSell, "items.shop.commit_sell", [], true;
     LootTooHeavy, "items.code.loot_take.too_heavy", [], true;
     RepairTitle, "items.repair.title", [], true;
-    RepairMax, "items.repair.max", ["durability_max"], true;
-    RepairCurrent, "items.repair.current", ["durability"], true;
-    RepairPrice, "items.repair.price", ["repair_price"], true;
+    RepairMax, "items.repair.max", ["durability_max": Int], true;
+    RepairCurrent, "items.repair.current", ["durability": Int], true;
+    RepairPrice, "items.repair.price", ["repair_price": Int], true;
     RepairCannot, "items.repair.cannot", [], true;
     RepairNoMoney, "items.repair.no_money", [], true;
     RepairRefused, "items.repair.refused", [], true;
-    TradeAsking, "items.trade.asking", ["self", "other"], true;
-    TradeWaiting, "items.trade.waiting", ["self", "other"], true;
-    TradeAsked, "items.trade.asked", ["self", "other"], true;
+    TradeAsking, "items.trade.asking", ["self": Text, "other": Text], true;
+    TradeWaiting, "items.trade.waiting", ["self": Text, "other": Text], true;
+    TradeAsked, "items.trade.asked", ["self": Text, "other": Text], true;
     TradeConfirm, "items.trade.confirm", [], true;
     TradeCannot, "items.trade.cannot", [], true;
     TradeRefusedAuto, "items.trade.refused_auto", [], true;
-    TradeDeclined, "items.trade.declined", ["other"], true;
-    TradeCancelled, "items.trade.cancelled", ["other"], true;
-    TradeBusy, "items.trade.busy", ["other"], true;
-    TradeBlocked, "items.trade.blocked", ["other"], true;
-    TradeTooFar, "items.trade.too_far", ["other"], true;
-    TradeNotAllowed, "items.trade.not_allowed", ["other"], true;
-    TradeFailed, "items.trade.failed", ["other"], true;
-    TradeDone, "items.trade.done", ["other"], true;
-    TradeLeft, "items.trade.left", ["other"], true;
+    TradeDeclined, "items.trade.declined", ["other": Text], true;
+    TradeCancelled, "items.trade.cancelled", ["other": Text], true;
+    TradeBusy, "items.trade.busy", ["other": Text], true;
+    TradeBlocked, "items.trade.blocked", ["other": Text], true;
+    TradeTooFar, "items.trade.too_far", ["other": Text], true;
+    TradeNotAllowed, "items.trade.not_allowed", ["other": Text], true;
+    TradeFailed, "items.trade.failed", ["other": Text], true;
+    TradeDone, "items.trade.done", ["other": Text], true;
+    TradeLeft, "items.trade.left", ["other": Text], true;
     ServiceNotAccepted, "items.service.not_accepted", [], true;
     ServiceTextNeeded, "items.service.text_needed", [], true;
     ServiceSecretWrong, "items.service.secret_wrong", [], true;
@@ -241,31 +246,31 @@ strings! { MerchantString {
     StallFull, "items.stall.full", [], true;
     StallCountPrompt, "items.stall.count_prompt", [], true;
     StallPricePrompt, "items.stall.price_prompt", [], false;
-    StallConfirmPrice, "items.stall.confirm_price", ["price", "total", "item", "count"], false;
-    StallConfirmBuy, "items.stall.confirm_buy", ["item", "count", "price", "total"], false;
+    StallConfirmPrice, "items.stall.confirm_price", ["price": Int, "total": Int, "item": Text, "count": Int], false;
+    StallConfirmBuy, "items.stall.confirm_buy", ["item": Text, "count": Int, "price": Int, "total": Int], false;
     StallQuitConfirm, "items.stall.quit_confirm", [], false;
-    StallOpened, "items.stall.opened", ["hour", "minute"], true;
-    StallClosed, "items.stall.closed", ["hour", "minute"], true;
-    StallAdvertLocation, "items.stall.advert_location", ["x", "z"], true;
-    StallBought, "items.stall.bought", ["item", "count", "total"], true;
-    StallSold, "items.stall.sold", ["hour", "minute", "buyer", "item", "count", "price", "received"], true;
-    MallBalance, "items.mall.balance", ["balance"], false;
-    MallConfirm, "items.mall.confirm", ["item", "count", "price", "balance"], false;
-    MallBought, "items.mall.bought", ["item"], true;
+    StallOpened, "items.stall.opened", ["hour": Int, "minute": Int], true;
+    StallClosed, "items.stall.closed", ["hour": Int, "minute": Int], true;
+    StallAdvertLocation, "items.stall.advert_location", ["x": Int, "z": Int], true;
+    StallBought, "items.stall.bought", ["item": Text, "count": Int, "total": Int], true;
+    StallSold, "items.stall.sold", ["hour": Int, "minute": Int, "buyer": Text, "item": Text, "count": Int, "price": Int, "received": Int], true;
+    MallBalance, "items.mall.balance", ["balance": Int], false;
+    MallConfirm, "items.mall.confirm", ["item": Text, "count": Int, "price": Int, "balance": Int], false;
+    MallBought, "items.mall.bought", ["item": Text], true;
 }}
 
 strings! { ItemExtraString {
-    FormGroup, "ixc.form.group", ["level"], false;
+    FormGroup, "ixc.form.group", ["level": Int], false;
     FormInForm, "ixc.form.in_form", [], false;
     FormTooLow, "ixc.form.too_low", [], false;
     FormConfirm, "ixc.form.confirm_text", [], false;
     PreviewAll, "ixc.preview.all", [], true;
-    PreviewPage, "ixc.preview.page", ["page", "pages"], true;
+    PreviewPage, "ixc.preview.page", ["page": Int, "pages": Int], true;
     SealIntro, "ixc.seal.intro_text", [], true;
-    SealMoney, "ixc.seal.money", ["money"], true;
+    SealMoney, "ixc.seal.money", ["money": Int], true;
     SealConfirmSeal, "ixc.seal.confirm_seal_text", [], false;
     SealConfirmUnseal, "ixc.seal.confirm_unseal_text", [], false;
-    SealSlot, "ixc.seal.slot", ["name", "level", "class"], false;
+    SealSlot, "ixc.seal.slot", ["name": Text, "level": Int, "class": Text], false;
     SealEmpty, "ixc.seal.empty", [], true;
     SealCodeMissing, "ixc.seal.text.code_missing", [], false;
     SealNoSlot, "ixc.seal.text.no_slot", [], false;
@@ -274,7 +279,7 @@ strings! { ItemExtraString {
     SealFailed, "ixc.seal.text.seal_failed", [], false;
     SealReleaseFailed, "ixc.seal.text.release_failed", [], false;
     SealInfoFailed, "ixc.seal.text.info_failed", [], false;
-    FortuneGreeting, "ixc.fortune.greeting_text", ["name"], true;
+    FortuneGreeting, "ixc.fortune.greeting_text", ["name": Text], true;
 }}
 
 /// IWN-008 (Q-1556): the built-in string ID `iwn.money_text` names by default.

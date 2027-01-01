@@ -4,6 +4,15 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- STR-005A kinds (Q-2628): `engine::hud::StringDescriptor` gains `kinds`, the kinds of value
+  (`cs_formats::strings::ArgKind`: text, int, number with a fraction, or time in seconds) the client gives each of its
+  `placeholders`, in the same order, with `StringDescriptor::kinds_of(name)`. Every HUD-199, IWN-100, MCH-080,
+  IXC-080, SKC-090 and FAM-132 string declares them. New `engine::string_catalogues`: `catalogues()` lists every
+  engine catalogue with its requirement, `SERVER_NOTICES` declares OPS-030A's server notice strings
+  (`server.shutdown_countdown` with `{seconds}` as time, `report.new` with `{name}` and `{reporter}` as text), and
+  `engine_string(id)` finds an ID's entry. Breaking: code that builds `StringDescriptor` with a struct literal must set
+  `kinds`.
+
 - The `quests` table's `giver` entries gain `portrait` (u32, nullable), and the table gains `guide_order` (u32,
   nullable, after `abandon`) (NQS-040, NQS-051, NQP-048, Q-2620). An automatic offer's summary, title and portrait,
   and those of a quest dialogue at an NPC, are those of the first giver entry, by `list_order`, that fits the

@@ -1,6 +1,6 @@
 //! Skill string IDs, named arguments and check message overrides (SKC-002, SKC-040, SKC-090).
 
-use cs_formats::strings::{self, Catalog, Resolved};
+use cs_formats::strings::{self, ArgKind, Catalog, Resolved};
 use serde::Deserialize;
 
 use crate::{
@@ -16,7 +16,10 @@ use crate::{
 use super::{U16, U32};
 
 macro_rules! skill_strings {
-    ([$($code:ident => $suffix:literal),* $(,)?], [$($variant:ident => $id:literal, [$($arg:literal),*], $optional:literal;)*]) => {
+    (
+        [$($code:ident => $suffix:literal),* $(,)?],
+        [$($variant:ident => $id:literal, [$($arg:literal: $($kind:ident)|+),*], $optional:literal;)*]
+    ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum SkillString { $($code,)* $($variant,)* }
 
@@ -29,9 +32,15 @@ macro_rules! skill_strings {
                     $(Self::$code => StringDescriptor {
                         id: concat!("skills.messages.", $suffix),
                         placeholders: &["name"],
+                        kinds: &[&[ArgKind::Text]],
                         optional: true,
                     },)*
-                    $(Self::$variant => StringDescriptor { id: $id, placeholders: &[$($arg),*], optional: $optional },)*
+                    $(Self::$variant => StringDescriptor {
+                        id: $id,
+                        placeholders: &[$($arg),*],
+                        kinds: &[$(&[$(ArgKind::$kind),+]),*],
+                        optional: $optional,
+                    },)*
                 }
             }
         }
@@ -73,34 +82,34 @@ skill_strings!(
         CooldownGroup => "cooldown_group",
     ],
     [
-        Using => "skills.messages.using", ["name"], true;
-        InterruptedMoved => "skills.messages.interrupted_moved", ["name"], true;
-        InterruptedHit => "skills.messages.interrupted_hit", ["name"], true;
-        InterruptedStunned => "skills.messages.interrupted_stunned", ["name"], true;
-        InterruptedSilenced => "skills.messages.interrupted_silenced", ["name"], true;
-        InterruptedTargetLost => "skills.messages.interrupted_target_lost", ["name"], true;
-        InterruptedCancelled => "skills.messages.interrupted_cancelled", ["name"], true;
-        InterruptedDied => "skills.messages.interrupted_died", ["name"], true;
-        InterruptedZone => "skills.messages.interrupted_zone", ["name"], true;
-        InterruptedFailed => "skills.messages.interrupted_failed", ["name"], true;
+        Using => "skills.messages.using", ["name": Text], true;
+        InterruptedMoved => "skills.messages.interrupted_moved", ["name": Text], true;
+        InterruptedHit => "skills.messages.interrupted_hit", ["name": Text], true;
+        InterruptedStunned => "skills.messages.interrupted_stunned", ["name": Text], true;
+        InterruptedSilenced => "skills.messages.interrupted_silenced", ["name": Text], true;
+        InterruptedTargetLost => "skills.messages.interrupted_target_lost", ["name": Text], true;
+        InterruptedCancelled => "skills.messages.interrupted_cancelled", ["name": Text], true;
+        InterruptedDied => "skills.messages.interrupted_died", ["name": Text], true;
+        InterruptedZone => "skills.messages.interrupted_zone", ["name": Text], true;
+        InterruptedFailed => "skills.messages.interrupted_failed", ["name": Text], true;
         PointsNone => "skills.points.none", [], true;
         PointsNotAvailable => "skills.points.not_available", [], true;
         PointsNoClass => "skills.points.no_class", [], true;
         PointsLevelCap => "skills.points.level_cap", [], true;
         PointsMax => "skills.points.max", [], true;
-        ResetConfirm => "skills.reset.confirm", ["price"], true;
-        ResetDone => "skills.reset.done", ["price"], true;
-        ResetMoney => "skills.reset.money", ["price"], true;
-        ResetNothing => "skills.reset.nothing", ["price"], true;
-        ResetNotAllowed => "skills.reset.not_allowed", ["price"], true;
-        ResetPriceChanged => "skills.reset.price_changed", ["price"], true;
+        ResetConfirm => "skills.reset.confirm", ["price": Int], true;
+        ResetDone => "skills.reset.done", ["price": Int], true;
+        ResetMoney => "skills.reset.money", ["price": Int], true;
+        ResetNothing => "skills.reset.nothing", ["price": Int], true;
+        ResetNotAllowed => "skills.reset.not_allowed", ["price": Int], true;
+        ResetPriceChanged => "skills.reset.price_changed", ["price": Int], true;
         ClassOffer => "skills.class.offer", [], false;
         ClassTooLow => "skills.class.too_low", [], true;
         ClassNone => "skills.class.none", [], true;
         ClassNotAllowed => "skills.class.not_allowed", [], true;
         ClassWarning => "skills.class.warning", [], true;
         ClassRefused => "skills.class.refused", [], true;
-        TooltipDrag => "skills.tooltip.drag", ["name", "description"], true;
+        TooltipDrag => "skills.tooltip.drag", ["name": Text, "description": Text], true;
     ]
 );
 

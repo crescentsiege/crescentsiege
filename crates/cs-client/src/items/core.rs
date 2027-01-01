@@ -1247,6 +1247,7 @@ impl Data<'_> {
     }
 
     pub fn text(&self, id: &str, args: &[(&str, Format<'_>)]) -> Option<String> {
+        crate::hud::arguments::check_kinds(id, args);
         let text = self.localized(id)?;
         Some(Formatter::new(text.language).format(&text.text, |name| {
             args.iter()

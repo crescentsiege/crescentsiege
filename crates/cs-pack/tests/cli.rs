@@ -1615,6 +1615,57 @@ fn str_005a_q1723_translation_declarations_only_repeat_the_default_language() {
     success(dated(&mut compose(&out, 1, &[BASE, OVERLAY])));
 }
 
+// STR-005A (Q-2628): an engine key's text that gives a name a format one of the name's kinds can't fill warns, once
+// per placeholder and naming the file, key, language, placeholder and kind, from a source table or a compiled one in
+// any language, and still builds. Formats the kinds take (`{seconds:time}` and `{seconds:int}` for seconds given as
+// whole seconds) do not warn, nor does a key outside the engine's catalogues.
+#[test]
+fn str_005a_q2628_build_warns_for_formats_an_engine_keys_kinds_cannot_fill() {
+    use cs_formats::strings;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let out = dir.path().join("out");
+    descriptor(&input, "base", "");
+    put(
+        &input,
+        "strings/en/server.toml",
+        "server.shutdown_countdown = 'Closing in {seconds:time} ({seconds:int} s)'\nserver.note = '{name:int}'",
+    );
+    put(
+        &input,
+        "strings/en/report.toml",
+        "report.new = '{reporter:int} reported {name} ({reporter:int})'",
+    );
+    let compiled = strings::parse_source(
+        "de",
+        "report",
+        "report.new = '{reporter} meldete {name:.1}'".as_bytes(),
+    );
+    put(
+        &input,
+        "strings/de/report.csstr",
+        strings::write(&compiled.unwrap()).unwrap(),
+    );
+    let result = build(&input, &out).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let mut warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.ends_with("(STR-005A)"))
+        .collect();
+    warnings.sort_unstable();
+    assert_eq!(
+        warnings,
+        [
+            "warning: strings/de/report.csstr: string report.new (de): placeholder {name:.1}: the client gives {name} \
+             text values, which that format can't fill (STR-005A)",
+            "warning: strings/en/report.toml: string report.new (en): placeholder {reporter:int}: the client gives \
+             {reporter} text values, which that format can't fill (STR-005A)",
+        ],
+        "{stderr}"
+    );
+}
+
 /// The `warning:` lines of a successful build that name a missing string.
 fn missing_string_warnings(command: &mut Command) -> Vec<String> {
     let output = command.output().unwrap();

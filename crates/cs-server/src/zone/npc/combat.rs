@@ -2399,6 +2399,105 @@ mod shot_chain_tests {
         assert!(beat(20, 17) < beat(21, 0) && beat(20, 0) < beat(20, 17));
     }
 
+    /// SKS-039 (Q-2565): behind the third shot of a 0.5 s chain from 17 ms into tick 100 (due 17 ms
+    /// after 110 and 120), a held skill of 1.5 s starts one such interval after that third shot's
+    /// start, 17 ms after boundary 150: the last shot's moment is the first + 2 × 0.5 s.
+    #[test]
+    fn sks_039_q_2565_a_held_skill_counts_from_the_last_shot_of_a_chain() {
+        let automatic = Automatic {
+            skill: 34,
+            interval: 0.5,
+            plain: 0.5,
+            action: 0.4,
+        };
+        let mut shots = Targeting {
+            attacking: true,
+            ..Targeting::default()
+        };
+        shots.swung(beat(100, 17), None, 0.5, Swung::Shot, 20);
+        for (tick, due) in [(111, beat(110, 17)), (121, beat(120, 17))] {
+            assert_eq!(shots.next_due(0.5, 20), Some(due));
+            shots.swung(beat(tick, 0), Some(due), 0.5, Swung::Shot, 20);
+        }
+        assert_eq!(shots.held_due(1.5, automatic, false, 20), Some(beat(150, 17)));
+    }
+
+    /// SKS-039 (Q-2565): with no floor to the interval (0.5 s) a shot's action (0.8 s) can outlast
+    /// it: a skill sent after the next shot fell due but within the fired shot's action finds the
+    /// shot, up to the action's end (17 ms after 116); one behind a shot that has not played does
+    /// not.
+    #[test]
+    fn sks_039_q_2565_a_skill_sent_in_a_fired_shot_s_action_finds_it() {
+        let automatic = Automatic {
+            skill: 34,
+            interval: 0.5,
+            plain: 0.5,
+            action: 0.8,
+        };
+        let mut shot = Targeting {
+            attacking: true,
+            ..Targeting::default()
+        };
+        shot.swung(beat(100, 17), None, 0.5, Swung::Shot, 20);
+        assert!(
+            !shot.behind_shot(beat(112, 0), false, automatic, 20),
+            "not played"
+        );
+        if let Some(chain) = shot.chain.as_mut() {
+            chain.played = true;
+        }
+        assert_eq!(shot.next_due(0.5, 20), Some(beat(110, 17)));
+        assert!(shot.behind_shot(beat(112, 0), false, automatic, 20), "the action");
+        assert!(
+            shot.behind_shot(beat(116, 16), false, automatic, 20),
+            "its last moment"
+        );
+        assert!(!shot.behind_shot(beat(116, 17), false, automatic, 20), "its end");
+    }
+
+    /// SKS-039 (Q-2543, Q-2553): a swing that goes on with a chain is what it is itself: a shot
+    /// that has not played (not yet fired) after a basic strike of the same chain is followed after
+    /// the plain interval (1 s), not the one held to its action (1.5 s), and a skill sent behind it
+    /// finds a shot.
+    #[test]
+    fn sks_039_q_2553_a_shot_going_on_with_a_strike_chain_has_not_played() {
+        let automatic = Automatic {
+            skill: 34,
+            interval: 1.5,
+            plain: 1.0,
+            action: 1.5,
+        };
+        let mut chain = Targeting {
+            attacking: true,
+            ..Targeting::default()
+        };
+        chain.swung(beat(100, 17), None, 1.0, Swung::Strike, 20);
+        assert_eq!(chain.shot_interval(automatic), 1.5, "behind a strike");
+        let due = chain.next_due(1.0, 20);
+        assert_eq!(due, Some(beat(120, 17)));
+        chain.swung(beat(121, 0), due, 1.0, Swung::Shot, 20);
+        assert_eq!(chain.shot_interval(automatic), 1.0, "behind a shot not played");
+        assert_eq!(chain.next_due(1.0, 20), Some(beat(140, 17)), "the same chain");
+        assert_eq!(chain.held_due(0.5, automatic, false, 20), Some(beat(130, 17)));
+    }
+
+    /// WLD-080, SKS-039 (Q-2435, Q-2553): the slack that puts a moment on a boundary is 10 µs, or a
+    /// millionth of the time when that is more, and a moment that far over is no longer on it: at
+    /// 20 Hz 0.50001 s is 10 µs past boundary 20; 20.000015 s is on boundary 400 (within 20 µs)
+    /// and 20.000025 s is 25 µs past it. At 30 Hz 0.0335 s is 166.666 µs past boundary 1, its
+    /// sub-millisecond part (0.5 ms) not counting as slack.
+    #[test]
+    fn wld_080_q_2553_a_moment_on_a_boundary_is_within_10_us_or_a_millionth() {
+        let past = |tick, nanos| Beat {
+            tick,
+            offset: Duration::from_nanos(nanos),
+        };
+        assert_eq!(Beat::after(10, 0.500_01, 20), past(20, 10_000));
+        assert_eq!(Beat::after(0, 20.000_015, 20), beat(400, 0));
+        assert_eq!(Beat::after(0, 20.000_025, 20), past(400, 25_000));
+        assert_eq!(Beat::after(0, 0.0335, 30), past(1, 166_666));
+    }
+
     fn moment(tick: u64, millis: u64) -> Moment {
         Moment {
             at: Instant::now(),
@@ -2437,6 +2536,24 @@ mod shot_chain_tests {
         later_swing.swung(beat(104, 0), None, 0.25, Swung::Strike, 20);
         later_swing.lose_first_shot(moment(100, 17), 0.5, 20);
         assert!(waiting(&later_swing, 113, 0.5) && !waiting(&later_swing, 114, 0.5));
+    }
+
+    /// SKS-039 (Q-2536): a running chain whose next cast falls due at the same moment as the lost
+    /// one's is kept, with what it was: a shot that was refused stays one, followed after the
+    /// plain interval (0.5 s, not the 1.5 s held to an action that played).
+    #[test]
+    fn sks_039_q_2536_a_chain_due_with_the_lost_shot_is_kept() {
+        let automatic = Automatic {
+            skill: 34,
+            interval: 1.5,
+            plain: 0.5,
+            action: 1.5,
+        };
+        let mut refused = Targeting::default();
+        refused.swung(beat(100, 17), None, 0.5, Swung::Shot, 20);
+        refused.lose_first_shot(moment(100, 17), 0.5, 20);
+        assert_eq!(refused.shot_interval(automatic), 0.5);
+        assert_eq!(refused.next_due(0.5, 20), Some(beat(110, 17)));
     }
 
     /// SKS-039, SKC-057 (Q-2536): a `SkillCancel` and an `AttackStart` count as one frame's when

@@ -4,6 +4,12 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- STR-005A kinds (Q-2628): new `strings::kinds` module with `ArgKind` (`Text`, `Int`, `Number`, `Time`, also
+  `strings::ArgKind`): `ArgKind::takes(format)` says whether every value of the kind fills a slot with that STR-010
+  format, `ArgKind::holds(value)` whether a `format::Value` is of the kind, and `kinds::unfilled_formats` lists a
+  template's placeholders whose format a declared kind can't fill. New `format::placeholder_formats`, each
+  well-formed placeholder with its format. A `Value::Time` now fills the `int`, `float` and `plural` formats as whole
+  seconds, so a `time` value takes what `int` takes; before, it showed the placeholder as text there.
 - Strings: `Formatter::format_text` and `Formatter::format_markup_text` format the text of a named string as
   `format` and `format_markup` do (STR-013). The `unusable string format argument` warning for a placeholder that
   cannot be filled now also carries `text`, the template, and `string_id`, the string's id when the caller gave one,

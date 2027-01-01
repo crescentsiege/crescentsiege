@@ -4,6 +4,11 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- STR-005A kinds (Q-2628): a build warns when a text of one of the engine's own strings
+  (`cs_profile::engine::string_catalogues`), in any language and from a source or compiled table, gives a placeholder
+  a format one of its name's kinds can't fill, for example `{name:int}` where the client gives `{name}` as text. The
+  warning names the file, key, language, placeholder and kind; the build still succeeds.
+
 - Effect sources (`fx/*.effect.toml`) take optional `thin_near` and `thin_far` under `[part.particle]` (0 to 10,000
   metres, effect format 2, Q-1879), each side replacing the profile's when non-zero; a source setting both with
   `thin_near` not below `thin_far` is refused (Q-1881). A package records each effect bundle at its header's version, 2 only when a

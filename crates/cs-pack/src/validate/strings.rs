@@ -2,8 +2,9 @@
 
 use std::{collections::BTreeMap, fmt::Display};
 
-use cs_formats::strings::{self, CompiledTable};
+use cs_formats::strings::{self, CompiledTable, kinds::unfilled_formats};
 use cs_pack_core::AssetId;
+use cs_profile::engine::string_catalogues::engine_string;
 
 use crate::{
     files::{Context, Result},
@@ -13,6 +14,7 @@ use crate::{
 pub(crate) fn validate(id: &AssetId, bytes: Vec<u8>, progress: &Progress) -> Result<Vec<u8>> {
     let table = strings::read(bytes.as_slice(), id.as_str())?;
     warn_templates(id, table.entries(), progress);
+    warn_kinds(id, table.language(), table.entries(), progress);
     for (key, text) in table.entries() {
         if let Some(names) = table.args(key) {
             warn_undeclared(id, table.language(), key, text, &names, progress);
@@ -29,6 +31,29 @@ pub(crate) fn warn_templates<'a>(
     for (id, text) in entries {
         if let Err(error) = strings::format::validate(text) {
             progress.diagnostic(format_args!("warning: {file}: string {id}: {error}"));
+        }
+    }
+}
+
+/// STR-005A (Q-2628): each placeholder of an engine string's text (`cs_profile::engine::string_catalogues`) whose
+/// format one of its name's kinds can't fill, once per name, format and kind. It still builds: the client shows the
+/// slot as text when it gives a value of that kind (STR-013).
+pub(crate) fn warn_kinds<'a>(
+    file: impl Display,
+    language: &str,
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+    progress: &Progress,
+) {
+    for (id, text) in entries {
+        let Some(string) = engine_string(id) else {
+            continue;
+        };
+        for unfilled in unfilled_formats(text, |name| string.kinds_of(name)) {
+            let (name, format, kind) = (unfilled.name, unfilled.format, unfilled.kind);
+            progress.diagnostic(format_args!(
+                "warning: {file}: string {id} ({language}): placeholder {{{name}:{format}}}: the client gives \
+                 {{{name}}} {kind} values, which that format can't fill (STR-005A)"
+            ));
         }
     }
 }

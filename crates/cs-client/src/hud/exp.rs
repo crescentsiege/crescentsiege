@@ -127,11 +127,11 @@ impl Experience {
             );
         }
         let template = text.catalog.resolve(text.language, HudString::ExpValue.id());
+        let percent = ("percent", Value::Float(self.percent()));
+        super::arguments::check_kinds(HudString::ExpValue.id(), &[percent]);
         let label = Formatter::new(template.language)
             .with_default_float_precision(2)
-            .format(&template.text, |name| {
-                (name == "percent").then_some(Value::Float(self.percent()))
-            });
+            .format(&template.text, |name| (name == percent.0).then_some(percent.1));
         for id in text_ids {
             set_text(tree, lookup.find(tree, id.as_ref()), label.clone());
         }

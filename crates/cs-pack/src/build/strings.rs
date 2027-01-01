@@ -7,7 +7,7 @@ use super::Input;
 use crate::{
     files::Result,
     progress::Progress,
-    validate::strings::{warn_templates, warn_undeclared},
+    validate::strings::{warn_kinds, warn_templates, warn_undeclared},
 };
 
 pub(super) fn compiled_id(kind: AssetKind, source: &AssetId) -> Result<Option<AssetId>> {
@@ -43,7 +43,8 @@ pub(super) fn compile(
         .entries
         .iter()
         .map(|(id, text)| (id.as_str(), text.as_str()));
-    warn_templates(shown(&input.path), entries, progress);
+    warn_templates(shown(&input.path), entries.clone(), progress);
+    warn_kinds(&input.source, language, entries, progress);
     for (id, names) in &table.args {
         if let Some(text) = table.get(id.as_str()) {
             warn_undeclared(&input.source, language, id.as_str(), text, names, progress);
