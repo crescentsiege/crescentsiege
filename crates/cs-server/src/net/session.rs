@@ -567,6 +567,14 @@ pub(super) async fn run(
                     break;
                 }
             }
+            // Before the zone's health: a zone that hands the character to another (a zone change, or an event
+            // room moving its players out as it closes) publishes the transfer and may stop right after; the
+            // session follows the transfer rather than taking the stop as its zone failing (ROM-032, ROM-041).
+            hit = session.world_state.combat_event() => {
+                if !session.world_hit(hit) {
+                    break;
+                }
+            }
             () = zone_unavailable(health) => {
                 session.finish_world().await;
                 session.output.close(DisconnectReason::Other);
@@ -574,11 +582,6 @@ pub(super) async fn run(
             }
             () = at(deadline) => {
                 if !session.world_timer().await {
-                    break;
-                }
-            }
-            hit = session.world_state.combat_event() => {
-                if !session.world_hit(hit) {
                     break;
                 }
             }

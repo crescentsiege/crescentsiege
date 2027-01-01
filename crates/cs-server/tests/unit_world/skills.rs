@@ -49,6 +49,8 @@ mod status_repeat;
 mod status_ticks;
 #[path = "skills/statuses.rs"]
 mod statuses;
+#[path = "skills/straight.rs"]
+mod straight;
 #[path = "skills/timing.rs"]
 mod timing;
 #[path = "skills/whole_point.rs"]

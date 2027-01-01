@@ -43,8 +43,8 @@ fn t_ver_02_checks_tagged_enum_payloads_and_wkc_extensions() {
     }
 
     let extension = MESSAGE_SCHEMA.replacen("minor = 0", "minor = 1", 1).replace(
-        "{ name = \"Failed\", value = 36, since = 0 },",
-        "{ name = \"Failed\", value = 36, since = 0 },\n    { name = \"NewResult\", value = 37, since = 1 },",
+        "{ name = \"TooFew\", value = 37, since = 0 },",
+        "{ name = \"TooFew\", value = 37, since = 0 },\n    { name = \"NewResult\", value = 38, since = 1 },",
     );
     assert!(extension.contains("NewResult"));
     assert!(

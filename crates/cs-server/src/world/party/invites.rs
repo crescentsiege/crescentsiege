@@ -104,6 +104,7 @@ impl State {
         name: &str,
         views: &RuleViews,
         now: Instant,
+        at_once: bool,
     ) {
         let Some(inviter) = self.players.get_mut(&from) else {
             return;
@@ -122,6 +123,14 @@ impl State {
                 return;
             }
         };
+        if at_once {
+            // ROM-015: within a team in a room the invitation is accepted at once; no question is shown.
+            let party = self.membership.get(&from).copied();
+            if let Err(code) = self.accept(service, (from, to), party, views, now) {
+                self.refuse(from, name, code);
+            }
+            return;
+        }
         let Some(inviter) = self.players.get(&from) else {
             return;
         };

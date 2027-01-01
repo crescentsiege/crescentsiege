@@ -10,6 +10,8 @@ mod read;
 pub const SUFFIX: &str = ".cszsrv";
 pub const FORMAT_VERSION: u32 = 1;
 const MAX_SWITCHES: usize = 256;
+/// SVD-010, ROM-042: the highest event room a spawn may name.
+pub const MAX_ROOM: u16 = 250;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -146,6 +148,8 @@ pub struct Spawn {
     /// SVD-010: overrides the template's NPC type for these copies; absent keeps the template's (Q-1749).
     #[serde(rename = "type")]
     pub npc_type: Option<u8>,
+    /// SVD-010, ROM-002: the event room the copies belong to, 0 to [`MAX_ROOM`]: 0 = every room and the ordinary
+    /// zone, n = only room n.
     #[serde(default)]
     pub room: u16,
     #[serde(default)]

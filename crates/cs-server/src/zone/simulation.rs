@@ -64,7 +64,12 @@ pub(crate) struct Simulation {
     parties: BTreeMap<WorldId, Parties>,
     clans: BTreeMap<WorldId, crate::clans::api::ClanService>,
     pub(super) tick_rates: BTreeMap<WorldId, u16>,
-    zones: Mutex<BTreeMap<(WorldId, ZoneId), ZoneHandle>>,
+    /// Every running zone task, event rooms included (ROM-001).
+    zones: Mutex<BTreeMap<(WorldId, super::ZoneKey), ZoneHandle>>,
+    /// Each hosted world's event rooms (specs/4H).
+    rooms: BTreeMap<WorldId, crate::event_rooms::Registry>,
+    /// Where room starts go: the zone supervisor, set once it exists (ROM-003).
+    room_starter: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<super::StartRoom>>,
     sessions: Mutex<SessionDirectory>,
     #[cfg(feature = "test-hooks")]
     manual_ticks: bool,
@@ -361,6 +366,26 @@ impl Simulation {
                 .map(|world| (world.id, world.tick_rate_hz.max(1)))
                 .collect(),
             zones: Mutex::default(),
+            rooms: {
+                let settings = crate::event_rooms::Settings::load(profile);
+                let definitions = crate::event_rooms::events::load(profile);
+                let schedule = crate::event_rooms::events::load_schedule(profile);
+                config
+                    .worlds
+                    .iter()
+                    .map(|world| {
+                        (
+                            world.id,
+                            crate::event_rooms::Registry::with_events(
+                                settings,
+                                definitions.clone(),
+                                schedule.clone(),
+                            ),
+                        )
+                    })
+                    .collect()
+            },
+            room_starter: std::sync::OnceLock::new(),
             sessions: Mutex::default(),
             #[cfg(feature = "test-hooks")]
             manual_ticks: config.manual_zone_ticks_for_test,
@@ -440,19 +465,114 @@ impl Simulation {
         self.seeds.get(&world).copied().unwrap_or(0)
     }
 
-    pub(super) fn register(&self, world: WorldId, zone: ZoneId, handle: ZoneHandle) {
+    pub(crate) fn register(&self, world: WorldId, key: super::ZoneKey, handle: ZoneHandle) {
         self.zones
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert((world, zone), handle);
+            .insert((world, key), handle);
     }
 
-    pub(crate) fn zone(&self, world: WorldId, zone: ZoneId) -> Option<ZoneHandle> {
+    /// The event rooms of `world` (specs/4H).
+    pub(crate) fn rooms(&self, world: WorldId) -> Option<&crate::event_rooms::Registry> {
+        self.rooms.get(&world)
+    }
+
+    /// Hands the zone supervisor's room starter to the room registries (ROM-003).
+    pub(crate) fn set_room_starter(&self, starter: tokio::sync::mpsc::UnboundedSender<super::StartRoom>) {
+        let _ = self.room_starter.set(starter);
+    }
+
+    /// Asks the zone supervisor to start a room's task; false when there is none (the server is stopping).
+    pub(crate) fn start_room(&self, request: super::StartRoom) -> bool {
+        self.room_starter
+            .get()
+            .is_some_and(|starter| starter.send(request).is_ok())
+    }
+
+    /// A room's zone is built and its spawns exist (ROM-003): it is registered and takes players. False when the
+    /// room was closed meanwhile.
+    pub(super) fn room_ready(&self, world: WorldId, key: super::ZoneKey, handle: ZoneHandle) -> bool {
+        let Some(rooms) = self.rooms(world) else {
+            return false;
+        };
+        self.register(world, key, handle.clone());
+        if rooms.ready(key, handle, self.wars.instant()) {
+            return true;
+        }
+        self.unregister(world, key);
+        false
+    }
+
+    /// A room's zone could not be built (ROM-006).
+    pub(super) fn room_failed(&self, world: WorldId, key: super::ZoneKey) {
+        if let Some(rooms) = self.rooms(world) {
+            rooms.failed(key);
+        }
+    }
+
+    /// A room's task ended: whether it was closed on purpose (ROM-003) rather than stopped (ROM-006).
+    pub(super) fn room_exited(&self, world: WorldId, key: super::ZoneKey) -> bool {
+        self.unregister(world, key);
+        let Some(rooms) = self.rooms(world) else {
+            return true;
+        };
+        let closed = rooms.exited(key);
+        if !closed {
+            // ROM-006: its players hear that their room failed; they go back to their return places.
+            for (character, seat) in rooms.seated_in(key) {
+                if let Some(session) = self.session_by_character(world, character) {
+                    session.output.send(
+                        Role::World,
+                        crate::event_rooms::no_phase(seat.event, cs_proto::WkcCode::Failed),
+                    );
+                }
+            }
+        }
+        closed
+    }
+
+    /// Forgets a closed event room (ROM-003); its handle stops answering once its task ends.
+    pub(crate) fn unregister(&self, world: WorldId, key: super::ZoneKey) -> Option<ZoneHandle> {
         self.zones
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(world, zone))
+            .remove(&(world, key))
+    }
+
+    /// The ordinary copy (room 0) of `zone`.
+    pub(crate) fn zone(&self, world: WorldId, zone: ZoneId) -> Option<ZoneHandle> {
+        self.zone_at(world, super::ZoneKey::base(zone))
+    }
+
+    /// One running zone task, an event room included.
+    pub(crate) fn zone_at(&self, world: WorldId, key: super::ZoneKey) -> Option<ZoneHandle> {
+        self.zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(world, key))
             .cloned()
+    }
+
+    /// Every running copy of `zone` in `world`, room 0 first: for what reaches all of a zone's residents by its
+    /// ID (time, weather, clan tags, GM broadcasts; ROM-001).
+    pub(crate) fn rooms_of(&self, world: WorldId, zone: ZoneId) -> Vec<ZoneHandle> {
+        self.zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .range((world, super::ZoneKey::new(zone, 0))..=(world, super::ZoneKey::new(zone, u16::MAX)))
+            .map(|(_, handle)| handle.clone())
+            .collect()
+    }
+
+    /// The open event rooms of `world` (room 0 of every zone left out), in key order.
+    pub(crate) fn event_rooms(&self, world: WorldId) -> Vec<(super::ZoneKey, ZoneHandle)> {
+        self.zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|((id, key), _)| *id == world && key.is_room())
+            .map(|((_, key), handle)| (*key, handle.clone()))
+            .collect()
     }
 
     pub(super) fn stall_settings(&self) -> super::stalls::Settings {
@@ -528,7 +648,7 @@ impl Simulation {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|(&(world, zone), handle)| handle.clock.stats(world, zone))
+            .map(|(&(world, key), handle)| handle.clock.stats(world, key))
             .collect()
     }
 
@@ -541,7 +661,7 @@ impl Simulation {
         world: WorldId,
         session: &ZoneSession,
     ) -> Option<cs_script::Value> {
-        let zone = self.zone(world, session.resident_zone()?)?;
+        let zone = self.zone_at(world, session.resident_key()?)?;
         zone.party_rule_view(session.char_id).await
     }
 
@@ -551,7 +671,7 @@ impl Simulation {
         world: WorldId,
         session: &ZoneSession,
     ) -> Option<super::PartyCandidate> {
-        let zone = self.zone(world, session.resident_zone()?)?;
+        let zone = self.zone_at(world, session.resident_key()?)?;
         zone.party_candidate(session.char_id).await
     }
 
@@ -753,7 +873,7 @@ impl Simulation {
 
     pub(crate) async fn flush_clan_tags(&self, world: WorldId, zones: std::collections::BTreeSet<ZoneId>) {
         for zone in zones {
-            if let Some(handle) = self.zone(world, zone) {
+            for handle in self.rooms_of(world, zone) {
                 handle.flush_clan_tags().await;
             }
         }
@@ -844,7 +964,7 @@ impl Simulation {
                     Phase::Offline => return false,
                 }
             };
-            let Some(handle) = self.zone(world, zone) else {
+            let Some(handle) = self.zone_at(world, zone) else {
                 return false;
             };
             match handle.set_gm_level(session.char_id, level).await {
@@ -852,7 +972,7 @@ impl Simulation {
                     session.output.set_gm_level(level);
                     return true;
                 }
-                Err(ZoneError::Missing) if session.resident_zone() != Some(zone) => {}
+                Err(ZoneError::Missing) if session.resident_key() != Some(zone) => {}
                 Err(_) => return false,
             }
         }
@@ -880,7 +1000,7 @@ impl Simulation {
             .iter()
             .find(|(_, session)| session.char_id == character)
             .map(|((world, _), session)| (*world, session.clone()))?;
-        self.zone(world, session.resident_zone()?)
+        self.zone_at(world, session.resident_key()?)
     }
 
     /// NQS-071, WAR-042: holds award rows with `id`'s world session, which follows the character
@@ -894,7 +1014,7 @@ impl Simulation {
         id: CharId,
         rows: T,
         hold: impl FnOnce(&mut LiveSession, T),
-    ) -> Result<Option<ZoneId>, T> {
+    ) -> Result<Option<super::ZoneKey>, T> {
         // Under the directory lock: a departure takes the held rows under it too, after removing
         // the session, so a row is held either before that or not at all.
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -922,7 +1042,7 @@ impl Simulation {
         id: CharId,
         awards: Vec<super::war_hooks::HeldWarAward>,
         mut hold: impl FnMut(&mut Vec<super::war_hooks::HeldWarAward>, super::war_hooks::HeldWarAward),
-    ) -> Result<Option<ZoneId>, Vec<super::war_hooks::HeldWarAward>> {
+    ) -> Result<Option<super::ZoneKey>, Vec<super::war_hooks::HeldWarAward>> {
         // Under the directory lock, as registration moves the selection's rows into the session
         // and a departure takes the session's rows.
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -968,7 +1088,7 @@ impl Simulation {
                 Phase::Loading | Phase::Offline => None,
             }
         };
-        if let Some(zone) = zone.and_then(|zone| self.zone(world, zone)) {
+        if let Some(zone) = zone.and_then(|zone| self.zone_at(world, zone)) {
             zone.deliver_quest_kills(id);
         }
     }
@@ -1047,7 +1167,7 @@ const MAX_PENDING_WHISPERS: usize = 32;
 #[derive(Clone, Copy)]
 enum Phase {
     Loading,
-    Resident(ZoneId),
+    Resident(super::ZoneKey),
     Offline,
 }
 
@@ -1115,7 +1235,7 @@ impl LiveSession {
         matches!(self.phase, Phase::Loading)
     }
 
-    fn resident(&self) -> Option<ZoneId> {
+    fn resident(&self) -> Option<super::ZoneKey> {
         match self.phase {
             Phase::Resident(zone) => Some(zone),
             Phase::Loading | Phase::Offline => None,
@@ -1123,8 +1243,8 @@ impl LiveSession {
     }
 
     /// Call after sending ZoneEntered, while still holding the phase lock.
-    pub(super) fn entered(&mut self, zone: ZoneId, output: &SessionOutput) -> Option<Destination> {
-        self.phase = Phase::Resident(zone);
+    pub(super) fn entered(&mut self, key: super::ZoneKey, output: &SessionOutput) -> Option<Destination> {
+        self.phase = Phase::Resident(key);
         for line in self.whispers.drain(..) {
             if !output.send(Role::World, ServerMessage::ChatReceive(line)) {
                 break;
@@ -1403,9 +1523,16 @@ impl ZoneSession {
         self.live().gm.immortal = immortal;
     }
 
+    /// The zone (its own ID) the character is resident in; an event room answers as its zone does.
     pub(crate) fn resident_zone(&self) -> Option<ZoneId> {
+        self.resident_key().map(|key| key.zone)
+    }
+
+    /// The running zone task the character is resident in, its event room included (ROM-001): what routes a
+    /// request to the character's zone and what two characters compare to share a zone.
+    pub(crate) fn resident_key(&self) -> Option<super::ZoneKey> {
         match self.live().phase {
-            Phase::Resident(zone) => Some(zone),
+            Phase::Resident(key) => Some(key),
             _ => None,
         }
     }
@@ -1459,7 +1586,7 @@ impl ZoneSession {
     pub(crate) fn send_whisper(
         &self,
         sender_level: GmLevel,
-        source: ZoneId,
+        source: super::ZoneKey,
         sender: CharId,
         blocks_max: usize,
         mut line: ChatReceive,
@@ -1621,6 +1748,8 @@ impl Drop for Residency {
 pub struct ZoneTickStats {
     pub world: WorldId,
     pub zone: ZoneId,
+    /// The event room, 0 for the ordinary zone (ROM-043).
+    pub room: u16,
     pub ticks: u64,
     pub mean: Duration,
     pub worst: Duration,
@@ -1693,7 +1822,7 @@ fn micros(duration: Duration) -> u64 {
 /// level check.
 pub(super) fn log_tick(
     world: WorldId,
-    zone: ZoneId,
+    key: super::ZoneKey,
     tick: u64,
     duration: Duration,
     budget: Duration,
@@ -1703,7 +1832,8 @@ pub(super) fn log_tick(
         tracing::debug!(
             target: "cs_server::zone::tick",
             world,
-            zone,
+            zone = key.zone,
+            room = key.room,
             tick,
             micros = micros(duration),
             budget_micros = micros(budget),
@@ -1804,11 +1934,12 @@ impl TickClock {
         snapshot.times()
     }
 
-    fn stats(&self, world: WorldId, zone: ZoneId) -> ZoneTickStats {
+    fn stats(&self, world: WorldId, key: super::ZoneKey) -> ZoneTickStats {
         let ticks = self.ticks.load(Ordering::Acquire);
         ZoneTickStats {
             world,
-            zone,
+            zone: key.zone,
+            room: key.room,
             ticks,
             mean: Duration::from_nanos(
                 self.total_nanos
@@ -1846,7 +1977,7 @@ mod tests {
         clock.record(&mut commands, Duration::from_millis(3), &mut pending);
         assert_eq!(commands, Duration::ZERO);
         clock.record(&mut commands, Duration::from_millis(2), &mut pending);
-        let stats = clock.stats(1, 1);
+        let stats = clock.stats(1, super::super::ZoneKey::base(1));
         assert_eq!(
             (stats.ticks, stats.mean, stats.worst),
             (2, Duration::from_millis(6), Duration::from_millis(10))
@@ -1893,7 +2024,14 @@ mod tests {
                     npc_move_broadcast: Duration::from_micros(64),
                     fanout: 9900,
                 };
-                log_tick(1, 7, 42, duration, Duration::from_millis(50), &phases);
+                log_tick(
+                    1,
+                    super::super::ZoneKey::base(7),
+                    42,
+                    duration,
+                    Duration::from_millis(50),
+                    &phases,
+                );
             });
             String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
         };
@@ -1905,6 +2043,7 @@ mod tests {
         for field in [
             "world=1",
             "zone=7",
+            "room=0",
             "tick=42",
             " micros=1250",
             "budget_micros=50000",
@@ -1962,7 +2101,10 @@ mod tests {
             clock.status_tick_times(true),
             Some((Duration::from_millis(3), Duration::from_millis(4)))
         );
-        assert_eq!(clock.stats(1, 1).ticks, 3);
-        assert_eq!(clock.stats(1, 1).worst, Duration::from_millis(10));
+        assert_eq!(clock.stats(1, super::super::ZoneKey::base(1)).ticks, 3);
+        assert_eq!(
+            clock.stats(1, super::super::ZoneKey::base(1)).worst,
+            Duration::from_millis(10)
+        );
     }
 }

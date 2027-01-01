@@ -650,6 +650,11 @@ impl Zone {
     pub(super) fn spawn_initial_npcs(&mut self) -> Result<(), ZoneError> {
         let data = self.simulation.data.clone();
         let zone = self.map.server.id;
+        if self.room != 0 {
+            // ROM-002: a room's copies take ids as later-created copies do, `id_index` ignored; war spawns stay the
+            // ordinary zone's (Q-2651).
+            return self.spawn_file_npcs(data.spawns_in(zone, self.room), false);
+        }
         self.spawn_file_npcs(data.spawns(zone), true)?;
         self.restore_war_spawns()
     }
@@ -666,7 +671,7 @@ impl Zone {
         for resolved in spawns {
             let count = u32::from(resolved.spawn.count);
             // Q-2014: a spawn with `id_index` names its ids, at start-up or later (a war, a restart).
-            let ids = if let Some(index) = resolved.spawn.id_index {
+            let ids = if let Some(index) = resolved.spawn.id_index.filter(|_| self.room == 0) {
                 self.population.fixed_npcs(index, count)
             } else if initial {
                 self.population.allocate_initial_npcs(zone, count)

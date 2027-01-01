@@ -77,6 +77,16 @@ fn t_msg_15_skill_catalogue_round_trips_through_both_stub_entry_points() {
                 cast: 40,
                 target: Some(11),
                 point: [1.0, 2.0, 3.0],
+                projectile: 0,
+            },
+        ),
+        (
+            "type='projectile_hit',cast=40,target=11,point=[1,2,3],projectile=2",
+            ClientMessage::ProjectileHit {
+                cast: 40,
+                target: Some(11),
+                point: [1.0, 2.0, 3.0],
+                projectile: 2,
             },
         ),
         (
@@ -85,6 +95,7 @@ fn t_msg_15_skill_catalogue_round_trips_through_both_stub_entry_points() {
                 cast: 40,
                 target: None,
                 point: [-1_000_000.0, 0.0, 1_000_000.0],
+                projectile: 0,
             },
         ),
         (
@@ -146,9 +157,11 @@ fn t_msg_15_skill_catalogue_round_trips_through_both_stub_entry_points() {
         ("type='skill_fire',caster=11,cast=41,skill=30,landing=0".into(),
          ServerMessage::SkillFire { caster: 11, cast: 41, skill: 30, target: None, point: None, item: None, landing: 0.0, seq: None, cooldown: None }),
         ("type='skill_effect',cast=40,skill=30,caster=10,point=[1,2,3],blocked=false,entries=[{target=11,result='critical',hp=-51,mp=-2,hp_pct=45}]".into(),
-         ServerMessage::SkillEffect { cast: 40, skill: 30, caster: Some(10), point: Some([1.0, 2.0, 3.0]), blocked: false, entries: vec![SkillHit { target: 11, result: SkillHitResult::Critical, hp: -51, mp: -2, hp_pct: 45 }] }),
+         ServerMessage::SkillEffect { cast: 40, skill: 30, caster: Some(10), point: Some([1.0, 2.0, 3.0]), blocked: false, projectile: None, entries: vec![SkillHit { target: 11, result: SkillHitResult::Critical, hp: -51, mp: -2, hp_pct: 45 }] }),
         ("type='skill_effect',cast=42,skill=30,blocked=true,entries=[]".into(),
-         ServerMessage::SkillEffect { cast: 42, skill: 30, caster: None, point: None, blocked: true, entries: vec![] }),
+         ServerMessage::SkillEffect { cast: 42, skill: 30, caster: None, point: None, blocked: true, projectile: None, entries: vec![] }),
+        ("type='skill_effect',cast=43,skill=30,blocked=true,projectile=2,entries=[]".into(),
+         ServerMessage::SkillEffect { cast: 43, skill: 30, caster: None, point: None, blocked: true, projectile: Some(2), entries: vec![] }),
         ("type='skill_failed',seq=2,cast=41,skill=30,code='too_far',detail={text='skills.messages.too_far',args=['a']}".into(),
          ServerMessage::SkillFailed { seq: Some(2), cast: Some(41), skill: 30, code: SkillCode::TooFar,
              detail: Some(ItemDetail { text: "skills.messages.too_far".parse().unwrap(), args: vec!["a".into()] }), caster: None }),
@@ -225,6 +238,7 @@ fn list_edges(messages: &mut Vec<(String, ServerMessage)>) {
                 caster: None,
                 point: None,
                 blocked: false,
+                projectile: None,
                 entries: vec![hit; large],
             },
         ));

@@ -25,6 +25,11 @@ pub enum CastVisual {
         token: u32,
         flight_only: bool,
     },
+    /// SKC-054 (Q-2650): a `SkillEffect` answering one straight shot stops that projectile of the cast only.
+    StopProjectile {
+        token: u32,
+        projectile: u8,
+    },
     Retime {
         token: u32,
         landing: f32,
@@ -54,13 +59,27 @@ pub struct FireVisual {
     pub flight_speed: f32,
     pub sound: Option<u32>,
     pub own: bool,
+    /// SKC-053 (Q-2650): under `skills.straight_shots`, a shot of motion `point` at a target: its projectiles keep
+    /// their start direction, towards where the target stood at the fire, past the landing time, and each reports its
+    /// own hit with its index.
+    pub straight: bool,
 }
 
 impl FireVisual {
-    pub fn projectiles(&self) -> impl Iterator<Item = (EffectRequest, RequestTuning)> + '_ {
+    /// The projectiles of the fan, each with its index in the cast (0 first), its request and its tuning.
+    pub fn projectiles(&self) -> impl Iterator<Item = (u8, EffectRequest, RequestTuning)> + '_ {
         let tag = self.own.then(|| CastTag::new(self.token));
         (0..self.count).filter_map(move |index| {
+            // FXR-095: one report per cast; SKC-053 (Q-2650): one per projectile for a straight shot.
+            let tag = tag.as_ref().map(|tag| {
+                if self.straight {
+                    tag.own_report(index)
+                } else {
+                    tag.projectile(index)
+                }
+            });
             Some((
+                index,
                 EffectRequest {
                     effect_id: self.projectile?,
                     source: Some(EntityJoint {
@@ -69,7 +88,7 @@ impl FireVisual {
                     }),
                     destination: self.target,
                     motion: self.motion,
-                    tag: tag.clone(),
+                    tag,
                 },
                 RequestTuning {
                     yaw: fan_angle(index, self.count, self.spread),
@@ -80,9 +99,37 @@ impl FireVisual {
                         .then_some(self.flight_speed)
                         .filter(|speed| *speed > 0.0),
                     collide: Some(self.own),
+                    fly_on: self.straight,
                 },
             ))
         })
+    }
+}
+
+impl FrontRuntime {
+    /// SKC-053 (Q-2650, Q-2661): whether `caster`'s cast of `skill` at `target` (no aim point) is a straight shot:
+    /// `skills.straight_shots` is on, the caster is a player who may attack the target, and the skill draws a
+    /// `projectile_effect` of motion `point`. Homing and arc shots, ground casts, casts at a friend and skills that
+    /// draw no projectile land as before.
+    pub(super) fn straight_shot(
+        &self,
+        caster: EntityId,
+        skill: Skill<'_>,
+        target: Option<EntityId>,
+        point: Option<Vec3>,
+    ) -> bool {
+        let Some(world) = &self.world_entities else {
+            return false;
+        };
+        self.content.profile.bool("skills.straight_shots") == Some(true)
+            && point.is_none()
+            && skill.number("projectile_effect").is_some()
+            && !matches!(skill.name("projectile_motion"), Some("homing" | "arc"))
+            && world
+                .store
+                .get(caster)
+                .is_some_and(|entity| entity.kind == cs_world::entities::Kind::Player)
+            && target.is_some_and(|target| world.may_attack(&self.content, caster, target))
     }
 }
 
@@ -116,6 +163,7 @@ impl FrontRuntime {
             },
             _ => Motion::Straight,
         };
+        let straight = motion == Motion::Straight && self.straight_shot(caster, skill, target, point);
         let target_joint = (motion == Motion::Homing)
             .then(|| self.content.profile.int("effects.homing_joint"))
             .flatten()
@@ -139,6 +187,7 @@ impl FrontRuntime {
             token,
             caster,
             target,
+            straight,
             sound,
             landing,
             own,
@@ -267,6 +316,8 @@ fn resolve_highest(
 struct LiveEffect {
     owner: Option<u32>,
     flight: bool,
+    /// The projectile's index in its cast, for a cast's projectile (SKC-054, Q-2650).
+    projectile: Option<u8>,
     handle: EffectHandle,
     joints: [Option<EntityJoint>; 2],
 }
@@ -300,16 +351,40 @@ impl EffectWorld for CastWorld<'_> {
         self.own == Some(shooter) && self.hostile.contains(&candidate)
     }
 
+    /// FXR-094 step 4 (Q-2666): the zone's collision faces that stop a character, then part-collision objects,
+    /// along this frame's segment only.
     fn zone_hit(&self, start: Vec3, end: Vec3) -> Option<Vec3> {
-        let delta = end - start;
-        let direction = delta.try_normalize()?;
-        self.geometry
-            .probe(start, direction, delta.length(), Some(0.0))
-            .map(|hit| hit.point)
+        cs_world::effects::hit::solid_hit(&self.geometry, start, end)
     }
 
     fn terrain(&self) -> Option<&cs_world::terrain::Terrain> {
         Some(self.geometry.terrain)
+    }
+
+    /// FXR-094 step 5, TER-037 (Q-2666). Every hit-tested projectile (the own player's, a monster's or an NPC's) that
+    /// met nothing before the terrain test asks this once per frame, so the replay client trace takes its flight here:
+    /// the frame's segment and the heights of its ends above the terrain.
+    fn terrain_hit(&self, start: Vec3, end: Vec3) -> Option<Vec3> {
+        let terrain = self.geometry.terrain;
+        crate::world::client_trace::projectile_flight(start, end, |point| {
+            terrain.height_at(cs_world::movement::Vec2::new(point.x, point.z))
+        });
+        terrain.projectile_hit(start, end - start, 1.0)
+    }
+
+    /// FXR-094 step 3 (Q-2673): the replay client trace takes each frame of an own shot here, with its cast target as
+    /// the hit test places it in this frame, the frame the entities were drawn from.
+    fn own_shot_probed(&self, request: &EffectRequest, start: Vec3, end: Vec3, lead_end: Vec3) {
+        if !crate::world::client_trace::on() {
+            return;
+        }
+        crate::world::client_trace::projectile_aim(
+            request.tag.as_ref().map(|tag| (tag.cast(), tag.index())),
+            request.destination.entity().map(|id| (id, self.entity(id))),
+            start,
+            end,
+            lead_end,
+        );
     }
 }
 
@@ -494,6 +569,30 @@ impl SkillEffects {
                 },
                 |hit| hits.push(hit),
             );
+            // FXR-094 steps 4 and 5 (Q-2666): an own projectile that met the ground or solid collision; Q-2673: one
+            // that hit a character, measured from its box as the hit test placed it.
+            for hit in &hits {
+                match hit.target.and_then(|id| world.entity(id)) {
+                    Some(target) => {
+                        crate::world::client_trace::projectile_hit(
+                            hit.cast,
+                            hit.projectile,
+                            target,
+                            hit.point,
+                        );
+                    }
+                    None if hit.target.is_none() => crate::world::client_trace::projectile_stop(
+                        hit.cast,
+                        hit.projectile,
+                        hit.point,
+                        world
+                            .geometry
+                            .terrain
+                            .height_at(cs_world::movement::Vec2::new(hit.point.x, hit.point.z)),
+                    ),
+                    None => {}
+                }
+            }
             self.sounds.extend(started);
             self.live
                 .retain(|entry| effects.gameplay_effect_is_live(entry.handle));
@@ -581,9 +680,23 @@ impl SkillEffects {
                         position: entity.position,
                     });
                 }
-                for (request, tuning) in fire.projectiles() {
-                    self.start(&mut scene, Some(fire.token), request, tuning);
+                for (index, request, tuning) in fire.projectiles() {
+                    if let Some(handle) = self.start(&mut scene, Some(fire.token), request, tuning)
+                        && let Some(live) = self.live.last_mut().filter(|live| live.handle == handle)
+                    {
+                        live.projectile = Some(index);
+                    }
                 }
+            }
+            CastVisual::StopProjectile { token, projectile } => {
+                self.live.retain(|entry| {
+                    let stop =
+                        entry.owner == Some(token) && entry.flight && entry.projectile == Some(projectile);
+                    if stop {
+                        scene.effects.stop_gameplay_effect(entry.handle);
+                    }
+                    !stop
+                });
             }
             CastVisual::Stop { token, flight_only } => {
                 self.live.retain(|entry| {
@@ -709,6 +822,7 @@ impl SkillEffects {
                     self.live.push(LiveEffect {
                         owner,
                         flight,
+                        projectile: None,
                         handle,
                         joints,
                     });

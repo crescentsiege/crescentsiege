@@ -147,7 +147,7 @@ async fn gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_ar
     }
     // A helper has its own commands, with or without the slash, and no higher one.
     let helper =
-        "help, where, mallpoints, inventory, familiar, stalls, quests, party, clan info, ranking show";
+        "help, where, mallpoints, inventory, familiar, room, stalls, quests, party, clan info, ranking show";
     assert_eq!(gm(&mut bots[1], "help").await, helper);
     assert_eq!(gm(&mut bots[1], "/help").await, helper);
     assert!(gm(&mut bots[1], "where").await.contains("Guide: zone 1"));

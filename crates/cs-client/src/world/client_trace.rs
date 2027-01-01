@@ -17,13 +17,23 @@
 //! - `skill`: each skill trigger's outcome (sent, queued, held, refused and why), each own cast's start, fire,
 //!   turn and stop;
 //! - `ammo`: each change of a carried ammunition count, with the own fires since the last change;
-//! - `recv`, `send`: the server messages and requests that touch the target, facing, attack, skills or ammunition.
+//! - `recv`, `send`: the server messages and requests that touch the target, facing, attack, skills or ammunition;
+//! - `flight`: each hit-tested projectile's segment this frame, with its heights above the terrain (FXR-094 step 5),
+//!   so the flight can be read against a hill;
+//! - `projectile`: each own projectile that met the ground or solid collision and reported no target (FXR-094 steps
+//!   4 and 5, Q-2666), with the point and its height above the terrain; and each that hit a character, with the point
+//!   measured from the centre of the character's box along its heading and across it (Q-2673);
+//! - `aim`: each frame of each flying own projectile, its segment this frame (the plain one and the one `npc_lead`
+//!   times as long that monsters and NPCs meet) and its cast target as the hit test places it this frame: position,
+//!   heading, scale and box (FXR-094 step 3, Q-2673).
 
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
+
+use cs_world::{effects::hit::EffectEntity, movement::Vec3};
 
 /// The log target, at debug level.
 pub const CLIENT_TRACE: &str = "cs_client::replay_client_trace";
@@ -194,6 +204,135 @@ pub(crate) fn ammo_counts(counts: impl IntoIterator<Item = (u32, u64)>) {
     }
 }
 
+/// The height of a TER-037 ground hit above the terrain under it (the hit point is 0.1 m above the terrain).
+const GROUND_HIT_LIFT: f32 = 0.1;
+
+/// Logs a hit-tested projectile's segment from `start` to `end` this frame, with each end's height above the terrain
+/// (`terrain` gives the terrain height under a point, `None` outside).
+pub(crate) fn projectile_flight(start: Vec3, end: Vec3, terrain: impl Fn(Vec3) -> Option<f32>) {
+    if !on() {
+        return;
+    }
+    let above = |point: Vec3| {
+        terrain(point).map_or_else(
+            || "none".to_owned(),
+            |height| format!("{:.2} m", point.y - height),
+        )
+    };
+    line(
+        "flight",
+        format_args!(
+            "{} -> {}, above the terrain {} -> {}",
+            point(start),
+            point(end),
+            above(start),
+            above(end)
+        ),
+    );
+}
+
+/// Logs an own projectile (the client's cast token `cast`, its index `projectile`) that stopped at `at` without a
+/// target, with `terrain` the terrain height under the point. A point the terrain test gave (TER-037: 0.1 m above the
+/// terrain) is named the ground; any other, solid collision.
+pub(crate) fn projectile_stop(cast: u32, projectile: u8, at: Vec3, terrain: Option<f32>) {
+    if !on() {
+        return;
+    }
+    let above = terrain.map(|height| at.y - height);
+    let by = if above.is_some_and(|above| (above - GROUND_HIT_LIFT).abs() <= 1e-3) {
+        "the ground"
+    } else {
+        "solid collision"
+    };
+    let above = above.map_or_else(
+        || "outside the terrain".to_owned(),
+        |above| format!("{above:.2} m above the terrain"),
+    );
+    line(
+        "projectile",
+        format_args!(
+            "cast token {cast} projectile {projectile} stopped by {by} at {}, {above}",
+            point(at)
+        ),
+    );
+}
+
+/// Logs an own projectile's frame (FXR-094 step 3, Q-2673): the cast token and projectile index of its `cast` (when it
+/// has one), its segment from `start` to `end` and the longer one to `lead_end` that monsters and NPCs meet, and its
+/// cast `target`: the entity's ID and, when the hit test sees it this frame, its position, heading, scale and box
+/// (model-space corners times the scale, turned by the heading about the position) with the box's centre.
+pub(crate) fn projectile_aim(
+    cast: Option<(u32, u8)>,
+    target: Option<(u32, Option<EffectEntity>)>,
+    start: Vec3,
+    end: Vec3,
+    lead_end: Vec3,
+) {
+    if !on() {
+        return;
+    }
+    let shot = cast.map_or_else(
+        || "uncast projectile".to_owned(),
+        |(cast, projectile)| format!("cast token {cast} projectile {projectile}"),
+    );
+    let target = match target {
+        None => "no target entity".to_owned(),
+        Some((id, None)) => format!("target {id} not among the characters tested"),
+        Some((id, Some(entity))) => {
+            let (min, max) = entity.scaled_box();
+            format!(
+                "target {id} at {} heading {:.4} scale {} box {} to {} centre {}",
+                point(entity.position),
+                entity.heading,
+                point(entity.scale),
+                point(min),
+                point(max),
+                point(entity.box_centre())
+            )
+        }
+    };
+    line(
+        "aim",
+        format_args!(
+            "{shot} segment {} -> {} ({:.2} m), npc_lead -> {} ({:.2} m); {target}",
+            point(start),
+            point(end),
+            start.distance(end),
+            point(lead_end),
+            start.distance(lead_end)
+        ),
+    );
+}
+
+/// Logs an own projectile (the client's cast token `cast`, its index `projectile`) that hit the character `target` at
+/// `at`, with the point measured from the centre of the target's box as the hit test placed it (Q-2673): behind the
+/// centre along the heading (negative: ahead of it), across it (the box's x axis) and above it, and how far the box
+/// reaches behind its centre.
+pub(crate) fn projectile_hit(cast: u32, projectile: u8, target: EffectEntity, at: Vec3) {
+    if !on() {
+        return;
+    }
+    let offset = target.box_offset(at);
+    let (min, max) = target.scaled_box();
+    line(
+        "projectile",
+        format_args!(
+            "cast token {cast} projectile {projectile} hit entity {} at {}, {:.2} m behind its box centre, {:.2} m \
+             across and {:.2} m above it; the box reaches {:.2} m behind the centre",
+            target.id,
+            point(at),
+            -offset.z,
+            offset.x,
+            offset.y,
+            (max.z - min.z) * 0.5
+        ),
+    );
+}
+
+fn point(point: Vec3) -> String {
+    format!("({:.2}, {:.2}, {:.2})", point.x, point.y, point.z)
+}
+
 /// A message's variant name, from its debug form.
 pub(crate) fn message_name(message: &impl fmt::Debug) -> String {
     format!("{message:?}")
@@ -303,6 +442,84 @@ mod tests {
                 "1250 ms player: a",
                 "1250 ms ammo: item 9: unknown -> 10; own fires since the last change: none",
                 "1250 ms ammo: item 9: 10 -> 9; own fires since the last change: auto-shot 3 at 1250 ms",
+            ]
+        );
+    }
+
+    /// FXR-094 steps 4 and 5 (Q-2666): a projectile's flight is logged with its heights above the terrain, and a stop
+    /// without a target is named the ground when it lies the TER-037 lift above the terrain, else solid collision.
+    #[test]
+    fn fxr_094_q_2666_projectile_flights_and_stops_are_traced_against_the_terrain() {
+        let lines = captured(|| {
+            begin_frame(true, 2.0, 9, 0.05);
+            projectile_flight(Vec3::new(0.0, 6.0, 1.0), Vec3::new(0.0, 6.5, 2.5), |point| {
+                (point.z < 2.0).then_some(4.5)
+            });
+            projectile_stop(3, 1, Vec3::new(1.0, 12.6, 43.0), Some(12.5));
+            projectile_stop(3, 2, Vec3::new(1.0, 7.0, 30.0), Some(5.0));
+            projectile_stop(4, 0, Vec3::new(1.0, 7.0, 30.0), None);
+        });
+        assert_eq!(
+            lines,
+            [
+                "2000 ms frame: number 9 dt 50.0 ms",
+                "2000 ms flight: (0.00, 6.00, 1.00) -> (0.00, 6.50, 2.50), above the terrain 1.50 m -> none",
+                "2000 ms projectile: cast token 3 projectile 1 stopped by the ground at (1.00, 12.60, 43.00), 0.10 m \
+                 above the terrain",
+                "2000 ms projectile: cast token 3 projectile 2 stopped by solid collision at (1.00, 7.00, 30.00), 2.00 m \
+                 above the terrain",
+                "2000 ms projectile: cast token 4 projectile 0 stopped by solid collision at (1.00, 7.00, 30.00), outside \
+                 the terrain",
+            ]
+        );
+    }
+
+    /// FXR-094 step 3 (Q-2673): an own projectile's frame is logged with its plain and `npc_lead` segments and its cast
+    /// target's box as the hit test places it, and a hit with the point measured from the box's centre along the
+    /// target's heading and across it.
+    #[test]
+    fn fxr_094_q_2673_own_projectile_aims_and_hits_are_traced_against_the_target_box() {
+        use cs_world::effects::hit::EntityKind;
+        // Facing +x (heading a quarter turn), drawn at scale 2: the box spans 1 m along the heading, centred 1 m up.
+        let monster = EffectEntity {
+            id: 7,
+            kind: EntityKind::Monster,
+            position: Vec3::new(10.0, 0.0, 5.0),
+            heading: std::f32::consts::FRAC_PI_2,
+            scale: Vec3::splat(2.0),
+            bounds: cs_formats::mesh::Bounds {
+                min: [-0.5, 0.0, -0.25],
+                max: [0.5, 1.0, 0.25],
+            },
+            radius: 1.0,
+            height: 2.0,
+        };
+        let lines = captured(|| {
+            begin_frame(true, 3.0, 11, 0.1);
+            let (start, end, lead) = (
+                Vec3::new(0.0, 1.0, 5.0),
+                Vec3::new(2.5, 1.0, 5.0),
+                Vec3::new(3.0, 1.0, 5.0),
+            );
+            projectile_aim(Some((3, 0)), Some((7, Some(monster))), start, end, lead);
+            projectile_aim(None, Some((8, None)), start, end, lead);
+            projectile_aim(Some((3, 1)), None, start, end, lead);
+            // 0.3 m behind the box's centre along +x and 0.1 m across it.
+            projectile_hit(3, 0, monster, Vec3::new(9.7, 1.0, 4.9));
+        });
+        assert_eq!(
+            lines,
+            [
+                "3000 ms frame: number 11 dt 100.0 ms",
+                "3000 ms aim: cast token 3 projectile 0 segment (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), \
+                 npc_lead -> (3.00, 1.00, 5.00) (3.00 m); target 7 at (10.00, 0.00, 5.00) heading 1.5708 scale (2.00, \
+                 2.00, 2.00) box (-1.00, 0.00, -0.50) to (1.00, 2.00, 0.50) centre (10.00, 1.00, 5.00)",
+                "3000 ms aim: uncast projectile segment (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), npc_lead -> \
+                 (3.00, 1.00, 5.00) (3.00 m); target 8 not among the characters tested",
+                "3000 ms aim: cast token 3 projectile 1 segment (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), \
+                 npc_lead -> (3.00, 1.00, 5.00) (3.00 m); no target entity",
+                "3000 ms projectile: cast token 3 projectile 0 hit entity 7 at (9.70, 1.00, 4.90), 0.30 m behind its box \
+                 centre, 0.10 m across and 0.00 m above it; the box reaches 0.50 m behind the centre",
             ]
         );
     }

@@ -4,7 +4,7 @@ use cs_formats::mesh::Bounds;
 use cs_profile::Profile;
 use glam::{DMat3, Vec2, Vec3, Vec3Swizzles};
 
-use crate::terrain::Terrain;
+use crate::{movement::MovementWorld, terrain::Terrain};
 
 use super::motion::Motion;
 use super::request::{EffectRequest, HighestJoint};
@@ -57,6 +57,25 @@ impl EffectEntity {
         let [x, _, z] = self.bounds.center();
         let [_, y, _] = self.bounds.min;
         self.position + glam::Mat3::from_rotation_y(self.heading) * (Vec3::new(x, y, z) * self.scale)
+    }
+
+    /// The character box's corners as the hit test places it (CHR-004): model-space bounds times the scale, before the
+    /// heading turns them about the position.
+    pub fn scaled_box(self) -> (Vec3, Vec3) {
+        let a = Vec3::from(self.bounds.min) * self.scale;
+        let b = Vec3::from(self.bounds.max) * self.scale;
+        (a.min(b), a.max(b))
+    }
+
+    /// The character box's centre in the world, placed by position, heading and scale.
+    pub fn box_centre(self) -> Vec3 {
+        let (min, max) = self.scaled_box();
+        self.position + glam::Mat3::from_rotation_y(self.heading) * ((min + max) * 0.5)
+    }
+
+    /// `point` relative to the character box's centre, in the box's frame: z along the heading, x across it, y up.
+    pub fn box_offset(self, point: Vec3) -> Vec3 {
+        glam::Mat3::from_rotation_y(-self.heading) * (point - self.box_centre())
     }
 
     fn box_hit(self, start: Vec3, end: Vec3) -> Option<Vec3> {
@@ -137,7 +156,8 @@ pub trait EffectWorld {
         false
     }
 
-    /// Returns the first solid zone collision point on the segment.
+    /// Returns the first solid zone collision point on the segment (FXR-094 step 4; a zone's worlds use
+    /// [`solid_hit`]).
     fn zone_hit(&self, _start: Vec3, _end: Vec3) -> Option<Vec3> {
         None
     }
@@ -154,6 +174,20 @@ pub trait EffectWorld {
     fn terrain_hit(&self, start: Vec3, end: Vec3) -> Option<Vec3> {
         self.terrain()?.projectile_hit(start, end - start, 1.0)
     }
+
+    /// Called once a frame for each tested shot of the local player, before its tests, with the frame's segment from
+    /// `start` to `end` and the longer one to `lead_end` that monsters and NPCs are tested against (FXR-094 step 3,
+    /// Q-2673). For a diagnostic trace; does nothing by default.
+    fn own_shot_probed(&self, _request: &EffectRequest, _start: Vec3, _end: Vec3, _lead_end: Vec3) {}
+}
+
+/// FXR-094 step 4 (Q-2646, Q-2666): the first point at which a projectile's frame segment from `start` to `end` meets
+/// solid zone collision, or `None`. These are the faces that stop a character: the zone's collision faces of the
+/// sub-cells along the segment, `no_camera` cells included, with the front test (ZON-045); without a face hit, the part
+/// collision of the objects whose bounding sphere holds `start` (ZON-049). Only a hit within the segment counts, so a
+/// face farther on stops the projectile in the frame that reaches it, not earlier.
+pub fn solid_hit(zone: &(impl MovementWorld + ?Sized), start: Vec3, end: Vec3) -> Option<Vec3> {
+    zone.line_of_sight(start, end, true).map(|(hit, _)| hit.point)
 }
 
 /// Profile controls for projectile hit tests (FXR-121).
@@ -162,6 +196,8 @@ pub struct ProjectileSettings {
     pub local_range: f32,
     pub range: f32,
     pub object_steps: f32,
+    /// FXR-094 step 3 (Q-2673): monsters and NPCs are tested against the frame segment made this many times as long.
+    pub npc_lead: f32,
     pub far_range: f32,
     pub arc_range: f32,
 }
@@ -172,6 +208,7 @@ impl Default for ProjectileSettings {
             local_range: 40.0,
             range: 16.0,
             object_steps: 1.7,
+            npc_lead: 1.2,
             far_range: 200.0,
             arc_range: 35.0,
         }
@@ -193,6 +230,7 @@ impl ProjectileSettings {
             local_range: get("projectile.local_range", defaults.local_range),
             range: get("projectile.range", defaults.range),
             object_steps: get("projectile.object_steps", defaults.object_steps),
+            npc_lead: get("projectile.npc_lead", defaults.npc_lead),
             far_range: get("projectile.far_range", defaults.far_range),
             arc_range: get("projectile.arc_range", defaults.arc_range),
         }
@@ -239,6 +277,11 @@ impl ProjectileSettings {
         } else if local.is_none_or(|local| local.id != shooter.id) {
             return Probe::Continue;
         }
+        // FXR-094 step 3 (Q-2673): monsters and NPCs meet a segment `npc_lead` times as long from the same start.
+        let lead_end = start + (end - start) * self.npc_lead;
+        if !npc_shot {
+            world.own_shot_probed(request, start, end, lead_end);
+        }
 
         let candidates = world.characters().iter().copied().filter(|entity| {
             entity.id != shooter.id
@@ -254,7 +297,10 @@ impl ProjectileSettings {
                     entity.kind.is_npc() && world.hostile(shooter.id, entity.id)
                 };
                 if eligible {
-                    Some((entity.id, entity.box_hit(start, end)?))
+                    Some((
+                        entity.id,
+                        entity.box_hit(start, if players { end } else { lead_end })?,
+                    ))
                 } else {
                     None
                 }
@@ -510,5 +556,528 @@ mod tests {
         assert!(character.box_hit(start, start + Vec3::Z * 2.9).is_none());
         let above = start + Vec3::Y;
         assert!(character.box_hit(above, above + Vec3::Z * 10.0).is_none());
+    }
+
+    /// FXR-094 (Q-2673): the box the hit test places has its centre by position, heading and scale, and a point is
+    /// measured from that centre along the heading and across it.
+    #[test]
+    fn fxr_094_q_2673_box_centre_and_offset_follow_heading_and_scale() {
+        let character = EffectEntity {
+            heading: std::f32::consts::FRAC_PI_2,
+            scale: Vec3::new(2.0, 0.5, 1.0),
+            bounds: Bounds {
+                min: [-1.0, 0.0, -0.25],
+                max: [1.0, 2.0, 0.75],
+            },
+            ..entity(1, EntityKind::Monster, 5.0)
+        };
+        let (min, max) = character.scaled_box();
+        assert_eq!(
+            (min, max),
+            (Vec3::new(-2.0, 0.0, -0.25), Vec3::new(2.0, 1.0, 0.75))
+        );
+        let centre = character.box_centre();
+        assert!(centre.abs_diff_eq(Vec3::new(0.25, 0.5, 5.0), 1e-6), "{centre}");
+        // Facing +x: a point 0.3 m short of the centre in x is behind it, 0.1 m further in z is across it.
+        let offset = character.box_offset(centre + Vec3::new(-0.3, 0.2, 0.1));
+        assert!(offset.abs_diff_eq(Vec3::new(-0.1, 0.2, -0.3), 1e-6), "{offset}");
+    }
+
+    /// A scene for FXR-094 step 3 (Q-2673): every character is an enemy of the shooter, and the segments given to the
+    /// terrain test and the own shot hook are kept.
+    struct Lead {
+        characters: Vec<EffectEntity>,
+        object: Option<EffectEntity>,
+        terrain: std::cell::RefCell<Vec<(Vec3, Vec3)>>,
+        probed: std::cell::RefCell<Vec<(Vec3, Vec3, Vec3)>>,
+    }
+
+    impl EffectWorld for Lead {
+        fn entity(&self, id: u32) -> Option<EffectEntity> {
+            self.characters
+                .iter()
+                .copied()
+                .chain(self.object)
+                .find(|e| e.id == id)
+        }
+
+        fn characters(&self) -> &[EffectEntity] {
+            &self.characters
+        }
+
+        fn local_player(&self) -> Option<EffectEntity> {
+            self.entity(1)
+        }
+
+        fn hostile(&self, _shooter: u32, _candidate: u32) -> bool {
+            true
+        }
+
+        fn terrain_hit(&self, start: Vec3, end: Vec3) -> Option<Vec3> {
+            self.terrain.borrow_mut().push((start, end));
+            None
+        }
+
+        fn own_shot_probed(&self, _request: &EffectRequest, start: Vec3, end: Vec3, lead_end: Vec3) {
+            self.probed.borrow_mut().push((start, end, lead_end));
+        }
+    }
+
+    /// FXR-094 step 3 (Q-2673): the local player's shot, with a frame segment 2 m long, meets a monster or an NPC whose
+    /// box starts 0.3 m past the segment's end, as the segment made `npc_lead` (1.2) times as long reaches it; a player
+    /// there is missed, the object target is tested against the plain length, and the terrain gets the plain segment.
+    /// With `npc_lead` 1 the monster is missed too.
+    #[test]
+    fn fxr_094_q_2673_monsters_and_npcs_meet_a_segment_npc_lead_times_as_long() {
+        let (start, end) = (Vec3::Y, Vec3::new(0.0, 1.0, 2.0));
+        let lead_end = Vec3::new(0.0, 1.0, 2.4);
+        // Box from z = 2.3 to 3.3: past the plain end, within the lead end.
+        let ahead = |id, kind| entity(id, kind, 2.8);
+        // Centre 3.6 m away: beyond 1.7 × 2 m, within 1.7 × 2.4 m.
+        let object = EffectEntity {
+            bounds: Bounds {
+                min: [-0.5, 0.0, 3.1],
+                max: [0.5, 2.0, 4.1],
+            },
+            ..entity(9, EntityKind::Object, 0.0)
+        };
+        let world = |kind| Lead {
+            characters: vec![entity(1, EntityKind::Player, 0.0), ahead(2, kind)],
+            object: Some(object),
+            terrain: std::cell::RefCell::default(),
+            probed: std::cell::RefCell::default(),
+        };
+        let request = shot(1, Motion::Straight);
+        let settings = ProjectileSettings::default();
+        assert_eq!(settings.npc_lead, 1.2);
+        for kind in [EntityKind::Monster, EntityKind::Npc] {
+            let scene = world(kind);
+            match settings.probe(&request, &scene, start, end) {
+                Probe::Hit {
+                    target: Some(2),
+                    point,
+                } => assert!(point.abs_diff_eq(Vec3::new(0.0, 1.0, 2.3), 1e-5), "{point}"),
+                other => panic!("{kind:?}: {other:?}"),
+            }
+            let probed = scene.probed.borrow();
+            assert_eq!(probed.len(), 1);
+            let (from, to, lead) = probed[0];
+            assert_eq!((from, to), (start, end));
+            assert!(lead.abs_diff_eq(lead_end, 1e-5), "{lead}");
+            let plain = ProjectileSettings {
+                npc_lead: 1.0,
+                ..settings
+            };
+            assert_eq!(plain.probe(&request, &world(kind), start, end), Probe::Continue);
+        }
+        let players = world(EntityKind::Player);
+        assert_eq!(settings.probe(&request, &players, start, end), Probe::Continue);
+        assert_eq!(players.terrain.borrow().as_slice(), [(start, end)]);
+    }
+
+    /// FXR-121 (Q-2673): the settings take `projectile.npc_lead` from the profile, 1.2 without it.
+    #[test]
+    fn fxr_121_q_2673_settings_read_npc_lead_from_the_profile() {
+        let load = |values: &str| {
+            Profile::load(
+                &cs_profile::MemorySource::new()
+                    .with(
+                        cs_profile::MANIFEST_ID,
+                        "name='test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['projectile']",
+                    )
+                    .with("profile/projectile.toml", values),
+                &cs_profile::engine::profile_schema().unwrap(),
+                &cs_profile::engine::engine_tables().unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(ProjectileSettings::from_profile(&load("")).npc_lead, 1.2);
+        assert_eq!(
+            ProjectileSettings::from_profile(&load("npc_lead = 1.5")).npc_lead,
+            1.5
+        );
+    }
+}
+
+/// FXR-094 steps 4 and 5 (Q-2666) through the request runtime, on a synthetic terrain and zone collision: a shot of the
+/// local player stops where its frame's segment meets the terrain or a collision face, and reports no target.
+#[cfg(test)]
+mod obstacle_tests {
+    use std::sync::Arc;
+
+    use cs_formats::{terrain as terrain_asset, zone as zone_asset};
+    use cs_profile::{
+        Profile,
+        engine::{engine_tables, profile_schema},
+    };
+
+    use super::*;
+    use crate::{
+        collision::{CellKind, CollisionSettings, Face, Grid, MainCell, ZoneCollision},
+        effects::{
+            instance::{EffectRuntime, InstanceLife},
+            motion::MotionSettings,
+            request::{
+                CastTag, Destination, EffectRequest, EntityJoint, ProjectileHit, RequestTuning,
+                tests::{bundle, camera, frame},
+            },
+        },
+        movement::ZoneGeometry,
+        terrain::TerrainSettings,
+        zone::PlacedObjects,
+    };
+
+    const SIDE: usize = 33;
+    const CELL: f32 = 4.0;
+    /// The shot flies along +z at this x, from the shooter's z to the target's, 33 m.
+    const X: f32 = 64.0;
+    const SHOOTER_Z: f32 = 15.0;
+    const TARGET_Z: f32 = 48.0;
+    /// Joint 1 of every character is this high above its feet.
+    const JOINT: f32 = 1.5;
+    const SPEED: f32 = 30.0;
+    const DT: f32 = 0.05;
+    /// A wall face across the flight at this z, facing the shooter.
+    const WALL_Z: f32 = 30.0;
+
+    /// The shooter stands at 4.8 m and the target 33 m on, 6.6 m higher, on an even slope.
+    fn slope(z: f32) -> f32 {
+        4.8 + (z.clamp(16.0, TARGET_Z) - 16.0) * 6.6 / 32.0
+    }
+
+    /// The slope with a hump in the hillside 4 m short of the target, higher than the line between the two joints.
+    fn hill(z: f32) -> f32 {
+        if (z - 44.0).abs() < 1.0 { 12.6 } else { slope(z) }
+    }
+
+    /// The slope with a ridge at z 36 higher than an arc's top.
+    fn ridge(z: f32) -> f32 {
+        if (z - 36.0).abs() < 1.0 { 25.0 } else { slope(z) }
+    }
+
+    /// A terrain 128 m square from the origin whose samples take `height` of their z.
+    fn terrain(height: fn(f32) -> f32) -> Terrain {
+        let asset = terrain_asset::Terrain {
+            header: terrain_asset::Header {
+                samples_per_side: SIDE as u32,
+                cell_size: CELL,
+                origin: [0.0; 2],
+                layer_blend: terrain_asset::LayerBlend::Add,
+                colour_map_double_inset: false,
+            },
+            heights: (0..SIDE)
+                .flat_map(|j| (0..SIDE).map(move |_| height(j as f32 * CELL)))
+                .collect(),
+            normals: None,
+            cells: vec![
+                terrain_asset::Cell {
+                    tiles: [terrain_asset::NO_TILE; 2],
+                    orientations: [0; 2],
+                    colour_map_cell: false,
+                };
+                (SIDE - 1).pow(2)
+            ],
+            tiles: None,
+            colour_map: None,
+            light_map: None,
+            water: None,
+        };
+        Terrain::new(asset, TerrainSettings::default()).unwrap()
+    }
+
+    /// One sub-cell over the terrain holding, with `wall`, a face across the flight at [`WALL_Z`] whose front looks at
+    /// the shooter (−z), reaching from far below the terrain to 50 m at x = [`X`].
+    fn collision(wall: bool) -> ZoneCollision {
+        ZoneCollision {
+            grid: Grid {
+                origin: Vec2::ZERO,
+                sub_cell_size: 128.0,
+                sub_cells_per_cell: 1,
+                cells_x: 1,
+                cells_z: 1,
+            },
+            ray_top: 100.0,
+            cells: vec![MainCell {
+                kind: CellKind::Normal,
+                face_lists: vec![if wall { vec![0] } else { vec![] }],
+                arrival_face_lists: vec![],
+            }],
+            faces: vec![Face {
+                vertices: [
+                    Vec3::new(0.0, -50.0, WALL_Z),
+                    Vec3::new(0.0, 150.0, WALL_Z),
+                    Vec3::new(128.0, -50.0, WALL_Z),
+                ],
+                flags: 0,
+            }],
+            arrival_faces: None,
+        }
+    }
+
+    /// A zone with no objects, only for the geometry's placed objects (its collision is [`collision`]'s).
+    fn zone() -> zone_asset::Zone {
+        let cell_types = vec![zone_asset::CellType::Normal];
+        let lists = zone_asset::GridLists::from_lists(&cell_types, 1, [[]]).unwrap();
+        zone_asset::Zone {
+            header: zone_asset::Header {
+                grid_origin: [0.0; 2],
+                sub_cell_size: 64.0,
+                sub_cells_per_cell: 1,
+                cells_x: 1,
+                cells_z: 1,
+                map_min: [0.0; 2],
+                map_max: [64.0; 2],
+                ray_top: 100.0,
+                terrain: "terrain/slope.csterrain".into(),
+            },
+            grid: zone_asset::Grid { cell_types, lists },
+            shapes: vec![],
+            objects: vec![],
+            object_effects: vec![],
+            faces: vec![],
+            arrival: None,
+            areas: vec![],
+            sound_sets: vec![],
+            sound_areas: vec![],
+            lights: vec![],
+            flags: vec![],
+            birds: vec![],
+        }
+    }
+
+    fn character(id: u32, kind: EntityKind, position: Vec3) -> EffectEntity {
+        EffectEntity {
+            id,
+            kind,
+            position,
+            heading: 0.0,
+            scale: Vec3::ONE,
+            bounds: Bounds {
+                min: [-0.5, 0.0, -0.5],
+                max: [0.5, 2.0, 0.5],
+            },
+            radius: 0.5,
+            height: 2.0,
+        }
+    }
+
+    /// The local player (1) shooting at a monster (2), in a zone's geometry.
+    struct Scene<'a> {
+        geometry: ZoneGeometry<'a>,
+        characters: Vec<EffectEntity>,
+    }
+
+    impl EffectWorld for Scene<'_> {
+        fn entity(&self, id: u32) -> Option<EffectEntity> {
+            self.characters.iter().copied().find(|entity| entity.id == id)
+        }
+
+        fn joint_position(&self, entity: u32, joint: i16) -> Option<Vec3> {
+            (joint == 1)
+                .then(|| {
+                    self.entity(entity)
+                        .map(|entity| entity.position + Vec3::Y * JOINT)
+                })
+                .flatten()
+        }
+
+        fn local_player(&self) -> Option<EffectEntity> {
+            self.entity(1)
+        }
+
+        fn characters(&self) -> &[EffectEntity] {
+            &self.characters
+        }
+
+        fn hostile(&self, shooter: u32, candidate: u32) -> bool {
+            shooter != candidate
+        }
+
+        fn zone_hit(&self, start: Vec3, end: Vec3) -> Option<Vec3> {
+            solid_hit(&self.geometry, start, end)
+        }
+
+        fn terrain(&self) -> Option<&Terrain> {
+            Some(self.geometry.terrain)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Flight {
+        reports: Vec<ProjectileHit>,
+        life: InstanceLife,
+        /// The projectile's position at the start and after each frame.
+        path: Vec<Vec3>,
+        /// The last position's height above the terrain.
+        above: f32,
+    }
+
+    /// Flies one shot of `motion` from the shooter's joint at the target's over the terrain of `height`, with or
+    /// without the wall, until it stops (at most 200 frames of [`DT`]). `shooter_y` places the shooter's feet, by
+    /// default on the terrain.
+    fn fly(motion: Motion, height: fn(f32) -> f32, wall: bool, shooter_y: Option<f32>) -> Flight {
+        let terrain = terrain(height);
+        let collision = collision(wall);
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let settings = CollisionSettings::from_profile(&profile).unwrap();
+        let zone = zone();
+        let objects = PlacedObjects::new(&zone, |_| None).unwrap();
+        let scene = Scene {
+            geometry: ZoneGeometry {
+                terrain: &terrain,
+                collision: &collision,
+                settings: &settings,
+                objects: &objects,
+                camera: Vec3::ZERO,
+                characters: &[],
+                npc_other_nation_only: false,
+            },
+            characters: vec![
+                character(
+                    1,
+                    EntityKind::Player,
+                    Vec3::new(X, shooter_y.unwrap_or(height(SHOOTER_Z)), SHOOTER_Z),
+                ),
+                character(2, EntityKind::Monster, Vec3::new(X, height(TARGET_Z), TARGET_Z)),
+            ],
+        };
+        let camera = camera();
+        let motion_settings = MotionSettings::default();
+        let mut runtime = EffectRuntime::new(1);
+        let request = EffectRequest {
+            effect_id: 1,
+            source: Some(EntityJoint { entity: 1, joint: 1 }),
+            destination: Destination::Entity(EntityJoint { entity: 2, joint: 1 }),
+            motion,
+            tag: Some(CastTag::new(7).own_report(0)),
+        };
+        let tuning = RequestTuning {
+            predicted_speed: Some(SPEED),
+            collide: Some(true),
+            ..Default::default()
+        };
+        let handle = runtime
+            .start_tuned_bundle(
+                Arc::new(bundle()),
+                request,
+                &scene,
+                &camera,
+                motion_settings,
+                tuning,
+            )
+            .unwrap();
+        let mut reports = Vec::new();
+        let mut path = vec![runtime.request_mut(handle.serial()).unwrap().placement.position];
+        let mut life = InstanceLife::Live;
+        for _ in 0..200 {
+            runtime.update_effects(
+                DT,
+                frame(&camera),
+                &scene,
+                motion_settings,
+                ProjectileSettings::default(),
+                |hit| reports.push(hit),
+            );
+            let instance = runtime.request_mut(handle.serial()).unwrap();
+            path.push(instance.placement.position);
+            life = instance.life();
+            if life != InstanceLife::Live {
+                break;
+            }
+        }
+        let end = *path.last().unwrap();
+        let above = end.y - terrain.height_at(end.xz()).unwrap();
+        Flight {
+            reports,
+            life,
+            path,
+            above,
+        }
+    }
+
+    const MOTIONS: [Motion; 3] = [Motion::Straight, Motion::Homing, Motion::Arc { speed: 0.0 }];
+
+    /// The one report of a stopped flight, without a target, at the projectile's last position.
+    fn stopped_without_target(flight: &Flight) -> Vec3 {
+        let end = *flight.path.last().unwrap();
+        assert_eq!(
+            flight.reports,
+            [ProjectileHit {
+                cast: 7,
+                target: None,
+                point: end,
+                projectile: 0,
+            }],
+            "{flight:?}"
+        );
+        assert_eq!(flight.life, InstanceLife::Dying, "{flight:?}");
+        end
+    }
+
+    /// A shot over a hump in the hillside short of the target (straight and homing), or over a ridge higher than its
+    /// top (arc), stops on the hill 0.1 m above the terrain (TER-037) and reports no target.
+    #[test]
+    fn fxr_094_q_2666_a_shot_over_a_hill_stops_on_the_hillside_without_a_target() {
+        for motion in MOTIONS {
+            let (height, hillside) = if matches!(motion, Motion::Arc { .. }) {
+                (ridge as fn(f32) -> f32, 32.0..=36.0)
+            } else {
+                (hill as fn(f32) -> f32, 40.0..=44.0)
+            };
+            let flight = fly(motion, height, false, None);
+            let end = stopped_without_target(&flight);
+            assert!(hillside.contains(&end.z), "{motion:?} stopped at z {}", end.z);
+            assert!((flight.above - 0.1).abs() < 1e-4, "{motion:?}: {flight:?}");
+        }
+    }
+
+    /// The same shots over the even slope meet nothing before the target and hit it.
+    #[test]
+    fn fxr_094_q_2666_the_same_shot_over_even_ground_reaches_the_target() {
+        for motion in MOTIONS {
+            let flight = fly(motion, slope, false, None);
+            assert_eq!(flight.reports.len(), 1, "{motion:?}: {flight:?}");
+            assert_eq!(flight.reports[0].target, Some(2), "{motion:?}: {flight:?}");
+            assert!(
+                (TARGET_Z - 0.5 - flight.reports[0].point.z).abs() < 1e-3,
+                "{motion:?}: {flight:?}"
+            );
+            assert!(flight.above > 0.5, "{motion:?}: {flight:?}");
+        }
+    }
+
+    /// A projectile that starts under the terrain (its shooter stands 3 m under the slope) stops in its first frame, at
+    /// its start 0.1 m above the terrain.
+    #[test]
+    fn fxr_094_q_2666_a_projectile_under_the_ground_stops_at_once() {
+        for motion in MOTIONS {
+            let flight = fly(motion, slope, false, Some(slope(SHOOTER_Z) - 3.0));
+            let end = stopped_without_target(&flight);
+            assert_eq!(flight.path.len(), 2, "{motion:?}: {flight:?}");
+            let start = flight.path[0];
+            assert_eq!(
+                end,
+                Vec3::new(start.x, slope(SHOOTER_Z) + 0.1, start.z),
+                "{motion:?}"
+            );
+        }
+    }
+
+    /// A collision face across the flight stops every motion at the face, in the frame whose segment reaches it (not
+    /// a frame earlier), and reports no target.
+    #[test]
+    fn fxr_094_q_2666_a_wall_face_stops_the_shot_in_the_frame_that_reaches_it() {
+        for motion in MOTIONS {
+            let flight = fly(motion, slope, true, None);
+            let end = stopped_without_target(&flight);
+            assert!((end.z - WALL_Z).abs() < 1e-3, "{motion:?}: {flight:?}");
+            assert!(flight.above > 1.0, "{motion:?}: {flight:?}");
+            let before = flight.path[flight.path.len() - 2];
+            assert!(
+                WALL_Z - before.z <= SPEED * DT + 1e-3,
+                "{motion:?} stopped {} m short of the wall: {flight:?}",
+                WALL_Z - before.z
+            );
+        }
     }
 }

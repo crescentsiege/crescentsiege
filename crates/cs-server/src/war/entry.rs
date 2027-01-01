@@ -323,6 +323,7 @@ impl Wars {
         let map = maps.get(&zone)?;
         let start = &map.server.data.start;
         Some(Placement {
+            room: None,
             zone,
             position: map.arrival(start.position, start.heading)?,
             heading: start.heading,
@@ -468,6 +469,7 @@ fn draw_point(area: [f32; 4], mut draw: impl FnMut() -> Option<u64>) -> Option<[
 pub(super) fn draw_home(home: Home, maps: &ZoneMaps, world: &super::World) -> Option<Placement> {
     let point = draw_point(home.area, || world.placement_random())?;
     Some(Placement {
+        room: None,
         zone: home.zone,
         position: maps.get(&home.zone)?.arrival(point, home.heading)?,
         heading: home.heading,

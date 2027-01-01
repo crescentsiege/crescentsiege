@@ -521,8 +521,8 @@ async fn edit(
     request: Edit,
 ) -> Result<(ZoneHandle, Prepared), WkcCode> {
     let host = player
-        .resident_zone()
-        .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+        .resident_key()
+        .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
         .ok_or(WkcCode::Busy)?;
     let prepared = host
         .prepare_arena_inventory(player.char_id, request)

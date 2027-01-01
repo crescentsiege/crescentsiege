@@ -278,8 +278,8 @@ impl Social {
     async fn character_view(&self, character: &Character) -> Option<Value> {
         let session = self.session(character.id);
         if let Some(simulation) = self.simulation.get().and_then(Weak::upgrade)
-            && let Some(zone) = session.as_ref().and_then(ZoneSession::resident_zone)
-            && let Some(handle) = simulation.zone(self.world, zone)
+            && let Some(zone) = session.as_ref().and_then(ZoneSession::resident_key)
+            && let Some(handle) = simulation.zone_at(self.world, zone)
             && let Some(view) = handle.party_rule_view(character.id).await
         {
             return Some(view);

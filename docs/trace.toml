@@ -1830,8 +1830,15 @@ tested = [
 
 [id."TER-037"]
 file = "16-terrain.md"
-implemented = ["crates/cs-world/src/terrain.rs::projectile_hit"]
-tested = ["cs-world/tests/terrain.rs::t_ter_05_projectile_hits_and_camera_follow_height", "cs-world/tests/terrain.rs::t_ter_05_projectile_crossing_uses_the_elapsed_time"]
+# Q-2666: the terrain test is FXR-094's step 5 for the local player's `straight`, `homing` and `arc` shots: a shot over a
+# hill stops on the hillside, one starting under the ground stops at once, and both report no target.
+implemented = ["crates/cs-world/src/terrain.rs::projectile_hit", "crates/cs-world/src/effects/hit.rs"]
+tested = [
+    "cs-world/tests/terrain.rs::t_ter_05_projectile_hits_and_camera_follow_height",
+    "cs-world/tests/terrain.rs::t_ter_05_projectile_crossing_uses_the_elapsed_time",
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_a_projectile_under_the_ground_stops_at_once",
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_a_shot_over_a_hill_stops_on_the_hillside_without_a_target",
+]
 
 [id."TER-050"]
 file = "16-terrain.md"
@@ -8025,16 +8032,39 @@ source = "auto"
 
 [id."FXR-094"]
 file = "24-effects-runtime.md"
-implemented = ["crates/cs-world/src/effects/hit.rs"]
+# Q-2666: steps 4 and 5 stop the local player's `straight`, `homing` and `arc` shots where the frame's segment meets the
+# zone's collision faces (the ones that stop a character, in that frame only) or the terrain, with a report without a
+# target.
+# Q-2673: step 3 tests monsters and NPCs against the frame segment made `projectile.npc_lead` times as long from the same
+# start; players, the object target, solid collision and the terrain keep the plain segment. The character box is placed
+# from the pose the entities were drawn with in the same frame. The replay client trace logs each own shot's segments and
+# its target's box every frame, and a hit measured from the box's centre; `--world-rate` replays a capture at 30 steps a
+# second or more.
+implemented = [
+    "crates/cs-world/src/effects/hit.rs",
+    "crates/cs-client/src/skills/cast/visuals.rs",
+    "crates/cs-client/src/world/client_trace.rs",
+    "crates/cs-client/src/capture/session/live.rs",
+]
 tested = [
+    "cs-world::effects::hit::tests::fxr_094_q_2673_monsters_and_npcs_meet_a_segment_npc_lead_times_as_long", # Q-2673
+    "cs-world::effects::hit::tests::fxr_094_q_2673_box_centre_and_offset_follow_heading_and_scale", # Q-2673
+    "cs-client::world::client_trace::tests::fxr_094_q_2673_own_projectile_aims_and_hits_are_traced_against_the_target_box", # Q-2673
+    "cs-client::capture::session::live::tests::q_2673_world_rate_splits_each_recorded_frame_into_equal_steps", # Q-2673
     "cs-world::effects::hit::tests::t_fxr_10_character_box_uses_heading_scale_and_segment_bounds",
     "cs-world::effects::hit::tests::t_fxr_10_hit_priority_and_hostility",
     "cs-world::effects::hit::tests::t_fxr_10_shooter_rules_and_ranges",
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_a_shot_over_a_hill_stops_on_the_hillside_without_a_target",
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_the_same_shot_over_even_ground_reaches_the_target",
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_a_projectile_under_the_ground_stops_at_once",
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_a_wall_face_stops_the_shot_in_the_frame_that_reaches_it",
+    "cs-client::world::client_trace::tests::fxr_094_q_2666_projectile_flights_and_stops_are_traced_against_the_terrain",
 ]
-source = "auto"
 
 [id."FXR-095"]
 file = "24-effects-runtime.md"
+# Q-2650: the report carries the index of the projectile that hit (`ProjectileHit.projectile`); under
+# `skills.straight_shots` each projectile reports once.
 implemented = [
     "crates/cs-client/src/skills/cast.rs",
     "crates/cs-world/src/effects/hit.rs",
@@ -8048,8 +8078,8 @@ tested = [
     "cs-world::effects::request::tests::t_fxr_10_placement_uses_bounds_joints_facing_and_scale",
     "cs-world::effects::request::tests::t_fxr_10_request_cap_refuses_and_counts",
     "cs-world::effects::request::tests::t_fxr_10_scripted_motion_updates",
+    "cs-world::effects::request::tests::skc_053_q_2650_straight_shots_report_each_projectile_with_its_index",
 ]
-source = "auto"
 
 [id."FXR-096"]
 file = "24-effects-runtime.md"
@@ -8267,6 +8297,8 @@ implemented = [
     "crates/cs-world/src/effects/particle.rs",
 ]
 tested = [
+    "cs-profile::engine::effects::tests::fxr_121_q_2673_npc_lead_defaults_to_1_2_within_1_to_10", # Q-2673: `projectile.npc_lead`
+    "cs-world::effects::hit::tests::fxr_121_q_2673_settings_read_npc_lead_from_the_profile", # Q-2673: `projectile.npc_lead`
     "cs-profile/tests/effects.rs::fxr_121_motion_bindings_are_bounded_and_typed",
     "cs-profile/tests/effects.rs::fxr_121_profile_cross_checks_thinning_and_shake_bands",
     "cs-profile/tests/effects.rs::fxr_121_profile_defaults_and_event_bindings",
@@ -15552,22 +15584,39 @@ tested = [
 
 [id."SKC-053"]
 file = "2D-skills.md"
+# Q-2650: under `skills.straight_shots` a player's cast at a target whose skill has motion `point` (`straight_shot`)
+# keeps the direction its projectiles started with (`straight`, towards where the target stood at the fire) past the
+# landing time (`RequestTuning.fly_on`) until they meet something or their `SkillEffect` stops them; each own
+# projectile reports its own first hit with its index (`CastTag::own_report`), also after an earlier one has landed.
+# Q-2661: only at a target the caster may attack (`WorldEntities::may_attack`, the stances' hostility) and only for a
+# skill that draws a `projectile_effect`.
 implemented = [
     "crates/cs-client/src/skills/cast/visuals.rs",
     "crates/cs-world/src/effects/motion.rs",
     "crates/cs-world/src/effects/request.rs",
+    "crates/cs-world/src/effects/request.rs::step_request",
+    "crates/cs-world/src/effects/request.rs::own_report",
+    "crates/cs-client/src/skills/cast/visuals.rs::straight_shot",
+    "crates/cs-client/src/world/entities.rs::may_attack",
+    "crates/cs-client/src/skills/cast.rs::takes_hit",
+    "crates/cs-client/src/skills/cast.rs::flush_hit_report",
 ]
 tested = [
     "cs-world::effects::request::tests::t_fxr_10_arc_aims_at_the_destination_at_ballistic_speed",
     "cs-client/tests/world_session/casting.rs::t_skc_06_render_requests_fan_and_report_the_first_hit_only",
+    "cs-world::effects::request::tests::skc_053_q_2650_straight_shots_report_each_projectile_with_its_index",
+    "cs-world::effects::request::tests::skc_053_q_2650_a_straight_shot_flies_on_past_its_landing_to_what_it_meets",
+    "cs-client/tests/world_session/casting.rs::skc_053_q_2650_straight_shots_report_each_arrow_with_its_index",
+    "cs-client/tests/world_session/casting.rs::skc_053_q_2661_a_shot_at_a_friend_or_drawing_nothing_is_not_straight",
 ]
-source = "auto"
 
 [id."SKC-054"]
 file = "2D-skills.md"
 # Q-2387: an own cast's `miss` entry prints `hud.combat.missed` unless the profile's `hud.combat.missed_skills` (bool,
 # default true) is false; an hp loss prints its damage line as before.
 # Q-2450, Q-2451: each over-time tick's entry lands; a tick plays no impact, shake or flinch.
+# Q-2650: a `SkillEffect` with `projectile` stops that projectile only (`CastVisual::StopProjectile`) and is a landing
+# of its own, also after an earlier one of the cast; one without it after the landing stays a tick.
 implemented = [
     "crates/cs-client/src/skills/cast/visuals.rs",
     "crates/cs-client/src/hud/mod.rs::skill_hit_string",
@@ -15581,6 +15630,7 @@ tested = [
     "cs-client::hud::tests::skc_054_hud_090_each_over_time_tick_entry_prints_its_own_damage_line",
     "cs-client::hud::tests::skc_054_hud_090_every_skill_effect_of_a_landed_cast_prints_its_damage_line",
     "cs-client::hud::tests::skc_054_q_2451_a_tick_of_a_landed_cast_plays_no_impact_flinch_or_second_stop",
+    "cs-client/tests/world_session/casting.rs::skc_054_q_2650_a_straight_shots_effect_stops_its_arrow_and_lands_on_its_own",
 ]
 
 [id."SKC-055"]
@@ -18243,6 +18293,19 @@ tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_treasury_distinguishes_fund_from_balance_and_edits_are_guarded",
 ]
 
+[id."WKC-150"]
+file = "2G-war-king-siege.md"
+# Client half of event rooms (specs/2G §17).
+status = "todo"
+
+[id."WKC-152"]
+file = "2G-war-king-siege.md"
+status = "todo"
+
+[id."WKC-153"]
+file = "2G-war-king-siege.md"
+status = "todo"
+
 [file."2H-helper-guide.md"]
 side = "client"
 
@@ -20489,6 +20552,9 @@ side = "server"
 
 [id."MSG-001"]
 file = "32-messages.md"
+# Q-2650: `ProjectileHit` (0x0803) gains `projectile u8` after `point` (the projectile's index in the cast, 0 first);
+# `SkillEffect` (0x0812) gains `projectile option<u8>` between `blocked` and `entries` (the straight shot it answers,
+# absent for every other landing and tick). Neither is trailing: older bodies do not decode. The fuzz seeds follow.
 # Q-2447: `AllianceList` (0x0B36) clans gain `officers list<{name Name, duty u8}, 8>` after `symbol`, the list a
 # trailing `notice Text1k`; `AllianceNoticeSet` (0x0B37, C->S, reliable, social, in_world) carries text Text1k, and
 # `SocialAction` gains `alliance_notice` (35).
@@ -20509,7 +20575,7 @@ file = "32-messages.md"
 # Q-2492: every value of each wire code list (from the protocol's decoder) arrives as the client value of its name;
 # `PartyCode` `clan`/`clan_zone` and `ObjectService` `switch` no longer collapse.
 implemented = ["crates/cs-client/src/net/mapping.rs::received", "crates/cs-client/src/session/m10.rs::validate_message", "crates/cs-proto/protocol/messages.toml", "crates/cs-proto/protocol/codegen.rs", "crates/cs-proto/build.rs", "crates/cs-proto/src/constraints.rs::check_entity_spawn", "crates/cs-client/src/hud/plates.rs::npc_type", "crates/cs-client/src/hud/plates.rs::effective_npc_type", "crates/cs-world/src/entities/mod.rs::set_npc_type", "crates/cs-client/src/world/entities.rs::resolve", "crates/cs-client/src/net/mapping.rs::spawn", "crates/cs-client/src/world/entities.rs::apply"]
-tested = ["cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1749_entity_spawn_npc_type_is_trailing_and_npc_or_monster_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1753_self_stats_attack_reach_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1780_self_stats_attack_centre_limit_is_bounded_and_trailing", "cs-server/tests/unit_items/inventory.rs::q_1753_self_stats_attack_reach_on_entry_and_after_each_change", "cs-server/tests/unit_world/skills/statuses.rs::q_1753_a_status_that_changes_attack_reach_sends_it", "cs-server::world::stats::tests::q_1753_q_1762_wire_attack_reach_clamps_to_the_wire_range", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1828_npc_quest_list_extra_is_trailing_after_more", "cs-proto/tests/m10_messages.rs::q_1938_npc_quest_list_portrait_follows_extra", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection", "cs-proto/tests/m5_messages.rs::q_1718_event_effect_wire_shape_states_seed_and_bounds", "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states", "cs-client::hud::plates::type_tests::q_1749_plates_prefer_the_assigned_npc_type_until_a_spawn_without_it", "cs-client::front::pick::audit_tests::q_1749_interaction_prefers_the_assigned_npc_type", "cs-client::world::entities::npc_type_tests::q_1749_spawn_traits_prefer_the_assigned_npc_type", "cs-client::net::mapping::tests::q_1749_maps_the_wire_npc_type_with_and_without_it", "cs-client::net::mapping::tests::inp_064_q_1780_self_stats_maps_the_attack_centre_limit", "cs-client::net::mapping::tests::q_2492_every_wire_code_arrives_as_the_client_code_of_its_name", "cs-client::hud::plates::type_tests::q_1749_a_typed_spawn_sets_the_plate_type_and_a_spawn_without_it_resets_it", "cs-client/tests/net_session/reference.rs::ref_020a_typed_npc_hooks_reach_the_character_client_npc_type", "cs-proto/tests/m10_messages.rs::q_2070_npc_dialog_pages_are_trailing_after_fallback_title", "cs-proto/tests/m11_messages.rs::q_2432_ranking_page_own_place_carries_its_change", "cs-proto/tests/m11_messages.rs::q_2425_clan_member_last_online_note_and_note_set_wire_shape", "cs-proto/tests/m11_messages.rs::q_2447_alliance_list_officers_notice_and_notice_set_wire_shape", "cs-server/tests/unit_server/world_sessions.rs::msg_001_a_second_inventory_request_within_five_seconds_is_ignored", "cs-server/tests/unit_server/zone_live.rs::msg_001_q_1473_an_entering_player_is_spawned_with_arrival_enter"]
+tested = ["cs-proto/tests/skill_messages.rs::sks_038_q_2650_projectile_hit_and_skill_effect_carry_the_projectile", "cs-client::net::mapping::tests::q_2650_maps_the_projectile_of_skill_effect_with_and_without_it", "cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1749_entity_spawn_npc_type_is_trailing_and_npc_or_monster_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1753_self_stats_attack_reach_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1780_self_stats_attack_centre_limit_is_bounded_and_trailing", "cs-server/tests/unit_items/inventory.rs::q_1753_self_stats_attack_reach_on_entry_and_after_each_change", "cs-server/tests/unit_world/skills/statuses.rs::q_1753_a_status_that_changes_attack_reach_sends_it", "cs-server::world::stats::tests::q_1753_q_1762_wire_attack_reach_clamps_to_the_wire_range", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1828_npc_quest_list_extra_is_trailing_after_more", "cs-proto/tests/m10_messages.rs::q_1938_npc_quest_list_portrait_follows_extra", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection", "cs-proto/tests/m5_messages.rs::q_1718_event_effect_wire_shape_states_seed_and_bounds", "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states", "cs-client::hud::plates::type_tests::q_1749_plates_prefer_the_assigned_npc_type_until_a_spawn_without_it", "cs-client::front::pick::audit_tests::q_1749_interaction_prefers_the_assigned_npc_type", "cs-client::world::entities::npc_type_tests::q_1749_spawn_traits_prefer_the_assigned_npc_type", "cs-client::net::mapping::tests::q_1749_maps_the_wire_npc_type_with_and_without_it", "cs-client::net::mapping::tests::inp_064_q_1780_self_stats_maps_the_attack_centre_limit", "cs-client::net::mapping::tests::q_2492_every_wire_code_arrives_as_the_client_code_of_its_name", "cs-client::hud::plates::type_tests::q_1749_a_typed_spawn_sets_the_plate_type_and_a_spawn_without_it_resets_it", "cs-client/tests/net_session/reference.rs::ref_020a_typed_npc_hooks_reach_the_character_client_npc_type", "cs-proto/tests/m10_messages.rs::q_2070_npc_dialog_pages_are_trailing_after_fallback_title", "cs-proto/tests/m11_messages.rs::q_2432_ranking_page_own_place_carries_its_change", "cs-proto/tests/m11_messages.rs::q_2425_clan_member_last_online_note_and_note_set_wire_shape", "cs-proto/tests/m11_messages.rs::q_2447_alliance_list_officers_notice_and_notice_set_wire_shape", "cs-server/tests/unit_server/world_sessions.rs::msg_001_a_second_inventory_request_within_five_seconds_is_ignored", "cs-server/tests/unit_server/zone_live.rs::msg_001_q_1473_an_entering_player_is_spawned_with_arrival_enter"]
 
 [id."MSG-002"]
 file = "32-messages.md"
@@ -22783,13 +22849,28 @@ implemented = ["crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates
 tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_05_interruptions_and_fire_recheck", "cs-server::t_sks_03_order_aim_affects_and_dead_item_costs", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_035_036_interruptions_and_fire_recheck", "cs-server/tests/unit_world/skills/casting.rs::sks_031_032_040_check_order_aim_affects_codes_and_dead_item_costs", "cs-server/tests/unit_world/skills/casting.rs::sks_036_an_hp_cost_is_taken_and_shown_and_a_zero_item_count_takes_nothing", "cs-server/tests/unit_world/skills/npc.rs::sks_080_081_082_083_085_npc_casters_specials_and_healers_replay_from_the_seed", "cs-server/tests/unit_world/skills/checks.rs::sks_036_q_2162_at_fire_a_target_that_no_longer_qualifies_gives_the_caster", "cs-server/tests/unit_world/skills/casting.rs::sks_036_q_2184_the_cost_vitals_update_follows_skill_fire", "cs-server/tests/unit_world/skills/casting.rs::sks_036_an_instant_cast_failing_at_fire_sends_no_interruption", "cs-server/tests/unit_world/skills/casting.rs::sks_036_a_zero_item_count_fires_while_an_item_transfer_is_pending", "cs-server/tests/unit_items/familiars/casts.rs::sks_036_088_a_familiar_cast_with_a_zero_item_count_writes_no_item_change", "cs-server/tests/unit_world/skills/casting.rs::sks_036_q_2436_a_weapon_changed_during_the_cast_ends_it_only_with_weapon_at_fire", "cs-profile/tests/skill_server.rs::q_2436_weapon_at_fire_and_auto_attack_target_lost", "cs-server/tests/unit_world/skills/casting.rs::sks_036_q_2453_a_reach_range_at_fire_is_the_reach_when_the_cast_began_without_weapon_at_fire", "cs-server/tests/unit_world/skills/casting.rs::sks_031_q_2453_a_reach_range_out_of_reach_at_the_start_is_refused_without_weapon_at_fire", "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2453_an_automatic_shot_fires_with_the_reach_of_its_start_without_weapon_at_fire", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/timing.rs::sks_036_038_wld_080_late_damage_bow_weapon_change_and_instant_shot", "cs-server/tests/unit_world/skills/landing.rs::sks_036_q_2465_an_at_landing_cost_is_taken_with_the_landing", "cs-profile/tests/skill_server.rs::q_2465_skill_cost_at_landing_is_an_optional_bool_defaulting_to_false", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_036_q_2534_targets_are_judged_where_they_stand_at_the_fire"]
 
 [id."SKS-037"]
+# Q-2650: a straight shot's strikes are gathered over its projectiles (`Flights::end_projectile`) and judged after the
+# last one ends; a projectile that hit nothing resolves no strike.
 # Q-2534: the cooldown and the global cooldown count from the fire's own moment, an instant's included: the first
 # boundary at or after it + their time (`start_cooldown`'s offset, `ticks_from`).
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/casting.rs::start_cast_cooldown", "crates/cs-server/src/zone/skills/casting.rs::reset_missed_cooldown", "crates/cs-server/src/zone/skills/persistence.rs::start_global", "crates/cs-server/src/zone/skills/persistence.rs::full_cooldowns", "crates/cs-server/src/zone/skills/persistence.rs::start_cooldown", "crates/cs-server/src/zone/skills/mod.rs::ticks_from"]
+implemented = ["crates/cs-server/src/zone/skills/casting.rs::start_cast_cooldown", "crates/cs-server/src/zone/skills/casting.rs::reset_missed_cooldown", "crates/cs-server/src/zone/skills/persistence.rs::start_global", "crates/cs-server/src/zone/skills/persistence.rs::full_cooldowns", "crates/cs-server/src/zone/skills/persistence.rs::start_cooldown", "crates/cs-server/src/zone/skills/mod.rs::ticks_from", "crates/cs-server/src/zone/skills/flight.rs::end_straight"]
 tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_miss_resets_only_the_owning_timer", "cs-server::t_sks_11_enter_restores_status_cooldown_and_point_snapshots_over_tls", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_037_052_a_missed_strike_frees_only_the_owning_cooldown", "cs-server/tests/unit_world/skills/checks.rs::sks_037_the_cooldown_tolerance_lets_a_cast_through_just_before_the_end", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_037_q_2534_cooldowns_count_from_the_fire_moment", "cs-server::sks_034_q_2534_timers_count_from_the_fire_moment"]
 
 [id."SKS-038"]
+# Q-2650 (T-SKS-17): with `skills.straight_shots` a player's cast at a target whose skill has motion `point` flies as
+# its `projectile_count` projectiles (as many as the caster's 16 pending landings leave), each along its own line from
+# the caster's position at fire through the target's, turned by its fan angle, and each a flight of its own with the
+# cast's landing (`Flight.straight`, keyed by cast and index). A report names its projectile: one naming an enemy that
+# is alive, within `ground_hit_radius` + its radius of that line and the skill's reach + the same from the fire lands
+# the projectile on it (the early test taking the flight time to it); one with no target ends it `blocked` with no
+# entries; without one, `skills.straight_wait` after the landing, the server lands it on the target when that is on
+# the line, else nothing is hit. Each projectile's `SkillEffect` carries its index; costs, cooldown and pause are the
+# cast's, once; SKS-037's miss reset looks at all projectiles after the last. Homing, NPC, familiar and ground casts
+# keep the rules above.
+# Q-2661: only a cast at a target the caster may attack (`affects` enemies) whose skill draws a `projectile_effect` is
+# a straight shot; a cast at a friend, or of a skill that draws nothing (no report comes), lands once at its computed
+# time as before.
 # Q-2534: a timed cast fired between ticks lands counted from that moment, as an instant does.
 # Q-2464: with `skills.ground_flight_hits = first` a ground cast's report naming an enemy (alive, `enemies`) within
 # `ground_hit_radius` + its WLD-080 radius of the line from the fire's origin to the aim point lands it at once on that one
@@ -22799,8 +22880,8 @@ tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-s
 # landing is the first tick at or after that moment + the flight time, never shorter, and `SkillFire.landing` is the
 # time from that moment. A fire in a tick (a timed cast, an NPC's or an automatic cast) counts from the boundary.
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "crates/cs-server/src/zone/skills/flight.rs::new", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::landing_seconds", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/skills/flight.rs::landing_tick", "crates/cs-server/src/zone/skills/flight.rs::projectile_hit", "crates/cs-server/src/zone/skills/flight.rs::ground_first_hit", "crates/cs-server/src/zone/skills/flight.rs::projectile_hit", "crates/cs-server/src/zone/skills/effects.rs::effect_targets"]
-tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/timing.rs::sks_036_038_wld_080_late_damage_bow_weapon_change_and_instant_shot", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_a_ground_cast_that_meets_an_enemy_lands_on_it_alone", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_with_aim_a_ground_cast_ignores_a_report_naming_an_enemy", "cs-server::sks_038_q_2464_the_distance_off_a_ground_line_is_to_its_nearest_point", "cs-server::sks_038_a_flight_lands_its_distance_over_its_speed_after_the_fire_within_60_s", "cs-server::sks_038_q_2464_a_hit_report_from_another_player_is_ignored", "cs-server::sks_038_a_report_naming_the_target_lands_a_targeted_flight_early", "cs-server::sks_038_q_2464_a_report_naming_an_enemy_off_the_line_is_ignored_when_due", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks"]
+implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "crates/cs-server/src/zone/skills/flight.rs::new", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::landing_seconds", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/skills/flight.rs::landing_tick", "crates/cs-server/src/zone/skills/flight.rs::projectile_hit", "crates/cs-server/src/zone/skills/flight.rs::ground_first_hit", "crates/cs-server/src/zone/skills/flight.rs::projectile_hit", "crates/cs-server/src/zone/skills/effects.rs::effect_targets", "crates/cs-server/src/zone/skills/flight.rs::straight_projectiles", "crates/cs-server/src/zone/skills/flight.rs::straight_hit", "crates/cs-server/src/zone/skills/flight.rs::decide_straight", "crates/cs-server/src/zone/skills/flight.rs::straight_meets", "crates/cs-server/src/zone/skills/flight.rs::on_straight_line", "crates/cs-server/src/zone/skills/flight.rs::straight_missed", "crates/cs-server/src/zone/skills/settings.rs::straight_shots", "crates/cs-profile/src/engine/skill_server.rs"]
+tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire", "cs-server/tests/unit_world/skills/timing.rs::sks_030_036_038_late_damage_area_spell_timeline", "cs-server/tests/unit_world/skills/timing.rs::sks_036_038_wld_080_late_damage_bow_weapon_change_and_instant_shot", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_a_ground_cast_that_meets_an_enemy_lands_on_it_alone", "cs-server/tests/unit_world/skills/landing.rs::sks_038_q_2464_with_aim_a_ground_cast_ignores_a_report_naming_an_enemy", "cs-server::sks_038_q_2464_the_distance_off_a_ground_line_is_to_its_nearest_point", "cs-server::sks_038_a_flight_lands_its_distance_over_its_speed_after_the_fire_within_60_s", "cs-server::sks_038_q_2464_a_hit_report_from_another_player_is_ignored", "cs-server::sks_038_a_report_naming_the_target_lands_a_targeted_flight_early", "cs-server::sks_038_q_2464_a_report_naming_an_enemy_off_the_line_is_ignored_when_due", "cs-server/tests/unit_world/skills/fire_due.rs::sks_034_038_q_2534_a_landing_counts_from_a_fire_between_ticks", "cs-server/tests/unit_world/skills/straight.rs::t_sks_17_a_straight_shot_misses_a_target_that_stepped_aside", "cs-server/tests/unit_world/skills/straight.rs::t_sks_17_a_straight_shot_lands_on_another_enemy_in_its_line", "cs-server/tests/unit_world/skills/straight.rs::t_sks_17_a_homing_shot_follows_a_moving_target", "cs-server/tests/unit_world/skills/straight.rs::t_sks_17_each_arrow_of_a_fan_lands_on_its_own", "cs-server/tests/unit_world/skills/straight.rs::t_sks_17_without_straight_shots_a_shot_follows_and_lands_once", "cs-server/tests/unit_world/skills/straight.rs::sks_038_q_2661_a_shot_at_a_friend_lands_once_at_its_time", "cs-server/tests/unit_world/skills/straight.rs::sks_038_q_2661_a_skill_drawing_no_projectile_lands_at_its_time", "cs-server::zone::skills::flight::tests::sks_038_q_2650_a_straight_line_is_a_turned_ray_from_the_fire", "cs-server::zone::skills::flight::tests::sks_038_q_2650_projectiles_are_pending_one_by_one", "cs-profile/tests/skill_server.rs::q_2650_straight_shots_and_straight_wait"]
 
 [id."SKS-039"]
 # Q-2640: a shot that falls due while the last one is still casting (no `busy_through_action`, the interval shorter
@@ -25455,12 +25536,17 @@ implemented = [
     "crates/cs-server/src/zone/inventory/windows.rs::routing_template", # Q-1749: talk, menu and shop routing
     "crates/cs-server/src/zone/rules.rs::npc_view", # Q-1749: rules see the effective type
     "crates/cs-server/src/zone/inventory/windows.rs::replay_feature", # Q-1819: a replay placement's feature while no template has the type
+    "crates/cs-server/src/data/mod.rs::spawns_in", # ROM-002: `room` rows only in their room, never in the ordinary zone
+    "crates/cs-server/src/event_rooms/mod.rs::warn_unused_room_spawns", # spec 731a9aa: room spawns no event names warn at start
 ]
 tested = [
     "cs-formats::t_svd_03_reads_every_spawn_field_and_trigger",
     "cs-formats::t_zon_12_and_t_svd_03_reject_ranges_and_inconsistent_fields",
     "cs-formats::zone_server::tests::q1749_spawn_type_overrides_the_template_type_and_defaults_to_none",
     "cs-formats::zone_server::tests::q2014_spawn_id_index_is_an_optional_u32", # Q-2014
+    "cs-formats::zone_server::tests::svd_010_rom_042_spawn_room_defaults_to_zero_and_stops_at_250",
+    "cs-server::event_rooms::tests::svd_010_room_spawns_no_event_names_are_reported_per_zone",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_01_two_rooms_and_room_0_share_nothing",
     "cs-server::data::tables::tests::q_1749_type_template_is_the_lowest_id_template_of_the_type",
     "cs-server::zone::npc::search::tests::q_1749_an_assigned_type_differing_from_the_template_is_kept_and_spawned",
     "cs-server/tests/unit_world/npc.rs::q_1749_an_assigned_npc_type_reaches_spawns_and_routes_interact",
@@ -25538,6 +25624,246 @@ tested = ["cs-profile/tests/npc_tables.rs::four_builtin_tables_compile_from_both
 file = "4G-server-data.md"
 implemented = ["crates/cs-profile/src/engine/npcs.rs::register_tables", "crates/cs-server/src/data/validate.rs::check_rows"]
 tested = ["cs-profile/tests/npc_tables.rs::four_builtin_tables_compile_from_both_source_forms", "cs-profile/tests/npc_tables.rs::invalid_sources_identify_file_row_and_column", "cs-server::t_svd_02_rejects_levels_outside_the_narrow_key_range"]
+
+[file."4H-event-rooms-server.md"]
+side = "server"
+
+[id."ROM-001"]
+file = "4H-event-rooms-server.md"
+# A room is a zone task keyed (zone, room), internal to the server; messages carry the zone's own ID. Sessions are
+# resident in a key: routing to a player's zone, the zone-limited channels (shout) and trades compare keys; membership
+# channels reach across. Each room has its own seed and follows room 0's time and weather (Q-2651).
+implemented = [
+    "crates/cs-server/src/zone/key.rs::ZoneKey",
+    "crates/cs-server/src/zone/mod.rs::ZoneParts",
+    "crates/cs-server/src/zone/mod.rs::target_key",
+    "crates/cs-server/src/zone/simulation.rs::zone_at",
+    "crates/cs-server/src/zone/simulation.rs::resident_key",
+    "crates/cs-server/src/net/mod.rs::running_zones",
+    "crates/cs-server/src/chat/mod.rs",
+    "crates/cs-server/src/zone/inventory/trade/remote.rs::ask",
+]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::t_rom_01_two_rooms_and_room_0_share_nothing",
+    "cs-server::zone::key::tests::rom_043_a_key_prints_as_zone_or_zone_slash_room",
+]
+
+[id."ROM-002"]
+file = "4H-event-rooms-server.md"
+implemented = [
+    "crates/cs-server/src/data/mod.rs::spawns_in",
+    "crates/cs-server/src/data/mod.rs::room_numbers",
+    "crates/cs-server/src/zone/npc/mod.rs::spawn_initial_npcs",
+    "crates/cs-server/src/zone/npc/mod.rs::spawn_file_npcs",
+]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::t_rom_01_two_rooms_and_room_0_share_nothing",
+    "cs-formats::zone_server::tests::svd_010_rom_042_spawn_room_defaults_to_zero_and_stops_at_250",
+]
+
+[id."ROM-003"]
+file = "4H-event-rooms-server.md"
+# Lowest free number, room_events.max per hosted world, starts paced by room_events.open_per_second on the war clock;
+# a room's zone, script host and spawns are built on its own task and it takes players once ready; an empty room
+# closes after room_events.empty_seconds (part 1: whenever it is empty; part 2 limits that to play).
+implemented = [
+    "crates/cs-server/src/event_rooms/mod.rs::Registry",
+    "crates/cs-server/src/event_rooms/mod.rs::pump",
+    "crates/cs-server/src/event_rooms/mod.rs::close",
+    "crates/cs-server/src/zone/mod.rs::start_room",
+    "crates/cs-server/src/zone/mod.rs::observe_exit",
+    "crates/cs-profile/src/engine/server.rs::ROOM_EVENTS_MAX",
+]
+tested = [
+    "cs-server::event_rooms::tests::rom_003_rooms_take_the_lowest_free_number_up_to_the_world_maximum",
+    "cs-server::event_rooms::tests::rom_003_opening_spends_at_most_open_per_second",
+    "cs-server::event_rooms::tests::rom_003_a_room_closed_before_its_turn_never_starts",
+    "cs-server::event_rooms::tests::rom_003_an_empty_room_closes_after_empty_seconds",
+    "cs-server/tests/unit_server/rooms.rs::rom_003_an_empty_room_closes_and_rom_006_an_unknown_zone_opens_none",
+    "cs-profile/tests/server_profile.rs::t_rom_003_room_event_keys_defaults_file_and_bounds",
+]
+
+[id."ROM-004"]
+file = "4H-event-rooms-server.md"
+# The only_rooms zones come from part 2's events; a test hook sets them here. cs-pack's refusal of an event zone that
+# a [[war]] names needs room_event data (part 2).
+implemented = [
+    "crates/cs-server/src/zone/event_rooms.rs::room_zero_closed",
+    "crates/cs-server/src/zone/live.rs::place_checked",
+    "crates/cs-server/src/zone/warp.rs::fire_warp",
+    "crates/cs-server/src/zone/helper.rs::town_plan",
+    "crates/cs-server/src/zone/respawn.rs::respawn",
+    "crates/cs-server/src/zone/objects.rs::save_bind",
+]
+tested = ["cs-server/tests/unit_server/rooms.rs::rom_004_room_0_of_an_event_zone_refuses_ordinary_entry_and_rooms_refuse_binding"]
+
+[id."ROM-004A"]
+file = "4H-event-rooms-server.md"
+implemented = [
+    "crates/cs-server/src/zone/mod.rs::TransferMovement",
+    "crates/cs-server/src/event_rooms/gm.rs::follow",
+    "crates/cs-server/src/zone/event_rooms.rs::settle_room_seat",
+]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::t_rom_01_two_rooms_and_room_0_share_nothing",
+    "cs-server/tests/unit_server/rooms.rs::rom_041_gm_room_commands_goto_summon_and_rom_043_status",
+]
+
+[id."ROM-005"]
+file = "4H-event-rooms-server.md"
+# Storage: room_returns (migration 024); while a row exists saves leave the stored location alone; a server start
+# deletes the world's rows.
+implemented = [
+    "crates/cs-storage/src/migrations/024_room_returns.sql",
+    "crates/cs-storage/src/sqlite/war.rs::write_room_return",
+    "crates/cs-storage/src/sqlite.rs::write_character_state",
+    "crates/cs-server/src/zone/event_rooms.rs::queue_room_entry",
+    "crates/cs-server/src/world/session.rs::rejoin_room",
+    "crates/cs-server/src/event_rooms/seats.rs::Seat",
+]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::t_rom_03_a_room_player_returns_to_where_it_stood",
+    "cs-storage::sqlite::character_tests::rom_005_room_returns_keep_the_saved_location",
+]
+
+[id."ROM-006"]
+file = "4H-event-rooms-server.md"
+# Partial: a room whose zone stops frees its number; its players get RoomEventState { none, failed } and are
+# disconnected (they load at their return places); the move without the dead zone is not built.
+status = "todo"
+implemented = ["crates/cs-server/src/event_rooms/mod.rs::exited", "crates/cs-server/src/zone/simulation.rs::room_exited"]
+tested = ["cs-server/tests/unit_server/rooms.rs::rom_006_a_room_whose_zone_stops_sends_its_player_back"]
+
+[id."ROM-010"]
+file = "4H-event-rooms-server.md"
+# `[[room_event]]` with Q-2653's keys, read with ROM-010's defaults; `only_rooms` and SVD-010's warning come from it.
+implemented = [
+    "crates/cs-profile/src/engine/room_events.rs::room_event",
+    "crates/cs-server/src/event_rooms/events.rs::load",
+    "crates/cs-server/src/event_rooms/events.rs::only_rooms_zones",
+]
+tested = [
+    "cs-profile/tests/server_profile.rs::rom_010_room_events_and_schedule_load_and_refuse_bad_rows",
+    "cs-server::event_rooms::events::tests::rom_010_events_load_with_their_defaults",
+]
+
+[id."ROM-011"]
+file = "4H-event-rooms-server.md"
+# The schedule (realm time, starts inside the window open with the time left), GM `room start`, the rule `open_room_event`.
+implemented = ["crates/cs-server/src/event_rooms/signup.rs::open", "crates/cs-server/src/event_rooms/signup.rs::tick", "crates/cs-server/src/event_rooms/events.rs::load_schedule", "crates/cs-profile/src/rules/c6.rs"]
+tested = [
+    "cs-server::event_rooms::events::tests::rom_011_schedule_starts_follow_weekdays_and_the_realm_offset",
+    "cs-server/tests/unit_server/rooms.rs::rom_011_a_server_started_inside_a_scheduled_sign_up_opens_it",
+    "cs-server/tests/unit_server/rooms.rs::rom_012_joining_refuses_in_order_and_counts",
+]
+[id."ROM-012"]
+file = "4H-event-rooms-server.md"
+# RoomEventJoin, the NPC menu action `room_event` and the script verb `room_event_join` (field `room_event`: an `event`
+# field names a script event) all join the same way.
+implemented = ["crates/cs-server/src/event_rooms/signup.rs::join", "crates/cs-server/src/event_rooms/signup.rs::check", "crates/cs-server/src/war/arenas/matches.rs::in_duel_or_arena", "crates/cs-server/src/zone/inventory/windows.rs::choose_npc_menu", "crates/cs-server/src/zone/events/actions.rs", "crates/cs-formats/src/events/operations.rs"]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::rom_012_joining_refuses_in_order_and_counts",
+    "cs-server/tests/unit_server/rooms.rs::rom_012_a_join_without_a_sign_up_is_not_open_and_a_leave_nothing",
+    "cs-server/tests/unit_server/rooms.rs::rom_012_q_2653_squad_parties_party_only_and_min_points",
+    "cs-server/tests/unit_server/rooms.rs::rom_012_the_menu_action_and_the_script_verb_join",
+]
+[id."ROM-013"]
+file = "4H-event-rooms-server.md"
+implemented = ["crates/cs-server/src/event_rooms/signup.rs::form", "crates/cs-server/src/event_rooms/forming.rs::teams", "crates/cs-server/src/event_rooms/forming.rs::squads"]
+tested = [
+    "cs-server::event_rooms::forming::tests::t_rom_02_teams_form_by_the_k_formula",
+    "cs-server::event_rooms::forming::tests::rom_013_teams_follow_sign_up_order_free_rooms_and_solo",
+    "cs-server::event_rooms::forming::tests::rom_013_squads_keep_parties_and_fill_from_singles",
+    "cs-server/tests/unit_server/rooms.rs::rom_013_forming_moves_the_teams_in",
+]
+[id."ROM-015"]
+file = "4H-event-rooms-server.md"
+implemented = ["crates/cs-server/src/world/party/mod.rs::form_room_parties", "crates/cs-server/src/world/party/mod.rs::left_room", "crates/cs-server/src/world/party/invites.rs::invite"]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::rom_013_forming_moves_the_teams_in",
+    "cs-server/tests/unit_server/rooms.rs::rom_015_an_invitation_within_a_room_team_is_accepted_at_once",
+]
+[id."ROM-020"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-021"]
+file = "4H-event-rooms-server.md"
+# Sign-up part done: the count to those signed up at most once a second; the room players' states are part 2c.
+status = "todo"
+implemented = ["crates/cs-server/src/event_rooms/signup.rs::tick"]
+tested = ["cs-server/tests/unit_server/rooms.rs::rom_021_the_signed_up_hear_the_count_at_most_once_a_second"]
+[id."ROM-022"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-023"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-024"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-025"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-030"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-031"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-032"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-040"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-042"]
+file = "4H-event-rooms-server.md"
+# Part 2 (events).
+status = "todo"
+
+[id."ROM-014"]
+file = "4H-event-rooms-server.md"
+# Q-2669: the return-place write is queued; the move follows its acknowledgement.
+implemented = ["crates/cs-server/src/event_rooms/signup.rs::fill_ready_rooms", "crates/cs-server/src/zone/event_rooms.rs::queue_room_entry", "crates/cs-server/src/zone/event_rooms.rs::complete_room_entries", "crates/cs-server/src/zone/event_rooms.rs::room_arrival"]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::rom_013_forming_moves_the_teams_in",
+    "cs-server/tests/unit_server/rooms.rs::rom_005_q_2669_a_queued_return_write_never_holds_the_zone",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_03_a_room_player_returns_to_where_it_stood",
+]
+[id."ROM-041"]
+file = "4H-event-rooms-server.md"
+implemented = ["crates/cs-server/src/gm/line.rs::room", "crates/cs-server/src/event_rooms/gm.rs"]
+tested = [
+    "cs-server::gm::line::tests::rom_041_room_list_enter_and_end_parse_at_their_levels",
+    "cs-server/tests/unit_server/rooms.rs::rom_041_gm_room_commands_goto_summon_and_rom_043_status",
+    "cs-server/tests/unit_server/rooms.rs::rom_013_forming_moves_the_teams_in",
+]
+[id."ROM-043"]
+file = "4H-event-rooms-server.md"
+implemented = ["crates/cs-server/src/ops/status.rs::ZoneReport", "crates/cs-server/src/zone/simulation.rs::log_tick"]
+tested = [
+    "cs-server::ops::status::tests::status_line_prints_every_number_and_dashes_for_unmeasured_ones",
+    "cs-server/tests/unit_server/rooms.rs::rom_041_gm_room_commands_goto_summon_and_rom_043_status",
+    "cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget",
+]
 
 [file."60-testing.md"]
 side = "client"
@@ -25727,8 +26053,8 @@ file = "60-testing.md"
 # select_or_create and, where the nation has a select scene, its start_region; create needs name, create and one
 # race and one class button. Login needs account and password only (world_list dropped).
 # Q-2413: with iwn.shop.basket the shop's list holds the basket's controls (layouts.rs basket tests).
-implemented = ["crates/cs-profile/src/engine/ui_bindings/mod.rs::expand_for_class", "crates/cs-profile/src/engine/ui_bindings/mod.rs::expand", "crates/cs-profile/src/engine/ui_bindings/mod.rs::depends_on_class", "crates/cs-profile/src/engine/ui_bindings/hud.rs::expand_for_nation", "crates/cs-server/src/content/playability/hud.rs::check_windows", "crates/cs-server/src/content.rs::release_tables", "crates/cs-server/src/content.rs::check_content_with_war", "crates/cs-server/src/content/playability/hud.rs::classes_by_nation", "crates/cs-server/src/content/playability/clips.rs::check", "crates/cs-server/src/content/playability/links.rs::check", "crates/cs-server/src/content/playability/way_in.rs::check_way_in", "crates/cs-server/src/content/playability/way_in.rs::outcome", "crates/cs-server/src/content/playability/hud.rs::nation_layouts", "crates/cs-server/src/content/playability/way_in.rs::needs", "crates/cs-server/src/content/playability/way_in.rs::older_select", "crates/cs-server/src/content/playability/way_in.rs::any_of"]
-tested = ["cs-server/tests/acceptance.rs::t_srv_01_check_content_passes_valid_and_reports_all_problems", "cs-server/tests/playability/hud.rs::t_tst_041_hud_required_optional_and_mapped_bindings_follow_their_marks", "cs-server/tests/playability/hud.rs::t_tst_041_hud_complete_window_has_no_problem_and_paths_compose_with_ids", "cs-server/tests/playability/hud.rs::t_tst_041_hud_runs_end_at_the_first_absent_index", "cs-server/tests/playability/hud.rs::t_tst_041_hud_setting_gated_bindings_are_checked_only_when_selected", "cs-server/tests/playability/hud.rs::t_tst_041_hud_player_dependent_bindings_are_checked_per_nation_and_class", "cs-server/tests/playability/hud.rs::t_tst_041_hud_client_role_layouts_and_tables_are_checked", "cs-server/tests/playability/hud.rs::t_tst_041_hud_per_nation_ids_are_checked_against_each_nations_layout", "cs-server/tests/playability/hud.rs::t_tst_041_hud_class_dependence_comes_from_the_binding_list", "cs-server/tests/playability/mod.rs::t_tst_041_hud_missing_control_is_an_error", "cs-server/tests/playability/mod.rs::t_tst_041_complete_synthetic_release_passes", "cs-profile::engine::ui_bindings::tests::skill_tabs_are_required_for_the_playing_class_and_slot_count_is_required", "cs-client/tests/hud_core.rs::hud_002_resolves_controls_for_the_playing_nation", "cs-profile::engine::ui_bindings::tests::vitals_bars_skip_effect_only_layers", "cs-profile::engine::ui_bindings::tests::loot_allows_layouts_without_close_take_all_or_money_text", "cs-profile::engine::ui_bindings::tests::npc_menus_bind_fallback_captions_and_close_buttons_when_present", "cs-profile::engine::ui_bindings::tests::count_dialog_binds_controls_at_the_root_without_a_wrapper", "cs-server/tests/playability/hud.rs::t_tst_041_hud_class_windows_are_checked_only_for_the_nations_classes", "cs-server/tests/playability/mod.rs::t_tst_041_null_look_template_spawned_only_linked_passes", "cs-server/tests/playability/mod.rs::t_tst_041_null_look_template_with_an_unlinked_spawn_fails", "cs-server/tests/playability/mod.rs::t_tst_041_looked_template_missing_clips_still_fails_when_linked", "cs-server/tests/playability/mod.rs::t_tst_041_dangling_zone_object_link_fails", "cs-server/tests/playability/mod.rs::t_tst_041_zone_object_link_naming_a_placed_object_passes", "cs-server::content::playability::way_in::tests::q2194_tst_041_a_complete_front_end_has_no_way_in_error", "cs-server::content::playability::way_in::tests::q2194_tst_041_a_select_layout_without_start_names_its_nation", "cs-server::content::playability::way_in::tests::q2194_conv_062_a_way_in_role_turned_off_is_still_an_error", "cs-server::content::playability::way_in::tests::gst_104a_select_or_create_needs_no_start", "cs-server::content::playability::way_in::tests::q2194_tst_041_login_roles_missing_windows_and_no_front_end", "cs-server/tests/playability/hud.rs::t_tst_041_q2194_a_nation_without_a_select_start_fails_check_content", "cs-server::content::playability::way_in::tests::q2196_tst_041_an_older_front_end_without_select_scenes_passes", "cs-server::content::playability::way_in::tests::q2195_tst_041_an_older_select_without_select_or_create_fails", "cs-server::content::playability::way_in::tests::q2196_tst_041_an_older_select_scene_without_start_region_fails", "cs-server::content::playability::way_in::tests::q2195_tst_041_a_current_create_missing_its_groups_fails_with_select_or_create", "cs-server/tests/playability/rules/nation_checks.rs::tst_041_the_damage_probe_takes_only_creatable_nations", "cs-server/tests/unit_server/content/load_checks.rs::tst_041_a_broken_client_table_is_reported_once", "cs-profile::engine::items_ui::layouts::tests::iwn_063a_q2413_shop_binds_the_basket_cells_and_mode_controls", "cs-profile::engine::items_ui::layouts::tests::iwn_063a_q2413_a_missing_commit_is_a_missing_required_control", "cs-profile::engine::items_ui::layouts::tests::iwn_063a_q2413_a_missing_clear_is_no_problem"]
+implemented = ["crates/cs-profile/src/engine/ui_bindings/mod.rs::expand_for_class", "crates/cs-profile/src/engine/ui_bindings/mod.rs::expand", "crates/cs-profile/src/engine/ui_bindings/mod.rs::depends_on_class", "crates/cs-profile/src/engine/ui_bindings/hud.rs::expand_for_nation", "crates/cs-server/src/content/playability/hud.rs::check_windows", "crates/cs-server/src/content.rs::release_tables", "crates/cs-server/src/content.rs::check_content_with_war", "crates/cs-server/src/content/playability/hud.rs::classes_by_nation", "crates/cs-server/src/content/playability/clips.rs::check", "crates/cs-server/src/content/playability/links.rs::check", "crates/cs-server/src/content/playability/way_in.rs::check_way_in", "crates/cs-server/src/content/playability/way_in.rs::outcome", "crates/cs-server/src/content/playability/hud.rs::nation_layouts", "crates/cs-server/src/content/playability/way_in.rs::needs", "crates/cs-server/src/content/playability/way_in.rs::older_select", "crates/cs-server/src/content/playability/way_in.rs::any_of", "crates/cs-server/src/content/playability/damageability.rs::check"]
+tested = ["cs-server/tests/acceptance.rs::t_srv_01_check_content_passes_valid_and_reports_all_problems", "cs-server/tests/playability/hud.rs::t_tst_041_hud_required_optional_and_mapped_bindings_follow_their_marks", "cs-server/tests/playability/hud.rs::t_tst_041_hud_complete_window_has_no_problem_and_paths_compose_with_ids", "cs-server/tests/playability/hud.rs::t_tst_041_hud_runs_end_at_the_first_absent_index", "cs-server/tests/playability/hud.rs::t_tst_041_hud_setting_gated_bindings_are_checked_only_when_selected", "cs-server/tests/playability/hud.rs::t_tst_041_hud_player_dependent_bindings_are_checked_per_nation_and_class", "cs-server/tests/playability/hud.rs::t_tst_041_hud_client_role_layouts_and_tables_are_checked", "cs-server/tests/playability/hud.rs::t_tst_041_hud_per_nation_ids_are_checked_against_each_nations_layout", "cs-server/tests/playability/hud.rs::t_tst_041_hud_class_dependence_comes_from_the_binding_list", "cs-server/tests/playability/mod.rs::t_tst_041_hud_missing_control_is_an_error", "cs-server/tests/playability/mod.rs::t_tst_041_complete_synthetic_release_passes", "cs-profile::engine::ui_bindings::tests::skill_tabs_are_required_for_the_playing_class_and_slot_count_is_required", "cs-client/tests/hud_core.rs::hud_002_resolves_controls_for_the_playing_nation", "cs-profile::engine::ui_bindings::tests::vitals_bars_skip_effect_only_layers", "cs-profile::engine::ui_bindings::tests::loot_allows_layouts_without_close_take_all_or_money_text", "cs-profile::engine::ui_bindings::tests::npc_menus_bind_fallback_captions_and_close_buttons_when_present", "cs-profile::engine::ui_bindings::tests::count_dialog_binds_controls_at_the_root_without_a_wrapper", "cs-server/tests/playability/hud.rs::t_tst_041_hud_class_windows_are_checked_only_for_the_nations_classes", "cs-server/tests/playability/mod.rs::t_tst_041_null_look_template_spawned_only_linked_passes", "cs-server/tests/playability/mod.rs::t_tst_041_null_look_template_with_an_unlinked_spawn_fails", "cs-server/tests/playability/mod.rs::t_tst_041_looked_template_missing_clips_still_fails_when_linked", "cs-server/tests/playability/mod.rs::t_tst_041_dangling_zone_object_link_fails", "cs-server/tests/playability/mod.rs::t_tst_041_zone_object_link_naming_a_placed_object_passes", "cs-server::content::playability::way_in::tests::q2194_tst_041_a_complete_front_end_has_no_way_in_error", "cs-server::content::playability::way_in::tests::q2194_tst_041_a_select_layout_without_start_names_its_nation", "cs-server::content::playability::way_in::tests::q2194_conv_062_a_way_in_role_turned_off_is_still_an_error", "cs-server::content::playability::way_in::tests::gst_104a_select_or_create_needs_no_start", "cs-server::content::playability::way_in::tests::q2194_tst_041_login_roles_missing_windows_and_no_front_end", "cs-server/tests/playability/hud.rs::t_tst_041_q2194_a_nation_without_a_select_start_fails_check_content", "cs-server::content::playability::way_in::tests::q2196_tst_041_an_older_front_end_without_select_scenes_passes", "cs-server::content::playability::way_in::tests::q2195_tst_041_an_older_select_without_select_or_create_fails", "cs-server::content::playability::way_in::tests::q2196_tst_041_an_older_select_scene_without_start_region_fails", "cs-server::content::playability::way_in::tests::q2195_tst_041_a_current_create_missing_its_groups_fails_with_select_or_create", "cs-server/tests/playability/rules/nation_checks.rs::tst_041_the_damage_probe_takes_only_creatable_nations", "cs-server/tests/unit_server/content/load_checks.rs::tst_041_a_broken_client_table_is_reported_once", "cs-profile::engine::items_ui::layouts::tests::iwn_063a_q2413_shop_binds_the_basket_cells_and_mode_controls", "cs-profile::engine::items_ui::layouts::tests::iwn_063a_q2413_a_missing_commit_is_a_missing_required_control", "cs-profile::engine::items_ui::layouts::tests::iwn_063a_q2413_a_missing_clear_is_no_problem", "cs-server/tests/playability/rules.rs::t_tst_041_q_2652_damage_skip_zones_leaves_their_monsters_out", "cs-profile/tests/server_profile.rs::t_tst_041_damage_skip_zones_default_list_and_bounds"]
 
 [id."TST-042"]
 file = "60-testing.md"

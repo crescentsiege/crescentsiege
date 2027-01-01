@@ -386,6 +386,32 @@ fn t_tst_044_damage_level_max_override_moves_error_boundary() {
     assert_only_problem(report, "hit for 0 (damage or immunity) (monster level 11)");
 }
 
+/// TST-041 (Q-2652): the monsters of a zone in `check.damage_skip_zones` are left out of the damageability check, so a
+/// strike that never does damage there is no error; the same monster elsewhere still is (above).
+#[test]
+fn t_tst_041_q_2652_damage_skip_zones_leaves_their_monsters_out() {
+    let report = probe_fixture(
+        true,
+        "'normal'",
+        "0",
+        SPEED,
+        "self",
+        ProbeOptions {
+            damage_level_max: "damage_skip_zones = [1]",
+            ..ProbeOptions::default()
+        },
+    );
+    assert!(
+        !report
+            .problems
+            .iter()
+            .any(|problem| problem.message.starts_with("TST-041 damageability:")),
+        "{:?}",
+        report.problems
+    );
+    assert!(damage_warnings(&report).next().is_none(), "{:?}", report.warnings);
+}
+
 #[test]
 fn t_tst_044_level_points_all_go_on_the_first_favoured_stat() {
     let damage = "if attacker.stats.strength == 11 and attacker.stats.focus == 29 then hp else 0";

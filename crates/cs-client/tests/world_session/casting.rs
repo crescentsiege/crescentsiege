@@ -1006,6 +1006,7 @@ fn t_fxr_11_homing_and_landing_use_the_profile_joints() {
                         caster: Some(OWN),
                         point: None,
                         blocked: false,
+                        projectile: None,
                         entries: vec![SkillHit {
                             target: OTHER,
                             result: SkillHitResult::Hit,
@@ -1045,7 +1046,7 @@ fn t_fxr_11_homing_and_landing_use_the_profile_joints() {
             .find_map(|visual| match visual {
                 CastVisual::Fire(fire) => {
                     assert_eq!((fire.release, fire.release_joint), (Some(22), 4));
-                    fire.projectiles().next().map(|(request, _)| request)
+                    fire.projectiles().next().map(|(_, request, _)| request)
                 }
                 _ => None,
             })
@@ -1632,6 +1633,7 @@ fn t_skc_06_prepare_hit_event_background_and_message_only_actors() {
                         caster: Some(OWN),
                         point: None,
                         blocked: false,
+                        projectile: None,
                         entries: vec![SkillHit {
                             target: OTHER,
                             result: SkillHitResult::Hit,
@@ -2196,7 +2198,7 @@ fn t_skc_06_render_requests_fan_and_report_the_first_hit_only() {
             }),
         }],
     });
-    for (request, tuning) in fire.projectiles() {
+    for (_, request, tuning) in fire.projectiles() {
         runtime
             .start_tuned_bundle(bundle.clone(), request, &targets, &camera, motion, tuning)
             .unwrap();
@@ -2245,9 +2247,310 @@ fn t_skc_06_render_requests_fan_and_report_the_first_hit_only() {
         .collect();
     assert!(
         matches!(reports.as_slice(), [entry] if entry.message == ClientMessage::ProjectileHit {
-            cast: 91, target: Some(OTHER), point: hits[0].point.to_array()
+            cast: 91, target: Some(OTHER), point: hits[0].point.to_array(), projectile: hits[0].projectile
         })
     );
+}
+
+/// SKC-053, FXR-095 (Q-2650): with `skills.straight_shots` a three-arrow shot of motion `point` flies on past its
+/// landing, and each arrow reports its own hit with its index: up close all three meet the monster, and the client
+/// sends three `ProjectileHit`s, `projectile` 0, 1 and 2, each once. Without the switch the same fan reports once.
+#[test]
+fn skc_053_q_2650_straight_shots_report_each_arrow_with_its_index() {
+    use cs_formats::{
+        effect::{Effect, EffectPart, GroundPart, PartCommon, PartKind},
+        mesh::{BlendFactor, Bounds},
+    };
+    use cs_world::effects::{
+        EffectDetail, FlatGround,
+        hit::{EffectEntity, EffectWorld, EntityKind, ProjectileSettings},
+        instance::EffectRuntime,
+        motion::MotionSettings,
+        part::EffectFrame,
+    };
+    use std::sync::Arc;
+
+    struct Targets([EffectEntity; 2]);
+    impl EffectWorld for Targets {
+        fn entity(&self, id: u32) -> Option<EffectEntity> {
+            self.0.iter().copied().find(|entity| entity.id == id)
+        }
+        fn local_player(&self) -> Option<EffectEntity> {
+            self.entity(OWN)
+        }
+        fn characters(&self) -> &[EffectEntity] {
+            &self.0
+        }
+        fn hostile(&self, shooter: u32, target: u32) -> bool {
+            shooter == OWN && target == OTHER
+        }
+    }
+    let entity = |id, kind, z| EffectEntity {
+        id,
+        kind,
+        position: Vec3::Z * z,
+        heading: 0.0,
+        scale: Vec3::ONE,
+        radius: 1.5,
+        height: 2.0,
+        bounds: Bounds {
+            min: [-1.5, 0.0, -1.0],
+            max: [1.5, 2.0, 1.0],
+        },
+    };
+    let targets = Targets([
+        entity(OWN, EntityKind::Player, 0.0),
+        entity(OTHER, EntityKind::Monster, 5.0),
+    ]);
+    let bundle = Arc::new(Effect {
+        life: 10.0,
+        speed: 1.0,
+        shake_delay: 0.0,
+        forward: 1,
+        flags: 1,
+        parts: vec![EffectPart {
+            common: PartCommon {
+                state: 0,
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::Zero,
+                start_time: 0.0,
+                life: 10.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                hide_time: 0.0,
+                show_time: 0.0,
+                offset: [0.0; 3],
+                velocity: [0.0; 3],
+                acceleration: [0.0; 3],
+                spin: [0.0; 3],
+                frame_rate: 0.0,
+                frame_flags: 0,
+                frames: vec![None],
+            },
+            kind: PartKind::Ground(GroundPart {
+                size: [1.0, 1.0],
+                grow: [0.0; 2],
+                lift: 0.0,
+                flags: 0,
+            }),
+        }],
+    });
+    let camera = Camera::default().effect_camera();
+    let motion = MotionSettings::default();
+    let frame = EffectFrame {
+        camera: &camera,
+        ground: &FlatGround {
+            height: 0.0,
+            lift: 0.0,
+        },
+        detail: EffectDetail::Full,
+    };
+    for (settings, straight) in [
+        ("predict=false\nstraight_shots=true", true),
+        ("predict=false", false),
+    ] {
+        let script = world().on_send(request(1, 1, Some(OTHER)), [(0, fire(OWN, 91, 1, Some(1), 1.0))]);
+        let (mut front, mut clock, log) = movement_session_from(script, &source(settings), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1)
+                            .with("projectile_effect", 4u32)
+                            .with("projectile_count", 3u8)
+                            .with("projectile_spread", 0.2),
+                    ],
+                ),
+            );
+        });
+        step_player(&mut front, &mut clock);
+        front.request_cast(1, Some(OTHER));
+        step_player(&mut front, &mut clock);
+        step_player(&mut front, &mut clock);
+        let visuals = front.take_skill_visuals();
+        let fire = visuals
+            .iter()
+            .find_map(|visual| match visual {
+                CastVisual::Fire(fire) => Some(fire),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fire.straight, straight);
+        let mut runtime = EffectRuntime::new(1);
+        let mut indices = Vec::new();
+        for (index, request, tuning) in fire.projectiles() {
+            assert_eq!(tuning.fly_on, straight);
+            indices.push(index);
+            runtime
+                .start_tuned_bundle(bundle.clone(), request, &targets, &camera, motion, tuning)
+                .unwrap();
+        }
+        assert_eq!(indices, [0, 1, 2]);
+        let mut hits = Vec::new();
+        for _ in 0..20 {
+            runtime.update_effects(
+                0.05,
+                frame,
+                &targets,
+                motion,
+                ProjectileSettings::default(),
+                |hit| hits.push(hit),
+            );
+        }
+        for hit in &hits {
+            assert_eq!(hit.target, Some(OTHER));
+            for _ in 0..2 {
+                front.skill_projectile_hit(*hit);
+            }
+        }
+        let mut reports: Vec<_> = log
+            .messages()
+            .into_iter()
+            .filter_map(|entry| match entry.message {
+                ClientMessage::ProjectileHit {
+                    cast,
+                    target,
+                    projectile,
+                    ..
+                } => Some((cast, target, projectile)),
+                _ => None,
+            })
+            .collect();
+        reports.sort_unstable();
+        // The middle arrow flies straight at the monster and meets it first.
+        let expected = if straight {
+            vec![(91, Some(OTHER), 0), (91, Some(OTHER), 1), (91, Some(OTHER), 2)]
+        } else {
+            vec![(91, Some(OTHER), hits[0].projectile)]
+        };
+        assert_eq!(reports, expected, "straight {straight}: {hits:?}");
+    }
+}
+
+/// SKC-053 (Q-2661): under `skills.straight_shots` only a shot at a target the caster may attack, of a skill that
+/// draws a `projectile_effect`, flies straight: the own shot at the monster does; one of the same skill at the own
+/// player (no one the caster may attack) and one of a skill that draws no projectile do not, and land as before.
+#[test]
+fn skc_053_q_2661_a_shot_at_a_friend_or_drawing_nothing_is_not_straight() {
+    let shot = |cast, skill, target| ServerMessage::SkillFire {
+        caster: OWN,
+        cast,
+        skill,
+        target: Some(target),
+        point: None,
+        item: None,
+        landing: 1.0,
+        seq: None,
+        cooldown: None,
+    };
+    let script = world()
+        .at(2, shot(71, 1, OTHER))
+        .at(4, shot(72, 1, OWN))
+        .at(6, shot(73, 2, OTHER));
+    let (mut front, mut clock, _log) =
+        movement_session_from(script, &source("predict=false\nstraight_shots=true"), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1).with("projectile_effect", 4u32).with("flight_speed", 4.0),
+                        row(2).with("flight_speed", 4.0),
+                    ],
+                ),
+            );
+        });
+    let mut fires = Vec::new();
+    for _ in 0..10 {
+        step_player(&mut front, &mut clock);
+        fires.extend(
+            front
+                .take_skill_visuals()
+                .into_iter()
+                .filter_map(|visual| match visual {
+                    CastVisual::Fire(fire) => Some((fire.token, fire.straight)),
+                    _ => None,
+                }),
+        );
+    }
+    let straight: Vec<_> = fires.iter().map(|(_, straight)| *straight).collect();
+    assert_eq!(straight, [true, false, false], "{fires:?}");
+}
+
+/// SKC-054 (Q-2650): under `skills.straight_shots` each `SkillEffect` with `projectile` stops that projectile only
+/// and is a landing of its own: the arrow that missed (blocked, no entries) stops and shows nothing, and each arrow
+/// that hit plays the skill's `target_effect`, the second one too, not as an over-time tick. A `SkillEffect` without
+/// `projectile` after the landing stays a tick.
+#[test]
+fn skc_054_q_2650_a_straight_shots_effect_stops_its_arrow_and_lands_on_its_own() {
+    let hit = |hp_pct| SkillHit {
+        target: OTHER,
+        result: SkillHitResult::Hit,
+        hp: -5,
+        mp: 0,
+        hp_pct,
+    };
+    let effect = |projectile, entries: Vec<SkillHit>| ServerMessage::SkillEffect {
+        cast: 91,
+        skill: 1,
+        caster: Some(OWN),
+        point: None,
+        blocked: entries.is_empty(),
+        projectile,
+        entries,
+    };
+    let script = world().on_send(
+        request(1, 1, Some(OTHER)),
+        [
+            (0, fire(OWN, 91, 1, Some(1), 1.0)),
+            (2, effect(Some(1), vec![])),
+            (4, effect(Some(0), vec![hit(80)])),
+            (6, effect(Some(2), vec![hit(60)])),
+            (8, effect(None, vec![hit(50)])),
+        ],
+    );
+    let (mut front, mut clock, _log) =
+        movement_session_from(script, &source("predict=false\nstraight_shots=true"), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1)
+                            .with("projectile_effect", 4u32)
+                            .with("projectile_count", 3u8)
+                            .with("projectile_spread", 0.2)
+                            .with("target_effect", 5u32),
+                    ],
+                ),
+            );
+        });
+    step_player(&mut front, &mut clock);
+    front.request_cast(1, Some(OTHER));
+    let mut steps = Vec::new();
+    for _ in 0..14 {
+        step_player(&mut front, &mut clock);
+        let visuals = front.take_skill_visuals();
+        let stops: Vec<_> = visuals
+            .iter()
+            .filter_map(|visual| match visual {
+                CastVisual::StopProjectile { projectile, .. } => Some(format!("stop {projectile}")),
+                CastVisual::Stop {
+                    flight_only: true, ..
+                } => Some("stop all".to_owned()),
+                CastVisual::Land { effect, .. } => Some(format!("land {effect}")),
+                _ => None,
+            })
+            .collect();
+        steps.extend(stops);
+    }
+    assert_eq!(
+        steps,
+        ["stop 1", "stop 0", "land 5", "stop 2", "land 5"],
+        "the tick after the arrows plays nothing"
+    );
+    assert_eq!(store(&front).get(OTHER).unwrap().hp_pct, 50);
 }
 
 #[test]
@@ -2307,6 +2610,7 @@ fn t_skc_054_melee_skill_miss_strikes_once_at_the_casters_hit_event() {
                     caster: Some(OWN),
                     point: None,
                     blocked: false,
+                    projectile: None,
                     entries: vec![SkillHit {
                         target: OTHER,
                         result: SkillHitResult::Miss,
@@ -2648,6 +2952,7 @@ fn skc_052_q_2367_a_back_key_a_frame_after_the_fire_cancels_nothing() {
         caster: Some(OWN),
         point: None,
         blocked: false,
+        projectile: None,
         entries: vec![SkillHit {
             target: OTHER,
             result: SkillHitResult::Hit,
@@ -2885,6 +3190,7 @@ fn self_buff_session(busy: bool) -> (FrontRuntime, FrameLoop, Recording) {
         caster: Some(OWN),
         point: None,
         blocked: false,
+        projectile: None,
         entries: vec![],
     };
     let faster = ServerMessage::SelfStats {
@@ -3317,6 +3623,7 @@ fn melee_chain_session() -> (FrontRuntime, FrameLoop, Recording) {
         caster: Some(OWN),
         point: None,
         blocked: false,
+        projectile: None,
         entries: vec![SkillHit {
             target: OTHER,
             result: SkillHitResult::Hit,
@@ -8086,6 +8393,7 @@ fn skc_057_r_on_cuts_an_instant_skills_action_and_the_swing_starts_on_that_frame
             caster: Some(OWN),
             point: None,
             blocked: false,
+            projectile: None,
             entries: vec![SkillHit {
                 target: OTHER,
                 result: SkillHitResult::Hit,

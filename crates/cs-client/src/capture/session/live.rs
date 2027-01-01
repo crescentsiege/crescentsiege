@@ -151,6 +151,9 @@ pub(super) struct Live<'a> {
     held_frames: u64,
     /// The fixed step of the front's clock, in seconds (the f32 step `FrameClock` uses).
     frame_step: f64,
+    /// `--world-rate` (Q-2673): the client steps per recorded frame, 1 without the option; all but the last run before
+    /// the recorded frame's inputs and server events.
+    substeps: u32,
 }
 
 impl<'a> Live<'a> {
@@ -162,7 +165,28 @@ impl<'a> Live<'a> {
         gpu: &GpuDevice,
         record: bool,
     ) -> Result<Self> {
-        let mut live = Self::open_runtime(Some(recording), source, target, font_root, gpu, record)?;
+        Self::open_at(recording, source, target, font_root, gpu, record, None)
+    }
+
+    /// As [`Self::open`], with the world run at least `world_rate` steps a second (`--world-rate`, Q-2673): each
+    /// recorded frame of 1 ÷ `rate` seconds is split into [`world_substeps`] equal client steps.
+    pub fn open_at(
+        recording: &Recording,
+        source: Arc<Content>,
+        target: Target<'a>,
+        font_root: &Path,
+        gpu: &GpuDevice,
+        record: bool,
+        world_rate: Option<f64>,
+    ) -> Result<Self> {
+        let mut live = Self::open_runtime(
+            Some(recording),
+            source,
+            target,
+            font_root,
+            gpu,
+            (record, world_rate),
+        )?;
         live.login(recording, target.endpoint().password.as_deref())?;
         Ok(live)
     }
@@ -174,7 +198,7 @@ impl<'a> Live<'a> {
             Target::External(endpoint),
             Path::new(""),
             gpu,
-            false,
+            (false, None),
         )
     }
 
@@ -184,7 +208,7 @@ impl<'a> Live<'a> {
         target: Target<'a>,
         font_root: &Path,
         gpu: &GpuDevice,
-        record: bool,
+        (record, world_rate): (bool, Option<f64>),
     ) -> Result<Self> {
         let server = target.endpoint();
         let profile = source.profile()?;
@@ -297,7 +321,15 @@ impl<'a> Live<'a> {
             renderer.scene.settle_loads_by_step()?;
         }
         let rate = recording.map_or(super::smoke::RATE, |recording| recording.manifest.session.rate);
-        let step_text = (1.0 / rate).to_string();
+        let substeps = world_substeps(rate, world_rate)?;
+        if substeps > 1 {
+            notes.push(format!(
+                "world rate (--world-rate, Q-2673): {substeps} client steps per recorded frame of 1/{rate} s, {} steps \
+                 a second; inputs, server events, checkpoints and grabs stay on the recorded frames",
+                rate * f64::from(substeps)
+            ));
+        }
+        let step_text = (1.0 / (rate * f64::from(substeps))).to_string();
         let frame_step = f64::from(step_text.parse::<f32>()?);
         let step = step_text.parse()?;
         let clock = FrameLoop::new(FrameClock::new(Duration::from_millis(100), Some(step)), true);
@@ -350,6 +382,7 @@ impl<'a> Live<'a> {
             frames: 0,
             held_frames: 0,
             frame_step,
+            substeps,
         })
     }
 
@@ -1963,6 +1996,12 @@ impl<'a> Live<'a> {
         let run_time = super::smoke::warnings::RunTime::start();
         for tick in 0..=u64::from(cs_engine::capture::model::MAX_TICKS) {
             let next_frame = Instant::now() + frame_duration;
+            // `--world-rate` (Q-2673): the client steps between the last recorded frame and this one, with no input.
+            for t in substep_times(tick, self.rate, self.substeps) {
+                self.link.borrow_mut().time(t);
+                self.step()?;
+                while self.front.poll_world().is_some() {}
+            }
             let t = tick as f64 / self.rate;
             run_time.at(t);
             self.link.borrow_mut().time(t);
@@ -2922,6 +2961,31 @@ fn hold_while_entering(
 /// The recorded time up to which the run must go for `checkpoint`. REF-030 (Q-1847): a still is the frame at its row's
 /// `t`, its `settle` adding no delay; a motion sequence runs on from there for `settle` seconds, and one more drawn
 /// frame where the capture drew slower than the session's `rate` (REF-014's `within`).
+/// `--world-rate` (Q-2673): the client steps per recorded frame at `rate` frames a second, the fewest that make at
+/// least `world_rate` steps a second; 1 without it. A step shorter than 1 ms (ENG-024) is refused.
+pub(super) fn world_substeps(rate: f64, world_rate: Option<f64>) -> std::result::Result<u32, String> {
+    let Some(world_rate) = world_rate else {
+        return Ok(1);
+    };
+    let substeps = (world_rate / rate - 1e-9).ceil().max(1.0);
+    if !substeps.is_finite() || rate * substeps > super::MAX_WORLD_RATE {
+        return Err(format!(
+            "--world-rate {world_rate}: {substeps} steps per recorded frame at rate {rate} make steps shorter than 1 ms"
+        ));
+    }
+    Ok(substeps as u32)
+}
+
+/// `--world-rate` (Q-2673): the times on the replay's clock of the client steps that run, with no input, before
+/// recorded frame `tick` at `rate`: `substeps` − 1 of them, evenly after the previous recorded frame. None before the
+/// first.
+fn substep_times(tick: u64, rate: f64, substeps: u32) -> impl Iterator<Item = f64> {
+    let previous = tick.checked_sub(1);
+    (1..substeps)
+        .filter(move |_| previous.is_some())
+        .map(move |step| (previous.unwrap_or_default() as f64 + f64::from(step) / f64::from(substeps)) / rate)
+}
+
 fn checkpoint_end(checkpoint: &model::Checkpoint, rate: f64) -> f64 {
     match checkpoint.kind {
         model::Kind::Still => checkpoint.t,
@@ -3454,6 +3518,36 @@ fn closes_on_entry(item: EntryItem, first_session: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FXR-094 (Q-2673), `--world-rate`: a capture at 10 frames a second replayed at 30 or more steps a second runs
+    /// three client steps per recorded frame, two of them before the recorded frame at a third of its interval each;
+    /// without the option, or at the capture's own rate or below, one; steps under 1 ms are refused.
+    #[test]
+    fn q_2673_world_rate_splits_each_recorded_frame_into_equal_steps() {
+        assert_eq!(world_substeps(10.0, None), Ok(1));
+        assert_eq!(world_substeps(10.0, Some(5.0)), Ok(1));
+        assert_eq!(world_substeps(10.0, Some(10.0)), Ok(1));
+        assert_eq!(world_substeps(10.0, Some(30.0)), Ok(3));
+        assert_eq!(world_substeps(10.0, Some(31.0)), Ok(4));
+        assert_eq!(world_substeps(30.0, Some(60.0)), Ok(2));
+        assert_eq!(world_substeps(10.0, Some(1000.0)), Ok(100));
+        assert!(
+            world_substeps(30.0, Some(1000.0)).is_err(),
+            "34 steps of 1/30 s are under 1 ms"
+        );
+
+        assert_eq!(
+            substep_times(0, 10.0, 3).count(),
+            0,
+            "nothing before the first recorded frame"
+        );
+        assert_eq!(substep_times(5, 10.0, 1).count(), 0);
+        let times: Vec<f64> = substep_times(5, 10.0, 3).collect();
+        assert_eq!(times.len(), 2);
+        for (time, expected) in times.iter().zip([0.4 + 0.1 / 3.0, 0.4 + 0.2 / 3.0]) {
+            assert!((time - expected).abs() < 1e-12, "{times:?}");
+        }
+    }
 
     /// TST-050 (`--frames`): the dump takes the first frame at or after each of its times, every 0.5 s here to the
     /// end and 0.1 s after the step at 1.0 s, each frame once, named by its `t` to 3 decimals.

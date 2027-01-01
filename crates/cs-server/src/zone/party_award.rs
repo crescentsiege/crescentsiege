@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use cs_proto::{EntityId, Role, ServerMessage, SystemMessage, SystemMessageStyle};
 use cs_script::Value;
-use cs_storage::{CharId, StatValue as StoredStat, ZoneId};
+use cs_storage::{CharId, StatValue as StoredStat};
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -68,7 +68,7 @@ impl Zone {
             state_bits: player.spawn.state,
             gains,
         };
-        let mut elsewhere = BTreeMap::<ZoneId, Vec<CharId>>::new();
+        let mut elsewhere = BTreeMap::<super::ZoneKey, Vec<CharId>>::new();
         for member in &party.members {
             let id = CharId(member.id);
             if id == subject || !member.online || self.resident_in_zone(id).is_some() {
@@ -77,7 +77,7 @@ impl Zone {
             if let Some(zone) = self
                 .simulation
                 .session_by_character(self.world, id)
-                .and_then(|session| session.resident_zone())
+                .and_then(|session| session.resident_key())
             {
                 elsewhere.entry(zone).or_default().push(id);
             }
@@ -88,15 +88,15 @@ impl Zone {
         }
         let simulation = self.simulation.clone();
         let world = self.world;
-        let here = self.map.server.id;
+        let here = self.key();
         tokio::spawn(async move {
             let mut bits = BTreeMap::new();
             for (zone, ids) in elsewhere {
-                if let Some(handle) = simulation.zone(world, zone) {
+                if let Some(handle) = simulation.zone_at(world, zone) {
                     bits.extend(handle.party_state_bits(ids).await.unwrap_or_default());
                 }
             }
-            let Some(handle) = simulation.zone(world, here) else {
+            let Some(handle) = simulation.zone_at(world, here) else {
                 return;
             };
             if let Err(error) = handle.party_level_award(call, bits).await {
@@ -192,9 +192,9 @@ impl Zone {
                 hold(&mut live.party_awards, member, awards);
             });
         match held {
-            Ok(Some(zone)) if zone == self.map.server.id => self.apply_party_awards(member),
+            Ok(Some(zone)) if zone == self.key() => self.apply_party_awards(member),
             Ok(Some(zone)) => {
-                if let Some(handle) = self.simulation.zone(self.world, zone) {
+                if let Some(handle) = self.simulation.zone_at(self.world, zone) {
                     handle.held_awards(member);
                 }
             }

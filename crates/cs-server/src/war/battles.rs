@@ -661,6 +661,7 @@ impl Battles<'_> {
             };
             if matches!(pending.progress, ReturnProgress::Pending) {
                 let origin = Placement {
+                    room: None,
                     zone: record.origin_zone,
                     position: record.position,
                     heading: record.heading,
@@ -924,6 +925,7 @@ pub(super) fn battle_position(map: &ZoneMap, code: u16) -> Option<Placement> {
         ],
     };
     Some(Placement {
+        room: None,
         zone: map.server.id,
         position: map.arrival([x, map.server.data.start.position[1], z], 0.0)?,
         heading: 0.0,
@@ -937,6 +939,7 @@ pub(super) fn start_points(map: &ZoneMap) -> Option<[Placement; 2]> {
     let data = &map.server.data;
     let point = |position: [f32; 3], heading: f32| {
         Some(Placement {
+            room: None,
             zone: map.server.id,
             position: map.arrival(position, heading)?,
             heading,

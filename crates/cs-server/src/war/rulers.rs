@@ -412,7 +412,7 @@ impl Wars {
         }
         for player in simulation.world_sessions(world) {
             if (previous == Some(player.char_id) || next.is_some_and(|row| row.id == player.char_id))
-                && let Some(zone) = player.resident_zone().and_then(|id| simulation.zone(world, id))
+                && let Some(zone) = player.resident_key().and_then(|id| simulation.zone_at(world, id))
             {
                 zone.refresh_ruler_standing(player.char_id);
             }

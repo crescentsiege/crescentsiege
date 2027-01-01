@@ -40,11 +40,14 @@ impl Destination {
     }
 }
 
-/// Create one tag per cast and clone it into all of that cast's projectiles.
-/// Only the first hit of a tagged cast emits a report (FXR-095).
+/// Create one tag per cast and clone it into all of that cast's projectiles ([`Self::projectile`] gives each its
+/// index). Only the first hit of a tagged cast emits a report (FXR-095), with the index of the projectile that hit.
+/// Under `skills.straight_shots` each projectile takes a tag of its own ([`Self::own_report`]) and reports its own
+/// first hit (SKC-053, Q-2650).
 #[derive(Debug, Clone)]
 pub struct CastTag {
     cast: u32,
+    projectile: u8,
     reported: Arc<AtomicBool>,
 }
 
@@ -52,6 +55,7 @@ impl CastTag {
     pub fn new(cast: u32) -> Self {
         Self {
             cast,
+            projectile: 0,
             reported: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -60,11 +64,34 @@ impl CastTag {
         self.cast
     }
 
+    /// The projectile's index in its cast, 0 first.
+    pub fn index(&self) -> u8 {
+        self.projectile
+    }
+
+    /// Projectile `index` of the same cast, sharing the cast's one report (FXR-095).
+    pub fn projectile(&self, index: u8) -> Self {
+        Self {
+            projectile: index,
+            ..self.clone()
+        }
+    }
+
+    /// SKC-053 (Q-2650): projectile `index` of the same cast with a report of its own, for a straight shot.
+    pub fn own_report(&self, index: u8) -> Self {
+        Self {
+            cast: self.cast,
+            projectile: index,
+            reported: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     fn report(&self, target: Option<u32>, point: Vec3) -> Option<ProjectileHit> {
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(ProjectileHit {
             cast: self.cast,
             target,
             point,
+            projectile: self.projectile,
         })
     }
 }
@@ -137,6 +164,8 @@ pub struct ProjectileHit {
     pub cast: u32,
     pub target: Option<u32>,
     pub point: Vec3,
+    /// The index in its cast of the projectile that hit, 0 first (SKS-038, Q-2650).
+    pub projectile: u8,
 }
 
 /// Positional effect-sound request (AUD-040). The audio layer applies its camera-distance test.
@@ -180,6 +209,9 @@ pub struct RequestTuning {
     pub landing: Option<f32>,
     pub predicted_speed: Option<f32>,
     pub collide: Option<bool>,
+    /// SKC-053 (Q-2650): a straight shot under `skills.straight_shots` keeps the direction it started with past its
+    /// landing time, at the same speed, until it meets something or is stopped; it does not end at the landing.
+    pub fly_on: bool,
 }
 
 #[derive(Debug)]
@@ -518,9 +550,14 @@ fn step_request(
     let speed = instance.asset().speed;
     let state = instance.request_mut()?;
     let landing = state.tuning.landing.filter(|&time| time > 0.0);
-    let dt = landing.map_or(dt, |time| dt.min((time - state.age).max(0.0)));
+    // SKC-053 (Q-2650): a shot that flies on is neither held nor stopped at its landing time.
+    let fly_on = state.tuning.fly_on;
+    let dt = match landing {
+        Some(time) if !fly_on => dt.min((time - state.age).max(0.0)),
+        _ => dt,
+    };
     state.age += dt;
-    let landed = landing.is_some_and(|time| state.age >= time);
+    let landed = !fly_on && landing.is_some_and(|time| state.age >= time);
     let speed = if matches!(state.request.motion, Motion::Arc { .. }) {
         speed
     } else {
@@ -1041,7 +1078,8 @@ pub(super) mod tests {
             [ProjectileHit {
                 cast: 42,
                 target: Some(2),
-                point
+                point,
+                projectile: 0,
             }]
         );
         for instance in runtime.requests() {
@@ -1067,6 +1105,122 @@ pub(super) mod tests {
             runtime.request_mut(handle.serial()).unwrap().life(),
             InstanceLife::Dying
         );
+    }
+
+    /// SKC-053, FXR-095 (Q-2650): projectiles of one cast that share its tag report only the cast's first hit, with the
+    /// index of the projectile that hit; under `skills.straight_shots` each projectile's own tag reports its own first
+    /// hit with its index.
+    #[test]
+    fn skc_053_q_2650_straight_shots_report_each_projectile_with_its_index() {
+        let camera = camera();
+        let world = World {
+            entities: vec![character(1, Vec3::ZERO), character(2, Vec3::Z)],
+            local: Some(1),
+        };
+        let asset = Arc::new(bundle());
+        let settings = MotionSettings::default();
+        let cast = CastTag::new(42);
+        let run = |tags: [CastTag; 3]| {
+            let mut runtime = EffectRuntime::new(4);
+            for tag in tags {
+                let request = EffectRequest {
+                    tag: Some(tag),
+                    ..request(Motion::Straight)
+                };
+                runtime
+                    .start_bundle(asset.clone(), request, &world, &camera, settings)
+                    .unwrap();
+            }
+            let mut reports = Vec::new();
+            runtime.update_effects(
+                0.5,
+                frame(&camera),
+                &world,
+                settings,
+                ProjectileSettings::default(),
+                |event| reports.push(event),
+            );
+            reports
+                .into_iter()
+                .map(|hit| (hit.cast, hit.target, hit.projectile))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run([cast.own_report(0), cast.own_report(1), cast.own_report(2)]),
+            [(42, Some(2), 0), (42, Some(2), 1), (42, Some(2), 2)]
+        );
+        assert_eq!(
+            run([cast.projectile(2), cast.projectile(0), cast.projectile(1)]),
+            [(42, Some(2), 2)]
+        );
+        assert_eq!(cast.own_report(5).index(), 5);
+        assert_eq!(cast.own_report(5).cast(), 42);
+    }
+
+    /// SKC-053 (Q-2650): a straight shot that flies on keeps its start direction past its landing time and the place
+    /// where its target stood (the target has stepped aside), and hits an enemy farther on the line; one that does not
+    /// fly on stops at its landing time and reports nothing.
+    #[test]
+    fn skc_053_q_2650_a_straight_shot_flies_on_past_its_landing_to_what_it_meets() {
+        let camera = camera();
+        let asset = Arc::new(bundle());
+        let settings = MotionSettings::default();
+        let run = |fly_on: bool| {
+            let mut world = World {
+                entities: vec![
+                    character(1, Vec3::ZERO),
+                    character(2, Vec3::Z * 10.0),
+                    character(3, Vec3::Z * 14.0),
+                ],
+                local: Some(1),
+            };
+            let mut runtime = EffectRuntime::new(4);
+            let request = EffectRequest {
+                tag: Some(CastTag::new(7).own_report(1)),
+                ..request(Motion::Straight)
+            };
+            let tuning = RequestTuning {
+                landing: Some(1.0),
+                collide: Some(true),
+                fly_on,
+                ..Default::default()
+            };
+            let handle = runtime
+                .start_tuned_bundle(asset.clone(), request, &world, &camera, settings, tuning)
+                .unwrap();
+            // The target steps 10 m aside before the shot moves.
+            world.entities[1].position = Vec3::X * 10.0;
+            let mut reports = Vec::new();
+            for _ in 0..6 {
+                runtime.update_effects(
+                    0.25,
+                    frame(&camera),
+                    &world,
+                    settings,
+                    ProjectileSettings::default(),
+                    |event| reports.push(event),
+                );
+            }
+            let instance = runtime.request_mut(handle.serial()).unwrap();
+            (reports, instance.life(), instance.placement.position)
+        };
+        let (reports, life, position) = run(true);
+        let point = Vec3::new(0.0, 1.0, 13.5);
+        assert_eq!(
+            reports,
+            [ProjectileHit {
+                cast: 7,
+                target: Some(3),
+                point,
+                projectile: 1,
+            }]
+        );
+        assert_eq!(life, InstanceLife::Dying);
+        close(position, point);
+        let (reports, life, position) = run(false);
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(life, InstanceLife::Dying);
+        close(position, Vec3::new(0.0, 1.0, 10.0));
     }
 
     #[test]

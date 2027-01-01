@@ -288,7 +288,7 @@ impl Wars {
             let host = ctx
                 .simulation
                 .session_by_character(ctx.world, id)
-                .and_then(|session| ctx.simulation.zone(ctx.world, session.resident_zone()?));
+                .and_then(|session| ctx.simulation.zone_at(ctx.world, session.resident_key()?));
             if let Some(host) = host
                 && host.place(id, row.zone, row.position, row.heading).await.is_ok()
             {
@@ -304,6 +304,7 @@ impl Wars {
         let state = self.worlds.get(&world)?.state();
         let row = state.detentions.get(&id)?;
         Some(Placement {
+            room: None,
             zone: row.zone,
             position: row.position,
             heading: row.heading,

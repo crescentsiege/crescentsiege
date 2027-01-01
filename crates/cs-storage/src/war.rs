@@ -17,6 +17,25 @@ pub struct BattleReturn {
     pub heading: f32,
 }
 
+/// A character moved into an event room and the place it returns to (ROM-005). While it is stored, character
+/// saves leave the stored location alone: it stays the return place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomReturn {
+    pub character: CharId,
+    /// The event's run (0 without one).
+    pub run: u64,
+    /// The event (0 without one).
+    pub event: u16,
+    /// The zone of the room.
+    pub room_zone: ZoneId,
+    /// The room, 1 to 250.
+    pub room: u16,
+    /// The return place.
+    pub zone: ZoneId,
+    pub position: [f32; 3],
+    pub heading: f32,
+}
+
 /// Character columns reserved for national standing (WAR-130).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WarStanding {

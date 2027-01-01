@@ -146,7 +146,7 @@ impl Zone {
                         .is_some_and(|map| map.contains(destination.position))
                     || !self
                         .simulation
-                        .zone(self.world, destination.zone)
+                        .zone_at(self.world, self.target_key(&destination))
                         .is_some_and(|zone| zone.available())
                 {
                     return Err(ZoneError::Placement);

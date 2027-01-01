@@ -217,6 +217,20 @@ impl WorldEntities {
         .with_relations(&self.clan_relations)
     }
 
+    /// Whether `caster` may attack `target` by the zone's hostility, as the stances judge it (SKS-038, Q-2661: only
+    /// such a cast's shot flies straight).
+    pub(crate) fn may_attack(&self, content: &FrontContent, caster: EntityId, target: EntityId) -> bool {
+        let (Some(caster), Some(target)) = (self.store.get(caster), self.store.get(target)) else {
+            return false;
+        };
+        self.hostility(content).hostile_between(
+            caster,
+            target,
+            self.store.own_entity(),
+            &self.targeting.party,
+        )
+    }
+
     pub fn judge_stances(&mut self, content: &FrontContent) {
         let hostility = Hostility::new(
             content,

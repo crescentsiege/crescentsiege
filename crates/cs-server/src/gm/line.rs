@@ -45,6 +45,7 @@ pub(super) enum Kind {
     FamiliarFeed,
     FamiliarMake,
     Castle,
+    Room,
     CompanionDismiss,
     Showcase,
     Fortune,
@@ -117,6 +118,7 @@ pub(super) const COMMANDS: &[(&str, u8, Kind)] = &[
     ("familiarfeed", 2, Kind::FamiliarFeed),
     ("familiarmake", 3, Kind::FamiliarMake),
     ("castle", 3, Kind::Castle),
+    ("room", 1, Kind::Room),
     ("companiondismiss", 2, Kind::CompanionDismiss),
     ("showcase", 2, Kind::Showcase),
     ("fortune", 2, Kind::Fortune),
@@ -155,6 +157,16 @@ pub(super) enum Command<'a> {
     FamiliarFeed(u16, Option<&'a str>),
     FamiliarMake(&'a str, &'a str, Option<&'a str>),
     CastleOwner(u8, &'a str),
+    /// ROM-041 `room list` (level 1).
+    RoomList,
+    /// ROM-041 `room enter <zone> <room>` (level 2): as an onlooker in no team.
+    RoomEnter(u16, u16),
+    /// ROM-041 `room end <zone> <room> [nation]` (level 3).
+    RoomEnd(u16, u16, Option<u8>),
+    /// ROM-041 `room start <event> [seconds]` (level 3): a sign-up of that length.
+    RoomStart(u16, Option<u32>),
+    /// ROM-041 `room form <event> [solo]` (level 3): ends the sign-up now; `solo` ignores `team_min`.
+    RoomForm(u16, bool),
     CompanionDismiss(Option<&'a str>),
     Stalls,
     StallClose(&'a str),
@@ -470,7 +482,14 @@ pub(super) fn parse(line: &str, level: u8) -> Result<Command<'_>, &'static str> 
     let line = line.trim();
     let line = line.strip_prefix('/').unwrap_or(line).trim_start();
     let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    if let Some(parsed) = parse_social(name, args, level) {
+    // ROM-041: `room` also names the chat rooms' `room close` (CSS-133); the event rooms' sub-commands are their own.
+    let event_room = name.eq_ignore_ascii_case("room")
+        && args.split_whitespace().next().is_some_and(|sub| {
+            ["list", "start", "form", "enter", "end"]
+                .iter()
+                .any(|known| sub.eq_ignore_ascii_case(known))
+        });
+    if !event_room && let Some(parsed) = parse_social(name, args, level) {
         return parsed.map(Command::Social);
     }
     let (_, _, kind) = COMMANDS
@@ -509,6 +528,9 @@ pub(super) fn parse(line: &str, level: u8) -> Result<Command<'_>, &'static str> 
             }
             _ => Err("usage: clock [year month day hour minute]"),
         };
+    }
+    if matches!(kind, Kind::Room) {
+        return room(args, level);
     }
     if matches!(kind, Kind::Castle) {
         return match words(args)?.as_slice() {
@@ -956,6 +978,64 @@ pub(super) fn integer_token(value: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// ROM-041: `room list` (1), `room enter <zone> <room>` (2), `room end <zone> <room> [nation]` (3); `room start` and
+/// `room form` (3) come with the events.
+fn room(args: &str, level: u8) -> Result<Command<'_>, &'static str> {
+    let fields: Vec<_> = args.split_whitespace().collect();
+    let op = fields.first().copied().unwrap_or("");
+    let numbers = |zone: &str, room: &str| -> Result<(u16, u16), &'static str> {
+        let zone = number(zone, "invalid zone ID")?;
+        let room: u16 = number(room, "invalid room number")?;
+        (1..=cs_formats::zone_server::MAX_ROOM)
+            .contains(&room)
+            .then_some((zone, room))
+            .ok_or("invalid room number")
+    };
+    match (
+        op.to_ascii_lowercase().as_str(),
+        fields.get(1..).unwrap_or_default(),
+    ) {
+        ("list", []) => Ok(Command::RoomList),
+        ("enter", [zone, room]) if level >= 2 => {
+            let (zone, room) = numbers(zone, room)?;
+            Ok(Command::RoomEnter(zone, room))
+        }
+        ("end", [zone, room, rest @ ..]) if level >= 3 && rest.len() <= 1 => {
+            let (zone, room) = numbers(zone, room)?;
+            let nation = rest
+                .first()
+                .map(|nation| number(nation, "invalid nation"))
+                .transpose()?;
+            Ok(Command::RoomEnd(zone, room, nation))
+        }
+        ("start", [event, rest @ ..]) if level >= 3 && rest.len() <= 1 => {
+            let event = number(event, "invalid event ID")?;
+            let seconds = rest
+                .first()
+                .map(|seconds| number::<u32>(seconds, "invalid seconds"))
+                .transpose()?;
+            if seconds.is_some_and(|seconds| !(1..=86_400).contains(&seconds)) {
+                return Err("invalid seconds");
+            }
+            Ok(Command::RoomStart(event, seconds))
+        }
+        ("form", [event, rest @ ..]) if level >= 3 && rest.len() <= 1 => {
+            let event = number(event, "invalid event ID")?;
+            match rest.first() {
+                None => Ok(Command::RoomForm(event, false)),
+                Some(word) if word.eq_ignore_ascii_case("solo") => Ok(Command::RoomForm(event, true)),
+                Some(_) => Err("usage: room form <event> [solo]"),
+            }
+        }
+        _ if level >= 3 => Err(
+            "usage: room list | room enter <zone> <room> | room end <zone> <room> [nation] | room start <event> \
+                 [seconds] | room form <event> [solo]",
+        ),
+        _ if level >= 2 => Err("usage: room list | room enter <zone> <room>"),
+        _ => Err("usage: room list"),
+    }
+}
+
 fn number<T: std::str::FromStr>(text: &str, error: &'static str) -> Result<T, &'static str> {
     text.parse().map_err(|_| error)
 }
@@ -1025,6 +1105,38 @@ mod tests {
 
     /// GM-002, T-GM-01 (Q-1779): `hold` and `unhold` take no argument and `immortal` takes an
     /// optional `on`/`off` and an optional name; all three are level 2 and unknown below it.
+    #[test]
+    fn rom_041_room_list_enter_and_end_parse_at_their_levels() {
+        assert_eq!(parse("room list", 1), Ok(Command::RoomList));
+        assert_eq!(parse("room enter 21 3", 2), Ok(Command::RoomEnter(21, 3)));
+        assert_eq!(parse("room end 21 3", 3), Ok(Command::RoomEnd(21, 3, None)));
+        assert_eq!(parse("room END 21 3 2", 3), Ok(Command::RoomEnd(21, 3, Some(2))));
+        assert_eq!(parse("room list", 0), Err("unknown command"));
+        assert!(parse("room enter 21 3", 1).is_err());
+        assert!(parse("room end 21 3", 2).is_err());
+        for line in [
+            "room",
+            "room enter 21",
+            "room enter 21 0",
+            "room enter 21 251",
+            "room end 21 3 2 1",
+            "room start",
+            "room start 4 0",
+            "room start 4 10 11",
+            "room form 4 duo",
+        ] {
+            assert!(parse(line, 3).is_err(), "{line}");
+        }
+        assert_eq!(parse("room start 4", 3), Ok(Command::RoomStart(4, None)));
+        assert_eq!(parse("room start 4 30", 3), Ok(Command::RoomStart(4, Some(30))));
+        assert_eq!(parse("room form 4", 3), Ok(Command::RoomForm(4, false)));
+        assert_eq!(parse("room form 4 SOLO", 3), Ok(Command::RoomForm(4, true)));
+        assert!(parse("room start 4", 2).is_err());
+        assert!(parse("room form 4", 2).is_err());
+        // The chat rooms' `room close` keeps its meaning.
+        assert!(matches!(parse("room close Amity", 2), Ok(Command::Social(_))));
+    }
+
     #[test]
     fn gm_002_q_1779_hold_unhold_and_immortal_parse_at_level_two() {
         assert_eq!(parse("hold", 2), Ok(Command::Hold(true)));

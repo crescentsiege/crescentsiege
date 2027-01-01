@@ -21,6 +21,10 @@ fn t_msg_30_war_messages_round_trip_at_their_bounds() {
                 war: bound!(full, 0, u16::MAX),
                 join: bound!(full, false, true),
             }),
+            C::RoomEventJoin(RoomEventJoin {
+                event: bound!(full, 0, u16::MAX),
+                join: bound!(full, false, true),
+            }),
             C::DuelChallenge(DuelChallenge {
                 target: bound!(full, String::new(), "x".repeat(32)),
             }),
@@ -278,6 +282,28 @@ fn t_msg_30_war_messages_round_trip_at_their_bounds() {
                 war: bound!(full, 0, u16::MAX),
                 joined: bound!(full, false, true),
                 code: bound!(full, WkcCode::Ok, WkcCode::Failed),
+            }),
+            S::RoomEventState(RoomEventState {
+                event: bound!(full, 0, u16::MAX),
+                phase: bound!(full, RoomEventPhase::None, RoomEventPhase::Decided),
+                code: bound!(full, WkcCode::Ok, WkcCode::TooFew),
+                joined: bound!(full, 0, u16::MAX),
+                scores: bound!(
+                    full,
+                    vec![],
+                    vec![
+                        NationScore {
+                            nation: u8::MAX,
+                            score: i32::MIN,
+                        },
+                        NationScore {
+                            nation: 0,
+                            score: i32::MAX,
+                        },
+                    ]
+                ),
+                winner: bound!(full, None, Some(u8::MAX)),
+                seconds: bound!(full, None, Some(u32::MAX)),
             }),
             S::DuelState(DuelState {
                 state: bound!(full, DuelPhase::None, DuelPhase::Fighting),

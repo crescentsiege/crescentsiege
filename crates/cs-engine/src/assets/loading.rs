@@ -1391,6 +1391,7 @@ mod tests {
             cs_profile::engine::familiar_profile::register_profile,
             cs_profile::engine::skills_ui::register_profile,
             cs_profile::engine::server::register_profile,
+            cs_profile::engine::room_events::register_profile,
             cs_render::settings::register_profile,
             cs_render::shading::register_profile,
             cs_render::mesh::register_profile,

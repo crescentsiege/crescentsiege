@@ -260,7 +260,7 @@ fn server_messages(full: bool) -> [ServerMessage; 33] {
         }),
         ServerMessage::PartyDisbanded(PartyDisbanded {
             reason: if full {
-                PartyDisbandedReason::Gm
+                PartyDisbandedReason::EventOver
             } else {
                 PartyDisbandedReason::Leader
             },

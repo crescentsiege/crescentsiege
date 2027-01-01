@@ -116,7 +116,7 @@ enum_from!(p::QuestCode => npc::QuestCode { Ok, NotAllowed, WrongState, Requirem
 enum_from!(p::QuestRewardKind => npc::QuestRewardKind { Item, Money, Experience, StatPoints, SkillPoints, NationalPoints });
 enum_from!(p::PartyCode => npc::PartyCode { Ok, Declined, Blocked, Timeout, Self_, NotFound, Busy, Pending, Full, Level, Nation, Zone, Region, NotLeader, NotMember, NotAllowed, Other, Clan, ClanZone });
 enum_from!(p::PartyRemovedReason => npc::PartyRemovedReason { Left, Kicked, Zone, Offline });
-enum_from!(p::PartyDisbandedReason => npc::PartyDisbandedReason { Leader, TooFew, LeaderLeft, Gm });
+enum_from!(p::PartyDisbandedReason => npc::PartyDisbandedReason { Leader, TooFew, LeaderLeft, Gm, EventOver });
 enum_from!(p::PartyLootMode => npc::PartyLootMode { Taker, RoundRobin, Random });
 enum_from!(npc::PartyLootMode => p::PartyLootMode { Taker, RoundRobin, Random });
 enum_from!(npc::BoardQueryKind => p::BoardQueryKind { All, Seekers, Parties });
@@ -156,7 +156,8 @@ enum_from!(p::SiegeWindow => war::SiegeWindow { Guard, Administration });
 enum_from!(p::SiegeOp => war::SiegeOp { Apply, Cancel, Schedule, Assault, Challengers, Defenders, Collect, Tariff, SetRate, SetFee });
 enum_from!(war::SiegeOp => p::SiegeOp { Apply, Cancel, Schedule, Assault, Challengers, Defenders, Collect, Tariff, SetRate, SetFee });
 enum_from!(p::SiegeScheduleKind => war::SiegeScheduleKind { RegisterFrom, RegisterUntil, Siege });
-enum_from!(p::WkcCode => scenes::WkcCode { Ok, NotAllowed, NotOpen, WrongZone, NotFound, Offline, Dead, OtherNation, NotLeader, NotMember, Busy, Already, Full, Level, NotEnoughMoney, NotEnoughTreasury, MoneyLimit, TooLong, Invalid, NoSpace, Limit, Declined, Cancelled, NotNominee, NotRuler, NotSenator, TooSoon, NoRuler, InProgress, NotInProgress, Password, NotReady, InParty, Nothing, Unavailable, NotEnoughPoints, Failed });
+enum_from!(p::RoomEventPhase => war::RoomEventPhase { None, SignUp, Playing, Decided });
+enum_from!(p::WkcCode => scenes::WkcCode { Ok, NotAllowed, NotOpen, WrongZone, NotFound, Offline, Dead, OtherNation, NotLeader, NotMember, Busy, Already, Full, Level, NotEnoughMoney, NotEnoughTreasury, MoneyLimit, TooLong, Invalid, NoSpace, Limit, Declined, Cancelled, NotNominee, NotRuler, NotSenator, TooSoon, NoRuler, InProgress, NotInProgress, Password, NotReady, InParty, Nothing, Unavailable, NotEnoughPoints, Failed, TooFew });
 
 enum_from!(p::Stance => m13::Stance { Assist, Protect, Loot, Hide, Guard, Hold, Watch, Formation, Rest });
 enum_from!(p::CompanionCode => m13::CompanionCode { Ok, None, Limit, TooFar, NotAllowed, Stance, NoSupply, Dead, Busy, Hungry, NoTarget, Other });
@@ -358,9 +359,17 @@ pub(super) fn world_request(
             familiar,
         }),
         C::SkillCancel => p::ClientMessage::SkillCancel(p::SkillCancel {}),
-        C::ProjectileHit { cast, target, point } => {
-            p::ClientMessage::ProjectileHit(p::ProjectileHit { cast, target, point })
-        }
+        C::ProjectileHit {
+            cast,
+            target,
+            point,
+            projectile,
+        } => p::ClientMessage::ProjectileHit(p::ProjectileHit {
+            cast,
+            target,
+            point,
+            projectile,
+        }),
         C::StatusCancel { instance } => p::ClientMessage::StatusCancel(p::StatusCancel { instance }),
         C::SkillPointSpend { page, points } => {
             p::ClientMessage::SkillPointSpend(p::SkillPointSpend { page, points })
@@ -1568,6 +1577,7 @@ pub(super) fn received(
             caster: value.caster,
             point: value.point,
             blocked: value.blocked,
+            projectile: value.projectile,
             entries: value.entries.into_iter().map(Into::into).collect(),
         }),
         p::ServerMessage::SkillFailed(value) => world(W::SkillFailed {
@@ -2153,6 +2163,15 @@ pub(super) fn received(
         p::ServerMessage::CloakResult(value) => world(W::CloakResult {
             cloak: value.cloak,
             code: value.code.into(),
+        }),
+        p::ServerMessage::RoomEventState(value) => world(W::RoomEventState {
+            event: value.event,
+            phase: value.phase.into(),
+            code: value.code.into(),
+            joined: value.joined,
+            scores: value.scores.into_iter().map(Into::into).collect(),
+            winner: value.winner,
+            seconds: value.seconds,
         }),
         // cs-net consumes these before delivering application messages.
         p::ServerMessage::Ping(_) | p::ServerMessage::Pong(_) => return Ok(None),
@@ -3313,6 +3332,37 @@ mod tests {
         ));
     }
 
+    /// SKS-038, SKC-054 (Q-2650): `SkillEffect.projectile` survives the wire and reaches the client as sent, present or
+    /// absent.
+    #[test]
+    fn q_2650_maps_the_projectile_of_skill_effect_with_and_without_it() {
+        for projectile in [None, Some(0), Some(2)] {
+            let wire = p::ServerMessage::SkillEffect(p::SkillEffect {
+                cast: 9,
+                skill: 3,
+                caster: Some(4),
+                point: None,
+                blocked: true,
+                projectile,
+                entries: Vec::new(),
+            });
+            let body = wire.encode(0).unwrap();
+            let wire = p::ServerMessage::decode(wire.id(), &body, 0).unwrap();
+            assert!(
+                matches!(
+                    received(f::SessionRole::World, wire).unwrap(),
+                    Some(SessionEvent::WorldMessage(w::ServerMessage::SkillEffect {
+                        cast: 9,
+                        blocked: true,
+                        projectile: mapped,
+                        ..
+                    })) if mapped == projectile
+                ),
+                "{projectile:?}"
+            );
+        }
+    }
+
     /// MSG-001 (Q-1749): `EntitySpawn.npc_type` survives the wire and reaches the client's spawn as sent, present or
     /// absent, for npc and monster kinds; on a player it is a protocol error.
     #[test]
@@ -4080,7 +4130,7 @@ mod tests {
             "type = 'trade_decide'",
             "type = 'trade_cancel'",
             "type = 'skill_cancel'",
-            "type = 'projectile_hit', cast = 23, target = 8, point = [1.5, 2.5, 3.5]",
+            "type = 'projectile_hit', cast = 23, target = 8, point = [1.5, 2.5, 3.5], projectile = 2",
             "type = 'status_cancel', instance = 15",
             "type = 'skill_point_spend', page = 2, points = 3",
             "type = 'skill_reset', npc = 13, query = false, price = 900",

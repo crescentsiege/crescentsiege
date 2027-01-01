@@ -160,15 +160,37 @@ impl ServerData {
     }
 
     /// Spawns to create at zone start (SVD-012), in file order.
+    /// The ordinary zone's start-up spawns: those without `war` and without an event room (SVD-010: a spawn with
+    /// `room` n ≥ 1 is not created in the ordinary zone).
     pub fn spawns(&self, zone: ZoneId) -> impl Iterator<Item = ResolvedSpawn<'_>> {
-        self.zones.get(&zone).into_iter().flat_map(|zone| {
+        self.spawns_in(zone, 0)
+    }
+
+    /// The start-up spawns of event room `room` of `zone` (ROM-002): `room` 0 rows are in every room and in the
+    /// ordinary zone, `room` n ≥ 1 rows only in room n.
+    pub fn spawns_in(&self, zone: ZoneId, room: u16) -> impl Iterator<Item = ResolvedSpawn<'_>> {
+        self.zones.get(&zone).into_iter().flat_map(move |zone| {
             zone.server
                 .spawns
                 .iter()
                 .enumerate()
                 .filter(|(_, spawn)| spawn.war.is_none())
+                .filter(move |(_, spawn)| spawn.room == 0 || spawn.room == room)
                 .filter_map(|(index, spawn)| self.resolve_spawn(zone, index, spawn))
         })
+    }
+
+    /// ROM-002: the room numbers a zone's server file offers: the highest `room` of its spawns, or `None` when no
+    /// spawn names a room (the event's `rooms` then gives them).
+    pub fn room_numbers(&self, zone: ZoneId) -> Option<u16> {
+        self.zones
+            .get(&zone)?
+            .server
+            .spawns
+            .iter()
+            .map(|spawn| spawn.room)
+            .max()
+            .filter(|&room| room > 0)
     }
 
     /// Gets a spawn by its file index, including spawns gated by a war.

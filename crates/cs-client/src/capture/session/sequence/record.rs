@@ -1875,6 +1875,7 @@ mod tests {
                     caster: Some(OWN),
                     point: None,
                     blocked: false,
+                    projectile: None,
                     entries: vec![entry(WOLF, SkillHitResult::Hit, hp)],
                 });
                 // The frame's casts and landings, and the wait a landing may take for its caster's hit event.
@@ -1962,6 +1963,7 @@ mod tests {
                 caster: Some(OWN),
                 point: None,
                 blocked: false,
+                projectile: None,
                 entries: vec![entry(WOLF, SkillHitResult::Miss, 0)],
             });
             for at in [1.0, 1.5, 2.0, 2.5] {
@@ -2139,6 +2141,7 @@ mod tests {
                     cast: token,
                     target: Some(WOLF),
                     point: Vec3::ZERO,
+                    projectile: 0,
                 });
             }
             front.observe_skills(&ServerMessage::SkillEffect {
@@ -2147,6 +2150,7 @@ mod tests {
                 caster: Some(OWN),
                 point: None,
                 blocked: false,
+                projectile: None,
                 entries: vec![entry(WOLF, SkillHitResult::Hit, hp)],
             });
             front.advance_skill_casts();

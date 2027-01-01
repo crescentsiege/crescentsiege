@@ -1253,8 +1253,8 @@ impl Wars {
                 continue;
             }
             if let Some(zone) = player
-                .resident_zone()
-                .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+                .resident_key()
+                .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
                 && let Err(error) = zone
                     .place(player.char_id, home.zone, home.position, home.heading)
                     .await

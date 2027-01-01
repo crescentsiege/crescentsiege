@@ -62,6 +62,9 @@ struct State {
     board: HashMap<CharId, Entry>,
     asks: HashMap<(CharId, CharId), JoinAsk>,
     next_entry: u64,
+    /// ROM-015: the parties of event rooms, which cannot be left and whose members cannot be removed; `true` for those
+    /// made for the room, dissolved on the way out (a squad's own party is kept).
+    room_parties: HashMap<u32, bool>,
 }
 
 #[derive(Debug)]
@@ -400,6 +403,74 @@ impl Parties {
         self.state().snapshot(id)
     }
 
+    /// ROM-015: the players of one room's team leave their parties and become parties of at most the party limit,
+    /// in the order given, the first of each leading; no invitation is shown. A group that is one whole party already
+    /// (a `squad` formed from it) keeps it. All of them are room parties until the way out.
+    pub(crate) fn form_room_parties(&self, team: &[CharId]) {
+        let mut state = self.state();
+        let max = usize::from(self.settings.max_size.max(2));
+        let whole = team
+            .first()
+            .and_then(|first| state.membership.get(first).copied())
+            .filter(|&id| {
+                state.parties.get(&id).is_some_and(|party| {
+                    party.members.len() == team.len()
+                        && team.iter().all(|member| party.members.contains(member))
+                })
+            });
+        if let Some(id) = whole {
+            state.room_parties.insert(id, false);
+            return;
+        }
+        for &member in team {
+            state.remove_member(member, PartyRemovedReason::Left, &self.settings);
+        }
+        let now = Instant::now();
+        for chunk in team.chunks(max) {
+            let [leader, _, ..] = *chunk else { continue };
+            let Some(id) = state.next_id.checked_add(1) else {
+                return;
+            };
+            state.next_id = id;
+            state.parties.insert(
+                id,
+                Party {
+                    id,
+                    leader,
+                    members: chunk.to_vec(),
+                    loot: self.settings.default_loot,
+                    clan_only: false,
+                    _created: now,
+                    next_vitals: now + self.settings.vitals_interval,
+                    next_positions: now + self.settings.positions_interval,
+                    loot_turn: Arc::default(),
+                },
+            );
+            state.room_parties.insert(id, true);
+            for &member in chunk {
+                state.membership.insert(member, id);
+                state.establish_member_updates(member);
+            }
+            state.membership_version = state.membership_version.wrapping_add(1);
+            if let Some(party) = state.parties.get(&id) {
+                for &receiver in &party.members {
+                    state.copy(party, receiver, self.settings.max_size);
+                }
+            }
+        }
+    }
+
+    /// ROM-015: a player leaves its room: a party made for the room is dissolved; a kept party is free again.
+    pub(crate) fn left_room(&self, id: CharId) {
+        let mut state = self.state();
+        let Some(party) = state.membership.get(&id).copied() else {
+            return;
+        };
+        if state.room_parties.remove(&party) == Some(true) {
+            state.disband(party, PartyDisbandedReason::EventOver);
+        }
+    }
+
     pub(crate) fn party_id(&self, id: CharId) -> Option<u32> {
         self.state().membership.get(&id).copied()
     }
@@ -489,6 +560,15 @@ impl Parties {
                     .map(|p| p.session.clone())
             })
         };
+        // ROM-015: within a team in a room, an invitation is accepted at once.
+        let same_team = peer.as_ref().is_some_and(|peer| {
+            simulation.rooms(world).is_some_and(|rooms| {
+                matches!(
+                    (rooms.seat(id), rooms.seat(peer.char_id)),
+                    (Some(own), Some(other)) if own.key == other.key && own.nation == other.nation
+                )
+            })
+        });
         let views = if let Some(peer) = peer.filter(|peer| peer.char_id != id) {
             let (caller, other, caller_busy, other_busy) = tokio::join!(
                 simulation.party_rule_view(world, session),
@@ -514,7 +594,7 @@ impl Parties {
             return;
         }
         match message {
-            ClientMessage::PartyInvite(q) => state.invite(self, id, &q.name, &views, now),
+            ClientMessage::PartyInvite(q) => state.invite(self, id, &q.name, &views, now, same_team),
             ClientMessage::PartyAnswer(q) => state.answer(self, id, q, &views, now),
             ClientMessage::PartyLeave(_) => state.manage(id, Management::Leave, &self.settings),
             ClientMessage::PartyKick(q) => {
@@ -714,6 +794,12 @@ impl State {
         use PartyCode::{NotAllowed, NotFound, NotLeader, NotMember, Self_};
         let party = self.party(id).ok_or(NotMember)?;
         let party_id = party.id;
+        // ROM-015: a room's party cannot be left and its members cannot be removed.
+        if self.room_parties.contains_key(&party_id)
+            && matches!(action, Management::Leave | Management::Kick(_))
+        {
+            return Err(NotAllowed);
+        }
         if !matches!(action, Management::Leave)
             && id != party.leader
             && !(matches!(action, Management::Disband) && settings.anyone_disbands)

@@ -1,1 +1,2 @@
 damage_level_max = 10
+damage_skip_zones = [21, 22]

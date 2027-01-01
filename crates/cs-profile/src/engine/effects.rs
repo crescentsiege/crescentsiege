@@ -283,6 +283,13 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             "Object hit radius in segment lengths.",
         ),
         (
+            "projectile.npc_lead",
+            1.0,
+            10.0,
+            1.2,
+            "Length of the segment tested against monsters and NPCs, in frame segments.",
+        ),
+        (
             "projectile.far_range",
             0.0,
             10000.0,
@@ -545,4 +552,37 @@ pub fn validate_profile(profile: &Profile) -> Result<(), String> {
 
 pub fn register_tables(_tables: &mut EngineTables) -> Result<(), DeclareError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{MANIFEST_ID, MemorySource, PROFILE_API, Profile};
+
+    /// FXR-121, FXR-094 (Q-2673): `projectile.npc_lead` is read from `profile/projectile.toml`, 1.2 by default, and
+    /// refused outside 1 to 10.
+    #[test]
+    fn fxr_121_q_2673_npc_lead_defaults_to_1_2_within_1_to_10() {
+        let schema = super::super::profile_schema().unwrap();
+        let tables = super::super::engine_tables().unwrap();
+        let load = |values: &str| {
+            let source = MemorySource::new()
+                .with(
+                    MANIFEST_ID,
+                    format!(
+                        "name = 'example'\nversion = '0.0.0'\nprofile_api = '{PROFILE_API}'\n[parts]\nvalues = \
+                         ['projectile']"
+                    ),
+                )
+                .with("profile/projectile.toml", values);
+            Profile::load(&source, &schema, &tables)
+        };
+        let lead = |values: &str| load(values).unwrap().float("projectile.npc_lead");
+        assert_eq!(lead(""), Some(1.2));
+        assert_eq!(lead("npc_lead = 1.0"), Some(1.0));
+        assert_eq!(lead("npc_lead = 10.0"), Some(10.0));
+        assert_eq!(lead("npc_lead = 2.5"), Some(2.5));
+        for refused in ["npc_lead = 0.99", "npc_lead = 10.01", "npc_lead = -1.2"] {
+            assert!(load(refused).is_err(), "{refused}");
+        }
+    }
 }

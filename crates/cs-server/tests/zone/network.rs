@@ -1536,7 +1536,8 @@ respawn_mode = 'once'
 placement = 'first'
 confine = [16, 5, 19, 8]
 zone_object = 12
-room = 9
+# SVD-010: written out at its default; a room n >= 1 would keep these copies out of the ordinary zone (ROM-002).
+room = 0
 marks = { phase = -1 }
 
 [[spawn]]

@@ -524,6 +524,37 @@ impl Wars {
         })
     }
 
+    /// The war clock's UTC time in seconds (a test's stepped clock), for the event room schedule (ROM-011).
+    pub(crate) fn utc_now(&self) -> i64 {
+        self.wall_time()
+    }
+
+    /// The realm's offset from UTC in minutes (WAR-113), which the event room schedule uses too (ROM-011).
+    pub(crate) fn utc_offset_minutes(&self) -> i16 {
+        self.settings.utc_offset_minutes
+    }
+
+    /// ROM-011: `open_room_event(event, time)` on the war rule host; false when not scripted or failing.
+    pub(crate) async fn open_room_event(&self, event: u16, time: i64) -> bool {
+        let Ok(realm) = time::OffsetDateTime::from_unix_timestamp(
+            time + i64::from(self.settings.utc_offset_minutes) * 60,
+        ) else {
+            return false;
+        };
+        let realm_view = cs_script::Value::record([
+            ("year", cs_script::Value::Int(i64::from(realm.year()))),
+            ("month", cs_script::Value::Int(i64::from(u8::from(realm.month())))),
+            ("day", cs_script::Value::Int(i64::from(realm.day()))),
+            ("hour", cs_script::Value::Int(i64::from(realm.hour()))),
+            ("minute", cs_script::Value::Int(i64::from(realm.minute()))),
+        ]);
+        let event = cs_script::Value::record([("id", cs_script::Value::Int(i64::from(event)))]);
+        self.call_rule("open_room_event", &[event, realm_view])
+            .await
+            .and_then(|result| result.as_bool().or_else(|| result.field("open")?.as_bool()))
+            .unwrap_or(false)
+    }
+
     async fn call_rule(&self, name: &str, args: &[cs_script::Value]) -> Option<cs_script::Value> {
         let mut host = self.rules.as_ref()?.lock().await;
         if !host.is_scripted(name) {

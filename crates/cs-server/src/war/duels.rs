@@ -397,8 +397,8 @@ impl Wars {
         let mut code = WkcCode::Ok;
         for (peer, destination) in duel.peers.iter().zip([first, second]) {
             let host = peer
-                .resident_zone()
-                .and_then(|zone| ctx.simulation.zone(ctx.world, zone));
+                .resident_key()
+                .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone));
             let placed = match host {
                 Some(host) => host
                     .place(peer.char_id, zone, destination.position, destination.heading)
@@ -428,6 +428,7 @@ impl Wars {
         let origins = duel.peers.each_ref().map(|peer| {
             let state = peer.state.borrow();
             Placement {
+                room: None,
                 zone: state.zone,
                 position: state.position,
                 heading: state.heading,
@@ -472,9 +473,9 @@ impl Wars {
         let mut moved = Vec::with_capacity(2);
         for ((peer, origin), destination) in duel.peers.iter().zip(origins).zip([first, second]) {
             let host = peer
-                .resident_zone()
-                .filter(|zone| *zone == origin.zone)
-                .and_then(|zone| ctx.simulation.zone(ctx.world, zone));
+                .resident_key()
+                .filter(|zone| zone.zone == origin.zone)
+                .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone));
             if let Some(host) = host
                 && host
                     .place(peer.char_id, zone, destination.position, destination.heading)
@@ -538,7 +539,7 @@ impl Wars {
             let host = ctx
                 .simulation
                 .session_by_character(ctx.world, id)
-                .and_then(|session| ctx.simulation.zone(ctx.world, session.resident_zone()?));
+                .and_then(|session| ctx.simulation.zone_at(ctx.world, session.resident_key()?));
             if let Some(host) = host
                 && host.finish_duel(id, origin).await
             {

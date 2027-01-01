@@ -863,7 +863,10 @@ impl Zone {
         } else {
             self.end_statuses(cast.caster, StatusEnd::Attack);
             self.end_statuses(cast.caster, StatusEnd::Cast);
-            self.flights.insert(flight);
+            // SKS-038 (Q-2650): a straight shot flies as its projectiles, each a landing of its own.
+            for flight in self.straight_projectiles(flight) {
+                self.flights.insert(flight);
+            }
         }
         true
     }
@@ -972,17 +975,18 @@ impl Zone {
         kept.then_some(duration)
     }
 
-    pub(super) fn reset_missed_cooldown(&mut self, flight: &Flight) {
-        let Some(key) = flight.cooldown else { return };
-        if let Some(npc) = self.npcs.entities.get_mut(&flight.cast.caster) {
+    /// SKS-037: frees `caster`'s cooldown `key` started by cast `id`, when that fire still owns it.
+    pub(super) fn reset_missed_cooldown(&mut self, caster: EntityId, id: u32, key: Option<CooldownKey>) {
+        let Some(key) = key else { return };
+        if let Some(npc) = self.npcs.entities.get_mut(&caster) {
             npc.skill_timers.advance(self.tick);
-            npc.skill_timers.reset_cooldown(key, flight.cast.id);
+            npc.skill_timers.reset_cooldown(key, id);
             return;
         }
-        let Some(player) = self.residents.get_mut(&flight.cast.caster) else {
+        let Some(player) = self.residents.get_mut(&caster) else {
             return;
         };
-        let Some(entry) = player.skill_timers.reset_cooldown(key, flight.cast.id) else {
+        let Some(entry) = player.skill_timers.reset_cooldown(key, id) else {
             return;
         };
         player.publish_skill_timers(
@@ -1375,6 +1379,7 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
         offset: Duration::ZERO,
         speed: 0.0,
         first_hit: None,
+        straight: None,
     }
 }
 
@@ -1523,6 +1528,7 @@ mod tests {
             offset: Duration::ZERO,
             speed: 0.0,
             first_hit: None,
+            straight: None,
         }
     }
 
@@ -1662,6 +1668,7 @@ mod tests {
             cast: 12,
             target: Some(30),
             point: [1.0, 2.0, 3.0],
+            projectile: 2,
         };
         let Some(Request::Hit(hit)) = Request::from_client(&ClientMessage::ProjectileHit(report.clone()))
         else {

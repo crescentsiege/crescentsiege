@@ -257,8 +257,8 @@ impl Zone {
             let zone = sessions
                 .iter()
                 .find(|session| session.char_id == member)
-                .and_then(|session| session.resident_zone())
-                .and_then(|zone| self.simulation.zone(self.world, zone));
+                .and_then(|session| session.resident_key())
+                .and_then(|zone| self.simulation.zone_at(self.world, zone));
             match zone {
                 Some(zone) => zone.script_member(member, action),
                 None => debug!(%member, "script member action skipped: not resident in a zone"),

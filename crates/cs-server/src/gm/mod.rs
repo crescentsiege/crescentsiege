@@ -392,10 +392,10 @@ async fn execute(
             let target = target?;
             let caller_level = caller.gm_level();
             loop {
-                let source = target.resident_zone().ok_or("no such player")?;
-                let zone = ctx.world.zones.get(&source).ok_or("target zone is unavailable")?;
+                let source = target.resident_key().ok_or("no such player")?;
+                let zone = ctx.world.zone(source).ok_or("target zone is unavailable")?;
                 match zone.gm_quests(target.char_id, caller_level, action).await {
-                    Err(ZoneError::GmPlayer) if target.resident_zone() != Some(source) => {}
+                    Err(ZoneError::GmPlayer) if target.resident_key() != Some(source) => {}
                     result => {
                         return result
                             .map(Outcome::Report)
@@ -414,8 +414,8 @@ async fn execute(
         let target = target(name);
         async move {
             let target = target?;
-            let source = target.resident_zone().ok_or("no such player")?;
-            let zone = ctx.world.zones.get(&source).ok_or("target zone is unavailable")?;
+            let source = target.resident_key().ok_or("no such player")?;
+            let zone = ctx.world.zone(source).ok_or("target zone is unavailable")?;
             zone.gm_familiars(target.char_id, caller.gm_level(), action)
                 .await
                 .map(Outcome::Report)
@@ -428,6 +428,15 @@ async fn execute(
         Command::Familiar(name) => return companion(name, Gm::Show).await,
         Command::FamiliarLevel(level, name) => return companion(name, Gm::Level(level)).await,
         Command::FamiliarFeed(satiety, name) => return companion(name, Gm::Feed(satiety)).await,
+        Command::RoomList => return Ok(Outcome::Report(crate::event_rooms::gm::list(ctx))),
+        Command::RoomEnter(zone, room) => {
+            crate::event_rooms::gm::enter(ctx, caller, crate::zone::ZoneKey::new(zone, room)).await?
+        }
+        Command::RoomEnd(zone, room, nation) => {
+            crate::event_rooms::gm::end(ctx, crate::zone::ZoneKey::new(zone, room), nation).await?
+        }
+        Command::RoomStart(event, seconds) => crate::event_rooms::gm::start(ctx, event, seconds)?,
+        Command::RoomForm(event, solo) => crate::event_rooms::gm::form(ctx, event, solo)?,
         Command::CastleOwner(castle, clan) => {
             let simulation = &ctx.data.simulation;
             let result = simulation
@@ -463,8 +472,8 @@ async fn execute(
         }
         Command::StallClose(name) => {
             let owner = find(name)?;
-            let source = owner.resident_zone().ok_or("no such player")?;
-            let zone = ctx.world.zones.get(&source).ok_or("target zone is unavailable")?;
+            let source = owner.resident_key().ok_or("no such player")?;
+            let zone = ctx.world.zone(source).ok_or("target zone is unavailable")?;
             if !zone
                 .gm_close_stall(owner.char_id)
                 .await
@@ -515,7 +524,19 @@ async fn execute(
                 heading: at.heading,
                 ..location(&target)
             };
-            place(zone, caller, destination).await?;
+            // ROM-004A (Q-2651): into a room as an onlooker, from outside any room.
+            match target.resident_key() {
+                Some(key) if key.is_room() && caller.resident_key().is_some_and(|own| !own.is_room()) => {
+                    crate::event_rooms::gm::follow(
+                        ctx,
+                        caller,
+                        key,
+                        (destination.position, destination.heading),
+                    )
+                    .await?;
+                }
+                _ => place(zone, caller, destination).await?,
+            }
             format!("teleported to {} in zone {}", target.name(), destination.zone)
         }
         Command::GotoPoint { zone: id, x, z } => {
@@ -532,6 +553,7 @@ async fn execute(
                 zone,
                 caller,
                 Placement {
+                    room: None,
                     zone: id,
                     position,
                     heading: at.heading,
@@ -554,23 +576,11 @@ async fn execute(
                         destination.zone
                     )));
                 }
-                let source_zone = target.resident_zone().ok_or("no such player")?;
-                let source = ctx
-                    .world
-                    .zones
-                    .get(&source_zone)
-                    .ok_or("target zone is unavailable")?;
-                match source
-                    .place(
-                        target.char_id,
-                        destination.zone,
-                        destination.position,
-                        destination.heading,
-                    )
-                    .await
-                {
+                let source_zone = target.resident_key().ok_or("no such player")?;
+                let source = ctx.world.zone(source_zone).ok_or("target zone is unavailable")?;
+                match source.place_in(target.char_id, destination).await {
                     Ok(()) => break,
-                    Err(crate::zone::ZoneError::Missing) if target.resident_zone() != Some(source_zone) => {}
+                    Err(crate::zone::ZoneError::Missing) if target.resident_key() != Some(source_zone) => {}
                     Err(error) => return Err(error.to_string().into()),
                 }
             }
@@ -769,8 +779,8 @@ async fn execute(
         Command::MallGive(offer, name) => {
             let target = name.map(find).transpose()?.unwrap_or_else(|| caller.clone());
             let zone = target
-                .resident_zone()
-                .and_then(|zone| ctx.data.simulation.zone(world, zone))
+                .resident_key()
+                .and_then(|zone| ctx.data.simulation.zone_at(world, zone))
                 .ok_or("no such player")?;
             zone.mall_give(target.char_id, offer, caller.name())
                 .await
@@ -846,8 +856,8 @@ async fn execute(
             let player = target(name)?;
             let bind = if let Some(id) = id {
                 let zone = player
-                    .resident_zone()
-                    .and_then(|zone| ctx.world.zones.get(&zone))
+                    .resident_key()
+                    .and_then(|zone| ctx.world.zone(zone))
                     .ok_or("player is changing zones")?;
                 Some(zone.gm_save_bind(player.char_id, id).await.map_err(as_text)?)
             } else {
@@ -905,8 +915,8 @@ async fn execute(
         Command::Var(key, value, name) => {
             let player = target(name)?;
             let actor = player
-                .resident_zone()
-                .and_then(|id| ctx.world.zones.get(&id))
+                .resident_key()
+                .and_then(|id| ctx.world.zone(id))
                 .ok_or("player is changing zones")?;
             let value = actor
                 .gm_variable(
@@ -1024,10 +1034,10 @@ async fn run_item_command(
 ) -> Result<Vec<String>, Failure> {
     let caller_level = caller.gm_level();
     loop {
-        let source = target.resident_zone().ok_or("no such player")?;
-        let zone = ctx.world.zones.get(&source).ok_or("target zone is unavailable")?;
+        let source = target.resident_key().ok_or("no such player")?;
+        let zone = ctx.world.zone(source).ok_or("target zone is unavailable")?;
         match zone.gm_items(target.char_id, caller_level, action.clone()).await {
-            Err(ZoneError::GmPlayer) if target.resident_zone() != Some(source) => {}
+            Err(ZoneError::GmPlayer) if target.resident_key() != Some(source) => {}
             result => return result.map_err(|error| zone_failure(caller_level.as_u8(), error)),
         }
     }
@@ -1041,10 +1051,10 @@ async fn change_skills(
 ) -> Result<(), Failure> {
     let caller_level = caller.gm_level();
     loop {
-        let source = target.resident_zone().ok_or("no such player")?;
-        let zone = ctx.world.zones.get(&source).ok_or("target zone is unavailable")?;
+        let source = target.resident_key().ok_or("no such player")?;
+        let zone = ctx.world.zone(source).ok_or("target zone is unavailable")?;
         match zone.gm_skills(target.char_id, caller_level, action).await {
-            Err(ZoneError::GmPlayer) if target.resident_zone() != Some(source) => {}
+            Err(ZoneError::GmPlayer) if target.resident_key() != Some(source) => {}
             result => return result.map_err(|error| zone_failure(caller_level.as_u8(), error)),
         }
     }
@@ -1058,10 +1068,10 @@ async fn change_vitals(
 ) -> Result<(), Failure> {
     let caller_level = caller.gm_level();
     loop {
-        let source = target.resident_zone().ok_or("no such player")?;
-        let zone = ctx.world.zones.get(&source).ok_or("target zone is unavailable")?;
+        let source = target.resident_key().ok_or("no such player")?;
+        let zone = ctx.world.zone(source).ok_or("target zone is unavailable")?;
         match zone.gm_vitals(target.char_id, caller_level, action).await {
-            Err(ZoneError::GmPlayer) if target.resident_zone() != Some(source) => {}
+            Err(ZoneError::GmPlayer) if target.resident_key() != Some(source) => {}
             result => return result.map_err(|error| zone_failure(caller_level.as_u8(), error)),
         }
     }
@@ -1075,10 +1085,10 @@ async fn reset_stats(
 ) -> Result<u32, Failure> {
     let caller_level = caller.gm_level();
     loop {
-        let source = target.resident_zone().ok_or("no such player")?;
-        let zone = ctx.world.zones.get(&source).ok_or("target zone is unavailable")?;
+        let source = target.resident_key().ok_or("no such player")?;
+        let zone = ctx.world.zone(source).ok_or("target zone is unavailable")?;
         match zone.gm_stat_reset(target.char_id, caller_level).await {
-            Err(ZoneError::GmPlayer) if target.resident_zone() != Some(source) => {}
+            Err(ZoneError::GmPlayer) if target.resident_key() != Some(source) => {}
             result => return result.map_err(|error| zone_failure(caller_level.as_u8(), error)),
         }
     }
@@ -1093,9 +1103,12 @@ fn map<'a>(ctx: &'a WorldContext<'_>, id: ZoneId) -> Result<&'a crate::zone::Zon
         .ok_or("zone is not hosted")
 }
 
+/// Where `player` stands, in its event room when it is in one (ROM-004A: a GM's `goto` follows into the room).
 fn location(player: &ZoneSession) -> Placement {
+    let room = player.resident_key().map(|key| key.room);
     let state = player.state.borrow();
     Placement {
+        room,
         zone: state.zone,
         position: state.position,
         heading: state.heading,
@@ -1103,7 +1116,7 @@ fn location(player: &ZoneSession) -> Placement {
 }
 
 async fn place(zone: &ZoneHandle, player: &ZoneSession, at: Placement) -> Result<(), String> {
-    zone.place(player.char_id, at.zone, at.position, at.heading)
+    zone.place_in(player.char_id, at)
         .await
         .map_err(|error| error.to_string())
 }

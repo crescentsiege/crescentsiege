@@ -404,6 +404,9 @@ fn action_fields(op: &str) -> Option<&'static [(&'static str, &'static str)]> {
         "story_scene" => &[("scene", "u32"), ("to", "?:self|party|zone")],
         "action" => &[("action", "u16"), ("on", "?:self|npc")],
         "bind" => &[("bind", "u32")],
+        // specs/4H ROM-012: sign up for an event room event, as `RoomEventJoin { event, join: true }`. The field is
+        // `room_event`: an `event` field names a script event.
+        "room_event_join" => &[("room_event", "u16")],
         "class_change" => &[("to", "u16")],
         "log" => &[("tag", "string32"), ("values", "i64/8")],
         "rule" => &[("name", "rule"), ("args", "?i64/8")],

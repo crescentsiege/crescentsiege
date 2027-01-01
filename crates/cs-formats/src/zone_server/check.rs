@@ -124,6 +124,11 @@ impl Spawn {
             "expected 1..=1000",
         )?;
         require(
+            self.room <= MAX_ROOM,
+            &format!("{field}.room"),
+            "expected 0..=250 (SVD-010, ROM-042)",
+        )?;
+        require(
             (0.0..=86_400.0).contains(&self.respawn),
             &format!("{field}.respawn"),
             "expected 0..=86400 seconds",

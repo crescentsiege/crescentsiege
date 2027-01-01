@@ -430,10 +430,13 @@ impl Harness {
     /// Run `count` simulation ticks in every hosted zone of every world: one tick in each zone,
     /// in world and zone order, then the next. Returns when the ticks have run.
     pub async fn tick(&self, count: u64) -> Result<(), HarnessError> {
-        let zones = self.zones();
         for _ in 0..count {
-            for &(world, zone) in &zones {
-                self.tick_zone(world, zone, 1).await?;
+            // Event rooms open and close between ticks (ROM-003): each turn ticks the zones running now.
+            for (world, zone, room) in self.zones() {
+                match self.tick_room(world, zone, room, 1).await {
+                    Err(_) if room != 0 => {} // closed meanwhile
+                    result => result?,
+                }
             }
         }
         Ok(())
@@ -441,12 +444,23 @@ impl Harness {
 
     /// Run `count` simulation ticks in one zone (at most 10 000 a call).
     pub async fn tick_zone(&self, world: WorldId, zone: ZoneId, count: u64) -> Result<(), HarnessError> {
+        self.tick_room(world, zone, 0, count).await
+    }
+
+    /// Run `count` simulation ticks in one event room of a zone (ROM-001), room 0 being the ordinary zone.
+    pub async fn tick_room(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        room: u16,
+        count: u64,
+    ) -> Result<(), HarnessError> {
         if count == 0 {
             return Ok(());
         }
         match self
             .server
-            .test_combat(world, zone, CombatTestCommand::AdvanceTicks(count))
+            .test_combat_in_room(world, zone, room, CombatTestCommand::AdvanceTicks(count))
             .await
         {
             Some(CombatTestReply::TickTimes { .. }) => Ok(()),
@@ -454,11 +468,11 @@ impl Harness {
         }
     }
 
-    /// Step the clocks by `by` without running a tick: each world's clock (elapsed and game
-    /// time), the limits clock (token buckets, connection rates, automatic blocks) and the
-    /// storage clock (whole seconds; the rest carries to the next call). Tokio's clock and the
-    /// zones' tick counters do not move.
-    pub async fn advance(&self, by: Duration) -> Result<(), HarnessError> {
+    /// Step only the limits clock and the storage clock by `by` (whole seconds; the rest carries to the next call),
+    /// and with the storage clock the war clock and what paces on it (war timings, event room starts and closes,
+    /// ROM-003). The worlds' clocks and the zones' stay: for zones that tick on Tokio's clock
+    /// (`config.background_zone_ticks_for_test`), which [`Self::advance`] cannot step.
+    pub fn advance_storage_clock(&self, by: Duration) {
         self.limits_clock.advance(by);
         let seconds = {
             let mut carry = self.storage_carry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -468,8 +482,16 @@ impl Harness {
         };
         self.storage_clock
             .advance_secs(i64::try_from(seconds).unwrap_or(i64::MAX));
+    }
+
+    /// Step the clocks by `by` without running a tick: each world's clock (elapsed and game
+    /// time), the limits clock (token buckets, connection rates, automatic blocks) and the
+    /// storage clock (whole seconds; the rest carries to the next call). Tokio's clock and the
+    /// zones' tick counters do not move.
+    pub async fn advance(&self, by: Duration) -> Result<(), HarnessError> {
+        self.advance_storage_clock(by);
         let mut advanced = Vec::new();
-        for (world, zone) in self.zones() {
+        for (world, zone, _) in self.zones() {
             if advanced.contains(&world) {
                 continue;
             }
@@ -491,13 +513,13 @@ impl Harness {
         self.storage_clock.now()
     }
 
-    /// The hosted zones, in world and zone order.
-    fn zones(&self) -> Vec<(WorldId, ZoneId)> {
+    /// The running zones, event rooms included, in world, zone and room order.
+    fn zones(&self) -> Vec<(WorldId, ZoneId, u16)> {
         let mut zones: Vec<_> = self
             .server
             .zone_tick_stats()
             .into_iter()
-            .map(|stats| (stats.world, stats.zone))
+            .map(|stats| (stats.world, stats.zone, stats.room))
             .collect();
         zones.sort_unstable();
         zones

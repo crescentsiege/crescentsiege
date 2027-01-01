@@ -866,7 +866,13 @@ async fn t_sks_05_interruptions_and_fire_recheck() {
 }
 
 fn report(bot: &Bot, cast: u32, target: Option<EntityId>, point: [f32; 3]) {
-    bot.projectile_hit(ProjectileHit { cast, target, point }).unwrap();
+    bot.projectile_hit(ProjectileHit {
+        cast,
+        target,
+        point,
+        projectile: 0,
+    })
+    .unwrap();
 }
 
 #[tokio::test]

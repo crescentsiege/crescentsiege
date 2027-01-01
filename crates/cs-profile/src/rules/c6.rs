@@ -523,6 +523,24 @@ pub(super) fn signatures() -> Vec<RuleSignature> {
             ],
             [("open", T::Bool, FALSE)],
         ),
+        // ROM-011: evaluated once a minute for each event without an open sign-up.
+        rule(
+            "open_room_event",
+            vec![
+                field("event", record([field("id", u16_type())])),
+                field(
+                    "realm_time",
+                    record([
+                        field("year", u16_type()),
+                        field("month", u8_type()),
+                        field("day", u8_type()),
+                        field("hour", integer(0, 23_u8)),
+                        field("minute", integer(0, 59_u8)),
+                    ]),
+                ),
+            ],
+            [("open", T::Bool, FALSE)],
+        ),
         rule(
             "zone_flags",
             vec![character(), field("zone", u16_type())],
@@ -637,6 +655,7 @@ pub(super) fn signatures() -> Vec<RuleSignature> {
                             "story_scene",
                             "action",
                             "bind",
+                            "room_event_join",
                             "class_change",
                             "log",
                             "stop",
@@ -664,7 +683,7 @@ mod tests {
             assert_eq!(crate::rules::engine_rule(&signature.name), Some(&signature));
             assert_eq!(signature.outputs.len(), signature.default.len());
         }
-        assert_eq!(names.len(), 37);
+        assert_eq!(names.len(), 38);
         assert!(
             crate::rules::engine_rule("quest_reward_amount")
                 .unwrap()

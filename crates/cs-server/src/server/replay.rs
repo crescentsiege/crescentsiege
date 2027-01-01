@@ -387,6 +387,7 @@ impl Server {
         self.replay_character(
             character,
             CharacterAction::Place(Placement {
+                room: None,
                 zone,
                 position,
                 heading,

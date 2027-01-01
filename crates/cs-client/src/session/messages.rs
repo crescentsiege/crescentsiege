@@ -15,8 +15,8 @@ use super::{
         ArenaKind, ArenaOp, ArenaRoom, BetSlot, BoardSection, ClanTag, CloakOffer, DuelPhase, DuelResult,
         ElectionNominee, ElectionOp, ElectionPhase, ImpeachPhase, ImpeachReplyOp, LobbyAction, LobbyGroup,
         MapVoteReplyOp, MapVotes, NationCount, NationScore, ObjectiveOwner, QuestionOp, ReportRow,
-        RulerCommand, RulerWindow, SiegeClan, SiegeOp, SiegeRate, SiegeSchedule, SiegeWindow, TreasuryOp,
-        WarPhase,
+        RoomEventPhase, RulerCommand, RulerWindow, SiegeClan, SiegeOp, SiegeRate, SiegeSchedule, SiegeWindow,
+        TreasuryOp, WarPhase,
     },
 };
 
@@ -239,6 +239,9 @@ pub enum ClientMessage {
         cast: u32,
         target: Option<EntityId>,
         point: [f32; 3],
+        /// The projectile's index in the cast, 0 first (SKS-038, Q-2650).
+        #[serde(default)]
+        projectile: u8,
     },
     StatusCancel {
         instance: u32,
@@ -615,6 +618,9 @@ pub enum ServerMessage {
         caster: Option<EntityId>,
         point: Option<[f32; 3]>,
         blocked: bool,
+        /// The straight shot this landing answers (SKS-038, SKC-054, Q-2650); `None` for every other landing and tick.
+        #[serde(default)]
+        projectile: Option<u8>,
         entries: Vec<SkillHit>,
     },
     SkillFailed {
@@ -1061,6 +1067,16 @@ pub enum ServerMessage {
     CloakResult {
         cloak: u16,
         code: WkcCode,
+    },
+    /// WKC-150: an event room's state; the client keeps it as an event until the panel that draws it exists.
+    RoomEventState {
+        event: u16,
+        phase: RoomEventPhase,
+        code: WkcCode,
+        joined: u16,
+        scores: Vec<NationScore>,
+        winner: Option<u8>,
+        seconds: Option<u32>,
     },
 
     // Helper and guide (0x0E00).

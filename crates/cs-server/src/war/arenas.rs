@@ -689,8 +689,8 @@ fn room_clan(ctx: &Context<'_>, player: &ZoneSession, kind: ArenaKind) -> Option
 
 async fn arena_window(ctx: &Context<'_>, player: &ZoneSession, npc: EntityId) -> bool {
     let Some(zone) = player
-        .resident_zone()
-        .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+        .resident_key()
+        .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
     else {
         return false;
     };

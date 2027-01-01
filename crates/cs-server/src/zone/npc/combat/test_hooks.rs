@@ -33,6 +33,9 @@ pub enum CombatTestCommand {
     /// While true the zone leaves its pending clan writes pending (their storage replies are
     /// not read), so their clans stay busy; false lets them complete (Q-2215).
     HoldClanWrites(bool),
+    /// While true the zone leaves its queued moves into event rooms waiting, as though their return-place writes were
+    /// slow (Q-2669); false lets them complete.
+    HoldRoomEntries(bool),
     /// Counts placeholder owners as open stalls until the zone holds this many (at most its cap,
     /// MCS-111); answers `Count` with the zone's open stalls.
     FillStalls(usize),
@@ -283,6 +286,7 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
             ctx.place(
                 player,
                 super::super::super::Placement {
+                    room: None,
                     zone: to_zone,
                     position: resident.spawn.position,
                     heading: resident.spawn.heading,
@@ -338,6 +342,9 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
         }
         CombatTestCommand::HoldEventWrites(hold) => {
             ctx.hold_event_writes = hold;
+        }
+        CombatTestCommand::HoldRoomEntries(hold) => {
+            ctx.hold_room_entries = hold;
         }
         CombatTestCommand::HoldClanWrites(hold) => {
             ctx.hold_clan_writes = hold;

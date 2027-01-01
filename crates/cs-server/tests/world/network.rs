@@ -2071,6 +2071,18 @@ fn war_cases(npc: u32) -> Vec<(cs_bot::proto::ClientMessage, Vec<cs_bot::proto::
             })],
         ),
         (
+            C::RoomEventJoin(p::RoomEventJoin { event: 4, join: true }),
+            vec![S::RoomEventState(p::RoomEventState {
+                event: 4,
+                phase: p::RoomEventPhase::None,
+                code: p::WkcCode::NotOpen,
+                joined: 0,
+                scores: vec![],
+                winner: None,
+                seconds: None,
+            })],
+        ),
+        (
             C::DuelChallenge(p::DuelChallenge {
                 target: "Opponent".into(),
             }),

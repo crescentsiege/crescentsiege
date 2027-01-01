@@ -64,7 +64,11 @@ pub(super) struct Timing {
 /// player's `attack_reach` × `range_scale`, from `began_reach` when given (the reach when the cast
 /// began, used at fire under `skills.weapon_at_fire = false`, SKS-036, Q-2453), else the current
 /// one; an NPC's is its `attack_range`.
-fn skill_range(source: &EntityRef<'_>, skill: &Skill<'_>, began_reach: Option<f64>) -> Option<f64> {
+pub(super) fn skill_range(
+    source: &EntityRef<'_>,
+    skill: &Skill<'_>,
+    began_reach: Option<f64>,
+) -> Option<f64> {
     Some(match skill.range_mode {
         RangeMode::Fixed => f64::from(skill.range),
         RangeMode::Reach => match source {

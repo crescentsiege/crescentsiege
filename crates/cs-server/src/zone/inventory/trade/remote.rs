@@ -277,12 +277,19 @@ struct TargetView {
 }
 
 fn zone(simulation: &Simulation, world: WorldId, peer: &ZoneSession) -> Result<ZoneHandle, ItemCode> {
-    let id = peer.resident_zone().ok_or(ItemCode::Busy)?;
-    simulation.zone(world, id).ok_or(ItemCode::Busy)
+    let id = peer.resident_key().ok_or(ItemCode::Busy)?;
+    simulation.zone_at(world, id).ok_or(ItemCode::Busy)
 }
 
 pub(in crate::zone) async fn ask(simulation: &Simulation, world: WorldId, ask: Ask) -> ItemCode {
     async fn start(simulation: &Simulation, world: WorldId, ask: Ask) -> Result<(), ItemCode> {
+        // ROM-001: no trade crosses into or out of an event room.
+        let (asker_key, target_key) = (ask.asker.resident_key(), ask.target.resident_key());
+        if asker_key != target_key
+            && (asker_key.is_some_and(|key| key.is_room()) || target_key.is_some_and(|key| key.is_room()))
+        {
+            return Err(ItemCode::Busy);
+        }
         let target = zone(simulation, world, &ask.target)?;
         let asker = zone(simulation, world, &ask.asker)?;
         let asker_id = ask.asker.entity;
@@ -742,13 +749,13 @@ impl ExchangeSide {
             if seat.lock().phase != Phase::Settling {
                 return Err(ItemError::Stale);
             }
-            let Some(zone_id) = self.session.resident_zone() else {
+            let Some(zone_id) = self.session.resident_key() else {
                 // A ready packet installs the same world session in the destination.
                 // A failed load or disconnect cancels the trade via WorldPresence.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             };
-            let zone = simulation.zone(world, zone_id).ok_or(ItemError::Stale)?;
+            let zone = simulation.zone_at(world, zone_id).ok_or(ItemError::Stale)?;
             let entity = self.session.entity;
             let current = seat.clone();
             match zone
@@ -759,7 +766,7 @@ impl ExchangeSide {
                     self.zone = Some(zone);
                     return Ok(prepared);
                 }
-                Ok(Err(_)) if self.session.resident_zone() != Some(zone_id) => continue,
+                Ok(Err(_)) if self.session.resident_key() != Some(zone_id) => continue,
                 Ok(Err(error)) => return Err(error),
                 Err(code) => return Err(ItemError::Refused(code)),
             }

@@ -455,6 +455,7 @@ async fn unhandled_skill_requests_keep_the_world_session_open() {
             cast: 3,
             target: Some(entry.entity),
             point: entry.position,
+            projectile: 1,
         },
         WorldRequest::StatusCancel { instance: 1 },
         WorldRequest::SkillPointSpend {

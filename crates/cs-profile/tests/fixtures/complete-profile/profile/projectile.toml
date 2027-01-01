@@ -1,5 +1,6 @@
 local_range = 37.0
 range = 15.0
 object_steps = 1.25
+npc_lead = 1.5
 far_range = 175.0
 arc_range = 30.0

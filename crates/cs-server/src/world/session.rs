@@ -290,6 +290,8 @@ pub(crate) struct WorldSession {
 
 struct Loading {
     character: Character,
+    /// The event room of the zone being loaded (ROM-001); 0 for the ordinary zone.
+    room: u16,
     view: Option<CharacterView>,
     transfer: Option<Transfer>,
     deadline: Instant,
@@ -766,6 +768,18 @@ impl WorldSession {
                     request,
                 ));
             }
+            ClientMessage::RoomEventJoin(request)
+                if self.online.is_some()
+                    && let Some(presence) = &self.presence =>
+            {
+                // ROM-042: always one `RoomEventState` in reply.
+                return ctx.send(crate::event_rooms::join(
+                    &ctx.data.simulation,
+                    ctx.world.config.id,
+                    &presence.session,
+                    &request,
+                ));
+            }
             ClientMessage::SiegeRequest(request) if let Some(online) = &self.online => {
                 use crate::zone::castle_npcs::{Request, Response};
                 return match online
@@ -1073,6 +1087,9 @@ impl WorldSession {
             .data
             .place(character.nation, &mut character.state, &ctx.world.zones)
             .ok_or(CharacterError::Preparation)?;
+        // ROM-005: a character seated in a room that still plays, with `rejoin`, loads back into it at its team's
+        // arrival; else where it is stored, its return place (the seat is settled once it is in).
+        let entry_room = rejoin_room(ctx, &mut character);
         if duel_return {
             let view = ctx.data.stats.view(&character, 0).await?;
             character.state.hp = view.stats.hp_max;
@@ -1109,9 +1126,8 @@ impl WorldSession {
         }
         let current_tick = ctx
             .world
-            .zones
-            .get(&character.state.zone)
-            .map_or(0, ZoneHandle::tick);
+            .zone(crate::zone::ZoneKey::new(character.state.zone, entry_room))
+            .map_or(0, |zone| zone.tick());
         let enter = EnterWorld {
             zone: character.state.zone,
             position: character.state.position,
@@ -1170,6 +1186,7 @@ impl WorldSession {
         self.presence = Some(presence);
         self.loading = Some(Loading {
             character,
+            room: entry_room,
             view: Some(view),
             transfer: None,
             expired,
@@ -1197,7 +1214,7 @@ impl WorldSession {
             self.loading = Some(loading);
             return true;
         }
-        let Some(target) = ctx.world.zones.get(&zone) else {
+        let Some(target) = ctx.world.zone(crate::zone::ZoneKey::new(zone, loading.room)) else {
             self.loading = Some(loading);
             return ctx.close(DisconnectReason::Other);
         };
@@ -1622,6 +1639,7 @@ impl WorldSession {
                 .on_zone_departure(ctx.world.config.id, from, state.zone, |message| ctx.send(message));
         self.departure = DepartureState::None;
         self.loading = Some(Loading {
+            room: movement.room,
             character: online.character,
             view: None,
             expired: Vec::new(),
@@ -1818,6 +1836,34 @@ async fn finish_save(retry: &mut FinalSave, storage: &StorageHandle, id: CharId,
             break;
         }
     }
+}
+
+/// ROM-005: the room a loading character goes back into, with its state moved to its team's arrival there; 0 when it
+/// has no seat, its room is not ready or its event has no `rejoin`.
+fn rejoin_room(ctx: &WorldContext<'_>, character: &mut Character) -> u16 {
+    let Some(rooms) = ctx.data.simulation.rooms(ctx.world.config.id) else {
+        return 0;
+    };
+    let Some(mut seat) = rooms.seat(character.id) else {
+        return 0;
+    };
+    if !seat.rejoin || rooms.handle(seat.key).is_none() {
+        return 0;
+    }
+    let Some((position, heading)) = ctx
+        .data
+        .maps
+        .get(&seat.key.zone)
+        .and_then(|map| crate::zone::room_arrival(map, seat.nation))
+    else {
+        return 0;
+    };
+    character.state.zone = seat.key.zone;
+    character.state.position = position;
+    character.state.heading = heading;
+    seat.arriving = true;
+    rooms.set_seat(character.id, seat);
+    seat.key.room
 }
 
 #[cfg(test)]

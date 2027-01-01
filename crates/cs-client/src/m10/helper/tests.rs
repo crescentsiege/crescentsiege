@@ -1062,6 +1062,19 @@ fn hlp_020_party_terms_follow_party_changes() {
     );
     receive(&mut front, &state(0));
     assert_eq!(shown(&mut front), (false, false), "after a disband");
+    // Q-2675: a party ended with its event room clears the same way and prints no line.
+    join(&mut front, 1, IN_PARTY | PARTY_LEADER);
+    let lines = |front: &FrontRuntime| front.hud.as_ref().unwrap().chat_lines(true).count();
+    let before = lines(&front);
+    receive(
+        &mut front,
+        &ServerMessage::PartyDisbanded {
+            reason: PartyDisbandedReason::EventOver,
+        },
+    );
+    receive(&mut front, &state(0));
+    assert_eq!(shown(&mut front), (false, false), "after an event room's disband");
+    assert_eq!(lines(&front), before, "event_over prints nothing");
 }
 
 /// HLP-020 (Q-2057): `running` and `walking` follow the gait, and `party_invite_shown` (in no party, or leading one

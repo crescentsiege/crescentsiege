@@ -21,6 +21,9 @@ mod content;
 #[cfg(test)]
 pub(crate) use content::tests::flat_map as test_flat_map;
 pub(crate) mod entity;
+mod event_rooms;
+use event_rooms::PendingRoomEntry;
+pub(crate) use event_rooms::{RoomEntry, room_arrival};
 mod events;
 pub(crate) mod familiars;
 mod gm;
@@ -28,6 +31,8 @@ pub(crate) mod ground;
 pub(crate) mod helper;
 mod input;
 mod interest;
+mod key;
+pub(crate) use key::ZoneKey;
 pub(crate) mod inventory;
 pub(crate) mod item_extras;
 mod kills;
@@ -419,6 +424,8 @@ pub(crate) struct Combat {
 }
 
 pub(crate) struct TransferMovement {
+    /// The event room of the destination zone (ROM-001): the session loads into that zone task.
+    pub(crate) room: u16,
     pub(crate) follow_familiar: Option<u64>,
     pub(crate) familiar_loot_filter: Option<cs_proto::FamiliarLootFilter>,
     pub(crate) last_familiar_speech: Option<Instant>,
@@ -483,6 +490,21 @@ pub(crate) struct Placement {
     pub(crate) zone: ZoneId,
     pub(crate) position: [f32; 3],
     pub(crate) heading: f32,
+    /// The event room of `zone` (ROM-001): `None` is the placing zone's own room when `zone` is its zone, else
+    /// room 0; `Some` names one (the room code's own moves, a GM's `goto` to a player in a room).
+    pub(crate) room: Option<u16>,
+}
+
+impl Placement {
+    /// A placement in `zone`'s own room when the placing zone is `zone`, else in its room 0.
+    pub(crate) const fn new(zone: ZoneId, position: [f32; 3], heading: f32) -> Self {
+        Self {
+            zone,
+            position,
+            heading,
+            room: None,
+        }
+    }
 }
 
 /// Where a placement goes: a given point, or a zone's arrival point for the character's nation, as
@@ -890,6 +912,12 @@ enum Command {
     ),
     #[cfg(feature = "test-hooks")]
     Panic,
+    /// ROM-003: an event room closes; its task ends, and its NPCs, ground items, doors and timers with it.
+    Stop,
+    /// ROM-005, ROM-014: moves a resident into a ready room with its return place.
+    EnterRoom(CharId, RoomEntry, oneshot::Sender<Result<(), ZoneError>>),
+    /// ROM-003: how many players are in the zone now.
+    Residents(oneshot::Sender<usize>),
 }
 
 /// ARCH-082 (Q-2329): whether a client message is a request whose check or effect depends on
@@ -946,6 +974,8 @@ pub(crate) struct ZoneHandle {
     rules: Arc<Rules>,
     commands: mpsc::Sender<Command>,
     time_update: Arc<Notify>,
+    /// ROM-001: the event rooms of this zone show room 0's time and weather; room 0's refresh wakes them too.
+    room_time_updates: Arc<std::sync::Mutex<Vec<std::sync::Weak<Notify>>>>,
     health: watch::Receiver<bool>,
     clock: Arc<TickClock>,
 }
@@ -1339,6 +1369,7 @@ impl ZoneHandle {
             Command::Place(
                 character,
                 Placement {
+                    room: None,
                     zone,
                     position,
                     heading,
@@ -1347,6 +1378,28 @@ impl ZoneHandle {
             )
         })
         .await?
+    }
+
+    /// ROM-003: tells an event room's task to end.
+    pub(crate) async fn stop(&self) -> bool {
+        self.commands.send(Command::Stop).await.is_ok()
+    }
+
+    /// ROM-003: the players in the zone now; 0 when it does not answer.
+    pub(crate) async fn residents(&self) -> usize {
+        self.request(Command::Residents).await.unwrap_or(0)
+    }
+
+    /// ROM-005, ROM-014: moves a resident of this zone into a ready event room, storing its return place first.
+    pub(crate) async fn enter_room(&self, character: CharId, entry: RoomEntry) -> Result<(), ZoneError> {
+        self.request(|reply| Command::EnterRoom(character, entry, reply))
+            .await?
+    }
+
+    /// [`Self::place`] to a placement that may name an event room (ROM-004A).
+    pub(crate) async fn place_in(&self, character: CharId, placement: Placement) -> Result<(), ZoneError> {
+        self.request(|reply| Command::Place(character, placement, reply))
+            .await?
     }
 
     /// Place a resident from this zone at `zone`'s arrival point for its nation: the zone's
@@ -1381,6 +1434,10 @@ impl ZoneHandle {
     /// Coalesce clock/weather refreshes without waiting for the zone command mailbox.
     pub(crate) fn refresh_time(&self) {
         self.time_update.notify_one();
+        self.room_time_updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|room| room.upgrade().inspect(|notify| notify.notify_one()).is_some());
     }
 
     #[allow(dead_code, reason = "chat-gm integration API")]
@@ -1669,8 +1726,22 @@ pub(crate) struct InterestEntity {
 
 struct ZoneWorker {
     world: WorldId,
-    zone: ZoneId,
+    key: ZoneKey,
     health: watch::Sender<bool>,
+    /// An event room's world, told when its task ends (ROM-003, ROM-006); none for an ordinary zone.
+    room_host: Option<Arc<Simulation>>,
+}
+
+/// A request to start an event room's zone task (ROM-003), sent by the room registry to the supervisor, which
+/// owns every zone task. The task builds the zone itself and tells the registry once it is ready.
+pub(crate) struct StartRoom {
+    pub(crate) world: WorldId,
+    pub(crate) key: ZoneKey,
+    pub(crate) map: Arc<ZoneMap>,
+    pub(crate) population: Arc<Population>,
+    pub(crate) time: Arc<WorldClock>,
+    pub(crate) simulation: Arc<Simulation>,
+    pub(crate) maps: Arc<ZoneMaps>,
 }
 
 /// Watches zone tasks separately from connections so an actor failure can be
@@ -1679,6 +1750,10 @@ pub(crate) struct ZoneSupervisor {
     tasks: JoinSet<()>,
     workers: HashMap<Id, ZoneWorker>,
     audit: (mpsc::Sender<MovementAudit>, mpsc::Receiver<MovementAudit>),
+    rooms: (
+        mpsc::UnboundedSender<StartRoom>,
+        mpsc::UnboundedReceiver<StartRoom>,
+    ),
 }
 
 impl Default for ZoneSupervisor {
@@ -1687,6 +1762,7 @@ impl Default for ZoneSupervisor {
             tasks: JoinSet::new(),
             workers: HashMap::new(),
             audit: mpsc::channel(1024),
+            rooms: mpsc::unbounded_channel(),
         }
     }
 }
@@ -1736,6 +1812,7 @@ fn trace_mix(hash: u64, word: u64) -> u64 {
 }
 
 impl ZoneSupervisor {
+    /// Starts the ordinary copy (room 0) of a zone, at world start.
     pub(crate) fn start(
         &mut self,
         world: WorldId,
@@ -1747,10 +1824,200 @@ impl ZoneSupervisor {
     ) -> Result<ZoneHandle, ZoneError> {
         let (commands, receive) = mpsc::channel(COMMAND_CAPACITY);
         let (health, status) = watch::channel(true);
+        let key = ZoneKey::base(map.server.id);
+        let (mut zone, handle) = Zone::build(
+            ZoneParts {
+                world,
+                room: 0,
+                map,
+                population,
+                time,
+                simulation: simulation.clone(),
+                maps,
+            },
+            self.audit.0.clone(),
+            commands,
+            status,
+        )?;
+        zone.spawn_initial_npcs()?;
+        // A zone's panic ends that zone only (ARCH-121), handled (ENG-049): `observe_exit` reports it.
+        let task = self.tasks.spawn(crate::panics::handled(
+            zone.run(receive).with_current_subscriber(),
+        ));
+        self.workers.insert(
+            task.id(),
+            ZoneWorker {
+                world,
+                key,
+                health,
+                room_host: None,
+            },
+        );
+        simulation.register(world, key, handle.clone());
+        Ok(handle)
+    }
+
+    /// Where the room registry sends [`StartRoom`] requests (ROM-003).
+    pub(crate) fn room_starter(&self) -> mpsc::UnboundedSender<StartRoom> {
+        self.rooms.0.clone()
+    }
+
+    /// Starts an event room's zone task (ROM-001, ROM-003). The zone is built, its script host loaded and its
+    /// spawns created on the room's own task, so that opening holds up no other zone (ARCH-081); the registry
+    /// hears once it is ready, or that it failed (ROM-006).
+    fn start_room(&mut self, request: StartRoom) {
+        let StartRoom {
+            world,
+            key,
+            map,
+            population,
+            time,
+            simulation,
+            maps,
+        } = request;
+        let (commands, receive) = mpsc::channel(COMMAND_CAPACITY);
+        let (health, status) = watch::channel(true);
+        let audit = self.audit.0.clone();
+        let host = simulation.clone();
+        let task = self.tasks.spawn(crate::panics::handled(
+            async move {
+                let built = Zone::build(
+                    ZoneParts {
+                        world,
+                        room: key.room,
+                        map,
+                        population,
+                        time,
+                        simulation: host.clone(),
+                        maps,
+                    },
+                    audit,
+                    commands,
+                    status,
+                )
+                .and_then(|(mut zone, handle)| {
+                    zone.spawn_initial_npcs()?;
+                    Ok((zone, handle))
+                });
+                match built {
+                    Ok((zone, handle)) => {
+                        if host.room_ready(world, key, handle) {
+                            zone.run(receive).await;
+                        }
+                    }
+                    Err(error) => {
+                        error!(world, zone = key.zone, room = key.room, %error, "event room could not be opened");
+                        host.room_failed(world, key);
+                    }
+                }
+            }
+            .with_current_subscriber(),
+        ));
+        self.workers.insert(
+            task.id(),
+            ZoneWorker {
+                world,
+                key,
+                health,
+                room_host: Some(simulation),
+            },
+        );
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    pub(crate) async fn observe_exit(&mut self) {
+        let result = tokio::select! {
+            Some(event) = self.audit.1.recv() => {
+                event.log();
+                return;
+            }
+            Some(request) = self.rooms.1.recv() => {
+                self.start_room(request);
+                return;
+            }
+            result = self.tasks.join_next_with_id() => result,
+        };
+        let Some(result) = result else { return };
+
+        let id = match &result {
+            Ok((id, ())) => *id,
+            Err(error) => error.id(),
+        };
+        if let Some(worker) = self.workers.remove(&id) {
+            let (world, zone, room) = (worker.world, worker.key.zone, worker.key.room);
+            // ROM-003: a room closed on purpose ends its task; only any other end is a failure (ROM-006).
+            let closed = worker
+                .room_host
+                .as_ref()
+                .is_some_and(|host| host.room_exited(world, worker.key));
+            match result {
+                Ok(_) if closed => tracing::info!(world, zone, room, "event room closed"),
+                Ok(_) => error!(world, zone, room, "zone task exited unexpectedly"),
+                Err(error) => error!(world, zone, room, reason = %error, "zone task failed"),
+            }
+            worker.health.send_replace(false);
+        }
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
+        while let Ok(event) = self.audit.1.try_recv() {
+            event.log();
+        }
+    }
+}
+
+/// What a zone task is made of (see [`Zone::build`]).
+struct ZoneParts {
+    world: WorldId,
+    room: u16,
+    map: Arc<ZoneMap>,
+    population: Arc<Population>,
+    time: Arc<WorldClock>,
+    simulation: Arc<Simulation>,
+    maps: Arc<ZoneMaps>,
+}
+
+impl Zone {
+    /// This task's zone and event room (ROM-001).
+    fn key(&self) -> ZoneKey {
+        ZoneKey::new(self.map.server.id, self.room)
+    }
+
+    /// The zone task a placement goes to (ROM-001): a named room, else this room within this zone, else room 0.
+    fn target_key(&self, placement: &Placement) -> ZoneKey {
+        match placement.room {
+            Some(room) => ZoneKey::new(placement.zone, room),
+            None if placement.zone == self.map.server.id => self.key(),
+            None => ZoneKey::base(placement.zone),
+        }
+    }
+
+    /// A zone task's state and handle, before its spawns: room 0 of a zone, or one of its event rooms (ROM-001).
+    fn build(
+        parts: ZoneParts,
+        audit: mpsc::Sender<MovementAudit>,
+        commands: mpsc::Sender<Command>,
+        status: watch::Receiver<bool>,
+    ) -> Result<(Self, ZoneHandle), ZoneError> {
+        let ZoneParts {
+            world,
+            room,
+            map,
+            population,
+            time,
+            simulation,
+            maps,
+        } = parts;
         let id = map.server.id;
         let clock = Arc::new(TickClock::default());
         let hz = simulation.tick_rates.get(&world).copied().unwrap_or(20);
-        let seed = simulation.seed(world) ^ (u64::from(world) << 16) ^ u64::from(id);
+        // ROM-001: each room has its own seeded generator; room 0 keeps the seed it always had.
+        let seed =
+            simulation.seed(world) ^ (u64::from(world) << 16) ^ u64::from(id) ^ (u64::from(room) << 32);
         let time_update = Arc::new(Notify::new());
         let rules = Arc::new(Rules::with_clans(
             &simulation.rule_source,
@@ -1758,7 +2025,7 @@ impl ZoneSupervisor {
         )?);
         // The first tick's boundary: a request before it counts from here.
         let created = Instant::now();
-        let mut zone = Zone {
+        let zone = Zone {
             hz,
             regions: Regions::new(simulation.region_size, simulation.radius),
             player_regions: Regions::new(simulation.region_size, simulation.radius),
@@ -1770,9 +2037,10 @@ impl ZoneSupervisor {
             regen: npc::combat::RegenTimers::new(&simulation.combat, hz),
             rules: rules.clone(),
             clock: clock.clone(),
-            audit: self.audit.0.clone(),
+            audit,
             simulation: simulation.clone(),
             world,
+            room,
             maps,
             tick: 0,
             moves_tick: 0,
@@ -1824,6 +2092,7 @@ impl ZoneSupervisor {
             event_queue: BTreeMap::new(),
             event_placements: Vec::new(),
             queued_warps: Vec::new(),
+            room_entries: Vec::new(),
             familiar_wear: Vec::new(),
             service_checks: Vec::new(),
             service_rng: cs_script::Rng::seeded(seed),
@@ -1838,6 +2107,8 @@ impl ZoneSupervisor {
             #[cfg(feature = "test-hooks")]
             hold_event_writes: false,
             #[cfg(feature = "test-hooks")]
+            hold_room_entries: false,
+            #[cfg(feature = "test-hooks")]
             hold_clan_writes: false,
             #[cfg(feature = "test-hooks")]
             shop_log: Vec::new(),
@@ -1846,73 +2117,31 @@ impl ZoneSupervisor {
             ground: ground::Ground::default(),
             characters: HashMap::new(),
         };
-        zone.spawn_initial_npcs()?;
-        // A zone's panic ends that zone only (ARCH-121), handled (ENG-049): `observe_exit` reports it.
-        let task = self.tasks.spawn(crate::panics::handled(
-            zone.run(receive).with_current_subscriber(),
-        ));
-        self.workers.insert(
-            task.id(),
-            ZoneWorker {
-                world,
-                zone: id,
-                health,
-            },
-        );
+        // ROM-001: a room follows room 0's time and weather.
+        if room != 0
+            && let Some(base) = simulation.zone(world, id)
+        {
+            base.room_time_updates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Arc::downgrade(&time_update));
+        }
         let handle = ZoneHandle {
             rules,
             commands,
             time_update,
+            room_time_updates: Arc::default(),
             health: status,
             clock,
         };
-        simulation.register(world, id, handle.clone());
-        Ok(handle)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
-    }
-
-    pub(crate) async fn observe_exit(&mut self) {
-        let result = tokio::select! {
-            Some(event) = self.audit.1.recv() => {
-                event.log();
-                return;
-            }
-            result = self.tasks.join_next_with_id() => result,
-        };
-        let Some(result) = result else { return };
-
-        let id = match &result {
-            Ok((id, ())) => *id,
-            Err(error) => error.id(),
-        };
-        if let Some(worker) = self.workers.remove(&id) {
-            match result {
-                Ok(_) => error!(
-                    world = worker.world,
-                    zone = worker.zone,
-                    "zone task exited unexpectedly"
-                ),
-                Err(error) => {
-                    error!(world = worker.world, zone = worker.zone, reason = %error, "zone task failed")
-                }
-            }
-            worker.health.send_replace(false);
-        }
-    }
-
-    pub(crate) async fn shutdown(&mut self) {
-        self.tasks.shutdown().await;
-        while let Ok(event) = self.audit.1.try_recv() {
-            event.log();
-        }
+        Ok((zone, handle))
     }
 }
 
 struct Zone {
     map: Arc<ZoneMap>,
+    /// The event room this task hosts, 0 for the ordinary zone (ROM-001).
+    room: u16,
     population: Arc<Population>,
     time: Arc<WorldClock>,
     time_update: Arc<Notify>,
@@ -1939,6 +2168,8 @@ struct Zone {
     clan_revision: u64,
     pending_events: BTreeMap<EntityId, events::Pending>,
     event_queue: BTreeMap<EntityId, std::collections::VecDeque<events::Invocation>>,
+    /// Moves into event rooms waiting for their return-place write (ROM-005, Q-2669).
+    room_entries: Vec<(PendingRoomEntry, oneshot::Sender<Result<(), ZoneError>>)>,
     /// Fired warps waiting for the zone's next transfer step, with their price (NQS-104, Q-2417).
     queued_warps: Vec<(warp::Commit, u64)>,
     event_placements: Vec<(EntityId, Placement, Option<Arc<crate::war::Place>>)>,
@@ -1956,6 +2187,9 @@ struct Zone {
     /// Event writes stay pending while set (`CombatTestCommand::HoldEventWrites`).
     #[cfg(feature = "test-hooks")]
     hold_event_writes: bool,
+    /// Queued moves into event rooms stay waiting while set (`CombatTestCommand::HoldRoomEntries`).
+    #[cfg(feature = "test-hooks")]
+    hold_room_entries: bool,
     /// Clan writes stay pending while set (`CombatTestCommand::HoldClanWrites`).
     #[cfg(feature = "test-hooks")]
     hold_clan_writes: bool,
@@ -2088,7 +2322,7 @@ impl Zone {
                     let mut phases = self.simulate_tick(simulation::tick_event_enabled()).await;
                     phases.commands = command_work;
                     let duration = self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
-                    simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period, &phases);
+                    simulation::log_tick(self.world, self.key(), self.tick, duration, period, &phases);
                     if tracing::enabled!(target: REPLAY_TRACE, tracing::Level::DEBUG) {
                         self.trace_tick();
                     }
@@ -2110,8 +2344,9 @@ impl Zone {
                     command_work = command_work.saturating_add(began.elapsed());
                     continue;
                 }
-                _ = transfers.tick(), if !self.queued_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending => {
+                _ = transfers.tick(), if !self.queued_warps.is_empty() || !self.room_entries.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending => {
                     self.complete_item_transfers().await;
+                    self.complete_room_entries().await;
                     self.complete_mall_reads();
                     self.release_mall_waiters();
                     self.complete_clan_writes();
@@ -2720,6 +2955,16 @@ impl Zone {
                 }
                 #[cfg(feature = "test-hooks")]
                 Command::Panic => panic_zone_for_test(),
+                Command::Stop => {
+                    debug!(zone = self.map.server.id, room = self.room, "event room stops");
+                    break;
+                }
+                Command::Residents(reply) => {
+                    let _ = reply.send(self.residents.len());
+                }
+                Command::EnterRoom(character, entry, reply) => {
+                    self.queue_room_entry(character, entry, reply);
+                }
             }
             self.finish_request().await;
             command_work = command_work.saturating_add(began.elapsed());
@@ -3212,7 +3457,7 @@ impl Zone {
         let (reports, inbox) = MoveReports::channel(self.simulation.input_cap, self.clock.clone());
         let presence = Residency(ZoneOutput::new(output.clone()));
         ended_fortunes.append(&mut live.transfer_fortunes);
-        let summon = live.entered(self.map.server.id, &output);
+        let summon = live.entered(self.key(), &output);
         drop(live);
         if !self
             .simulation
@@ -3300,6 +3545,7 @@ impl Zone {
         self.characters.insert(resident.character.id, entity);
         let character = resident.character.id;
         self.residents.insert(entity, resident);
+        self.settle_room_seat(character);
         self.may_be_stealthed(entity);
         if let Some(parties) = self.simulation.parties(self.world) {
             parties.entered(character, entity, self.status_layers(entity));

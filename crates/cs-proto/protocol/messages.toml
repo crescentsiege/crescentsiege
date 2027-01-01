@@ -1373,6 +1373,7 @@ values = [
     { name = "TooFew", value = 1, since = 0 },
     { name = "LeaderLeft", value = 2, since = 0 },
     { name = "Gm", value = 3, since = 0 },
+    { name = "EventOver", value = 4, since = 0 },
 ]
 
 [[enums]]
@@ -1548,6 +1549,17 @@ values = [
     { name = "Closed", value = 0, since = 0 },
     { name = "Open", value = 1, since = 0 },
     { name = "Closing", value = 2, since = 0 },
+]
+
+[[enums]]
+name = "RoomEventPhase"
+repr = "u8"
+extensible = false
+values = [
+    { name = "None", value = 0, since = 0 },
+    { name = "SignUp", value = 1, since = 0 },
+    { name = "Playing", value = 2, since = 0 },
+    { name = "Decided", value = 3, since = 0 },
 ]
 
 [[enums]]
@@ -1857,6 +1869,7 @@ values = [
     { name = "Unavailable", value = 34, since = 0 },
     { name = "NotEnoughPoints", value = 35, since = 0 },
     { name = "Failed", value = 36, since = 0 },
+    { name = "TooFew", value = 37, since = 0 },
 ]
 
 [[enums]]
@@ -3499,6 +3512,7 @@ fields = [
     { name = "cast", type = "u32", since = 0 },
     { name = "target", type = "option<EntityId>", since = 0 },
     { name = "point", type = "vec3", since = 0, range = [-1000000, 1000000] },
+    { name = "projectile", type = "u8", since = 0, doc = "The projectile's index in the cast, 0 first (SKS-038, Q-2650)." },
 ]
 
 [[messages]]
@@ -3618,6 +3632,7 @@ fields = [
     { name = "caster", type = "option<EntityId>", since = 0 },
     { name = "point", type = "option<vec3>", since = 0, range = [-1000000, 1000000] },
     { name = "blocked", type = "bool", since = 0 },
+    { name = "projectile", type = "option<u8>", since = 0, doc = "The straight shot it answers (SKS-038, Q-2650); absent for every other landing and tick." },
     { name = "entries", type = "list<SkillHit, 256>", since = 0 },
 ]
 
@@ -6919,6 +6934,37 @@ fields = [
     { name = "war", type = "WarId", since = 0 },
     { name = "joined", type = "bool", since = 0 },
     { name = "code", type = "WkcCode", since = 0 },
+]
+
+[[messages]]
+id = 0x0d28
+name = "RoomEventJoin"
+direction = "client_to_server"
+states = ["in_world"]
+reliable = true
+class = "war"
+since = 0
+fields = [
+    { name = "event", type = "u16", since = 0 },
+    { name = "join", type = "bool", since = 0 },
+]
+
+[[messages]]
+id = 0x0d29
+name = "RoomEventState"
+direction = "server_to_client"
+states = ["in_world", "entering", "zone_loading"]
+reliable = true
+class = "other"
+since = 0
+fields = [
+    { name = "event", type = "u16", since = 0 },
+    { name = "phase", type = "RoomEventPhase", since = 0 },
+    { name = "code", type = "WkcCode", since = 0 },
+    { name = "joined", type = "u16", since = 0, doc = "Those signed up in the player's bracket." },
+    { name = "scores", type = "list<NationScore, 2>", since = 0 },
+    { name = "winner", type = "option<u8>", since = 0, doc = "A nation; 255 = a squad that won." },
+    { name = "seconds", type = "option<u32>", since = 0, doc = "Left in the phase." },
 ]
 
 [[messages]]

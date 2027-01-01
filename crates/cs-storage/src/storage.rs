@@ -290,6 +290,27 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// ROM-005: stores `row` and writes its return place as the character's location, in one transaction.
+    fn store_room_return(&self, _world: WorldId, _row: &crate::RoomReturn) -> Result<(), StorageError> {
+        Err(StorageError::non_retryable("room return storage unavailable"))
+    }
+
+    /// ROM-005: deletes the character's room return and, when `place` is given, writes it as the location, in one
+    /// transaction.
+    fn clear_room_return(
+        &self,
+        _world: WorldId,
+        _id: CharId,
+        _place: Option<(ZoneId, [f32; 3], f32)>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::non_retryable("room return storage unavailable"))
+    }
+
+    /// ROM-005: deletes every room return of `world` (a server start ends every run); how many there were.
+    fn end_room_returns(&self, _world: WorldId) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
     fn commit_event(&self, event: &crate::EventCommit) -> Result<(), StorageError> {
         let _ = event;
         Err(StorageError::non_retryable("event storage operation unavailable"))
@@ -713,6 +734,26 @@ impl<S: Storage> Storage for DelayedStorage<S> {
 
     fn load_battle_returns(&self, world: WorldId) -> Result<Vec<crate::BattleReturn>, StorageError> {
         self.inner.load_battle_returns(world)
+    }
+
+    fn store_room_return(&self, world: WorldId, row: &crate::RoomReturn) -> Result<(), StorageError> {
+        self.delay.sleep_if_needed();
+        self.inner.store_room_return(world, row)
+    }
+
+    fn clear_room_return(
+        &self,
+        world: WorldId,
+        id: CharId,
+        place: Option<(ZoneId, [f32; 3], f32)>,
+    ) -> Result<(), StorageError> {
+        self.delay.sleep_if_needed();
+        self.inner.clear_room_return(world, id, place)
+    }
+
+    fn end_room_returns(&self, world: WorldId) -> Result<u64, StorageError> {
+        self.delay.sleep_if_needed();
+        self.inner.end_room_returns(world)
     }
 
     fn commit_event(&self, event: &crate::EventCommit) -> Result<(), StorageError> {

@@ -85,7 +85,7 @@ async fn apply_offline(
                 });
                 match handed {
                     Ok(zone) => {
-                        if let Some(handle) = zone.and_then(|zone| simulation.zone(world, zone)) {
+                        if let Some(handle) = zone.and_then(|zone| simulation.zone_at(world, zone)) {
                             handle.held_awards(id);
                         }
                         return;
@@ -448,9 +448,9 @@ impl Zone {
                 hold_capped(&mut live.war_awards, id, award);
             })?;
         match held {
-            Some(zone) if zone == self.map.server.id => self.retry_after_write(id),
+            Some(zone) if zone == self.key() => self.retry_after_write(id),
             Some(zone) => {
-                if let Some(handle) = self.simulation.zone(self.world, zone) {
+                if let Some(handle) = self.simulation.zone_at(self.world, zone) {
                     handle.held_awards(id);
                 }
             }

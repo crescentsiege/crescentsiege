@@ -161,8 +161,8 @@ impl Wars {
     pub(super) async fn report_authority(&self, ctx: &Context<'_>, player: &ZoneSession) -> bool {
         let gm = player.gm_level() >= GmLevel::GameMaster;
         let Some(zone) = player
-            .resident_zone()
-            .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+            .resident_key()
+            .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
         else {
             return gm;
         };
@@ -330,7 +330,7 @@ impl Wars {
         let Some(zone) = ctx
             .simulation
             .session_by_character(ctx.world, id)
-            .and_then(|player| ctx.simulation.zone(ctx.world, player.resident_zone()?))
+            .and_then(|player| ctx.simulation.zone_at(ctx.world, player.resident_key()?))
         else {
             return false;
         };

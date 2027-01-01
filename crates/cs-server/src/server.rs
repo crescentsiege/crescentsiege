@@ -785,9 +785,165 @@ impl Server {
         zone: ZoneId,
         command: CombatTestCommand,
     ) -> Option<CombatTestReply> {
+        self.test_combat_in_room(world, zone, 0, command).await
+    }
+
+    /// Opens an event room of `zone` in `world` (ROM-003), the lowest free number or `room`, through the registry's
+    /// pacing, and waits until its zone is ready: its number.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn open_room_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        room: Option<u16>,
+    ) -> Result<u16, String> {
+        let simulation = self.simulation.as_ref().ok_or("no simulation")?;
+        let network = self.network.as_ref().ok_or("the server is not serving")?;
+        let rooms = simulation.rooms(world).ok_or("no such world")?;
+        let key = crate::event_rooms::moves::request(simulation, world, zone, room)
+            .map_err(|error| error.to_string())?;
+        loop {
+            let seen = rooms.change_count();
+            network.pump_rooms_for_test().await;
+            if rooms.handle(key).is_some() {
+                return Ok(key.room);
+            }
+            if !rooms.is_open(key) {
+                return Err(crate::event_rooms::RoomError::Failed.to_string());
+            }
+            rooms.changed_since(seen).await;
+        }
+    }
+
+    /// One turn of every world's event rooms (ROM-003) at the war clock's time, as the war tick takes it.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn pump_rooms_for_test(&self) -> bool {
+        match &self.network {
+            Some(network) => {
+                network.pump_rooms_for_test().await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Moves the online character `name` into an open event room (ROM-014) as a member of `nation`'s team (0: an
+    /// onlooker), storing its return place (ROM-005).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn enter_room_for_test(
+        &self,
+        world: WorldId,
+        name: &str,
+        zone: ZoneId,
+        room: u16,
+        nation: u8,
+    ) -> Result<(), String> {
+        let simulation = self.simulation.as_ref().ok_or("no simulation")?;
+        let player = simulation.session_by_name(world, name).ok_or("no such player")?;
+        let entry = crate::zone::RoomEntry {
+            key: crate::zone::ZoneKey::new(zone, room),
+            event: 0,
+            run: 0,
+            nation,
+            rejoin: true,
+            at: None,
+        };
+        crate::event_rooms::moves::enter(simulation, world, &player, entry)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Moves everyone out of an event room and closes it (ROM-041 `room end`); how many were moved.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn end_room_for_test(&self, world: WorldId, zone: ZoneId, room: u16) -> Result<usize, String> {
+        let simulation = self.simulation.as_ref().ok_or("no simulation")?;
+        let rooms = simulation.rooms(world).ok_or("no such world")?;
+        let key = crate::zone::ZoneKey::new(zone, room);
+        let mut seen = rooms.change_count();
+        let moved = crate::event_rooms::moves::end(simulation, world, key)
+            .await
+            .map_err(|error| error.to_string())?;
+        // The number is free once the room's task has ended.
+        while rooms.is_numbered(key) {
+            seen = rooms.changed_since(seen).await;
+        }
+        Ok(moved)
+    }
+
+    /// ROM-004: the zones whose room 0 refuses ordinary entry, as events with `only_rooms` would set them.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_only_rooms_for_test(&self, world: WorldId, zones: &[ZoneId]) -> bool {
+        self.simulation
+            .as_ref()
+            .and_then(|simulation| simulation.rooms(world))
+            .map(|rooms| rooms.set_only_rooms(zones.iter().copied().collect()))
+            .is_some()
+    }
+
+    /// The zone and event room the online character `name` is resident in (room 0: the ordinary zone).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn resident_room_for_test(&self, world: WorldId, name: &str) -> Option<(ZoneId, u16)> {
+        let key = self
+            .simulation
+            .as_ref()?
+            .session_by_name(world, name)?
+            .resident_key()?;
+        Some((key.zone, key.room))
+    }
+
+    /// Whether event room `room` of `zone` is open (numbered and not closing).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn room_open_for_test(&self, world: WorldId, zone: ZoneId, room: u16) -> bool {
+        self.simulation
+            .as_ref()
+            .and_then(|simulation| simulation.rooms(world))
+            .is_some_and(|rooms| rooms.is_open(crate::zone::ZoneKey::new(zone, room)))
+    }
+
+    /// Stops an event room's zone task as a failure would (ROM-006), and waits until the registry has heard.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn fail_room_for_test(&self, world: WorldId, zone: ZoneId, room: u16) -> bool {
+        let Some(simulation) = self.simulation.as_ref() else {
+            return false;
+        };
+        let Some(rooms) = simulation.rooms(world) else {
+            return false;
+        };
+        let key = crate::zone::ZoneKey::new(zone, room);
+        let Some(handle) = simulation.zone_at(world, key) else {
+            return false;
+        };
+        let mut seen = rooms.change_count();
+        if !handle.panic_for_test().await {
+            return false;
+        }
+        while rooms.is_numbered(key) {
+            seen = rooms.changed_since(seen).await;
+        }
+        true
+    }
+
+    /// [`Self::test_combat`] in one event room of a zone (ROM-001); room 0 is the ordinary zone.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_combat_in_room(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        room: u16,
+        command: CombatTestCommand,
+    ) -> Option<CombatTestReply> {
         self.simulation
             .as_ref()?
-            .zone(world, zone)?
+            .zone_at(world, crate::zone::ZoneKey::new(zone, room))?
             .test_combat(command)
             .await
     }

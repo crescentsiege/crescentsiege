@@ -50,6 +50,7 @@ impl Sample {
                 cast: self.number,
                 target,
                 point: self.point,
+                projectile: (self.short % 16) as u8,
             }),
             ClientMessage::StatusCancel(StatusCancel {
                 instance: self.number,
@@ -103,6 +104,7 @@ impl Sample {
                 caster: entity,
                 point,
                 blocked: self.present,
+                projectile: self.present.then_some((self.short % 16) as u8),
                 entries: vec![
                     SkillHit {
                         target: self.number,
@@ -444,9 +446,9 @@ fn t_msg_15_skill_numeric_and_conditional_bounds() {
     );
 
     let mut effect = Sample::MAX.servers()[2].encode(0).unwrap();
-    effect[42] = 100;
+    effect[44] = 100;
     assert!(ServerMessage::decode(0x0812, &effect, 0).is_ok());
-    effect[42] = 101;
+    effect[44] = 101;
     assert_invalid_field(
         ServerMessage::decode(0x0812, &effect, 0).unwrap_err().reason,
         "hp_pct",
@@ -523,6 +525,7 @@ fn t_msg_15_skill_vectors_and_times_reject_invalid_floats() {
         cast: 0,
         target: None,
         point: [0.0, f32::NAN, 0.0],
+        projectile: 0,
     });
     assert_eq!(bad_aim.encode(0).unwrap_err().reason, WireError::NonFinite);
     let bad_time = ServerMessage::SkillCastStart(SkillCastStart {
@@ -541,7 +544,7 @@ fn t_msg_15_skill_vectors_and_times_reject_invalid_floats() {
 fn t_msg_15_skill_decoders_reject_oversize_lists_and_detail() {
     let empty = Sample::MIN.servers();
     for (message, offset, limit) in [
-        (&empty[2], 11, 256_u16), // SkillEffect.entries
+        (&empty[2], 12, 256_u16), // SkillEffect.entries
         (&empty[5], 1, 256),      // Cooldowns.entries
         (&empty[6], 1, 64),       // StatusUpdate.set
         (&empty[6], 3, 64),       // StatusUpdate.removed
@@ -711,4 +714,79 @@ fn skill_fuzz_seeds_decode_and_cover_the_range() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids, (0x0801..=0x0808).chain(0x0810..=0x081c).collect::<Vec<_>>());
+}
+
+/// SKS-038 (Q-2650): `ProjectileHit` ends with the projectile's index, a `u8` after `point`; `SkillEffect` carries
+/// `projectile`, an `option<u8>`, between `blocked` and `entries`: absent (one tag byte) for every landing that is not
+/// a straight shot's, the index for one that is.
+#[test]
+fn sks_038_q_2650_projectile_hit_and_skill_effect_carry_the_projectile() {
+    let report = ClientMessage::ProjectileHit(ProjectileHit {
+        cast: 0x0403_0201,
+        target: Some(7),
+        point: [1.0, 2.0, 3.0],
+        projectile: 2,
+    });
+    let body = report.encode(0).unwrap();
+    let point: Vec<u8> = [1.0_f32, 2.0, 3.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    assert_eq!(body, [&[1, 2, 3, 4, 1, 7, 0, 0, 0][..], &point, &[2]].concat());
+    assert_eq!(body.len(), report.max_body_len());
+    assert_eq!(ClientMessage::decode(0x0803, &body, 0).unwrap(), report);
+    // The index is the message's last byte: a body without it is short.
+    assert!(ClientMessage::decode(0x0803, &body[..body.len() - 1], 0).is_err());
+    for projectile in [0, u8::MAX] {
+        let message = ClientMessage::ProjectileHit(ProjectileHit {
+            cast: 1,
+            target: None,
+            point: [0.0; 3],
+            projectile,
+        });
+        let body = message.encode(0).unwrap();
+        assert_eq!(body.last(), Some(&projectile));
+        assert_eq!(ClientMessage::decode(0x0803, &body, 0).unwrap(), message);
+    }
+
+    let hit = SkillHit {
+        target: 7,
+        result: SkillHitResult::Hit,
+        hp: -5,
+        mp: 0,
+        hp_pct: 95,
+    };
+    let effect = |projectile| {
+        ServerMessage::SkillEffect(SkillEffect {
+            cast: 9,
+            skill: 3,
+            caster: None,
+            point: None,
+            blocked: true,
+            projectile,
+            entries: vec![hit.clone()],
+        })
+    };
+    let head = [9, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1];
+    // One entry: target 7, result `hit` (0), hp -5, mp 0, hp_pct 95.
+    let entries = [
+        &[1, 0, 7, 0, 0, 0, 0][..],
+        &(-5_i32).to_le_bytes(),
+        &[0; 4],
+        &[95],
+    ]
+    .concat();
+    for (projectile, tag) in [(None, &[0][..]), (Some(0), &[1, 0]), (Some(2), &[1, 2])] {
+        let message = effect(projectile);
+        let body = message.encode(0).unwrap();
+        assert_eq!(body, [&head[..], tag, &entries].concat(), "{projectile:?}");
+        assert_eq!(ServerMessage::decode(0x0812, &body, 0).unwrap(), message);
+    }
+    // A tag other than 0 or 1 is refused.
+    let mut body = effect(Some(1)).encode(0).unwrap();
+    body[head.len()] = 2;
+    assert_eq!(
+        ServerMessage::decode(0x0812, &body, 0).unwrap_err().reason,
+        WireError::InvalidOption(2)
+    );
 }

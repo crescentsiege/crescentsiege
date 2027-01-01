@@ -623,6 +623,22 @@ impl Zone {
                 }
             }
             "arenas" => self.open_arenas(entity, npc),
+            // ROM-012: the menu action `room_event` (`arg` = the event) joins as `RoomEventJoin` does.
+            "room_event" => {
+                let reply = u16::try_from(arg).map_or_else(
+                    |_| crate::event_rooms::no_phase(0, cs_proto::WkcCode::NotOpen),
+                    |event| {
+                        crate::event_rooms::signup::join(
+                            &self.simulation,
+                            self.world,
+                            &player.session,
+                            event,
+                            true,
+                        )
+                    },
+                );
+                player.output.send(Role::World, reply);
+            }
             "clan_create" => {
                 player.output.send(
                     Role::World,

@@ -275,8 +275,8 @@ impl super::Wars {
         if pending.await? {
             for session in ctx.simulation.world_sessions(ctx.world) {
                 if let Some(zone) = session
-                    .resident_zone()
-                    .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+                    .resident_key()
+                    .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
                     && let Err(error) = zone
                         .war_adjust(session.char_id, None, vec![Adjustment::ResetMonth(period)])
                         .await
@@ -537,8 +537,8 @@ impl super::Wars {
         let result = async {
             if let Some(session) = ctx.simulation.session_by_name(ctx.world, name) {
                 let zone = session
-                    .resident_zone()
-                    .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+                    .resident_key()
+                    .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
                     .ok_or(super::Error::RewardBusy)?;
                 zone.war_adjust(session.char_id, None, vec![award])
                     .await

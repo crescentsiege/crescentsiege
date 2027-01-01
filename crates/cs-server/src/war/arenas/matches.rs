@@ -44,6 +44,13 @@ impl Wars {
         world.state().arenas.occupied(player)
     }
 
+    /// ROM-012 `busy`: in a duel or an arena room.
+    pub(crate) fn in_duel_or_arena(&self, world_id: WorldId, player: CharId) -> bool {
+        self.worlds
+            .get(&world_id)
+            .is_some_and(|world| self.occupied_arena(world, player) || self.occupied_duel(world, player))
+    }
+
     pub(super) fn arena_player_available(&self, world_id: WorldId, player: CharId) -> bool {
         self.worlds.get(&world_id).is_some_and(|world| {
             !self.occupied_arena(world, player)
@@ -586,8 +593,8 @@ impl Wars {
 
     async fn standing_changed(ctx: &Context<'_>, player: &ZoneSession) {
         if let Some(zone) = player
-            .resident_zone()
-            .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+            .resident_key()
+            .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
         {
             zone.arena_standing(player.char_id).await;
         }
@@ -636,6 +643,7 @@ fn positions(map: &ZoneMap, stands: Option<u16>) -> Option<Positions> {
     Some(Positions {
         sides: battles::start_points(map)?,
         spectators: Placement {
+            room: None,
             zone: map.server.id,
             position: map.arrival(start.position, start.heading)?,
             heading: start.heading,

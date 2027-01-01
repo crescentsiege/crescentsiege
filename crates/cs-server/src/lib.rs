@@ -16,6 +16,7 @@ pub mod config;
 pub mod content;
 pub mod data;
 mod database;
+mod event_rooms;
 pub mod extensions;
 mod gm;
 pub mod logging;

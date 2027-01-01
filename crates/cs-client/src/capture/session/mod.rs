@@ -39,6 +39,9 @@ use cs_render::GpuDevice;
 
 use super::Content;
 
+/// `--world-rate` (Q-2673): the most world steps a second a replay may run, a step being at least 1 ms (ENG-024).
+pub(super) const MAX_WORLD_RATE: f64 = 1000.0;
+
 #[derive(Clone)]
 pub(super) struct Endpoint {
     host: String,
@@ -139,6 +142,7 @@ pub(super) fn execute_reference(
     gpu: &mut Option<GpuDevice>,
     warnings: &mut Vec<String>,
     fit: Option<&fit::Request>,
+    world_rate: Option<f64>,
 ) -> Result<()> {
     use super::timeline::CURRENT_MILESTONE;
     let folder = file.parent().ok_or("capture manifest has no parent directory")?;
@@ -172,6 +176,7 @@ pub(super) fn execute_reference(
         false,
         warnings,
         fit,
+        world_rate,
     );
     let stopped = local.shutdown();
     if run? {
@@ -203,6 +208,7 @@ pub(super) fn execute(
         record,
         warnings,
         None,
+        None,
     )
 }
 
@@ -210,7 +216,7 @@ pub(super) fn execute(
 /// failing report is an [`Exceeded`] error, after any error of the run itself.
 #[allow(
     clippy::too_many_arguments,
-    reason = "a replay's recording, target and outputs, its warnings and the developer facing fit"
+    reason = "a replay's recording, target and outputs, its warnings, the developer facing fit and the world rate"
 )]
 fn execute_recording(
     recording: model::Recording,
@@ -221,13 +227,14 @@ fn execute_recording(
     record: bool,
     warnings: &mut Vec<String>,
     fit: Option<&fit::Request>,
+    world_rate: Option<f64>,
 ) -> Result<bool> {
     let output = out.join(recording.manifest.name());
     let gpu = match gpu {
         Some(gpu) => gpu,
         None => gpu.insert(GpuDevice::headless()?),
     };
-    let mut live = live::Live::open(&recording, source, target, font_root, gpu, record)?;
+    let mut live = live::Live::open_at(&recording, source, target, font_root, gpu, record, world_rate)?;
     live.notes.extend(recording.warnings.iter().cloned());
     live.notes
         .extend(recording.arrivals.iter().map(|(_, warning)| warning.clone()));

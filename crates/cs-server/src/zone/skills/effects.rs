@@ -108,21 +108,36 @@ impl Zone {
         } else {
             std::time::Duration::ZERO
         };
-        self.land_flight(flight, fired_now).await;
+        let straight = flight.straight.map(|_| (flight.cast, flight.cooldown));
+        let strikes = self.land_flight(flight, fired_now).await;
         self.landing_moment = std::time::Duration::ZERO;
+        // SKS-037, SKS-038 (Q-2650): a straight shot's projectile counts toward its cast's strikes.
+        if let Some((cast, cooldown)) = straight {
+            self.end_straight(cast, cooldown, strikes);
+        }
     }
 
-    async fn land_flight(&mut self, flight: Flight, fired_now: bool) {
+    /// Lands the flight; returns whether a strike was resolved and whether one hit (SKS-037).
+    async fn land_flight(&mut self, flight: Flight, fired_now: bool) -> (bool, bool) {
         // SKS-036 (Q-2465): costs held for the landing are checked and taken first.
         let Some(landing_paid) = self.take_landing_cost(&flight).await else {
-            return;
+            // Q-2650: a straight shot that can no longer pay ends its other projectiles too.
+            if flight.straight.is_some() {
+                self.drop_straight(flight.cast.id);
+            }
+            return (false, false);
         };
+        // SKS-036, SKS-038 (Q-2650): a straight shot's costs are the cast's, once: the first projectile that
+        // lands took them for all.
+        if flight.straight.is_some() && flight.landing_cost.is_some() {
+            self.flights.settle(flight.cast.id, true, false);
+        }
         // SKS-039 (Q-2436): a shot whose target was lost lands where the target last was and
         // hits nothing.
         if flight.cast.lost_target {
             self.send_landing_vitals(flight.cast.caster, landing_paid);
-            self.send_skill_effect(flight.cast, false, &[]);
-            return;
+            self.send_skill_effect(flight.cast, None, false, &[]);
+            return (false, false);
         }
         let simulation = self.simulation.clone();
         let Some(skill) = simulation
@@ -132,7 +147,7 @@ impl Zone {
             .as_ref()
             .and_then(|skills| skills.get(flight.cast.input.skill))
         else {
-            return;
+            return (false, false);
         };
         let caster = flight.cast.caster;
         let effects = || {
@@ -156,7 +171,7 @@ impl Zone {
                         Some(flight.cast.id),
                         SkillCode::Other.into(),
                     );
-                    return;
+                    return (false, false);
                 }
             }
         } else {
@@ -174,6 +189,7 @@ impl Zone {
             }
             self.land(&flight, &skill, &source)
         });
+        let strikes = (landing.any_strike, landing.any_strike_hit);
         let entries: Vec<_> = landing
             .entries
             .into_iter()
@@ -187,9 +203,13 @@ impl Zone {
         // target shows the landing's own change) and sent just before the `SkillEffect`.
         if landing.took_hold {
             self.take_on_effect_mp(&flight).await;
+            // Q-2650: a straight shot's held mana is the cast's, taken once.
+            if flight.straight.is_some() && flight.mp_on_effect > 0 {
+                self.flights.settle(flight.cast.id, false, true);
+            }
         }
         self.send_landing_vitals(caster, landing_paid);
-        self.send_skill_effect(flight.cast, false, &entries);
+        self.send_skill_effect(flight.cast, flight.projectile(), false, &entries);
         replies.send();
         for list in landing.choices {
             self.open_form_choice(caster, flight.cast.input.skill, list);
@@ -197,8 +217,13 @@ impl Zone {
         if let Some(code) = landing.failure {
             self.skill_failed(caster, flight.cast.input, Some(flight.cast.id), code.into());
         }
-        if self.simulation.skills.miss_resets_cooldown && landing.any_strike && !landing.any_strike_hit {
-            self.reset_missed_cooldown(&flight);
+        // SKS-037 (Q-2650): a straight shot's strikes are judged after its last projectile ([`Self::end_straight`]).
+        if flight.straight.is_none()
+            && self.simulation.skills.miss_resets_cooldown
+            && landing.any_strike
+            && !landing.any_strike_hit
+        {
+            self.reset_missed_cooldown(flight.cast.caster, flight.cast.id, flight.cooldown);
         }
         for effect in effects() {
             match effect.kind {
@@ -240,6 +265,7 @@ impl Zone {
                     .await;
             }
         }
+        strikes
     }
 
     /// SKS-110 `skill_cost.on_effect` (Q-2375): the cast's `mp`, checked before it fired, is
@@ -288,7 +314,7 @@ impl Zone {
             Ok(paid) => Some(paid),
             Err(failure) => {
                 self.skill_failed(caster, flight.cast.input, Some(flight.cast.id), failure);
-                self.send_skill_effect(flight.cast, false, &[]);
+                self.send_skill_effect(flight.cast, flight.projectile(), false, &[]);
                 None
             }
         }
@@ -972,7 +998,15 @@ impl Zone {
                 strike_failed: false,
             };
             let vitals = self.entity_ref(target).map_or(after, |entity| entity.vitals());
-            self.send_effect_entries(schedule.cast, skill, caster, None, false, &[entry.wire(vitals)]);
+            self.send_effect_entries(
+                schedule.cast,
+                skill,
+                caster,
+                None,
+                false,
+                None,
+                &[entry.wire(vitals)],
+            );
         }
         replies.send();
         if after.hp == 0 {

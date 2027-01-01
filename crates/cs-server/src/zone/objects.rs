@@ -85,6 +85,10 @@ impl Zone {
         if player.inventory.transfer_pending {
             return Err(ZoneError::InventoryBusy);
         }
+        // ROM-004 (Q-2651): no binding in an event room.
+        if self.room != 0 {
+            return Err(ZoneError::Placement);
+        }
         let bind = SavedBind {
             zone: self.map.server.id,
             id,
@@ -285,6 +289,9 @@ impl Zone {
                     ObjectService::Bind => {
                         if object.nation != 0 && object.nation != player.character.nation {
                             Code::Nation
+                        } else if self.room != 0 {
+                            // ROM-004 (Q-2651): no binding in an event room.
+                            Code::NotAllowed
                         } else if let Some(id) = object.bind
                             && self.save_bind(entity, id).await.is_ok()
                         {

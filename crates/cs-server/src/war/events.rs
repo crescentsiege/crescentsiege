@@ -48,8 +48,8 @@ impl Wars {
                 continue;
             }
             if let Some(host) = player
-                .resident_zone()
-                .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+                .resident_key()
+                .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
                 && let Err(error) = host.place_at_arrival(id, zone).await
                 && !player.arrive_after_loading(zone)
             {

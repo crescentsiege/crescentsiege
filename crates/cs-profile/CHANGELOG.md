@@ -4,6 +4,36 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `npc_menus.choices.action` gains `room_event` (ROM-012: `arg` = the event; the choice joins its sign-up), which
+  changes the table's compiled schema; the rule `actions` list gains `room_event_join` (field `room_event`).
+
+- New rule `open_room_event(event, realm_time)` (ROM-011): asked once a minute for each event without an open
+  sign-up, `{ open }` (default false) opens it; `event` is `{ id }`, `realm_time` as `open_war`'s.
+
+- New keys `room_events.room_event` (ROM-010, Q-2653: the `[[room_event]]` array of tables, at most 32 rows: `id`,
+  `name`, `zone`, `style` (`teams`, `squad`), `nations` (1–2), `brackets` (1–8 pairs), `decide` (1–4 of `boss`,
+  `score`, `more_kills`, `cleared`) required; `team_min`, `team_max`, `rooms`, `sign_up_seconds`, `minutes`,
+  `result_seconds`, `party`, `hostility`, `respawn_seconds`, `rejoin`, `only_rooms`, `boss`, `kill_score`, `npc_score`,
+  `stages`, `cost_percent`, `notices`, `party_only`, `min_points`, `sign_up_ends_when_full`, `always_open` optional,
+  their defaults applied by the server) and `room_events.schedule` (ROM-011: at most 128 `{ event, weekdays, start,
+  warn }`), both in `profile/room_events.toml` (`engine::room_events::{EVENTS, SCHEDULE}`).
+- New profile key `projectile.npc_lead` (f32, 1 to 10, default 1.2, in `profile/projectile.toml`) (FXR-094, FXR-121,
+  Q-2673): monsters and NPCs are hit-tested against a projectile's frame segment made that many times as long from
+  the same start; players, objects and the ground keep the plain segment. A profile without the key tests them
+  against a segment 1.2 times as long.
+
+- New profile keys (ROM-003, TST-041, Q-2651, Q-2652): `room_events.max` (1–250, default 60: event rooms open at once
+  in a hosted world), `room_events.empty_seconds` (1–3,600, default 60: how long a room may stay empty during play) and
+  `room_events.open_per_second` (1–60, default 4: rooms started per second), all in `profile/room_events.toml`
+  (constants `engine::server::ROOM_EVENTS_MAX`, `ROOM_EVENTS_EMPTY_SECONDS`, `ROOM_EVENTS_OPEN_PER_SECOND`); and
+  `check.damage_skip_zones` (at most 32 zone IDs, default none, in `profile/check.toml`: zones whose monsters
+  check-content's damageability check leaves out; `engine::server::DAMAGE_SKIP_ZONES`).
+
+- `skills.straight_shots` (bool, default false) and `skills.straight_wait` (seconds, 0 to 5, default 1) (SKS-038,
+  SKC-053, Q-2650): with the switch on, a player's shot of motion `point` flies straight to where its target stood at
+  the fire, can miss a target that moved, lands on any enemy it meets, and each projectile of a fan is a landing of its
+  own; the server waits `straight_wait` after the landing for a projectile's report. A profile without the keys
+  behaves as before.
 - STR-005A kinds (Q-2628): `engine::hud::StringDescriptor` gains `kinds`, the kinds of value
   (`cs_formats::strings::ArgKind`: text, int, number with a fraction, or time in seconds) the client gives each of its
   `placeholders`, in the same order, with `StringDescriptor::kinds_of(name)`. Every HUD-199, IWN-100, MCH-080,

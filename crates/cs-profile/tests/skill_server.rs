@@ -545,6 +545,50 @@ fn q_2464_ground_flight_hits_is_aim_or_first() {
     }
 }
 
+/// Q-2650 (SKS-038): `skills.straight_shots` is a bool defaulting to false and `skills.straight_wait` seconds from 0
+/// to 5 defaulting to 1; the complete fixture sets both, and a value of the wrong kind or out of range names the file.
+#[test]
+fn q_2650_straight_shots_and_straight_wait() {
+    let schema = profile_schema().unwrap();
+    let engine = engine_tables().unwrap();
+    let empty = Profile::load(&common::profile_with(&[]), &schema, &engine).unwrap();
+    assert_eq!(
+        empty.get("skills.straight_shots"),
+        Some(&ProfileValue::Bool(false))
+    );
+    assert_eq!(empty.get("skills.straight_wait"), Some(&ProfileValue::Float(1.0)));
+    let fixture = Profile::load(&FolderSource::new(FIXTURE), &schema, &engine).unwrap();
+    assert_eq!(
+        fixture.get("skills.straight_shots"),
+        Some(&ProfileValue::Bool(true))
+    );
+    assert_eq!(
+        fixture.get("skills.straight_wait"),
+        Some(&ProfileValue::Float(0.5))
+    );
+    let set = common::profile_with(&[("skills", "straight_shots = true\nstraight_wait = 5.0")]);
+    let profile = Profile::load(&set, &schema, &engine).unwrap();
+    assert_eq!(
+        profile.get("skills.straight_shots"),
+        Some(&ProfileValue::Bool(true))
+    );
+    assert_eq!(
+        profile.get("skills.straight_wait"),
+        Some(&ProfileValue::Float(5.0))
+    );
+    for bad in [
+        "straight_shots = 1",
+        "straight_shots = 'yes'",
+        "straight_wait = 5.5",
+        "straight_wait = -0.5",
+    ] {
+        let error = Profile::load(&common::profile_with(&[("skills", bad)]), &schema, &engine)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile/skills.toml"), "{bad}: {error}");
+    }
+}
+
 /// Q-2465 (SKS-036, SKS-110): `skill_cost` may return `at_landing`, an optional bool defaulting to
 /// false, after `on_effect`.
 #[test]

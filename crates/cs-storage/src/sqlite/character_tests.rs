@@ -765,3 +765,108 @@ fn cha_005_state_save_writes_the_class_with_the_level() {
     let loaded = db.load_character(created.id).unwrap().unwrap();
     assert_eq!((loaded.class, loaded.state.level), (7, 13));
 }
+
+/// ROM-005: while a character has a room return, its saves keep everything but the location, which stays the
+/// return place stored with the row; a clear writes the place it is given; a server start's sweep deletes every row
+/// of its world and leaves the locations at the return places; an operator's move deletes the row.
+#[test]
+fn rom_005_room_returns_keep_the_saved_location() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let owner = account(&db, "Roomer");
+    let created = db.create_character(&character(owner, 1, 0, "Roomer")).unwrap();
+    let other = db.create_character(&character(owner, 2, 0, "Elsewhere")).unwrap();
+    let mut state = created.state.clone();
+    state.position = [5.0, 0.0, 5.0];
+    db.save_character_state(created.id, &state).unwrap();
+
+    let row = crate::RoomReturn {
+        character: created.id,
+        run: 9,
+        event: 3,
+        room_zone: 21,
+        room: 2,
+        zone: 1,
+        position: [5.0, 1.0, 6.0],
+        heading: 0.5,
+    };
+    db.store_room_return(1, &row).unwrap();
+    let location = |id| {
+        let state = db.load_character(id).unwrap().unwrap().state;
+        (state.zone, state.position, state.heading)
+    };
+    assert_eq!(location(created.id), (1, [5.0, 1.0, 6.0], 0.5));
+
+    // Play in the room: the room position is never stored, the rest of the save is.
+    let mut in_room = db.load_character(created.id).unwrap().unwrap().state;
+    in_room.zone = 21;
+    in_room.position = [100.0, 0.0, 100.0];
+    in_room.heading = 2.0;
+    in_room.experience = 77;
+    db.save_character_state(created.id, &in_room).unwrap();
+    let saved = db.load_character(created.id).unwrap().unwrap().state;
+    assert_eq!(
+        (saved.zone, saved.position, saved.heading),
+        (1, [5.0, 1.0, 6.0], 0.5)
+    );
+    assert_eq!(saved.experience, 77);
+
+    // A start's sweep ends the run: no row, the location stays the return place, and saves move it again.
+    let other_row = crate::RoomReturn {
+        character: other.id,
+        ..row
+    };
+    db.store_room_return(2, &other_row).unwrap();
+    assert_eq!(db.end_room_returns(1).unwrap(), 1);
+    assert_eq!(location(created.id), (1, [5.0, 1.0, 6.0], 0.5));
+    db.save_character_state(created.id, &in_room).unwrap();
+    assert_eq!(location(created.id), (21, [100.0, 0.0, 100.0], 2.0));
+    let count = |world: WorldId| -> i64 {
+        db.lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM room_returns WHERE world = ?1",
+                [world],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!((count(1), count(2)), (0, 1));
+
+    // A clear with a place writes it; without one, the stored location stays.
+    db.store_room_return(1, &row).unwrap();
+    db.clear_room_return(1, created.id, Some((4, [1.0, 2.0, 3.0], 0.25)))
+        .unwrap();
+    assert_eq!(location(created.id), (4, [1.0, 2.0, 3.0], 0.25));
+    db.clear_room_return(2, other.id, None).unwrap();
+    assert_eq!(count(2), 0);
+
+    // An operator's move wins over a room's return place.
+    db.store_room_return(1, &row).unwrap();
+    db.move_character(created.id, 6, [7.0, 0.0, 7.0], 1.0).unwrap();
+    assert_eq!(count(1), 0);
+    db.save_character_state(created.id, &in_room).unwrap();
+    assert_eq!(location(created.id), (21, [100.0, 0.0, 100.0], 2.0));
+
+    // A row for an unknown character, or a place that is not finite, is refused.
+    assert!(matches!(
+        db.store_room_return(
+            1,
+            &crate::RoomReturn {
+                character: crate::CharId(999_999),
+                ..row
+            }
+        ),
+        Err(StorageError::CharacterNotFound)
+    ));
+    assert!(matches!(
+        db.store_room_return(
+            1,
+            &crate::RoomReturn {
+                heading: f32::NAN,
+                ..row
+            }
+        ),
+        Err(StorageError::InvalidInput(_))
+    ));
+}

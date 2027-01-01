@@ -8,14 +8,14 @@ use cs_script::Value;
 use cs_storage::{CharId, CooldownKey};
 
 use crate::{
-    data::skills::{Affects, Aim},
-    zone::{Zone, ZoneSession, npc::combat},
+    data::skills::{Affects, Aim, ProjectileMotion},
+    zone::{Zone, ZoneSession, entity::EntityRef, npc::combat},
 };
 
 use super::{
     casting::{Cast, ticks_after_fire},
-    checks::Cost,
-    distance,
+    checks::{Cost, skill_range},
+    distance, ticks,
 };
 
 pub(super) struct Flight {
@@ -40,6 +40,54 @@ pub(super) struct Flight {
     /// SKS-038 (Q-2464, `skills.ground_flight_hits = first`): the enemy a ground cast's projectile
     /// met; the cast lands on it alone, as on a cast's target, and searches no area.
     pub(super) first_hit: Option<EntityId>,
+    /// SKS-038 (Q-2650, `skills.straight_shots`): this flight is one projectile of a straight shot.
+    pub(super) straight: Option<Straight>,
+}
+
+/// SKS-038 (Q-2650, `skills.straight_shots`): one projectile of a player's shot of motion `point` at a target. It
+/// flies along its own line and does not follow the target; it lands on what it meets, on its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Straight {
+    /// The projectile's index in the cast, 0 first.
+    pub(super) index: u8,
+    /// The horizontal unit direction of its line from the flight's origin: towards where the target stood at the
+    /// fire, turned by the projectile's fan angle (SKC-052); `None` when the target stood on the caster.
+    direction: Option<[f64; 2]>,
+    /// The skill's reach at the fire (SKS-033); `None` for an unlimited range.
+    reach: Option<f64>,
+    /// The tick at which the server decides the projectile without a report: its landing + `skills.straight_wait`.
+    deadline: u64,
+}
+
+/// SKS-038 (Q-2650): the horizontal unit direction from `from` to `to`, turned about the vertical axis by `angle`
+/// as the client turns a fan's projectile (SKC-052, a rotation about y); `None` when the two stand on each other.
+fn straight_direction(from: [f32; 3], to: [f32; 3], angle: f64) -> Option<[f64; 2]> {
+    let [x, z] = [
+        f64::from(to[0]) - f64::from(from[0]),
+        f64::from(to[2]) - f64::from(from[2]),
+    ];
+    let length = x.hypot(z);
+    (length > 0.0).then(|| {
+        let [x, z] = [x / length, z / length];
+        let (sin, cos) = angle.sin_cos();
+        [x * cos + z * sin, z * cos - x * sin]
+    })
+}
+
+/// SKS-038 (Q-2650): the horizontal distance from `point` to a straight shot's line, the ray from `from` along
+/// `direction`: square to the ray in front of `from`, to `from` itself behind it or when the line has no direction.
+fn distance_to_ray(from: [f32; 3], direction: Option<[f64; 2]>, point: [f32; 3]) -> f64 {
+    let [x, z] = [
+        f64::from(point[0]) - f64::from(from[0]),
+        f64::from(point[2]) - f64::from(from[2]),
+    ];
+    match direction {
+        Some([dx, dz]) if x * dx + z * dz > 0.0 => {
+            let along = x * dx + z * dz;
+            (x - along * dx).hypot(z - along * dz)
+        }
+        _ => x.hypot(z),
+    }
 }
 
 /// The ticks after a fire `offset` into its tick at which a flight from `origin` to `point` at
@@ -103,20 +151,104 @@ impl Flight {
             offset,
             speed,
             first_hit: None,
+            straight: None,
+        }
+    }
+
+    /// The straight shot's projectile index this flight answers, for its `SkillEffect` (SKS-038, Q-2650).
+    pub(super) fn projectile(&self) -> Option<u8> {
+        self.straight.map(|straight| straight.index)
+    }
+
+    /// The tick it is due on the timer: its landing, or for a straight shot's projectile the server's decision.
+    fn due(&self) -> u64 {
+        self.straight.map_or(self.ready, |straight| straight.deadline)
+    }
+
+    /// Its key among the pending flights: the cast, and a straight shot's projectile index (0 otherwise).
+    fn key(&self) -> (u32, u8) {
+        (self.cast.id, self.projectile().unwrap_or(0))
+    }
+
+    /// One projectile of this flight as a straight shot (SKS-038, Q-2650): the same cast, landing and costs.
+    fn projectile_of(&self, straight: Straight) -> Self {
+        Self {
+            cast: self.cast,
+            ready: self.ready,
+            origin: self.origin,
+            source: self.source.clone(),
+            character: self.character,
+            session: self.session.clone(),
+            cooldown: self.cooldown,
+            mp_on_effect: self.mp_on_effect,
+            landing_cost: self.landing_cost,
+            fired: self.fired,
+            offset: self.offset,
+            speed: self.speed,
+            first_hit: None,
+            straight: Some(straight),
         }
     }
 }
 
+/// The most landings pending in a zone, and for one caster (SKS-038, SKS-130).
+const ZONE_FLIGHTS: usize = 20_000;
+const CASTER_FLIGHTS: usize = 16;
+
 #[derive(Default)]
 pub(in crate::zone) struct Flights {
-    by_id: BTreeMap<u32, Flight>,
-    due: BTreeSet<(u64, u32)>,
+    /// By cast and, for a straight shot, projectile index (0 for every other flight).
+    by_id: BTreeMap<(u32, u8), Flight>,
+    due: BTreeSet<(u64, u32, u8)>,
     per_caster: BTreeMap<EntityId, usize>,
+    /// SKS-037 (Q-2650): for a straight shot with projectiles still pending, whether a strike was resolved and
+    /// whether one hit, over those that have landed.
+    strikes: BTreeMap<u32, (bool, bool)>,
 }
 
 impl Flights {
     pub(super) fn contains(&self, cast: u32) -> bool {
-        self.by_id.contains_key(&cast)
+        self.by_id.range((cast, 0)..=(cast, u8::MAX)).next().is_some()
+    }
+
+    fn get(&self, key: (u32, u8)) -> Option<&Flight> {
+        self.by_id.get(&key)
+    }
+
+    /// The landings `caster` may still have pending: of the caster's 16, and of the zone's limit (SKS-038, SKS-130).
+    fn free(&self, caster: EntityId) -> usize {
+        let caster = CASTER_FLIGHTS.saturating_sub(self.per_caster.get(&caster).copied().unwrap_or_default());
+        caster.min(ZONE_FLIGHTS.saturating_sub(self.by_id.len()))
+    }
+
+    /// SKS-036, SKS-110 (Q-2650): a straight shot's held landing costs (`landing_cost`) or held mana (`on_effect`)
+    /// were taken by one of its projectiles: the others hold them no more.
+    pub(super) fn settle(&mut self, cast: u32, landing_cost: bool, on_effect: bool) {
+        for flight in self
+            .by_id
+            .range_mut((cast, 0)..=(cast, u8::MAX))
+            .map(|(_, flight)| flight)
+        {
+            if landing_cost {
+                flight.landing_cost = None;
+            }
+            if on_effect {
+                flight.mp_on_effect = 0;
+            }
+        }
+    }
+
+    /// SKS-037 (Q-2650): counts an ended projectile of straight shot `cast` with its strikes (`any` resolved, one
+    /// `hit`); once none is pending, the whole cast's.
+    fn end_projectile(&mut self, cast: u32, any: bool, hit: bool) -> Option<(bool, bool)> {
+        let entry = self.strikes.entry(cast).or_default();
+        entry.0 |= any;
+        entry.1 |= hit;
+        if self.contains(cast) {
+            None
+        } else {
+            self.strikes.remove(&cast)
+        }
     }
 
     /// SKS-039 (Q-2436): whether a shot `caster` kept at a lost target is in flight.
@@ -139,18 +271,19 @@ impl Flights {
     /// Whether a cast of `caster` fired now lands at fire: the caster has 16 landings pending, or
     /// the zone its limit (SKS-038, SKS-130).
     fn full(&self, caster: EntityId) -> bool {
-        self.by_id.len() >= 20_000 || self.per_caster.get(&caster).copied().unwrap_or_default() >= 16
+        self.free(caster) == 0
     }
 
     pub(super) fn insert(&mut self, flight: Flight) {
         *self.per_caster.entry(flight.cast.caster).or_default() += 1;
-        self.due.insert((flight.ready, flight.cast.id));
-        self.by_id.insert(flight.cast.id, flight);
+        let (cast, index) = flight.key();
+        self.due.insert((flight.due(), cast, index));
+        self.by_id.insert((cast, index), flight);
     }
 
-    fn remove(&mut self, id: u32) -> Option<Flight> {
-        let flight = self.by_id.remove(&id)?;
-        self.due.remove(&(flight.ready, id));
+    fn remove(&mut self, key: (u32, u8)) -> Option<Flight> {
+        let flight = self.by_id.remove(&key)?;
+        self.due.remove(&(flight.due(), key.0, key.1));
         if let Some(count) = self.per_caster.get_mut(&flight.cast.caster) {
             *count -= 1;
             if *count == 0 {
@@ -161,8 +294,12 @@ impl Flights {
     }
 
     fn pop_due(&mut self, tick: u64) -> Option<Flight> {
-        let &(ready, cast) = self.due.first()?;
-        if ready <= tick { self.remove(cast) } else { None }
+        let &(due, cast, index) = self.due.first()?;
+        if due <= tick {
+            self.remove((cast, index))
+        } else {
+            None
+        }
     }
 }
 
@@ -189,17 +326,37 @@ impl Zone {
 
     pub(super) async fn tick_flights(&mut self) {
         while let Some(flight) = self.flights.pop_due(self.tick) {
-            self.apply_effects(flight, false).await;
+            if flight.straight.is_some() {
+                self.decide_straight(flight).await;
+            } else {
+                self.apply_effects(flight, false).await;
+            }
         }
+    }
+
+    /// Whether `reporter` may report `flight`'s hit: its caster, or the owner of the familiar that cast it.
+    fn reports_for(&self, reporter: EntityId, flight: &Flight) -> bool {
+        flight.cast.caster == reporter || self.companion_owner(flight.cast.caster) == Some(reporter)
     }
 
     pub(super) async fn projectile_hit(&mut self, caster: EntityId, report: ProjectileHit) {
         if !self.residents.get(&caster).is_some_and(|player| player.alive()) {
             return;
         }
-        let Some(flight) = self.flights.by_id.get(&report.cast).filter(|flight| {
-            flight.cast.caster == caster || self.companion_owner(flight.cast.caster) == Some(caster)
-        }) else {
+        // SKS-038 (Q-2650): a report for a straight shot names its projectile.
+        let straight = self
+            .flights
+            .get((report.cast, report.projectile))
+            .is_some_and(|flight| flight.straight.is_some() && self.reports_for(caster, flight));
+        if straight {
+            self.straight_hit(report).await;
+            return;
+        }
+        let Some(flight) = self
+            .flights
+            .get((report.cast, 0))
+            .filter(|flight| flight.straight.is_none() && self.reports_for(caster, flight))
+        else {
             return;
         };
         let first_hit = report
@@ -222,13 +379,181 @@ impl Zone {
         } else if report.target.is_some() {
             return;
         }
-        if let Some(mut flight) = self.flights.remove(report.cast) {
+        if let Some(mut flight) = self.flights.remove((report.cast, 0)) {
             if matches {
                 flight.first_hit = first_hit.map(|(target, _)| target);
                 self.apply_effects(flight, false).await;
             } else {
-                self.send_skill_effect(flight.cast, true, &[]);
+                self.send_skill_effect(flight.cast, None, true, &[]);
             }
+        }
+    }
+
+    /// SKS-038 (Q-2650): with `skills.straight_shots`, a player's cast at a target whose skill has motion `point`
+    /// flies as its `projectile_count` projectiles, as many as the caster's 16 pending landings and the zone's limit
+    /// leave (the rest are not fired). Projectile i flies along the line from the caster's position at fire through
+    /// the target's, turned by its fan angle (i − (count − 1) ÷ 2) × `projectile_spread` (SKC-052), and keeps the
+    /// cast's landing; the server decides it `skills.straight_wait` after that landing. Any other flight stays
+    /// whole and lands at its computed time: a homing or arc skill, an NPC's or a familiar's cast, a ground cast, a
+    /// lost target's shot, a cast at a target the caster may not attack (a friend's heal or buff), and a skill that
+    /// draws no `projectile_effect`, which no client reports (Q-2661).
+    pub(super) fn straight_projectiles(&self, flight: Flight) -> Vec<Flight> {
+        let settings = &self.simulation.skills;
+        let caster = flight.cast.caster;
+        let straight = settings.straight_shots
+            && self.residents.contains_key(&caster)
+            && flight.cast.point.is_none()
+            && !flight.cast.lost_target
+            && flight
+                .cast
+                .target
+                .is_some_and(|target| self.affects(caster, target, Affects::Enemies, Some(&flight.source)));
+        let skill = self.skill_row(flight.cast.input.skill).filter(|skill| {
+            straight
+                && skill.projectile_motion == ProjectileMotion::Point
+                && skill.projectile_effect.is_some()
+        });
+        let target = flight.cast.target.and_then(|target| self.entity_ref(target));
+        let (Some(skill), Some(target), Some(source)) = (skill, target, self.entity_ref(caster)) else {
+            return vec![flight];
+        };
+        let count = skill.projectile_count.clamp(1, 16);
+        let fired = usize::from(count).min(self.flights.free(caster)).max(1);
+        let reach = skill_range(&source, &skill, None);
+        let deadline = flight
+            .ready
+            .saturating_add(ticks(settings.straight_wait, self.hz));
+        let at = target.position();
+        (0..count)
+            .take(fired)
+            .map(|index| {
+                let angle =
+                    (f64::from(index) - f64::from(count - 1) / 2.0) * f64::from(skill.projectile_spread);
+                flight.projectile_of(Straight {
+                    index,
+                    direction: straight_direction(flight.origin, at, angle),
+                    reach,
+                    deadline,
+                })
+            })
+            .collect()
+    }
+
+    /// SKS-038 (Q-2650): whether a straight shot's projectile meets `entity`: at most `skills.ground_hit_radius`
+    /// plus its radius (WLD-080) off the projectile's line, and no farther from the line's start than the skill's
+    /// reach plus the same.
+    fn on_straight_line(&self, flight: &Flight, straight: Straight, entity: &EntityRef<'_>) -> bool {
+        let margin = self.simulation.skills.ground_hit_radius + self.skill_target_radius(entity);
+        let position = entity.position();
+        distance_to_ray(flight.origin, straight.direction, position) <= margin
+            && straight
+                .reach
+                .is_none_or(|reach| distance(flight.origin, position) <= reach + margin)
+    }
+
+    /// SKS-038 (Q-2650): the tick a straight shot's projectile reaches `target`, when it meets it: an entity the
+    /// caster may attack (`enemies`), alive, on the projectile's line ([`Self::on_straight_line`]). The flight time
+    /// is its distance now from the place of the fire, as for a ground cast that meets an enemy (Q-2489).
+    fn straight_meets(&self, flight: &Flight, target: EntityId) -> Option<u64> {
+        let straight = flight.straight?;
+        let entity = self.entity_ref(target).filter(|entity| entity.alive())?;
+        if !self.affects(flight.cast.caster, target, Affects::Enemies, Some(&flight.source))
+            || !self.on_straight_line(flight, straight, &entity)
+        {
+            return None;
+        }
+        let delay = flight_ticks(
+            flight.origin,
+            entity.position(),
+            flight.speed,
+            flight.offset,
+            self.hz,
+        );
+        Some(flight.fired.saturating_add(delay))
+    }
+
+    /// SKS-038 (Q-2650): a report for one projectile of a straight shot. One naming an entity the projectile meets
+    /// ([`Self::straight_meets`]) lands this projectile on that entity, the cast's target or not, with every effect
+    /// of the skill and its own rolls, when received within `skills.hit_report_early` of the flight time to it or
+    /// later; an earlier one leaves it pending. One with no target ends the projectile with nothing hit. Any other
+    /// report is ignored.
+    async fn straight_hit(&mut self, report: ProjectileHit) {
+        let key = (report.cast, report.projectile);
+        let Some(flight) = self.flights.get(key) else {
+            return;
+        };
+        if let Some(target) = report.target {
+            let Some(due) = self.straight_meets(flight, target) else {
+                return;
+            };
+            let early = self.simulation.skills.hit_report_early * f64::from(self.hz);
+            if due.saturating_sub(self.tick) as f64 > early {
+                return;
+            }
+            if let Some(mut flight) = self.flights.remove(key) {
+                flight.cast.target = Some(target);
+                self.apply_effects(flight, false).await;
+            }
+        } else if let Some(flight) = self.flights.remove(key) {
+            self.straight_missed(flight);
+        }
+    }
+
+    /// SKS-038 (Q-2650): a straight shot's projectile without a report by its landing + `skills.straight_wait`: the
+    /// server lands it on the cast's target when that is alive and on the projectile's line, else nothing is hit.
+    async fn decide_straight(&mut self, flight: Flight) {
+        let hits = flight
+            .straight
+            .zip(flight.cast.target)
+            .is_some_and(|(straight, target)| {
+                self.entity_ref(target)
+                    .filter(|entity| entity.alive())
+                    .is_some_and(|entity| self.on_straight_line(&flight, straight, &entity))
+            });
+        if hits {
+            self.apply_effects(flight, false).await;
+        } else {
+            self.straight_missed(flight);
+        }
+    }
+
+    /// SKS-038 (Q-2650): a straight shot's projectile hit nothing: its `SkillEffect` has no entries and is
+    /// `blocked`; it pays nothing and resolves no strike.
+    fn straight_missed(&mut self, flight: Flight) {
+        self.send_skill_effect(flight.cast, flight.projectile(), true, &[]);
+        self.end_straight(flight.cast, flight.cooldown, (false, false));
+    }
+
+    /// SKS-036 (Q-2650): a straight shot whose landing cost can no longer be paid ends its other projectiles, each
+    /// with an empty `SkillEffect`.
+    pub(super) fn drop_straight(&mut self, cast: u32) {
+        let keys: Vec<_> = self
+            .flights
+            .by_id
+            .range((cast, 0)..=(cast, u8::MAX))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in keys {
+            if let Some(flight) = self.flights.remove(key) {
+                self.send_skill_effect(flight.cast, flight.projectile(), false, &[]);
+            }
+        }
+    }
+
+    /// SKS-037 (Q-2650): one of a straight shot's projectiles has ended with its strikes (`any` resolved, one `hit`).
+    /// After the last, a cast whose resolved strikes all missed frees its cooldown under
+    /// `skills.miss_resets_cooldown`; a projectile that hit nothing counts as no strike.
+    pub(super) fn end_straight(
+        &mut self,
+        cast: Cast,
+        cooldown: Option<CooldownKey>,
+        (any, hit): (bool, bool),
+    ) {
+        let Some((any, hit)) = self.flights.end_projectile(cast.id, any, hit) else {
+            return;
+        };
+        if self.simulation.skills.miss_resets_cooldown && any && !hit {
+            self.reset_missed_cooldown(cast.caster, cast.id, cooldown);
         }
     }
 
@@ -259,7 +584,15 @@ impl Zone {
         Some((target, flight.fired.saturating_add(delay)))
     }
 
-    pub(super) fn send_skill_effect(&self, cast: Cast, blocked: bool, entries: &[SkillHit]) {
+    /// The `SkillEffect` of `cast`'s landing; `projectile` names the straight shot's projectile it answers
+    /// (SKS-038, Q-2650).
+    pub(super) fn send_skill_effect(
+        &self,
+        cast: Cast,
+        projectile: Option<u8>,
+        blocked: bool,
+        entries: &[SkillHit],
+    ) {
         let point = if cast.input.around_self() {
             None
         } else {
@@ -271,10 +604,15 @@ impl Zone {
             Some(cast.caster),
             point,
             blocked,
+            projectile,
             entries,
         );
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fields of the SkillEffect, from the landing or the tick"
+    )]
     pub(super) fn send_effect_entries(
         &self,
         cast: u32,
@@ -282,6 +620,7 @@ impl Zone {
         source: Option<EntityId>,
         point: Option<[f32; 3]>,
         blocked: bool,
+        projectile: Option<u8>,
         entries: &[SkillHit],
     ) {
         let mut recipients = source.map_or_else(BTreeSet::new, |id| self.neighbours(id));
@@ -324,6 +663,7 @@ impl Zone {
                         caster,
                         point,
                         blocked,
+                        projectile,
                         entries: filtered,
                     }),
                 );
@@ -336,7 +676,10 @@ impl Zone {
 mod tests {
     use std::time::Duration;
 
-    use super::{Flights, distance_to_line, flight_ticks, ticks_after_fire};
+    use super::{
+        Flights, Straight, distance_to_line, distance_to_ray, flight_ticks, straight_direction,
+        ticks_after_fire,
+    };
     use crate::zone::skills::casting::test_flight;
 
     fn near(actual: f64, expected: f64) -> bool {
@@ -370,6 +713,66 @@ mod tests {
         ));
     }
 
+    /// SKS-038 (Q-2650): a straight shot's line runs from the caster at fire towards where the target stood, turned
+    /// by the projectile's fan angle as the client turns it (about y: a positive angle turns +z towards +x); an
+    /// entity's distance off it is horizontal, square to the ray in front of the caster and to the caster behind it.
+    #[test]
+    fn sks_038_q_2650_a_straight_line_is_a_turned_ray_from_the_fire() {
+        let from = [2.0, 0.0, 1.0];
+        let ahead = straight_direction(from, [2.0, 5.0, 11.0], 0.0).unwrap();
+        assert!(near(ahead[0], 0.0) && near(ahead[1], 1.0), "{ahead:?}");
+        let turned = straight_direction(from, [2.0, 0.0, 11.0], std::f64::consts::FRAC_PI_2).unwrap();
+        assert!(near(turned[0], 1.0) && near(turned[1], 0.0), "{turned:?}");
+        let back = straight_direction(from, [2.0, 0.0, 11.0], -0.5).unwrap();
+        assert!(
+            near(back[0], -(0.5_f64.sin())) && near(back[1], 0.5_f64.cos()),
+            "{back:?}"
+        );
+        assert_eq!(straight_direction(from, [2.0, 3.0, 1.0], 0.2), None);
+        // Across the ray, 3 m out at any distance along it, past where the target stood too.
+        assert!(near(distance_to_ray(from, Some(ahead), [5.0, 0.0, 4.0]), 3.0));
+        assert!(near(distance_to_ray(from, Some(ahead), [-1.0, 9.0, 40.0]), 3.0));
+        // Behind the caster: to the caster.
+        assert!(near(distance_to_ray(from, Some(ahead), [5.0, 0.0, -3.0]), 5.0));
+        // No direction: to the caster.
+        assert!(near(distance_to_ray(from, None, [5.0, 0.0, 5.0]), 5.0));
+    }
+
+    /// SKS-038 (Q-2650): a straight shot's projectiles are pending flights of their own under one cast: each counts
+    /// toward the caster's 16, is due at its deadline rather than its landing, and leaves the cast pending while any
+    /// other is.
+    #[test]
+    fn sks_038_q_2650_projectiles_are_pending_one_by_one() {
+        let mut pending = Flights::default();
+        let projectile = |index, deadline| {
+            let mut flight = test_flight(1, 5, 50);
+            flight.straight = Some(Straight {
+                index,
+                direction: Some([0.0, 1.0]),
+                reach: None,
+                deadline,
+            });
+            flight
+        };
+        for index in 0..3 {
+            pending.insert(projectile(index, 70));
+        }
+        assert_eq!(pending.free(1), 13);
+        assert!(pending.contains(5) && !pending.contains(4) && !pending.contains(6));
+        assert!(pending.pop_due(69).is_none());
+        let first = pending.pop_due(70).unwrap();
+        assert_eq!(first.projectile(), Some(0));
+        assert!(pending.contains(5));
+        assert_eq!(pending.remove((5, 2)).unwrap().projectile(), Some(2));
+        assert!(pending.remove((5, 2)).is_none());
+        assert_eq!(pending.end_projectile(5, true, false), None);
+        assert_eq!(pending.remove((5, 1)).unwrap().projectile(), Some(1));
+        assert!(!pending.contains(5));
+        assert_eq!(pending.free(1), 16);
+        assert_eq!(pending.end_projectile(5, false, false), Some((true, false)));
+        assert_eq!(pending.end_projectile(5, false, true), Some((false, true)));
+    }
+
     /// SKS-038: a flight's landing is its distance over its speed after the fire (at most 60 s);
     /// with no speed it lands at fire.
     #[test]
@@ -397,13 +800,13 @@ mod tests {
             pending.insert(test_flight(1, id, 50));
         }
         assert_eq!(pending.landing_tick(&test_flight(1, 16, 50), 1), 1);
-        assert!(pending.remove(3).is_some());
+        assert!(pending.remove((3, 0)).is_some());
         assert!(!pending.contains(3) && pending.contains(4));
         assert_eq!(pending.landing_tick(&test_flight(1, 16, 50), 1), 50);
         pending.insert(test_flight(1, 16, 50));
         assert_eq!(pending.landing_tick(&test_flight(1, 17, 50), 1), 1);
         for id in (0..17).filter(|&id| id != 3) {
-            assert!(pending.remove(id).is_some());
+            assert!(pending.remove((id, 0)).is_some());
         }
         assert_eq!(pending.landing_tick(&test_flight(1, 18, 50), 1), 50);
     }

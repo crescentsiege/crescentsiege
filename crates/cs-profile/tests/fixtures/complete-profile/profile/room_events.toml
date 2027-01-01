@@ -1,0 +1,17 @@
+max = 60
+empty_seconds = 60
+open_per_second = 4
+schedule = [{ event = 1, weekdays = [6], start = "20:00", warn = [10] }]
+
+[[room_event]]
+id = 1
+name = "fixture.help_body"
+zone = 1
+style = "teams"
+nations = [1, 2]
+brackets = [[1, 80]]
+decide = ["score"]
+team_min = 2
+team_max = 4
+party_only = false
+min_points = 0

@@ -1451,6 +1451,9 @@ impl Storage for SqliteStorage {
         if updated == 0 {
             return Err(StorageError::CharacterNotFound);
         }
+        // ROM-005: an operator's move wins over a room's return place.
+        tx.execute("DELETE FROM room_returns WHERE character = ?1", params![raw_id])
+            .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
         Ok(())
     }
@@ -1583,6 +1586,23 @@ impl Storage for SqliteStorage {
 
     fn load_battle_returns(&self, world: WorldId) -> Result<Vec<crate::BattleReturn>, StorageError> {
         self.read_battle_returns(world)
+    }
+
+    fn store_room_return(&self, world: WorldId, row: &crate::RoomReturn) -> Result<(), StorageError> {
+        self.write_room_return(world, row)
+    }
+
+    fn clear_room_return(
+        &self,
+        world: WorldId,
+        id: CharId,
+        place: Option<(ZoneId, [f32; 3], f32)>,
+    ) -> Result<(), StorageError> {
+        self.delete_room_return(world, id, place)
+    }
+
+    fn end_room_returns(&self, world: WorldId) -> Result<u64, StorageError> {
+        self.delete_room_returns(world)
     }
 
     fn commit_event(&self, event: &crate::EventCommit) -> Result<(), StorageError> {
@@ -1984,7 +2004,8 @@ fn map_sqlite_err(err: rusqlite::Error) -> StorageError {
 
 /// The character save at `state.item_revision` inside `tx` (the body of
 /// [`Storage::save_character_state`]): the fields the revision guards are written only while the row's
-/// `item_revision` is the state's; the others always. `state` must be valid
+/// `item_revision` is the state's; the others always. The location is left alone while the character has a room
+/// return (ROM-005): it stays the return place. `state` must be valid
 /// ([`validate_character_state`]).
 pub(super) fn write_character_state(
     tx: &Transaction<'_>,
@@ -1999,11 +2020,16 @@ pub(super) fn write_character_state(
     let updated = tx
         .execute(
             "UPDATE characters
-                 SET zone = CASE WHEN item_revision = ?14 THEN ?1 ELSE zone END,
-                     pos_x = CASE WHEN item_revision = ?14 THEN ?2 ELSE pos_x END,
-                     pos_y = CASE WHEN item_revision = ?14 THEN ?3 ELSE pos_y END,
-                     pos_z = CASE WHEN item_revision = ?14 THEN ?4 ELSE pos_z END,
-                     heading = CASE WHEN item_revision = ?14 THEN ?5 ELSE heading END,
+                 SET zone = CASE WHEN item_revision = ?14 AND NOT EXISTS
+                                     (SELECT 1 FROM room_returns WHERE character = ?13) THEN ?1 ELSE zone END,
+                     pos_x = CASE WHEN item_revision = ?14 AND NOT EXISTS
+                                     (SELECT 1 FROM room_returns WHERE character = ?13) THEN ?2 ELSE pos_x END,
+                     pos_y = CASE WHEN item_revision = ?14 AND NOT EXISTS
+                                     (SELECT 1 FROM room_returns WHERE character = ?13) THEN ?3 ELSE pos_y END,
+                     pos_z = CASE WHEN item_revision = ?14 AND NOT EXISTS
+                                     (SELECT 1 FROM room_returns WHERE character = ?13) THEN ?4 ELSE pos_z END,
+                     heading = CASE WHEN item_revision = ?14 AND NOT EXISTS
+                                     (SELECT 1 FROM room_returns WHERE character = ?13) THEN ?5 ELSE heading END,
                      level = CASE WHEN item_revision = ?14 THEN ?6 ELSE level END,
                      class = CASE WHEN item_revision = ?14 THEN COALESCE(?22, class) ELSE class END,
                      experience = CASE WHEN item_revision = ?14 THEN ?7 ELSE experience END,

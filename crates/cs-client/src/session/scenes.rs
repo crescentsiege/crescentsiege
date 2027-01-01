@@ -68,6 +68,7 @@ pub enum WkcCode {
     Unavailable,
     NotEnoughPoints,
     Failed,
+    TooFew,
     Unknown(u8),
 }
 

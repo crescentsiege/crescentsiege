@@ -43,7 +43,8 @@ pub(super) fn action(name: &str, run: &mut Run<'_>, op: &Table, depth: usize) ->
                 return Flow::Fail;
             };
             let zone = &run.zone.map.server;
-            if !zone.data.binds.iter().any(|bind| bind.id == id) {
+            // ROM-004 (Q-2651): no binding in an event room.
+            if run.zone.room != 0 || !zone.data.binds.iter().any(|bind| bind.id == id) {
                 return Flow::Fail;
             }
             run.character.state.events.bind = Some((zone.id, id));

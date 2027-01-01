@@ -198,6 +198,7 @@ pub enum PartyDisbandedReason {
     TooFew,
     LeaderLeft,
     Gm,
+    EventOver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

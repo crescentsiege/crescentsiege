@@ -19,7 +19,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::instrument::WithSubscriber as _;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::config::{ContentConfig, RedactedBytes, ServerConfig, TlsConfig, WorldConfig, WorldStatus};
 use crate::content::ContentBundle;
@@ -364,7 +364,10 @@ impl ShutdownControl {
 
 pub(crate) struct HostedWorld {
     pub(crate) config: WorldConfig,
+    /// Room 0 of every hosted zone, fixed for the life of the world; event rooms are in `zone_rooms`.
     pub(crate) zones: Zones,
+    /// Where the world's event rooms are registered (ROM-001, ROM-003).
+    zone_rooms: Arc<crate::zone::Simulation>,
     pub(crate) clock: Arc<clock::WorldClock>,
     pub(crate) schedules: crate::world::schedules::Schedules,
     pub(crate) chat: chat::WorldChat,
@@ -384,6 +387,41 @@ enum Route {
 }
 
 impl HostedWorld {
+    /// Every running zone task of this world, room 0 of each zone and the open event rooms, in key order (ROM-043).
+    pub(crate) fn running_zones(&self) -> Vec<(crate::zone::ZoneKey, crate::zone::ZoneHandle)> {
+        let mut zones: Vec<_> = self
+            .zones
+            .iter()
+            .map(|(&zone, handle)| (crate::zone::ZoneKey::base(zone), handle.clone()))
+            .chain(self.zone_rooms.event_rooms(self.config.id))
+            .collect();
+        zones.sort_by_key(|(key, _)| *key);
+        zones
+    }
+
+    /// What the room registry needs to start this world's event rooms (ROM-003).
+    pub(crate) fn room_parts<'a>(
+        &'a self,
+        data: &'a crate::world::WorldData,
+    ) -> crate::event_rooms::WorldParts<'a> {
+        crate::event_rooms::WorldParts {
+            world: self.config.id,
+            simulation: &data.simulation,
+            maps: &data.maps,
+            population: &self.population,
+            clock: &self.clock,
+        }
+    }
+
+    /// One running zone task of this world: room 0 of a zone, or one of its event rooms (ROM-001).
+    pub(crate) fn zone(&self, key: crate::zone::ZoneKey) -> Option<crate::zone::ZoneHandle> {
+        if key.is_room() {
+            self.zone_rooms.zone_at(self.config.id, key)
+        } else {
+            self.zones.get(&key.zone).cloned()
+        }
+    }
+
     /// The world's status now (SRV-001, SES-005, SES-006).
     pub(crate) fn status(&self) -> WorldStatus {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner)
@@ -472,6 +510,7 @@ impl Service {
                     maps: &self.world_data.maps,
                 })
                 .await;
+            crate::event_rooms::pump(&world.room_parts(&self.world_data)).await;
         }
     }
 }
@@ -567,6 +606,8 @@ impl Network {
                 })?;
         let local_addr = login_listener.local_addr()?;
         let mut supervisor = ZoneSupervisor::default();
+        // ROM-003: event rooms are started by the supervisor, which owns every zone task.
+        world_data.simulation.set_room_starter(supervisor.room_starter());
         let mut listeners = Vec::new();
         let mut shared = None;
         let mut worlds: Vec<Arc<HostedWorld>> = Vec::new();
@@ -590,6 +631,16 @@ impl Network {
             };
             world.port = address.port();
             let population = Arc::new(Population::new(world.capacity));
+            // ROM-005: a server start ends every run of the world; the stored locations already are the return
+            // places.
+            match storage.end_room_returns(world.id) {
+                Ok(reply) => match reply.await {
+                    Ok(0) => {}
+                    Ok(ended) => info!(world = world.id, ended, "event room runs ended by the restart"),
+                    Err(error) => warn!(world = world.id, %error, "could not end stored event room runs"),
+                },
+                Err(error) => warn!(world = world.id, %error, "could not end stored event room runs"),
+            }
             let seed = world_data.simulation.seed(world.id);
             let clock =
                 clock::WorldClock::restore(&world_data.clock, &storage, world.id, seed ^ u64::from(world.id))
@@ -636,6 +687,7 @@ impl Network {
                 status: StdMutex::new(world.status),
                 config: world,
                 zones,
+                zone_rooms: world_data.simulation.clone(),
                 schedules: crate::world::schedules::Schedules::new(
                     world_data.schedule_rows.as_deref(),
                     &clock,
@@ -715,6 +767,14 @@ impl Network {
             .iter()
             .find(|world| world.config.id == id)
             .map(|world| world.address)
+    }
+
+    /// One turn of every world's event rooms (ROM-003), as the war tick takes it.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn pump_rooms_for_test(&self) {
+        for world in &self.service.worlds {
+            crate::event_rooms::pump(&world.room_parts(&self.service.world_data)).await;
+        }
     }
 
     /// Takes every free place in world `id` until the slots drop (SES-001 `full` tests).

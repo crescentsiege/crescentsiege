@@ -10,7 +10,7 @@ column = [
             "shop", "repair", "storage", "service", "skill_reset", "class_change", "stat_reset",
             "event", "quests", "warp_list", "clan_create", "clan_symbol", "party_board", "board", "election",
             "treasury", "castle_guard", "castle_admin", "cloaks", "arenas", "map_vote", "menu",
-            "mall", "fortune", "preview", "char_seal", "sale_board", "close", "none",
+            "mall", "fortune", "preview", "char_seal", "sale_board", "room_event", "close", "none",
         ] },
         { name = "arg", type = "u32", default = 0 },
         { name = "shown", type = "bool", default = true },

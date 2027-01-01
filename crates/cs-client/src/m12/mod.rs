@@ -174,6 +174,7 @@ pub(crate) fn code_name(code: crate::session::scenes::WkcCode) -> String {
         Unavailable => "unavailable",
         NotEnoughPoints => "not_enough_points",
         Failed => "failed",
+        TooFew => "too_few",
         Unknown(byte) => return byte.to_string(),
     }
     .into()

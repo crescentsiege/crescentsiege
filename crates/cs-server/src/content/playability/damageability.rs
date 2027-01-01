@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cs_formats::table::Value;
 use cs_formats::zone_server::{Spawn, SpawnArea};
-use cs_profile::engine::server::DAMAGE_LEVEL_MAX;
+use cs_profile::ProfileValue;
+use cs_profile::engine::server::{DAMAGE_LEVEL_MAX, DAMAGE_SKIP_ZONES};
 use cs_script::Rng;
 use cs_storage::{CharId, Character, CharacterState, GmLevel};
 
@@ -40,9 +41,20 @@ impl Stage {
 }
 
 pub(super) fn check(bundle: &ContentBundle, diagnostics: &mut ContentDiagnostics) {
+    // TST-041 (Q-2652): the zones of `check.damage_skip_zones` are places made for groups; their monsters are left out.
+    let skipped: BTreeSet<u16> = bundle
+        .profile
+        .list(DAMAGE_SKIP_ZONES)
+        .into_iter()
+        .flatten()
+        .filter_map(|zone| match zone {
+            ProfileValue::Int(zone) => u16::try_from(*zone).ok(),
+            _ => None,
+        })
+        .collect();
     let mut spawns = BTreeMap::new();
     for (hosted, row) in hosted_spawns(bundle) {
-        if row.npc.template.kind != NpcKind::Monster {
+        if row.npc.template.kind != NpcKind::Monster || skipped.contains(&hosted.id) {
             continue;
         }
         let position = spawn_position(row.spawn, hosted.data.start.position);

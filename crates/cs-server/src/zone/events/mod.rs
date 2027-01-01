@@ -122,6 +122,8 @@ pub(super) enum Effect {
     Members(Vec<(cs_storage::CharId, members::MemberAction)>),
     /// The runner's clan's tier, set after the commit by the clan service (Q-2213).
     ClanTier(ClanTier),
+    /// ROM-012: `room_event_join(event)`, as `RoomEventJoin { event, join: true }`.
+    RoomEventJoin(u16),
 }
 
 /// NQS-022 `clan_tier` (Q-2213).

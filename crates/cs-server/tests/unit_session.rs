@@ -723,6 +723,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
         "EventJoinResult(Dead)",
         "=",
     ),
+    ("RoomEventJoin", "RoomEventState(NotOpen)", "=", "="),
     ("DuelChallenge", "DuelState(NotFound)", "DuelState(Dead)", "="),
     ("DuelAnswer", "DuelState(Nothing)", "=", "="),
     ("ArenaListRequest", "ArenaResult(NotAllowed)", "=", "="),

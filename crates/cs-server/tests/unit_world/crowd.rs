@@ -205,7 +205,7 @@ const RECORDED: [(usize, u64); RECORDED_PLAYERS] = [
     (154, 17954151779467085749),
 ];
 
-/// SRV-010A (Q-2454, cs-spec 16798): the crowd work changes nothing a player sees. Twelve players
+/// SRV-010A (Q-2454): the crowd work changes nothing a player sees. Twelve players
 /// in one interest area move, cross out of it and back, sit, stand, emote, swing at an NPC and
 /// are struck by another, for 44 manual ticks; each one's whole stream of messages, in order,
 /// matches the one recorded on the code before the change. With `CROWD_STREAMS_OUT=<dir>` the

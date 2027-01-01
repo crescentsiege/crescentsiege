@@ -24,7 +24,7 @@ impl Zone {
             SkillWarp::Home => self.skill_home(player)?,
             SkillWarp::ToCaster | SkillWarp::ToCasterAnyZone => {
                 let placement = self.skill_summon_destination(flight)?;
-                if effect.warp == SkillWarp::ToCaster && placement.zone != self.map.server.id {
+                if effect.warp == SkillWarp::ToCaster && self.target_key(&placement) != self.key() {
                     return None;
                 }
                 placement
@@ -41,6 +41,7 @@ impl Zone {
                         == Some(true)
                         && self.map.correct_arrival(point, heading) == Some(point))
                     .then_some(Placement {
+                        room: None,
                         zone: self.map.server.id,
                         position: point,
                         heading,
@@ -48,6 +49,10 @@ impl Zone {
                 })?
             }
         };
+        // ROM-004 (Q-2651): a return skill does not enter room 0 of an event zone.
+        if self.room_zero_closed(&destination) {
+            return None;
+        }
         let map = self.maps.get(&destination.zone)?;
         let position = map.correct_arrival(destination.position, destination.heading)?;
         let entry = Warp {
@@ -66,7 +71,7 @@ impl Zone {
         };
         (self
             .simulation
-            .zone(self.world, destination.zone)
+            .zone_at(self.world, self.target_key(&destination))
             .is_some_and(|host| host.available())
             && warp::allowed(self, target, &entry, false))
         .then_some(Placement {
@@ -78,15 +83,19 @@ impl Zone {
     fn skill_summon_destination(&self, flight: &Flight) -> Option<Placement> {
         if let Some(caster) = self.entity_ref(flight.cast.caster) {
             return Some(Placement {
+                room: None,
                 zone: self.map.server.id,
                 position: caster.position(),
                 heading: caster.spawn().heading,
             });
         }
         let session = flight.session.as_ref()?;
-        let zone = session.resident_zone()?;
+        // ROM-001: the caster's own room.
+        let key = session.resident_key()?;
+        let zone = key.zone;
         let state = session.state.borrow();
         (state.zone == zone).then_some(Placement {
+            room: Some(key.room),
             zone,
             position: state.position,
             heading: state.heading,
@@ -106,6 +115,7 @@ impl Zone {
                 let point = result.field("point")?;
                 let coord = |name| Some(point.field(name)?.as_real()? as f32);
                 let destination = Placement {
+                    room: None,
                     zone: u16::try_from(result.field("zone")?.as_int()?).ok()?,
                     // An x/z home centre has no surface height until arrival is checked.
                     position: [coord("x")?, coord("y").unwrap_or(f32::MIN), coord("z")?],

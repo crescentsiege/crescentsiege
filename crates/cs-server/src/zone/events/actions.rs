@@ -60,6 +60,11 @@ impl Run<'_> {
                 }
             }
             "open" => return self.open(op),
+            "room_event_join" => {
+                if let Some(event) = integer(op, "room_event") {
+                    self.effects.push(Effect::RoomEventJoin(event));
+                }
+            }
             "notice" => self.notice(op),
             "story_scene" => self.effects.push(Effect::Message(
                 audience(op),
@@ -563,6 +568,7 @@ impl Run<'_> {
             let dx = super::super::warp::offset(&mut seed, spread);
             let dz = super::super::warp::offset(&mut seed, spread);
             Placement {
+                room: None,
                 zone: integer(op, "zone").unwrap_or(self.zone.map.server.id),
                 position: [x + dx, y, z + dz],
                 heading: op.get("heading").and_then(number).unwrap_or(state.heading),
@@ -842,6 +848,18 @@ impl Zone {
                 }
                 Effect::Members(actions) => self.send_member_actions(actions),
                 Effect::ClanTier(change) => self.script_clan_tier(entity, change),
+                Effect::RoomEventJoin(event) => {
+                    if let Some(player) = self.residents.get(&entity) {
+                        let reply = crate::event_rooms::signup::join(
+                            &self.simulation,
+                            self.world,
+                            &player.session,
+                            event,
+                            true,
+                        );
+                        player.output.send(Role::World, reply);
+                    }
+                }
                 Effect::Offer(npc, quest) => self.show_quest_offer(entity, npc, quest, false),
             }
         }

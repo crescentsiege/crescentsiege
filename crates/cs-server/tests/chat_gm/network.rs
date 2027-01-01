@@ -634,14 +634,14 @@ async fn t_gm_01_and_t_ses_04_command_levels_effects_and_audit() {
         assert_no_player(gm(&mut operator, "kill").await);
         expected.push(("Auditor", "kill", false));
 
-        assert_eq!(ok(gm(&mut guide, "/help").await), "help, where, mallpoints, inventory, familiar, stalls, quests, party, clan info, ranking show");
+        assert_eq!(ok(gm(&mut guide, "/help").await), "help, where, mallpoints, inventory, familiar, room, stalls, quests, party, clan info, ranking show");
         assert!(ok(gm(&mut guide, "where").await).contains("Guide: zone 1 at (4.000, 0.000, 4.000)"));
         assert_no_player(gm(&mut guide, "where aUdItOr").await);
         assert!(ok(gm(&mut guide, "where oRdInArY").await).contains("Ordinary: zone 1"));
         expected.extend([("Guide", "/help", true), ("Guide", "where", true), ("Guide", "where aUdItOr", false), ("Guide", "where oRdInArY", true)]);
 
         let list = ok(gm(&mut director, "help").await);
-        assert_eq!(list, "help, where, goto, summon, zone, spawn, kill, heal, hold, unhold, immortal, weaken, level, exp, skillpoints, statpoints, skillreset, statreset, status, unstatus, cooldowns, cast, class, speed, equip, give, take, money, mallpoints, mallgive, inventory, durability, state, droptest, drop, itemlog, familiar, familiarlevel, familiarfeed, familiarmake, castle, companiondismiss, showcase, fortune, sealed, stalls, stall, time, clock, bind, schedule, var, worldvar, event, release, quests, quest, questcount, party, partykick, partydisband, weather, notice, kick, mute, ban, unban, invisible, shutdown, clan info, clan rename, clan chief, clan duty, clan add, clan remove, clan tier, clan points, clan notice, clan symbol, clan disband, clan restore, alliance dissolve, clanwar end, ranking compute, ranking show, rename, mail send, mail list, room close, namehistory, mutes, detained, reports, report close");
+        assert_eq!(list, "help, where, goto, summon, zone, spawn, kill, heal, hold, unhold, immortal, weaken, level, exp, skillpoints, statpoints, skillreset, statreset, status, unstatus, cooldowns, cast, class, speed, equip, give, take, money, mallpoints, mallgive, inventory, durability, state, droptest, drop, itemlog, familiar, familiarlevel, familiarfeed, familiarmake, castle, room, companiondismiss, showcase, fortune, sealed, stalls, stall, time, clock, bind, schedule, var, worldvar, event, release, quests, quest, questcount, party, partykick, partydisband, weather, notice, kick, mute, ban, unban, invisible, shutdown, clan info, clan rename, clan chief, clan duty, clan add, clan remove, clan tier, clan points, clan notice, clan symbol, clan disband, clan restore, alliance dissolve, clanwar end, ranking compute, ranking show, rename, mail send, mail list, room close, namehistory, mutes, detained, reports, report close");
         expected.push(("Director", "help", true));
 
         let (_, teleport) = gm_and_update(&mut operator, "goto 1 17 19", |message| match message {

@@ -194,6 +194,12 @@ pub(super) fn register_profile(schema: &mut ProfileSchema) -> Result<(), Registe
             "Ground hit report tolerance in metres.",
         ),
         (
+            "skills.straight_wait",
+            5.0,
+            1.0,
+            "How long the server waits for a straight shot's hit report after its landing, in seconds (SKS-038).",
+        ),
+        (
             "skills.auto_attack_gap",
             5.0,
             0.0,
@@ -256,6 +262,11 @@ pub(super) fn register_profile(schema: &mut ProfileSchema) -> Result<(), Registe
             "skills.busy_through_action",
             false,
             "Hold basic strikes and movement for the rest of the own cast action after fire (SKS-034, SKC-050).",
+        ),
+        (
+            "skills.straight_shots",
+            false,
+            "Shots of motion point fly straight to where the target stood at the fire, hit any enemy they meet and land one by one (SKS-038).",
         ),
         (
             "skills.weapon_at_fire",

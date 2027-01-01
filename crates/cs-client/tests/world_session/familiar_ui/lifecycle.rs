@@ -140,6 +140,7 @@ icon='ui/fixture-replacement-skill.png'
                 caster: Some(PET),
                 point: None,
                 blocked: false,
+                projectile: None,
                 entries: [(CAST_TARGET + 1, -11), (CAST_TARGET + 1, 23), (PET, 4)]
                     .into_iter()
                     .map(|(target, hp)| SkillHit {

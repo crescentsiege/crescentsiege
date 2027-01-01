@@ -180,9 +180,11 @@ impl RateReply {
 
         let world = ctx.world.config.id;
         let simulation = &ctx.data.simulation;
-        let Some(source_zone) = caller.resident_zone() else {
+        // ROM-001: the zone-limited channels reach the caller's own room only.
+        let Some(source_key) = caller.resident_key() else {
             return true;
         };
+        let source_zone = source_key.zone;
         let nearby = zone
             .entities_in_interest(caller.char_id)
             .await
@@ -255,7 +257,7 @@ impl RateReply {
                         .social(world)
                         .map_or(0, |social| usize::from(social.settings.blocks_max));
                     if let Err(reason) =
-                        target.send_whisper(level, source_zone, caller.char_id, blocks_max, copy)
+                        target.send_whisper(level, source_key, caller.char_id, blocks_max, copy)
                     {
                         return match reason {
                             ChatFailReason::RateLimited => self.limited(ctx),
@@ -291,12 +293,12 @@ impl RateReply {
                 for peer in simulation.world_sessions(world) {
                     let recipient = match line.channel {
                         Nation => peer.nation == caller.nation,
-                        Shout => peer.resident_zone() == Some(source_zone),
+                        Shout => peer.resident_key() == Some(source_key),
                         _ => true,
                     };
                     if peer.char_id != caller.char_id && recipient {
                         let mut copy = message.clone();
-                        copy.from_id = (peer.resident_zone() == Some(source_zone)
+                        copy.from_id = (peer.resident_key() == Some(source_key)
                             && viewers.contains(&peer.char_id))
                         .then_some(caller.entity);
                         peer.send_if_resident(ServerMessage::ChatReceive(copy));

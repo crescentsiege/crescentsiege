@@ -35,6 +35,106 @@ fn t_tst_041_damage_level_max_default_override_and_bounds() {
     }
 }
 
+/// TST-041 (Q-2652): `check.damage_skip_zones` is at most 32 zone IDs, none by default, in `profile/check.toml`.
+#[test]
+fn t_tst_041_damage_skip_zones_default_list_and_bounds() {
+    let source = MemorySource::new().with(MANIFEST_ID, manifest("3.0", &[], &[]));
+    assert_eq!(
+        load(&source).unwrap().get(server::DAMAGE_SKIP_ZONES),
+        Some(&ProfileValue::List(Vec::new()))
+    );
+    let with = |value: &str| {
+        MemorySource::new()
+            .with(MANIFEST_ID, manifest("3.0", &["check"], &[]))
+            .with("profile/check.toml", format!("damage_skip_zones = {value}"))
+    };
+    let profile = load(&with("[21, 65535]")).unwrap();
+    assert_eq!(
+        profile.get(server::DAMAGE_SKIP_ZONES),
+        Some(&ProfileValue::List(vec![21.into(), 65_535.into()]))
+    );
+    let many = format!("[{}]", vec!["1"; 33].join(", "));
+    for value in ["[65536]", "[-1]", "21", many.as_str()] {
+        let error = load(&with(value)).unwrap_err().to_string();
+        assert!(error.contains("damage_skip_zones"), "{value}: {error}");
+    }
+}
+
+/// ROM-003 (Q-2651): the event room keys live in `profile/room_events.toml`, with their defaults and ranges.
+#[test]
+fn t_rom_003_room_event_keys_defaults_file_and_bounds() {
+    let schema = profile_schema().unwrap();
+    let defaults = load(&MemorySource::new().with(MANIFEST_ID, manifest("3.0", &[], &[]))).unwrap();
+    for (key, min, max, default) in [
+        (server::ROOM_EVENTS_MAX, 1, 250, 60),
+        (server::ROOM_EVENTS_EMPTY_SECONDS, 1, 3_600, 60),
+        (server::ROOM_EVENTS_OPEN_PER_SECOND, 1, 60, 4),
+    ] {
+        let entry = schema.entry(key).unwrap();
+        assert_eq!(entry.file(), "profile/room_events.toml", "{key}");
+        assert_eq!(entry.ty, ValueType::int(min, max), "{key}");
+        assert_eq!(defaults.int(key), Some(default), "{key}");
+        let name = key.trim_start_matches("room_events.");
+        let with = |value: i64| {
+            MemorySource::new()
+                .with(MANIFEST_ID, manifest("3.0", &["room_events"], &[]))
+                .with("profile/room_events.toml", format!("{name} = {value}"))
+        };
+        for value in [min, max] {
+            assert_eq!(load(&with(value)).unwrap().int(key), Some(value), "{key}");
+        }
+        for value in [min - 1, max + 1] {
+            assert!(load(&with(value)).is_err(), "{key} = {value}");
+        }
+    }
+}
+
+/// ROM-010, ROM-011 (Q-2653): `[[room_event]]` and `schedule` in `profile/room_events.toml`: none by default; a
+/// full row loads; a row missing a required field, of an unknown style, with three nations or with a bracket that is not
+/// a pair is refused.
+#[test]
+fn rom_010_room_events_and_schedule_load_and_refuse_bad_rows() {
+    use cs_profile::engine::room_events::{EVENTS, SCHEDULE};
+    let defaults = load(&MemorySource::new().with(MANIFEST_ID, manifest("3.0", &[], &[]))).unwrap();
+    assert_eq!(defaults.get(EVENTS), Some(&ProfileValue::List(Vec::new())));
+    assert_eq!(defaults.get(SCHEDULE), Some(&ProfileValue::List(Vec::new())));
+    let row = |fields: &str| {
+        MemorySource::new()
+            .with(MANIFEST_ID, manifest("3.0", &["room_events"], &[]))
+            .with(
+                "profile/room_events.toml",
+                format!("schedule = [{{ event = 4, weekdays = [0, 6], start = '20:30' }}]\n[[room_event]]\n{fields}"),
+            )
+    };
+    let full = "id = 4\nname = 'event.border'\nzone = 30\nstyle = 'teams'\nnations = [1, 2]\n\
+                brackets = [[35, 59], [60, 83]]\ndecide = ['boss', 'score']\nteam_min = 2\nteam_max = 8\n\
+                rooms = 20\nsign_up_seconds = 300\nminutes = 30\nresult_seconds = 20\nparty = true\n\
+                respawn_seconds = 10\nrejoin = true\nonly_rooms = true\nboss = [900]\nkill_score = 1\n\
+                npc_score = [{ template = 901, score = 10 }]\ncost_percent = { won = 0, lost = 5 }\n\
+                notices = { start = 'event.start', won = 'event.won' }\nparty_only = false\nmin_points = 100\n\
+                sign_up_ends_when_full = true\nalways_open = false\n\
+                stages = [{ team_kills = { nation = 1, count = 4 }, spawn = 2, respawn = { nation = 1, position = [1.0, 0.0, 2.0] } }]\n";
+    let profile = load(&row(full)).unwrap();
+    let Some(ProfileValue::List(events)) = profile.get(EVENTS) else {
+        panic!("no events");
+    };
+    assert_eq!(events.len(), 1);
+    let Some(ProfileValue::List(schedule)) = profile.get(SCHEDULE) else {
+        panic!("no schedule");
+    };
+    assert_eq!(schedule.len(), 1);
+    for bad in [
+        full.replace("zone = 30\n", ""),
+        full.replace("style = 'teams'", "style = 'solo'"),
+        full.replace("nations = [1, 2]", "nations = [1, 2, 3]"),
+        full.replace("[[35, 59], [60, 83]]", "[[35, 59, 60]]"),
+        full.replace("team_max = 8", "team_max = 65"),
+        full.replace("rooms = 20", "rooms = 251"),
+    ] {
+        assert!(load(&row(&bad)).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn t_arch_04_server_scalar_key_defaults_types_and_bounds() {
     let schema = profile_schema().unwrap();

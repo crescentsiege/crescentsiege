@@ -182,14 +182,14 @@ impl Zone {
         if !self.residents.get(&entity).is_some_and(|player| !player.frozen) {
             return Err(ZoneError::Missing);
         }
-        if destination.zone == self.map.server.id {
+        if self.target_key(&destination) == self.key() {
             return self
                 .place_arrival(entity, destination, None, super::ZoneEntry::Free)
                 .await;
         }
         if !self
             .simulation
-            .zone(self.world, destination.zone)
+            .zone_at(self.world, self.target_key(&destination))
             .is_some_and(|zone| zone.available())
         {
             return Err(ZoneError::Placement);

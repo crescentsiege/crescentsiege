@@ -46,6 +46,11 @@ required-features = ["test-hooks"]
 name = "random_play"
 required-features = ["test-hooks"]
 
+# T-ROM-07: 60 event rooms of 4 bots each on zones ticking in real time (heavy, ignored by default).
+[[test]]
+name = "rooms_load"
+required-features = ["test-hooks"]
+
 [dependencies]
 clap.workspace = true
 # The harness hands out cs-bot clients on the in-memory transport; only `test-hooks` (and the

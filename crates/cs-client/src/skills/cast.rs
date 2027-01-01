@@ -106,8 +106,11 @@ struct Cast {
     /// SKC-060 (Q-2377): the cooldown of the row or rule a predicted own cast starts its entry with at its fire.
     cooldown: f32,
     music_checked: bool,
-    hit: Option<HitReport>,
-    reported: bool,
+    /// FXR-095 hits waiting for the confirmed fire before they are reported (SKC-053).
+    hits: Vec<HitReport>,
+    /// The projectiles whose hit was reported, one bit per index (SKC-053): one report per cast, or per projectile
+    /// for a straight shot (Q-2650).
+    reported: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +145,12 @@ struct Landing {
 struct HitReport {
     target: Option<EntityId>,
     point: Vec3,
+    projectile: u8,
+}
+
+/// The bit of projectile `index` in [`Cast::reported`].
+fn projectile_bit(index: u8) -> u16 {
+    1 << index.min(15)
 }
 
 impl Casts {
@@ -772,6 +781,7 @@ impl FrontRuntime {
                 caster,
                 point,
                 blocked,
+                projectile: straight,
                 entries,
             } => {
                 let token = world.skills.active.iter().find_map(|(&token, active)| {
@@ -780,14 +790,16 @@ impl FrontRuntime {
                 });
                 // SKC-054 (Q-2450, Q-2451): a cast that has landed still lands each later `SkillEffect` (its over-time
                 // ticks, SKS-054), which touches nothing of the cast's presentation: only the first changes the cast
-                // and stops its projectiles.
+                // and stops its projectiles. Q-2650: one with `projectile` answers that straight shot: it stops that
+                // projectile only and is a landing of its own, never a tick.
                 let mut repeat = false;
                 if let Some(active) = token.and_then(|token| world.skills.active.get_mut(&token)) {
                     if active.phase == Phase::Cancelled {
                         return;
                     }
-                    repeat = active.phase == Phase::Landed;
-                    if !repeat {
+                    let first = active.phase != Phase::Landed;
+                    repeat = !first && straight.is_none();
+                    if first {
                         active.phase = Phase::Landed;
                         if *blocked
                             && entries.is_empty()
@@ -798,16 +810,24 @@ impl FrontRuntime {
                     }
                 }
                 if let Some(token) = token.filter(|_| !repeat) {
-                    world.skills.visuals.push(CastVisual::Stop {
-                        token,
-                        flight_only: true,
+                    world.skills.visuals.push(match *straight {
+                        Some(projectile) => CastVisual::StopProjectile { token, projectile },
+                        None => CastVisual::Stop {
+                            token,
+                            flight_only: true,
+                        },
                     });
                 }
                 if !*blocked || !entries.is_empty() {
                     let active = token.and_then(|token| world.skills.active.get(&token));
                     let overlay = active.and_then(|active| active.overlay);
                     let melee_target = active.and_then(|active| active.melee_target);
-                    let projectile = !repeat && active.is_some_and(|active| active.reported);
+                    // TST-051A item 12 (Q-2554): the answer to the own report; Q-2650: to that projectile's.
+                    let projectile = !repeat
+                        && active.is_some_and(|active| match *straight {
+                            Some(index) => active.reported & projectile_bit(index) != 0,
+                            None => active.reported != 0,
+                        });
                     let caster = caster.or_else(|| active.map(|active| active.caster));
                     // TST-051A item 4 (Q-2569): the own blows of the entries that print no line come with the result,
                     // as a hit's `TargetHp` line does; the entries wait for the caster's hit event below (SKC-054).
@@ -994,7 +1014,7 @@ impl FrontRuntime {
             if let Some(serial) = active.overlay.take() {
                 world.store.end_skill_action(active.caster, serial);
             }
-            active.hit = None;
+            active.hits.clear();
             active.cast_effect_started = false;
             world.skills.visuals.push(CastVisual::Stop {
                 token,
@@ -1575,42 +1595,66 @@ impl FrontRuntime {
             .unwrap_or_default()
     }
 
-    /// Accepts an FXR-095 hit from the scene. The token is bound to the wire cast ID here.
+    /// Accepts an FXR-095 hit from the scene. The token is bound to the wire cast ID here. One hit per cast is
+    /// reported, while its flight is on; a straight shot reports one per projectile, also after an earlier
+    /// projectile of the cast has landed (SKC-053, Q-2650).
     pub fn skill_projectile_hit(&mut self, hit: cs_world::effects::request::ProjectileHit) {
         let token = hit.cast;
-        let (target, point) = (hit.target, hit.point);
+        let (target, point, projectile) = (hit.target, hit.point, hit.projectile);
+        let straight = self.straight_cast(token);
 
         if let Some(world) = &mut self.world_entities
             && let Some(active) = world.skills.active.get_mut(&token)
             && world.store.own() == Some(active.caster)
             && point.is_finite()
-            && active.phase == Phase::Fire
-            && active.hit.is_none()
-            && !active.reported
+            && active.takes_hit(projectile, straight)
         {
-            active.hit = Some(HitReport { target, point });
+            active.hits.push(HitReport {
+                target,
+                point,
+                projectile,
+            });
             self.flush_hit_report(token);
         }
     }
 
+    /// SKC-053 (Q-2650): whether the cast of `token` is a straight shot ([`Self::straight_shot`]).
+    fn straight_cast(&self, token: u32) -> bool {
+        let Some(active) = self
+            .world_entities
+            .as_ref()
+            .and_then(|world| world.skills.active.get(&token))
+        else {
+            return false;
+        };
+        self.skill(active.skill)
+            .is_some_and(|skill| self.straight_shot(active.caster, skill, active.target, active.point))
+    }
+
     fn flush_hit_report(&mut self, token: u32) {
+        let straight = self.straight_cast(token);
         let Some(world) = &mut self.world_entities else {
             return;
         };
         let Some(active) = world.skills.active.get_mut(&token) else {
             return;
         };
-        if active.phase == Phase::Fire
+        if (active.phase == Phase::Fire || (straight && active.phase == Phase::Landed))
             && active.confirmed_fire
             && let Some(cast) = active.id
-            && let Some(hit) = active.hit.take()
         {
-            active.reported = true;
-            let _ = self.send_world(ClientMessage::ProjectileHit {
-                cast,
-                target: hit.target,
-                point: hit.point.to_array(),
-            });
+            let hits = std::mem::take(&mut active.hits);
+            for hit in &hits {
+                active.reported |= projectile_bit(hit.projectile);
+            }
+            for hit in hits {
+                let _ = self.send_world(ClientMessage::ProjectileHit {
+                    cast,
+                    target: hit.target,
+                    point: hit.point.to_array(),
+                    projectile: hit.projectile,
+                });
+            }
         }
     }
 
@@ -1631,6 +1675,19 @@ struct Announcement {
 }
 
 impl Cast {
+    /// FXR-095, SKC-053: whether a hit of projectile `index` is taken for a report: the cast's first, while its
+    /// flight is on; for a straight shot, each projectile's first, also after an earlier projectile has landed
+    /// (Q-2650).
+    fn takes_hit(&self, index: u8, straight: bool) -> bool {
+        if straight {
+            matches!(self.phase, Phase::Fire | Phase::Landed)
+                && self.reported & projectile_bit(index) == 0
+                && !self.hits.iter().any(|hit| hit.projectile == index)
+        } else {
+            self.phase == Phase::Fire && self.hits.is_empty() && self.reported == 0
+        }
+    }
+
     /// SKC-057: this is the own main cast past its fire, its `cast_action` holding the lock of
     /// `skills.busy_through_action`.
     fn own_action(&self, own: Option<EntityId>, store: &EntityStore, profile: &Profile) -> bool {
@@ -1706,8 +1763,8 @@ impl Cast {
             fire_delay: 0.0,
             cooldown: 0.0,
             music_checked: false,
-            hit: None,
-            reported: false,
+            hits: Vec::new(),
+            reported: 0,
             local_item: false,
             confirmed_fire: false,
             using_announced: false,

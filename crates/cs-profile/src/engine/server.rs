@@ -27,6 +27,16 @@ pub const START_MONEY: &str = "characters.start_money";
 pub const START_POINTS: &str = "characters.start_points";
 /// TST-041: highest monster level at which a damageability failure is an error.
 pub const DAMAGE_LEVEL_MAX: &str = "check.damage_level_max";
+/// TST-041 (Q-2652): zones whose monsters the damageability check leaves out (places made for groups).
+pub const DAMAGE_SKIP_ZONES: &str = "check.damage_skip_zones";
+/// TST-041: at most this many `check.damage_skip_zones`.
+pub const MAX_DAMAGE_SKIP_ZONES: u32 = 32;
+/// ROM-003: event rooms open at once in a hosted world, over all events.
+pub const ROOM_EVENTS_MAX: &str = "room_events.max";
+/// ROM-003: seconds an event room may stay empty during play before it closes.
+pub const ROOM_EVENTS_EMPTY_SECONDS: &str = "room_events.empty_seconds";
+/// ROM-003 (ARCH-081): event rooms started per second at most.
+pub const ROOM_EVENTS_OPEN_PER_SECOND: &str = "room_events.open_per_second";
 /// NQS-110: the world clock's first date and hour.
 pub const TIME_START: &str = "time.start";
 /// SES-011 (Q-2066): the realm's last war winner, a nation ID or 0 for none, while the world has no finished war.
@@ -88,6 +98,30 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ValueType::int(1, 1_000),
             10,
             "Highest monster level for damageability errors in check-content.",
+        ),
+        Entry::binding(
+            DAMAGE_SKIP_ZONES,
+            ValueType::list(u16_range(), 0, MAX_DAMAGE_SKIP_ZONES),
+            Vec::<ProfileValue>::new(),
+            "Zones whose monsters check-content's damageability check leaves out.",
+        ),
+        Entry::constant(
+            ROOM_EVENTS_MAX,
+            ValueType::int(1, 250),
+            60,
+            "Event rooms open at once in a hosted world.",
+        ),
+        Entry::constant(
+            ROOM_EVENTS_EMPTY_SECONDS,
+            ValueType::int(1, 3_600),
+            60,
+            "Seconds an event room may stay empty during play before it closes.",
+        ),
+        Entry::constant(
+            ROOM_EVENTS_OPEN_PER_SECOND,
+            ValueType::int(1, 60),
+            4,
+            "Event rooms started per second at most.",
         ),
         Entry::switch(
             "characters.delete",

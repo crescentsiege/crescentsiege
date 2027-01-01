@@ -135,8 +135,8 @@ impl Wars {
             match ctx.simulation.session_by_character(ctx.world, reward.character) {
                 Some(session) => {
                     let zone = session
-                        .resident_zone()
-                        .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+                        .resident_key()
+                        .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
                         .ok_or(Error::RewardBusy)?;
                     zone.war_reward(commit, reward.clone()).await?;
                 }
@@ -228,8 +228,8 @@ impl Wars {
                 character.state = session.state.borrow().clone();
             }
             let live_view = if let Some(zone) = session
-                .and_then(ZoneSession::resident_zone)
-                .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
+                .and_then(ZoneSession::resident_key)
+                .and_then(|zone| ctx.simulation.zone_at(ctx.world, zone))
             {
                 zone.party_rule_view(id).await
             } else {

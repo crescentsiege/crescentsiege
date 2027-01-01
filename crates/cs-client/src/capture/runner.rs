@@ -104,6 +104,10 @@ pub(super) struct Command {
     /// TST-050: `--frames <seconds>`: `--run-sequences` writes the frames CS shows every that many seconds of script
     /// time, and one after each step, as PNGs.
     frames: Option<f64>,
+    /// FXR-094 (Q-2673): `--world-rate <fps>`: `--run-captures` runs the world at least that many steps a second,
+    /// splitting each recorded frame of 1 ÷ `rate` seconds into equal steps; inputs, server events, checkpoints and
+    /// grabs stay on the recorded frames.
+    world_rate: Option<f64>,
     /// REF-035 (Q-1993): `--fit-npc-facing <template>[@x,z]` with `--fit-checkpoint <name>` and `--fit-step <degrees>`;
     /// Q-2029: or `--fit-npc-pose <template>[@x,z]` with `--fit-checkpoint <name>`; Q-2037, Q-2040: or
     /// `--fit-cloud-phase` or `--fit-preview-phase` with `--fit-checkpoint <name>` and `--fit-step <seconds>`; Q-2071:
@@ -115,7 +119,7 @@ impl Command {
     pub fn parse(args: &[OsString]) -> std::result::Result<Self, String> {
         let (mut mode, mut input, mut report, mut source, mut server, mut realm) =
             (None, None, None, None, None, None);
-        let (mut walk_routes, mut compare, mut frames) = (None, None, None);
+        let (mut walk_routes, mut compare, mut frames, mut world_rate) = (None, None, None, None);
         let (mut filter, mut fit, mut fit_checkpoint, mut fit_step) = (None, None, None, None);
         let (mut fit_pose, mut fit_span) = (None, None);
         let (mut dev, mut record, mut fit_cloud, mut fit_preview) = (false, false, false, false);
@@ -181,6 +185,7 @@ impl Command {
                 "--filter" => &mut filter,
                 "--compare" => &mut compare,
                 "--frames" => &mut frames,
+                "--world-rate" => &mut world_rate,
                 "--fit-npc-facing" => &mut fit,
                 "--fit-npc-pose" => &mut fit_pose,
                 "--fit-checkpoint" => &mut fit_checkpoint,
@@ -221,6 +226,17 @@ impl Command {
             .transpose()?;
         if frames.is_some() && (mode != Mode::Sequences || compare.is_some()) {
             return Err("--frames needs --run-sequences playing against --content".into());
+        }
+        let world_rate = world_rate
+            .map(|rate| {
+                rate.to_str()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|rate| rate.is_finite() && *rate > 0.0 && *rate <= session::MAX_WORLD_RATE)
+                    .ok_or("--world-rate needs a number of steps a second above 0, at most 1000")
+            })
+            .transpose()?;
+        if world_rate.is_some() && mode != Mode::Captures {
+            return Err("--world-rate needs --run-captures".into());
         }
         if mode == Mode::Sequences && compare.is_some() && source.is_some() {
             return Err(
@@ -350,6 +366,7 @@ impl Command {
             filter,
             compare,
             frames,
+            world_rate,
             fit,
         })
     }
@@ -395,6 +412,7 @@ impl Command {
                     Selection {
                         filter: self.filter.as_deref(),
                         fit: self.fit.as_ref(),
+                        world_rate: self.world_rate,
                     },
                 )
             }
@@ -566,6 +584,8 @@ pub fn run(root: &Path, source: &Path, report_dir: &Path) -> Result<bool> {
 struct Selection<'a> {
     filter: Option<&'a str>,
     fit: Option<&'a session::fit::Request>,
+    /// `--world-rate` (Q-2673): the replays' world steps a second, at least.
+    world_rate: Option<f64>,
 }
 
 impl Selection<'_> {
@@ -680,6 +700,7 @@ fn run_captures(
                     &mut gpu,
                     &mut entry.warnings,
                     selection.fit,
+                    selection.world_rate,
                 );
             }
             if setup_capture(root, path, folder) {
@@ -723,6 +744,7 @@ fn run_captures(
                     &mut gpu,
                     &mut entry.warnings,
                     selection.fit,
+                    selection.world_rate,
                 );
             }
             // Q-2037, Q-2040: a front capture fits its clouds or its inventory preview; the NPC fits need a session or
@@ -1897,6 +1919,10 @@ mod tests {
         // TST-050: `--frames <seconds>` writes the frame dump of each played sequence.
         let dumped = ok("--dev --run-sequences root --content pkg --report out --frames 0.5");
         assert_eq!(dumped.frames, Some(0.5));
+        // Q-2673: `--world-rate <fps>` runs the replays' world at least that many steps a second.
+        assert_eq!(rooted.world_rate, None, "off by default");
+        let stepped = ok("--dev --run-captures root --content store --report out --world-rate 30");
+        assert_eq!(stepped.world_rate, Some(30.0));
 
         for (args, error) in [
             (
@@ -1962,6 +1988,22 @@ mod tests {
             (
                 "--dev --capture cap --content pkg",
                 "capture mode requires --report <dir>",
+            ),
+            (
+                "--dev --run-sequences root --content pkg --report out --world-rate 30",
+                "--world-rate needs --run-captures",
+            ),
+            (
+                "--dev --run-captures root --content pkg --report out --world-rate 0",
+                "--world-rate needs a number of steps a second above 0, at most 1000",
+            ),
+            (
+                "--dev --run-captures root --content pkg --report out --world-rate 1001",
+                "--world-rate needs a number of steps a second above 0, at most 1000",
+            ),
+            (
+                "--dev --run-captures root --content pkg --report out --world-rate fast",
+                "--world-rate needs a number of steps a second above 0, at most 1000",
             ),
         ] {
             assert_eq!(parse(args).err().as_deref(), Some(error), "{args}");
@@ -2051,7 +2093,13 @@ mod tests {
         }
         let walk = Path::new("session/walk/capture.toml");
         let versioned = Path::new("v2/session/walk/capture.toml");
-        let runs = |filter| Selection { filter, fit: None }.runs(versioned, walk);
+        let runs = |filter| {
+            Selection {
+                filter,
+                ..Selection::default()
+            }
+            .runs(versioned, walk)
+        };
         assert!(
             runs(None) && runs(Some("walk")) && runs(Some("session/walk")) && runs(Some("v2/session/walk"))
         );

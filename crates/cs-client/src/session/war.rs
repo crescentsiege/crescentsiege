@@ -157,6 +157,7 @@ choices! {
     SiegeWindow { Guard, Administration }
     SiegeOp { Apply, Cancel, Schedule, Assault, Challengers, Defenders, Collect, Tariff, SetRate, SetFee }
     SiegeScheduleKind { RegisterFrom, RegisterUntil, Siege }
+    RoomEventPhase { None, SignUp, Playing, Decided }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

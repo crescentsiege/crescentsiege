@@ -168,7 +168,12 @@ fn hurt(effect: &SkillEffect) -> Vec<EntityId> {
 
 fn report(a: &Arena, cast: u32, target: Option<EntityId>, point: [f32; 3]) {
     a.caster
-        .projectile_hit(ProjectileHit { cast, target, point })
+        .projectile_hit(ProjectileHit {
+            cast,
+            target,
+            point,
+            projectile: 0,
+        })
         .unwrap();
 }
 
@@ -270,6 +275,7 @@ async fn sks_038_q_2464_a_hit_report_from_another_player_is_ignored() {
             cast: shot.cast,
             target: Some(enemy),
             point: [9.0, 0.0, 4.0],
+            projectile: 0,
         })
         .unwrap();
     // The observer's own round trip: its report has been handled.

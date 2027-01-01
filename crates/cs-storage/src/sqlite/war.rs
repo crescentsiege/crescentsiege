@@ -1,8 +1,8 @@
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
-    BattleReturn, CharId, StorageError, StoredWars, WarCommit, WarInstance, WarPayout, WarPhase, WarProgress,
-    WorldId,
+    BattleReturn, CharId, RoomReturn, StorageError, StoredWars, WarCommit, WarInstance, WarPayout, WarPhase,
+    WarProgress, WorldId, ZoneId,
 };
 
 use super::{
@@ -65,6 +65,86 @@ impl SqliteStorage {
             )
             .map_err(map_sqlite_err)?;
         Ok(())
+    }
+
+    /// ROM-005: the row and the return place as the character's location, in one transaction.
+    pub(super) fn write_room_return(&self, world: WorldId, row: &RoomReturn) -> Result<(), StorageError> {
+        validate_position_and_heading(row.position, row.heading)?;
+        let character = i64_from_u64(row.character.0, "char_id")?;
+        let [x, y, z] = row.position;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let updated = tx
+            .execute(
+                "UPDATE characters SET zone = ?1, pos_x = ?2, pos_y = ?3, pos_z = ?4, heading = ?5
+                 WHERE id = ?6 AND deleted_at IS NULL",
+                params![row.zone, x, y, z, row.heading, character],
+            )
+            .map_err(map_sqlite_err)?;
+        if updated == 0 {
+            return Err(StorageError::CharacterNotFound);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO room_returns
+             (world, character, run, event, room_zone, room, zone, pos_x, pos_y, pos_z, heading)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                world,
+                character,
+                i64_from_u64(row.run, "run")?,
+                row.event,
+                row.room_zone,
+                row.room,
+                row.zone,
+                x,
+                y,
+                z,
+                row.heading,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)
+    }
+
+    /// ROM-005: deletes the row and writes `place` as the location, in one transaction.
+    pub(super) fn delete_room_return(
+        &self,
+        world: WorldId,
+        character: CharId,
+        place: Option<(ZoneId, [f32; 3], f32)>,
+    ) -> Result<(), StorageError> {
+        let id = i64_from_u64(character.0, "char_id")?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM room_returns WHERE world = ? AND character = ?",
+            params![world, id],
+        )
+        .map_err(map_sqlite_err)?;
+        if let Some((zone, position, heading)) = place {
+            validate_position_and_heading(position, heading)?;
+            let [x, y, z] = position;
+            tx.execute(
+                "UPDATE characters SET zone = ?1, pos_x = ?2, pos_y = ?3, pos_z = ?4, heading = ?5
+                 WHERE id = ?6 AND deleted_at IS NULL",
+                params![zone, x, y, z, heading, id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)
+    }
+
+    /// ROM-005: a server start ends every run of `world`; the stored locations already are the return places.
+    pub(super) fn delete_room_returns(&self, world: WorldId) -> Result<u64, StorageError> {
+        let deleted = self
+            .lock_conn()?
+            .execute("DELETE FROM room_returns WHERE world = ?", params![world])
+            .map_err(map_sqlite_err)?;
+        Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
     }
 
     pub(super) fn read_battle_returns(&self, world: WorldId) -> Result<Vec<BattleReturn>, StorageError> {

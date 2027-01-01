@@ -489,11 +489,15 @@ impl Zone {
             .get(&destination.zone)
             .filter(|_| {
                 self.simulation
-                    .zone(self.world, destination.zone)
+                    .zone_at(self.world, self.target_key(&destination))
                     .is_some_and(|target| target.available())
             })
             .ok_or(ZoneError::Placement)?;
         if !destination.heading.is_finite() || !destination.position.into_iter().all(f32::is_finite) {
+            return Err(ZoneError::Placement);
+        }
+        // ROM-004: room 0 of an event zone refuses ordinary entry; a GM's moves are exempt.
+        if !exempt && self.room_zero_closed(&destination) {
             return Err(ZoneError::Placement);
         }
         let position = target
@@ -540,7 +544,7 @@ impl Zone {
         exempt: bool,
         entry: super::ZoneEntry,
     ) -> Result<(), ZoneError> {
-        if exempt && destination.zone != self.map.server.id {
+        if exempt && self.target_key(&destination) != self.key() {
             // WAR-103 (Q-2398): an unrestricted placement is a GM's or the war rules' move (or a
             // duelist's return): no fee.
             return self
@@ -559,7 +563,7 @@ impl Zone {
         war_place: Option<std::sync::Arc<crate::war::Place>>,
     ) -> Result<(), ZoneError> {
         let reply = Some(super::PlacementReply::Warp(result, warp_charge));
-        if destination.zone != self.map.server.id {
+        if self.target_key(&destination) != self.key() {
             // WAR-103 (Q-2394): the zone change closes the item extras and the NPC window only once
             // its checks have passed (`transfer_admitted`).
             return self
@@ -593,7 +597,7 @@ impl Zone {
         reply: Option<super::PlacementReply>,
         entry: super::ZoneEntry,
     ) -> Result<(), ZoneError> {
-        if destination.zone != self.map.server.id {
+        if self.target_key(&destination) != self.key() {
             return self
                 .transfer_with_war_admission(entity, destination, reply, entry)
                 .await;
@@ -663,6 +667,7 @@ impl Zone {
         placement_reply: Option<super::PlacementReply>,
         war_place: Option<std::sync::Arc<crate::war::Place>>,
     ) -> Result<(), ZoneError> {
+        let target = self.target_key(&destination);
         // SRV-003 (Q-1690): a zone change is a leave; its save follows the moves already sent. These
         // are the character's own reports, which a refused change applies at the next tick anyway.
         self.apply_waiting_moves(entity).await;
@@ -784,6 +789,7 @@ impl Zone {
             parties.transferring(removed.character.id);
         }
         let transfer = TransferMovement {
+            room: target.room,
             follow_familiar,
             familiar_loot_filter: removed.familiar.filter,
             last_familiar_speech: removed.familiar.last_speech,

@@ -107,6 +107,12 @@ impl WorldData {
         let mut stats = Stats::load(content)?;
         stats.set_wars(&wars);
         let stats = Arc::new(stats);
+        let maps = Arc::new(zone::load(content)?);
+        // SVD-010: room spawns no event names.
+        crate::event_rooms::warn_unused_room_spawns(
+            &maps,
+            &crate::event_rooms::events::event_zones(&crate::event_rooms::events::load(&content.profile)),
+        );
         Ok(Self {
             item_log: crate::gm::ItemLogReader::new(database),
             characters: Characters::new(content),
@@ -117,7 +123,7 @@ impl WorldData {
             schedule_rows: content.tables.get("schedules").cloned(),
             script_log_days: content.profile.int("events.log_days").unwrap_or(90),
             social_pending_days: content.profile.int("social.pending_days").unwrap_or(30),
-            maps: Arc::new(zone::load(content)?),
+            maps,
             simulation: Arc::new(Simulation::new(content, config, stats, wars, storage)?),
             z_sign: z_sign(&content.profile),
             bans: None,
@@ -259,8 +265,8 @@ pub(crate) async fn run_event_set(
     event: u32,
 ) -> Result<&'static str, &'static str> {
     let actor = match character {
-        Some(player) => player.resident_zone().and_then(|zone| world.zones.get(&zone)),
-        None => world.zones.values().next(),
+        Some(player) => player.resident_key().and_then(|zone| world.zone(zone)),
+        None => world.zones.values().next().cloned(),
     }
     .ok_or("event zone is unavailable")?;
     actor

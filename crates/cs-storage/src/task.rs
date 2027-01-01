@@ -730,6 +730,33 @@ impl StorageHandle {
         )
     }
 
+    /// ROM-005: stores a character's room return and writes its return place as the location.
+    pub fn store_room_return(
+        &self,
+        world: WorldId,
+        row: crate::RoomReturn,
+    ) -> Result<StorageReply<()>, EnqueueError> {
+        self.enqueue(StorageOp::StoreRoomReturn(world, row), StorageReplySender::Unit)
+    }
+
+    /// ROM-005: deletes a character's room return, writing `place` as its location when given.
+    pub fn clear_room_return(
+        &self,
+        world: WorldId,
+        character: CharId,
+        place: Option<(ZoneId, [f32; 3], f32)>,
+    ) -> Result<StorageReply<()>, EnqueueError> {
+        self.enqueue(
+            StorageOp::ClearRoomReturn(world, character, place),
+            StorageReplySender::Unit,
+        )
+    }
+
+    /// ROM-005: deletes every room return of `world` at a server start; how many there were.
+    pub fn end_room_returns(&self, world: WorldId) -> Result<StorageReply<i64>, EnqueueError> {
+        self.enqueue(StorageOp::EndRoomReturns(world), StorageReplySender::I64)
+    }
+
     pub fn load_battle_returns(
         &self,
         world: WorldId,
@@ -1530,6 +1557,15 @@ fn execute_op<S: Storage>(storage: &S, op: &StorageOp) -> Result<StorageOutput, 
         StorageOp::LoadBattleReturns(world) => storage
             .load_battle_returns(*world)
             .map(StorageOutput::BattleReturns),
+        StorageOp::StoreRoomReturn(world, row) => storage
+            .store_room_return(*world, row)
+            .map(|()| StorageOutput::Unit),
+        StorageOp::ClearRoomReturn(world, character, place) => storage
+            .clear_room_return(*world, *character, *place)
+            .map(|()| StorageOutput::Unit),
+        StorageOp::EndRoomReturns(world) => storage
+            .end_room_returns(*world)
+            .map(|count| StorageOutput::I64(i64::try_from(count).unwrap_or(i64::MAX))),
         StorageOp::CommitEvent(event) => storage.commit_event(event).map(|()| StorageOutput::Unit),
         StorageOp::UpdateQuestRecords { id, world, update } => storage
             .update_quest_records(*id, *world, update.as_ref())
@@ -1682,6 +1718,9 @@ enum StorageOp {
     StoreBattleReturns(WorldId, Vec<crate::BattleReturn>),
     RemoveBattleReturn(WorldId, CharId, u64),
     LoadBattleReturns(WorldId),
+    StoreRoomReturn(WorldId, crate::RoomReturn),
+    ClearRoomReturn(WorldId, CharId, Option<(ZoneId, [f32; 3], f32)>),
+    EndRoomReturns(WorldId),
     CommitEvent(Box<crate::EventCommit>),
     UpdateQuestRecords {
         id: CharId,
@@ -1765,6 +1804,10 @@ impl StorageOp {
             | Self::StoreBattleReturns(world, _)
             | Self::RemoveBattleReturn(world, ..)
             | Self::LoadBattleReturns(world) => OrderKey::Wars(*world),
+            // ROM-005: ordered with the character's saves, which the row guards.
+            Self::StoreRoomReturn(_, row) => OrderKey::Character(row.character),
+            Self::ClearRoomReturn(_, character, _) => OrderKey::Character(*character),
+            Self::EndRoomReturns(_) => OrderKey::Global,
             Self::CommitCastle(commit) => commit
                 .money
                 .as_ref()
@@ -1855,6 +1898,9 @@ impl StorageOp {
             Self::StoreBattleReturns(..) => "store_battle_returns",
             Self::RemoveBattleReturn(..) => "remove_battle_return",
             Self::LoadBattleReturns(_) => "load_battle_returns",
+            Self::StoreRoomReturn(..) => "store_room_return",
+            Self::ClearRoomReturn(..) => "clear_room_return",
+            Self::EndRoomReturns(_) => "end_room_returns",
             Self::CommitEvent(_) => "commit_event",
             Self::UpdateQuestRecords { .. } => "update_quest_records",
             Self::WorldVariables(_) => "world_variables",
@@ -1878,6 +1924,9 @@ impl StorageOp {
             | Self::CommitWar(_)
             | Self::StoreBattleReturns(..)
             | Self::RemoveBattleReturn(..)
+            | Self::StoreRoomReturn(..)
+            | Self::ClearRoomReturn(..)
+            | Self::EndRoomReturns(_)
             | Self::ResetWarMonth(..) => true,
             Self::Castles(_) | Self::StoredWars(_) | Self::WarItemHeld(..) | Self::LoadBattleReturns(_) => {
                 false
@@ -2076,6 +2125,16 @@ impl fmt::Debug for StorageOp {
                 .field(conflict)
                 .finish(),
             Self::LoadBattleReturns(world) => f.debug_tuple("LoadBattleReturns").field(world).finish(),
+            Self::StoreRoomReturn(world, row) => {
+                f.debug_tuple("StoreRoomReturn").field(world).field(row).finish()
+            }
+            Self::ClearRoomReturn(world, character, place) => f
+                .debug_tuple("ClearRoomReturn")
+                .field(world)
+                .field(character)
+                .field(place)
+                .finish(),
+            Self::EndRoomReturns(world) => f.debug_tuple("EndRoomReturns").field(world).finish(),
             Self::CommitWar(commit) => f
                 .debug_struct("CommitWar")
                 .field("world", &commit.world)

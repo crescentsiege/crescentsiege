@@ -68,6 +68,9 @@ Options:
                                  and 0.1 s after each step, as <report>/<line>/<sequence>/frames/<t>.png]
   --dev --run-captures <dir>    compare front captures with --content and --report <dir>
                                 [--filter <capture>: only the capture with that folder name or path]
+                                [--world-rate <steps a second>: run the replays' world at least that
+                                 many steps a second, splitting each recorded frame into equal steps;
+                                 inputs, checkpoints and grabs stay on the recorded frames]
                                 [--fit-npc-facing <template>[@x,z] with --filter: print each heading's
                                  match of that NPC with the recording, at --fit-checkpoint <name> or the
                                  first checkpoint, in --fit-step <degrees> steps from 0 (default 5; a

@@ -118,8 +118,8 @@ impl Wars {
             .session_by_character(world, id)
             .ok_or(ZoneError::Missing)?;
         let host = session
-            .resident_zone()
-            .and_then(|zone| simulation.zone(world, zone))
+            .resident_key()
+            .and_then(|zone| simulation.zone_at(world, zone))
             .ok_or(ZoneError::Missing)?;
         if let Some(previous) = self
             .replay_ruler(world, session.nation)
@@ -127,8 +127,8 @@ impl Wars {
         {
             if let Some(host) = simulation
                 .session_by_character(world, previous)
-                .and_then(|peer| peer.resident_zone())
-                .and_then(|zone| simulation.zone(world, zone))
+                .and_then(|peer| peer.resident_key())
+                .and_then(|zone| simulation.zone_at(world, zone))
             {
                 host.war_adjust(previous, None, vec![Adjustment::Title(0)])
                     .await?;

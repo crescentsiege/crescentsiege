@@ -26,6 +26,7 @@ pub(super) fn offset(seed: &mut u64, spread: f32) -> f32 {
 pub(super) fn destination(warp: &cs_formats::zone_server::Warp, heading: f32, seed: &mut u64) -> Placement {
     let [x, y, z] = warp.to_position;
     Placement {
+        room: None,
         zone: warp.to_zone,
         position: [x + offset(seed, warp.spread), y, z + offset(seed, warp.spread)],
         heading: warp.to_heading.unwrap_or(heading),
@@ -386,9 +387,15 @@ impl Zone {
             return false;
         }
         let mut destination = destination(warp, player.spawn.heading, &mut self.seed);
+        // ROM-004 (Q-2651): a warp does not enter room 0 of an event zone.
+        if self.room_zero_closed(&destination) {
+            result.code = WarpCode::Closed;
+            player.output.send(Role::World, ServerMessage::WarpResult(result));
+            return false;
+        }
         let position = self.maps.get(&destination.zone).and_then(|map| {
             self.simulation
-                .zone(self.world, destination.zone)
+                .zone_at(self.world, self.target_key(&destination))
                 .filter(super::ZoneHandle::available)?;
             map.correct_arrival(destination.position, destination.heading)
         });

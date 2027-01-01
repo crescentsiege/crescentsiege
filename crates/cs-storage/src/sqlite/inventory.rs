@@ -445,7 +445,8 @@ impl SqliteStorage {
                 if let Some((zone, [x, y, z], heading)) = service.placement {
                     super::validate_position_and_heading([x, y, z], heading)?;
                     tx.execute(
-                        "UPDATE characters SET zone = ?1, pos_x = ?2, pos_y = ?3, pos_z = ?4, heading = ?5 WHERE id = ?6",
+                        "UPDATE characters SET zone = ?1, pos_x = ?2, pos_y = ?3, pos_z = ?4, heading = ?5 WHERE id = ?6
+                         AND NOT EXISTS (SELECT 1 FROM room_returns WHERE character = ?6)",
                         params![zone, x, y, z, heading, id],
                     ).map_err(map_sqlite_err)?;
                 }

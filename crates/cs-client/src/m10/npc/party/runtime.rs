@@ -380,7 +380,9 @@ impl FrontRuntime {
             }
             ServerMessage::PartyDisbanded { reason } => {
                 self.clear_party();
-                self.party_line(&format!("party.disbanded.{}", disband_reason(*reason)), &[]);
+                if let Some(reason) = disband_reason(*reason) {
+                    self.party_line(&format!("party.disbanded.{reason}"), &[]);
+                }
             }
             ServerMessage::PartyLeader { member } => {
                 self.nqp.party.leader = Some(*member);
@@ -1439,12 +1441,14 @@ fn removed_reason(reason: PartyRemovedReason) -> &'static str {
     }
 }
 
-fn disband_reason(reason: PartyDisbandedReason) -> &'static str {
+/// The line's key for a disband reason; `event_over` (an event room ended) prints none.
+fn disband_reason(reason: PartyDisbandedReason) -> Option<&'static str> {
     match reason {
-        PartyDisbandedReason::Leader => "leader",
-        PartyDisbandedReason::TooFew => "too_few",
-        PartyDisbandedReason::LeaderLeft => "leader_left",
-        PartyDisbandedReason::Gm => "gm",
+        PartyDisbandedReason::Leader => Some("leader"),
+        PartyDisbandedReason::TooFew => Some("too_few"),
+        PartyDisbandedReason::LeaderLeft => Some("leader_left"),
+        PartyDisbandedReason::Gm => Some("gm"),
+        PartyDisbandedReason::EventOver => None,
     }
 }
 

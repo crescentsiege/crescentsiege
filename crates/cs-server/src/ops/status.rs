@@ -26,6 +26,9 @@ pub struct StateCount {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZoneReport {
     pub id: u16,
+    /// The event room (ROM-043), 0 for the ordinary zone; a report without it reads as 0.
+    #[serde(default)]
+    pub room: u16,
     pub available: bool,
     pub characters: Option<u32>,
     pub tick_mean_ms: Option<f64>,
@@ -97,6 +100,19 @@ impl<T: fmt::Display> fmt::Display for Opt<T> {
     }
 }
 
+/// ROM-043: an event room after its zone (`/3`), nothing for the ordinary zone.
+struct Room(u16);
+
+impl fmt::Display for Room {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            write!(f, "/{}", self.0)
+        }
+    }
+}
+
 struct Ms(Option<f64>);
 
 impl fmt::Display for Ms {
@@ -132,8 +148,9 @@ impl fmt::Display for StatusReport {
                 let separator = if index == 0 { "" } else { ", " };
                 write!(
                     f,
-                    "{separator}zone {} characters {} tick {}/{} queue {} dropped inputs {} (overflow {}){}",
+                    "{separator}zone {}{} characters {} tick {}/{} queue {} dropped inputs {} (overflow {}){}",
                     zone.id,
+                    Room(zone.room),
                     Opt(zone.characters),
                     Ms(zone.tick_mean_ms),
                     Ms(zone.tick_worst_ms),
@@ -208,9 +225,9 @@ impl StatusSource {
                 characters: world.characters(),
                 capacity: world.config.capacity,
                 zones: world
-                    .zones
-                    .iter()
-                    .map(|(&id, zone)| {
+                    .running_zones()
+                    .into_iter()
+                    .map(|(key, zone)| {
                         let sample = zone.status_snapshot(reset_tick_window);
                         if let Some((mean, peak)) = sample.tick_times {
                             means.push(mean);
@@ -220,7 +237,8 @@ impl StatusSource {
                             zone_commands = Some(zone_commands.unwrap_or(0).saturating_add(depth));
                         }
                         ZoneReport {
-                            id,
+                            id: key.zone,
+                            room: key.room,
                             available: sample.available,
                             characters: sample.characters,
                             tick_mean_ms: sample.tick_times.map(|(mean, _)| millis(mean)),
@@ -310,6 +328,7 @@ mod tests {
                 zones: vec![
                     ZoneReport {
                         id: 1,
+                        room: 0,
                         available: true,
                         characters: Some(2),
                         tick_mean_ms: Some(1.5),
@@ -320,6 +339,7 @@ mod tests {
                     },
                     ZoneReport {
                         id: 2,
+                        room: 0,
                         available: false,
                         characters: None,
                         tick_mean_ms: None,
@@ -327,6 +347,17 @@ mod tests {
                         queue_depth: None,
                         dropped_inputs: None,
                         input_overflow: None,
+                    },
+                    ZoneReport {
+                        id: 2,
+                        room: 3,
+                        available: true,
+                        characters: Some(4),
+                        tick_mean_ms: Some(0.5),
+                        tick_worst_ms: Some(0.75),
+                        queue_depth: Some(0),
+                        dropped_inputs: Some(0),
+                        input_overflow: Some(0),
                     },
                 ],
             }],
@@ -350,7 +381,8 @@ mod tests {
             report.to_string(),
             "uptime 61s; connections 3 (login 1, in_world 2); world 1 \"Alpha\" characters 2/1000 \
              (zone 1 characters 2 tick 1.50ms/4.25ms queue 3 dropped inputs 8 (overflow 1), \
-             zone 2 characters - tick -/- queue - dropped inputs - (overflow -) down); \
+             zone 2 characters - tick -/- queue - dropped inputs - (overflow -) down, \
+             zone 2/3 characters 4 tick 0.50ms/0.75ms queue 0 dropped inputs 0 (overflow 0)); \
              tick mean 1.50ms worst 4.25ms; queues outbound 5 (max 4) zone 3; storage queue 7/1024 retries 1; \
              log lines dropped 12; shutting down"
         );
@@ -361,5 +393,9 @@ mod tests {
         assert_ne!(older, json);
         let older = serde_json::from_str::<StatusReport>(&older).unwrap();
         assert_eq!(older.log_dropped_lines, 0);
+        // ROM-043: a report from a server without rooms reads as every zone's room 0.
+        let older = json.replace(",\"room\":0", "").replace(",\"room\":3", "");
+        let older = serde_json::from_str::<StatusReport>(&older).unwrap();
+        assert!(older.worlds[0].zones.iter().all(|zone| zone.room == 0));
     }
 }

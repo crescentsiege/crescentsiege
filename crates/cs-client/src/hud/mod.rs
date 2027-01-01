@@ -2379,6 +2379,7 @@ mod tests {
             caster: Some(1),
             point: None,
             blocked: false,
+            projectile: None,
             entries: vec![wolf_entry(hp)],
         };
         front.time.now = 10.0;
@@ -2477,6 +2478,7 @@ mod tests {
                 caster: Some(1),
                 point: None,
                 blocked: false,
+                projectile: None,
                 entries: vec![crate::session::messages::SkillHit {
                     hp_pct,
                     ..wolf_entry(hp)

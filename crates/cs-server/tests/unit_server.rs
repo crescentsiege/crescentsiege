@@ -138,6 +138,8 @@ mod quests;
 mod remote_trades;
 #[path = "unit_server/replay_state.rs"]
 mod replay_state;
+#[path = "unit_server/rooms.rs"]
+mod rooms;
 #[path = "unit_server/runtime.rs"]
 mod runtime;
 #[path = "unit_server/script_clan_tier.rs"]

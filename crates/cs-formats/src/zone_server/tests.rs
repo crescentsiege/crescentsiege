@@ -86,6 +86,18 @@ fn q2014_spawn_id_index_is_an_optional_u32() {
     }
 }
 
+/// SVD-010, ROM-042: a spawn's `room` is 0 by default and at most 250.
+#[test]
+fn svd_010_rom_042_spawn_room_defaults_to_zero_and_stops_at_250() {
+    let spawn = |extra: &str| format!("{MINIMAL}[[spawn]]\ntemplate = 4\nposition = [1, 0, 1]\n{extra}\n");
+    let server = ZoneServer::from_slice(spawn("").as_bytes()).unwrap();
+    assert_eq!(server.spawns[0].room, 0);
+    let server = ZoneServer::from_slice(spawn("room = 250").as_bytes()).unwrap();
+    assert_eq!(server.spawns[0].room, MAX_ROOM);
+    rejects(&spawn("room = 251"), "spawn[0].room");
+    assert!(ZoneServer::from_slice(spawn("room = -1").as_bytes()).is_err());
+}
+
 /// NQS-002 (Q-2192): a spawn's own `talk_arg` is an optional u32; 0 is a value (its talk runs nothing), absent keeps
 /// the template's, and anything that is not a u32 is refused.
 #[test]

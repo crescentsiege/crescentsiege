@@ -103,6 +103,13 @@ while setting the time or weather, so NPC reactions and damage use normal player
 level and points do not imply. The runner can also find the reference root through
 `CS_REFERENCE_DIR` and the release through `CS_CAPTURE_STORE`.
 
+By default a live replay runs one client step per recorded frame, at the capture's `rate` (a step of 0.1 s at
+`rate = 10`). To run the world finer, add `--world-rate <steps a second>`, for example `--world-rate 30`: each
+recorded frame of 1 ÷ `rate` s is then split into the fewest equal client steps that make at least that many a second
+(three at `rate = 10`). The extra steps run before each recorded frame and take no input; inputs, server events,
+checkpoints and grabs stay on the recorded frames, and the server's clock follows the steps as before. The report notes
+the steps per frame. Steps shorter than 1 ms are refused. Only `--run-captures` takes the option.
+
 The replay's embedded server keeps the replay's virtual clock, not real time (Q-2023, REF-030). Its timers, NPC
 moves, respawns and every other timed server rule run on a clock that moves only when the replay moves it. Before each
 client step the server first takes everything the client has sent, then runs its simulation to the step's time on the

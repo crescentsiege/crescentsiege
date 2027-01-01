@@ -326,8 +326,8 @@ pub(crate) async fn dispatch(
         Some(board.requests.lock().await)
     };
     let Some(zone) = player
-        .resident_zone()
-        .and_then(|zone| simulation.zone(world, zone))
+        .resident_key()
+        .and_then(|zone| simulation.zone_at(world, zone))
     else {
         return Some(ItemCode::NotAllowed);
     };

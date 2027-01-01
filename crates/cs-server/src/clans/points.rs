@@ -378,8 +378,8 @@ impl ClanService {
             for (id, amount) in donated {
                 if let Some(session) = simulation.session_by_character(world, id) {
                     let zone = session
-                        .resident_zone()
-                        .and_then(|zone| simulation.zone(world, zone))
+                        .resident_key()
+                        .and_then(|zone| simulation.zone_at(world, zone))
                         .ok_or(SocialCode::Busy)?;
                     online.push((id, amount, zone));
                 } else {

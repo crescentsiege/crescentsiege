@@ -30,6 +30,7 @@ pub mod npcs;
 mod profile_fields;
 pub mod render;
 pub mod required_strings;
+pub mod room_events;
 pub mod server;
 pub mod settings;
 pub mod skill_server;
@@ -68,6 +69,7 @@ pub fn profile_schema() -> Result<ProfileSchema, RegisterError> {
         render::register_settings,
         render::register_shading,
         render::register_mesh,
+        room_events::register_profile,
         server::register_profile,
         settings::register_profile,
         skills_ui::register_profile,

@@ -222,6 +222,10 @@ impl Zone {
                     .map(|(destination, _)| destination)
             })
             .ok_or(TownCode::NoPoint)?;
+        // ROM-004 (Q-2651): the town command does not enter room 0 of an event zone.
+        if self.room_zero_closed(&destination) {
+            return Err(TownCode::NotAllowed);
+        }
         Ok((player.spawn.position, destination))
     }
 

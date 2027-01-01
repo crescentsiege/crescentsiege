@@ -483,6 +483,11 @@ impl Zone {
             tracing::debug!(entity = id, "ignored RespawnRequest without a destination");
             return;
         };
+        // ROM-004 (Q-2651): a respawn does not enter room 0 of an event zone.
+        if self.room_zero_closed(&destination) {
+            self.refuse_room_zero(player.character.id);
+            return;
+        }
         let Some(arrival) = self.prepare_respawn(player, destination, &host.rules) else {
             tracing::debug!(
                 entity = id,
@@ -502,7 +507,7 @@ impl Zone {
                 }
             }
         };
-        if destination.zone != self.map.server.id {
+        if self.target_key(&destination) != self.key() {
             // WAR-103 (Q-2394, Q-2398): a respawn in another zone pays no entry fee, and its new hp
             // and mp and its cleared last death are set only once the change's checks have passed
             // (`transfer_admitted`); a refused one leaves the character dead as it was.
@@ -606,9 +611,11 @@ impl Zone {
     }
 
     fn respawn_zone(&self, zone: ZoneId) -> Option<(&ZoneMap, ZoneHandle)> {
+        // ROM-001: a respawn within the zone stays in its room; another zone is its room 0.
+        let key = self.target_key(&Placement::new(zone, [0.0; 3], 0.0));
         let host = self
             .simulation
-            .zone(self.world, zone)
+            .zone_at(self.world, key)
             .filter(ZoneHandle::available)?;
         Some((self.maps.get(&zone)?.as_ref(), host))
     }
@@ -718,6 +725,7 @@ impl Zone {
     ) -> Option<Placement> {
         let [x, z] = rect_point(rect, self.simulation.npc.min_span, whole_metres, &self.npcs.rng)?;
         Some(Placement {
+            room: None,
             zone,
             position: [x, f32::MIN, z],
             heading,
@@ -762,6 +770,7 @@ impl Zone {
         let [x, y, z] = bind.position;
         let [x, z] = disc([x, z], bind.radius, &self.npcs.rng);
         Placement {
+            room: None,
             zone: self.map.server.id,
             position: [x, y, z],
             heading: bind.heading,
@@ -771,6 +780,7 @@ impl Zone {
 
 fn start(map: &ZoneMap) -> Placement {
     Placement {
+        room: None,
         zone: map.server.id,
         position: map.server.data.start.position,
         heading: map.server.data.start.heading,

@@ -68,8 +68,8 @@ pub(super) async fn execute(
         Social::Rename(character, name) => {
             let target = find(character)?;
             let zone = target
-                .resident_zone()
-                .and_then(|zone| sim.zone(world, zone))
+                .resident_key()
+                .and_then(|zone| sim.zone_at(world, zone))
                 .ok_or("no such player")?;
             let name = zone
                 .gm_rename(caller.char_id, target.char_id, level, name.to_owned())
@@ -124,8 +124,8 @@ pub(super) async fn execute(
         Social::Close(name) => {
             let target = find(name)?;
             let zone = target
-                .resident_zone()
-                .and_then(|zone| sim.zone(world, zone))
+                .resident_key()
+                .and_then(|zone| sim.zone_at(world, zone))
                 .ok_or("no such player")?;
             zone.gm_close_room(target.char_id, level)
                 .await
