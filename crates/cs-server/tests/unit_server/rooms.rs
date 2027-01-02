@@ -2012,3 +2012,283 @@ async fn rom_024_a_wave_held_for_a_stage_is_not_cleared_before_it_comes() {
     assert_ne!(opened & OPEN, 0, "cleared once the wave has come and died");
     world.end().await;
 }
+
+/// One load bot of the event run (engine #261): its connection, walker and event flow, on the test's clock.
+struct EventBot {
+    bot: Bot,
+    walker: cs_bot::walk::Walker,
+    flow: cs_bot::event::EventFlow,
+    goals: cs_bot::event::Goals,
+}
+
+impl EventBot {
+    async fn enter(
+        world: &World,
+        name: &str,
+        id: CharId,
+        index: usize,
+        args: &cs_bot::load::LoadArgs,
+    ) -> Self {
+        let (mut bot, _) = world.world_session(name).await;
+        let entered = bot.select_character(id.0).await.unwrap();
+        let entry = bot.zone_ready(entered.zone).await.unwrap();
+        let mut walker = cs_bot::walk::Walker::new(
+            index,
+            args,
+            (cs_bot::walk::Entered::of(&entered), &entry.entities),
+            index as u64 + 1,
+            Duration::ZERO,
+            None,
+        );
+        walker.set_event_run();
+        if let Some(stats) = &entry.stats {
+            walker.self_stats(stats);
+        }
+        let plan = args.event.clone().unwrap();
+        let nation = entered.self_state.nation;
+        Self {
+            bot,
+            flow: cs_bot::event::EventFlow::new(
+                &plan,
+                cs_bot::event::Style::Teams,
+                name,
+                nation,
+                Duration::ZERO,
+            ),
+            goals: cs_bot::event::Goals::new(index, nation, &plan, None),
+            walker,
+        }
+    }
+
+    /// Sends what the walker and the flow queued, and adds the walker's room counts to the flow's record.
+    fn flush(&mut self) {
+        let tally = self.walker.take_tally();
+        self.flow.count(
+            tally.kills,
+            tally.deaths,
+            tally.corrections,
+            tally.surface_corrections,
+        );
+        for message in self
+            .walker
+            .take_messages()
+            .into_iter()
+            .chain(self.flow.take_messages())
+        {
+            self.bot.send(message).unwrap();
+        }
+    }
+
+    /// Reads and takes messages, as the load tool does, until one that `last` accepts; follows a zone change into or
+    /// out of the room on the way.
+    async fn follow(&mut self, args: &cs_bot::load::LoadArgs, now: Duration, last: impl Fn(&S) -> bool) {
+        use cs_bot::event::Cue;
+        loop {
+            let message = timeout(WATCHDOG, self.bot.recv())
+                .await
+                .expect("the server sent no matching message")
+                .unwrap();
+            let done = last(&message);
+            let cue = match &message {
+                S::ZoneChange(change) => self.flow.zone_change(
+                    (self.walker.zone, self.walker.position),
+                    (change.zone, change.position),
+                ),
+                other => self.flow.apply(other, now),
+            };
+            match cue {
+                Some(Cue::EnterRoom | Cue::LeaveRoom) => self.walker.expect_event_move(),
+                Some(Cue::Hold) => self.walker.hold(now),
+                _ => {}
+            }
+            if let Some(change) = self.walker.apply(args, now, message) {
+                self.flush();
+                let entry = self.bot.zone_ready(change.0).await.unwrap();
+                self.walker.arrive(args, now, change, &entry.entities);
+                match cue {
+                    Some(Cue::EnterRoom) => self.walker.enter_room(args, now, self.goals.clone(), 40.0),
+                    Some(Cue::LeaveRoom) => self.walker.leave_room(args),
+                    _ => {}
+                }
+                for spawn in &entry.entities {
+                    self.flow.apply(&S::EntitySpawn(spawn.clone()), now);
+                }
+                let mut over = last(&S::ZoneEntered(entry.entered.clone()));
+                for message in entry.war_events.iter().chain(&entry.others) {
+                    over |= last(message);
+                    if self.flow.apply(message, now) == Some(Cue::Hold) {
+                        self.walker.hold(now);
+                    }
+                }
+                for message in &entry.others {
+                    self.walker.apply(args, now, message.clone());
+                }
+                if over {
+                    break;
+                }
+            }
+            self.flush();
+            if done {
+                break;
+            }
+        }
+        self.flush();
+    }
+}
+
+/// Engine #261 (ROM-012 to ROM-032): two load bots, one of each nation, play a `teams` event from sign-up to the return
+/// place through the load tool's walker and event flow: each joins (a first join before the sign-up opens is
+/// `not_open` and tried again), is formed into the room, follows the move in, goes for the other (the fighter) and
+/// plays; Amber's kill of Ruby scores, the result names nation 1, both stop and come back to where they stood, hear
+/// that the event is over, and the summary has one room won by nation 1, its kill and death, and passes.
+#[tokio::test]
+async fn engine_261_load_bots_play_a_teams_event_from_sign_up_to_the_return_place() {
+    let _timed = Timed::start("engine_261_event_bots");
+    use cs_bot::event::{EventSummary, Stage};
+    use cs_bot::walk::{Mode, REPORT};
+    let world = World::start(result_content("'score'", "")).await;
+    let gm_id = world.player(Seed::new("Keeper").gm(GmLevel::Administrator)).await;
+    let (mut keeper, _, _) = world.join("Keeper", gm_id).await;
+    let amber = world.player(Seed::new("Amber").at(8.0, 9.0)).await;
+    let ruby = world
+        .player(Seed {
+            nation: 2,
+            ..Seed::new("Ruby").at(8.0, 9.0)
+        })
+        .await;
+    let line = format!(
+        "--addr 127.0.0.1:1 --realm {REALM} --pin A --radius 3 --event 9 --event-objective 0 --event-retry 1s"
+    );
+    let args = match cs_bot::load::parse_args(line.split_whitespace().map(str::to_owned)).unwrap() {
+        cs_bot::load::Command::Run(args) => *args,
+        other => panic!("{other:?}"),
+    };
+    let mut bots = vec![
+        EventBot::enter(&world, "Amber", amber, 0, &args).await,
+        EventBot::enter(&world, "Ruby", ruby, 1, &args).await,
+    ];
+    let mut now = Duration::ZERO;
+    let is_state = |message: &S| matches!(message, S::RoomEventState(_));
+
+    // A join before the sign-up opens is `not_open`: the bot joins again a retry later.
+    bots[0].flow.act(now);
+    bots[0].flush();
+    bots[0].follow(&args, now, is_state).await;
+    assert_eq!(bots[0].flow.stage(), Stage::Joining);
+    assert!(gm(&mut keeper, "room start 9").await.ok);
+    now += Duration::from_secs(1);
+    for bot in &mut bots {
+        bot.flow.act(now);
+        bot.flush();
+        bot.follow(&args, now, is_state).await;
+        assert_eq!(bot.flow.stage(), Stage::SignedUp, "{}", bot.flow.record.name);
+    }
+    assert_eq!(bots[0].flow.record.joins, 2);
+
+    // Forming and the move in; play starts once both are in.
+    assert!(gm(&mut keeper, "room form 9").await.ok);
+    let server = world.server();
+    for _ in 0..4 {
+        assert!(server.pump_rooms_for_test().await);
+        world.tick(1).await.unwrap();
+    }
+    for bot in &mut bots {
+        bot.follow(&args, now, |message| matches!(message, S::ZoneEntered(_)))
+            .await;
+        assert_eq!(bot.flow.stage(), Stage::MovingIn);
+        assert!(bot.walker.in_room());
+    }
+    assert!(server.pump_rooms_for_test().await);
+    for bot in &mut bots {
+        bot.follow(&args, now, |message| {
+            matches!(message, S::RoomEventState(state) if state.phase == cs_bot::proto::RoomEventPhase::Playing)
+        })
+        .await;
+        assert_eq!(bot.flow.stage(), Stage::Playing);
+    }
+    // Each goes for the other: the nearest enemy.
+    let (amber_entity, ruby_entity) = (bots[0].walker.me, bots[1].walker.me);
+    for _ in 0..5 {
+        now += REPORT;
+        for bot in &mut bots {
+            bot.walker.act(&args, now);
+            bot.flow.act(now);
+            bot.flush();
+        }
+        world.tick(2).await.unwrap();
+    }
+    assert!(
+        matches!(bots[0].walker.mode, Mode::Hunt { target, .. } if target == ruby_entity),
+        "{:?}",
+        bots[0].walker.mode
+    );
+    assert!(matches!(bots[1].walker.mode, Mode::Hunt { target, .. } if target == amber_entity));
+
+    // Amber kills Ruby: 2 for nation 1. At the end of the time nation 1 wins.
+    kill_by(&world, 1, ruby_entity, amber_entity).await;
+    assert!(server.pump_rooms_for_test().await);
+    world.advance_storage_clock(Duration::from_secs(60));
+    assert!(server.pump_rooms_for_test().await);
+    now += Duration::from_secs(60);
+    for bot in &mut bots {
+        bot.follow(&args, now, |message| {
+            matches!(message, S::RoomEventState(state) if state.phase == cs_bot::proto::RoomEventPhase::Decided)
+        })
+        .await;
+        assert_eq!(bot.flow.stage(), Stage::Decided);
+    }
+
+    // The move back after result_seconds, and the event over for each once it has arrived (Q-2685).
+    for bot in &mut bots {
+        for _ in 0..50 {
+            world.advance_storage_clock(Duration::from_millis(250));
+            assert!(server.pump_rooms_for_test().await);
+            world.tick(1).await.unwrap();
+            now += Duration::from_millis(250);
+            if bot.flow.stage() != Stage::Decided {
+                break;
+            }
+            if let Ok(next) = timeout(Duration::from_millis(100), bot.bot.recv()).await {
+                let message = next.unwrap();
+                let change = match &message {
+                    S::ZoneChange(change) => Some((change.zone, change.position)),
+                    _ => None,
+                };
+                if let Some(to) = change {
+                    let cue = bot.flow.zone_change((bot.walker.zone, bot.walker.position), to);
+                    assert_eq!(cue, Some(cs_bot::event::Cue::LeaveRoom));
+                    bot.walker.expect_event_move();
+                    let change = bot.walker.apply(&args, now, message).unwrap();
+                    let entry = bot.bot.zone_ready(change.0).await.unwrap();
+                    bot.walker.arrive(&args, now, change, &entry.entities);
+                    bot.walker.leave_room(&args);
+                    for message in entry.war_events.iter().chain(&entry.others) {
+                        bot.flow.apply(message, now);
+                    }
+                } else {
+                    bot.flow.apply(&message, now);
+                    bot.walker.apply(&args, now, message);
+                }
+            }
+        }
+        if bot.flow.stage() == Stage::MovingOut {
+            bot.follow(&args, now, is_state).await;
+        }
+        assert_eq!(bot.flow.stage(), Stage::Returned, "{}", bot.flow.record.name);
+        assert!(bot.flow.record.at_return_place, "{}", bot.flow.record.name);
+        assert!(!bot.walker.in_room());
+    }
+    let records: Vec<_> = bots.iter().map(|bot| bot.flow.record.clone()).collect();
+    assert_eq!(records[0].outcome, cs_bot::event::Outcome::Won);
+    assert_eq!(records[1].outcome, cs_bot::event::Outcome::Lost);
+    let summary = EventSummary::new(9, 2, &records);
+    assert_eq!(summary.rooms.len(), 1, "{:#?}", summary.lines());
+    assert_eq!(summary.rooms[0].winner, Some(1));
+    assert_eq!(summary.rooms[0].scores, [(1, 2), (2, 0)]);
+    assert_eq!(
+        (summary.returned, summary.stuck, summary.surface_corrections),
+        (2, 0, 0)
+    );
+    assert!(summary.passed(0, 0), "{:#?}", summary.lines());
+    world.end().await;
+}

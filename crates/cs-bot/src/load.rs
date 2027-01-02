@@ -547,6 +547,9 @@ pub struct LoadArgs {
     pub revive: bool,
     /// The repair step (`--repair`, [`crate::repair`]); `None` repairs nothing.
     pub repair: Option<crate::repair::RepairPlan>,
+    /// An event run (`--event` and its options, [`crate::event`]): the bots sign up for the event, play its room
+    /// and come back; `duration` is then the longest the run waits for that.
+    pub event: Option<crate::event::EventPlan>,
 }
 
 impl LoadArgs {
@@ -690,6 +693,33 @@ Repairs (off by default):
                           that copy as a client does (a profile's own repair_price rule is
                           not run); then it fights again. Repairs answered ok are counted,
                           refusals count as errors. Needs --release
+
+Event rooms (specs/4H):
+  --event <id>            the bots sign up for this event, joining again every
+                          --event-retry while its sign-up is not open (the schedule, a GM's
+                          room start or the rule opens it), follow the server into their
+                          room, play there and come back to where they stood. The run ends
+                          when every bot is back (or was refused or left out), at the latest
+                          after --duration; then the bots log out and the summary shows the
+                          rooms played, winners, kills, deaths and corrections (those on
+                          walkable NPCs apart) and stuck spells. It passes when every bot
+                          that moved in is back at its place, none was stuck, every room has
+                          a result and no correction came on a walkable NPC. One process
+                          fills one nation (--nation, with a --race of it): run one per
+                          nation for a teams event, each with its own --prefix and
+                          --spread-offset. Not with --cycle or the party options
+  --event-objective <percent>  the share of the bots that go for the boss or a score
+                          object first; the others go for the nearest enemy first [50]
+  --event-boss <ids>      more boss templates besides the event's own (comma list)
+  --event-score <ids>     more score object templates besides the event's npc_score
+  --event-style <style>   teams or squad when the release does not give the event [teams]
+  --event-retry <time>    time between joins while the sign-up is not open [5s]
+  --event-area <m>        half side of the walk area around the room's arrival [80]
+  --event-stuck <time>    a playing bot that neither moves 2 m nor strikes for this long
+                          counts as stuck and picks a new goal [45s]
+  --max-left-out <percent>  bots left out of the rooms (full, too few) are counted, not
+                          failed, but the run fails when more than this share of the bots
+                          were left out [25]
 
 Soak (bots keep leaving and coming back):
   --cycle                 log out or drop after each session and log in again
@@ -835,7 +865,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         party: None,
         revive: false,
         repair: None,
+        event: None,
     };
+    let mut event = crate::event::EventPlan::default();
+    let mut event_options = false;
     let mut party = false;
     let mut party_size: Option<usize> = None;
     let mut party_invite: Vec<String> = Vec::new();
@@ -960,6 +993,48 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
             "--party-invite" => party_invite.extend(value.split(',').map(|name| name.trim().to_owned())),
             "--party-join" => party_join = Some(value.trim().to_owned()),
             "--repair" => parsed.repair = Some(repair_plan(&arg, &value)?),
+            "--event" => {
+                parsed.event = Some(crate::event::EventPlan {
+                    event: number(&arg, &value)?,
+                    ..crate::event::EventPlan::default()
+                });
+            }
+            "--event-objective" => {
+                event_options = true;
+                event.objective_percent = number(&arg, &value)?;
+            }
+            "--event-boss" => {
+                event_options = true;
+                event.boss.extend(list::<u32>(&arg, &value)?);
+            }
+            "--event-score" => {
+                event_options = true;
+                event.score.extend(list::<u32>(&arg, &value)?);
+            }
+            "--event-style" => {
+                event_options = true;
+                event.style = Some(match value.as_str() {
+                    "teams" => crate::event::Style::Teams,
+                    "squad" => crate::event::Style::Squad,
+                    _ => return Err(format!("--event-style: expected teams or squad: {value}")),
+                });
+            }
+            "--event-retry" => {
+                event_options = true;
+                event.retry = time(&value)?;
+            }
+            "--event-area" => {
+                event_options = true;
+                event.area = number(&arg, &value)?;
+            }
+            "--event-stuck" => {
+                event_options = true;
+                event.stuck = time(&value)?;
+            }
+            "--max-left-out" => {
+                event_options = true;
+                event.max_left_out = number(&arg, &value)?;
+            }
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
@@ -1054,6 +1129,32 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         join: party_join,
     });
     parsed.cycle = cycle.then_some(soak);
+    match parsed.event.take() {
+        Some(plan) => {
+            if event.objective_percent > 100 || event.max_left_out > 100 {
+                return Err("--event-objective and --max-left-out must be percents, 0 to 100".to_owned());
+            }
+            if event.retry.is_zero() || event.stuck.is_zero() {
+                return Err("--event-retry and --event-stuck must be longer than zero".to_owned());
+            }
+            if !(event.area > 0.0 && event.area.is_finite()) {
+                return Err("--event-area must be positive".to_owned());
+            }
+            if parsed.cycle.is_some() || parsed.party.is_some() {
+                return Err(
+                    "--event cannot go with --cycle or the party options: the server parties the room's teams \
+                     (ROM-015)"
+                        .to_owned(),
+                );
+            }
+            parsed.event = Some(crate::event::EventPlan {
+                event: plan.event,
+                ..event
+            });
+        }
+        None if event_options => return Err("the --event-* options need --event".to_owned()),
+        None => {}
+    }
     let loopback = matches!(parsed.addr, SocketAddr::V4(v4) if v4.ip().is_loopback());
     if let Some(offset) = spread_offset {
         if !parsed.spread_sources || !loopback {
@@ -1776,5 +1877,65 @@ mod tests {
             assert!(USAGE.contains(option), "{option}");
         }
         assert!(USAGE.contains("hud.coords.z_sign"));
+    }
+
+    /// Engine #261: `--event` and its options; the options need it, and it goes with neither a soak nor the party
+    /// options.
+    #[test]
+    fn rom_012_event_args_need_the_event_and_no_soak_or_party() {
+        let base = "--addr 127.0.0.1:15100 --realm r --pin A";
+        assert_eq!(run(base).event, None);
+        let plan = run(&format!("{base} --event 4")).event.unwrap();
+        assert_eq!(
+            plan,
+            crate::event::EventPlan {
+                event: 4,
+                ..crate::event::EventPlan::default()
+            }
+        );
+        let plan = run(&format!("{base} --event 4 --max-left-out 60")).event.unwrap();
+        assert_eq!(plan.max_left_out, 60);
+        let plan = run(&format!(
+            "{base} --event 7 --event-objective 25 --event-boss 50,51 --event-score 60 --event-style squad \
+             --event-retry 2s --event-area 40 --event-stuck 1m"
+        ))
+        .event
+        .unwrap();
+        assert_eq!(
+            plan,
+            crate::event::EventPlan {
+                event: 7,
+                objective_percent: 25,
+                boss: vec![50, 51],
+                score: vec![60],
+                style: Some(crate::event::Style::Squad),
+                retry: Duration::from_secs(2),
+                area: 40.0,
+                stuck: Duration::from_secs(60),
+                max_left_out: 25,
+            }
+        );
+        for (extra, wanted) in [
+            ("--event-objective 30", "need --event"),
+            ("--event 4 --event-objective 101", "percent"),
+            ("--event 4 --max-left-out 101", "percent"),
+            ("--max-left-out 10", "need --event"),
+            ("--event 4 --event-style duo", "teams or squad"),
+            ("--event 4 --event-area 0", "positive"),
+            ("--event 4 --event-retry 0s", "longer than zero"),
+            ("--event 4 --cycle", "--cycle"),
+            ("--event 4 --party", "--cycle"),
+        ] {
+            let error = args(&format!("{base} {extra}")).unwrap_err();
+            assert!(error.contains(wanted), "{extra}: {error}");
+        }
+        for option in [
+            "--event <id>",
+            "--event-objective",
+            "--event-boss",
+            "--event-stuck",
+        ] {
+            assert!(USAGE.contains(option), "{option}");
+        }
     }
 }

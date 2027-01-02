@@ -17,11 +17,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cs_formats::admitted::ADMITTED;
+use cs_formats::table::{KeyRef, Table, Value};
+use cs_formats::zone_server::ZoneServer;
 use cs_formats::{terrain as format_terrain, zone as format_zone};
 use cs_pack_core::{
     AssetId, AssetKind, BlobStore, Limits, ReleaseManifest, Resolver, Role, SupportedFormats,
 };
 use cs_profile::engine::items::ItemProfile;
+use cs_profile::engine::looks::LOOKS;
+use cs_profile::engine::npcs::NPC_TEMPLATES;
 use cs_profile::engine::{engine_tables, profile_schema};
 use cs_profile::{ProfileSource, SourceError, TableOpenError};
 use cs_world::assembly::{map_collision, zone_table};
@@ -30,9 +34,11 @@ use cs_world::items::{ItemAudience, ItemCatalog, ItemValue};
 use cs_world::terrain::{Terrain, TerrainSettings};
 use glam::{Vec2, Vec3};
 
+use crate::event::EventInfo;
 use crate::reach::Reach;
 use crate::repair::RepairBook;
 use crate::skills::{SkillBook, read_book};
+use crate::surfaces::{Lean, Pose, SurfaceBook, Triangle, face_height};
 
 /// The largest release manifest file the bot reads.
 const MAX_RELEASE_BYTES: u64 = 64 << 20;
@@ -55,6 +61,21 @@ pub trait Ground: Send + Sync {
     /// The release's reach settings (WLD-080, INP-064); a source without them has the defaults.
     fn reach(&self) -> Reach {
         Reach::default()
+    }
+
+    /// [`Self::step`] with the walkable NPC copies in view (ZON-105, [`crate::surfaces`]): a solid copy's faces are
+    /// ground and block as the zone's own do; while a copy leans, a height between its poses is accepted within its
+    /// circle and its faces do not block. A source that does not know the zone's faces ignores the copies.
+    fn step_among(&self, zone: u16, from: [f32; 3], to: [f32; 3], copies: &[Pose<'_>]) -> Option<f32> {
+        let _ = copies;
+        self.step(zone, from, to)
+    }
+
+    /// The walkable surfaces of `zone`'s NPCs by template (ZON-105); `None` when there are none or the source does
+    /// not know them.
+    fn surfaces(&self, zone: u16) -> Option<Arc<SurfaceBook>> {
+        let _ = zone;
+        None
     }
 }
 
@@ -140,6 +161,93 @@ impl ZoneGround {
         if (y - ground.height).abs() > self.height_tolerance {
             return false;
         }
+        self.clear(from, to, std::iter::empty())
+    }
+
+    /// The step of [`Self::step`] with the walkable NPC copies `copies` in view, tested as the server tests it with
+    /// them (ZON-105, Q-2678): the height is the nearest ground to `from`'s height within the step-up, the copies'
+    /// solid faces counted as the zone's own.
+    pub fn step_among(&self, from: [f32; 3], [x, _, z]: [f32; 3], copies: &[Pose<'_>]) -> Option<f32> {
+        if copies.is_empty() {
+            return self.step(from, [x, from[1], z]);
+        }
+        let xz = Vec2::new(x, z);
+        if !self.terrain.is_inside(xz) {
+            return None;
+        }
+        let height = self.ground_among(xz, from[1], self.settings.step_up, solid(copies))?;
+        self.walkable_among(from, [x, height, z], copies)
+            .then_some(height)
+    }
+
+    /// ZON-102 with copies, as the server's movement check has it: `to` is grounded on the ground among the solid
+    /// copies (or between a leaning copy's poses within its circle) and the raised segment crosses no face of the zone
+    /// or of a solid copy from the front.
+    pub fn walkable_among(&self, from: [f32; 3], to: [f32; 3], copies: &[Pose<'_>]) -> bool {
+        let [x, y, z] = to;
+        let xz = Vec2::new(x, z);
+        if !self.terrain.is_inside(xz) {
+            return false;
+        }
+        let Some(ground) = self.ground_among(xz, y, self.settings.step_up, solid(copies)) else {
+            return false;
+        };
+        let tolerance = self.height_tolerance;
+        let grounded = (y - ground).abs() <= tolerance
+            || copies.iter().any(|pose| match *pose {
+                Pose::Leaning {
+                    upright,
+                    leaned,
+                    centre,
+                    radius,
+                } if xz.distance(centre) <= radius => {
+                    let heights = [upright, leaned]
+                        .map(|pose| self.ground_among(xz, y, None, solid(copies).chain(pose)));
+                    let [Some(a), Some(b)] = heights else {
+                        return false;
+                    };
+                    (a.min(b) - tolerance..=a.max(b) + tolerance).contains(&y)
+                }
+                _ => false,
+            });
+        grounded && self.clear(from, to, solid(copies))
+    }
+
+    /// ZON-044's ground height at `xz` for `reference`, with `extra` faces counted as the zone's own, as the server
+    /// finds it: the nearest upward-facing surface to the reference (no higher than `step_up` above it) when it is
+    /// above the terrain, else the terrain.
+    fn ground_among<'a>(
+        &self,
+        xz: Vec2,
+        reference: f32,
+        step_up: Option<f32>,
+        extra: impl Iterator<Item = &'a Triangle>,
+    ) -> Option<f32> {
+        let terrain = self.terrain.height_at(xz);
+        let mut nearest = self.collision.surfaces(xz, reference, step_up).nearest;
+        let limit = step_up.map_or(f32::INFINITY, |up| reference + up);
+        for face in extra {
+            let Some(height) = face_height(face, xz) else {
+                continue;
+            };
+            let closer = nearest.is_none_or(|best| {
+                let (d, best_d) = ((height - reference).abs(), (best - reference).abs());
+                d < best_d || (d == best_d && height > best)
+            });
+            if height <= limit && closer {
+                nearest = Some(height);
+            }
+        }
+        match nearest.filter(|&height| terrain.is_none_or(|ground| height > ground)) {
+            Some(height) => Some(height),
+            None => terrain,
+        }
+    }
+
+    /// The raised segment from `from` to `to` (level at `from`'s height on a move down) crosses no face of the zone
+    /// and none of `extra` from the front, and its traversal is not truncated.
+    fn clear<'a>(&self, from: [f32; 3], to: [f32; 3], mut extra: impl Iterator<Item = &'a Triangle>) -> bool {
+        let [x, y, z] = to;
         let lift = Vec3::Y * self.settings.probe_height;
         let a = Vec3::from_array(from) + lift;
         let b = Vec3::new(x, y.max(from[1]), z) + lift;
@@ -164,8 +272,23 @@ impl ZoneGround {
                     .filter_map(|&id| self.collision.faces.get(id as usize))
                     .any(|face| segment_hit(a, b, face.vertices, FaceTest::Front, 0.0).is_some())
             })
+            && !extra.any(|&face| segment_hit(a, b, face, FaceTest::Front, 0.0).is_some())
     }
 }
+
+/// The faces of the solid copies among `copies`.
+fn solid<'a>(copies: &'a [Pose<'a>]) -> impl Iterator<Item = &'a Triangle> + Clone + 'a {
+    copies
+        .iter()
+        .filter_map(|pose| match pose {
+            Pose::Solid(faces) => Some(*faces),
+            Pose::Leaning { .. } => None,
+        })
+        .flatten()
+}
+
+/// A zone's walkable surfaces as read: none, some, or why they could not be read.
+type Surfaces = Result<Option<Arc<SurfaceBook>>, String>;
 
 /// Why a release's ground could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -199,6 +322,16 @@ pub struct ReleaseGround {
     /// its item tables could not be read.
     repair: Result<Arc<RepairBook>, String>,
     loaded: Mutex<BTreeMap<u16, Result<Arc<ZoneGround>, String>>>,
+    /// The zone server file of each zone ID that has one (ZON-105's surfaces are there).
+    servers: BTreeMap<u16, String>,
+    /// `npc_templates` and `looks`, for the surfaces' scale and lean; `None` when the release has none.
+    npc_templates: Option<Table>,
+    looks: Option<Table>,
+    /// Each zone's walkable surfaces, read the first time a bot asks (`None`: none, or unreadable, see
+    /// [`Self::problems`]).
+    surfaces: Mutex<BTreeMap<u16, Surfaces>>,
+    /// The event definitions of the release's profile (ROM-010).
+    events: BTreeMap<u16, EventInfo>,
 }
 
 impl std::fmt::Debug for ReleaseGround {
@@ -252,6 +385,20 @@ impl ReleaseGround {
                 .map_err(|_| GroundError::Zones(format!("zone id {} is out of range", row.id)))?;
             zones.insert(id, row.zone.to_owned());
         }
+        // ZON-105: the server files name the walkable surfaces; a release without the column has none.
+        let mut servers = BTreeMap::new();
+        if let Ok(raw) = profile.tables().open_from(&source, "zones") {
+            for row in raw.rows() {
+                if let (KeyRef::U32(id), Some(Value::Asset(asset))) = (row.key(), row.get("server"))
+                    && let Ok(id) = u16::try_from(id)
+                {
+                    servers.insert(id, asset.to_owned());
+                }
+            }
+        }
+        let npc_templates = profile.tables().open_from(&source, NPC_TEMPLATES).ok();
+        let looks = profile.tables().open_from(&source, LOOKS).ok();
+        let events = crate::event::read_events(&profile);
         let (skills, skills_problem) = match profile.tables().open_from(&source, "skills") {
             Ok(table) => (read_book(&table), None),
             Err(TableOpenError::Source {
@@ -275,7 +422,59 @@ impl ReleaseGround {
             resolver,
             zones,
             loaded: Mutex::new(BTreeMap::new()),
+            servers,
+            npc_templates,
+            looks,
+            surfaces: Mutex::new(BTreeMap::new()),
+            events,
         })
+    }
+
+    /// The event definitions of the release's profile (ROM-010), by ID.
+    pub fn events(&self) -> &BTreeMap<u16, EventInfo> {
+        &self.events
+    }
+
+    /// `zone`'s walkable surfaces by NPC template (ZON-105), read on first use.
+    pub fn zone_surfaces(&self, zone: u16) -> Surfaces {
+        let mut surfaces = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+        surfaces
+            .entry(zone)
+            .or_insert_with(|| self.load_surfaces(zone))
+            .clone()
+    }
+
+    /// ZON-105: the surfaces the zone server file's spawns name, keyed by their templates, with each template's
+    /// `scale` and its look's `open_lean` and `lean_speed`, as the server reads them. A missing looks row means no
+    /// lean.
+    fn load_surfaces(&self, zone: u16) -> Surfaces {
+        let Some(asset) = self.servers.get(&zone) else {
+            return Ok(None);
+        };
+        let bytes = self.read(asset, AssetKind::Zone)?;
+        let server = ZoneServer::from_slice(&bytes).map_err(|error| format!("{asset}: {error}"))?;
+        let book = SurfaceBook::of(&server, |template| {
+            let row = self.npc_templates.as_ref().and_then(|table| table.get(template));
+            let scale = row
+                .as_ref()
+                .and_then(|row| float(row.get("scale")))
+                .unwrap_or(1.0);
+            let look = row.as_ref().and_then(|row| match row.get("look") {
+                Some(Value::UInt(look)) => u32::try_from(look).ok(),
+                Some(Value::Int(look)) => u32::try_from(look).ok(),
+                _ => None,
+            });
+            let lean = look
+                .and_then(|look| self.looks.as_ref()?.get(look))
+                .map(|row| Lean {
+                    degrees: float(row.get("open_lean")).unwrap_or(0.0),
+                    speed: float(row.get("lean_speed")).unwrap_or(45.0),
+                })
+                .filter(|lean| lean.degrees != 0.0 && lean.degrees.is_finite() && lean.speed.is_finite());
+            (scale, lean)
+        })
+        .map_err(|error| format!("{asset}: {error}"))?;
+        Ok((!book.is_empty()).then(|| Arc::new(book)))
     }
 
     /// The zones of the release's zones table.
@@ -292,14 +491,28 @@ impl ReleaseGround {
             .clone()
     }
 
-    /// The zones that failed to load, with why.
+    /// The zones that failed to load, or whose walkable surfaces could not be read, with why.
     pub fn problems(&self) -> Vec<(u16, String)> {
-        self.loaded
+        let mut problems: Vec<(u16, String)> = self
+            .loaded
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(|(&zone, loaded)| loaded.as_ref().err().map(|error| (zone, error.clone())))
-            .collect()
+            .collect();
+        problems.extend(
+            self.surfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter_map(|(&zone, loaded)| {
+                    loaded
+                        .as_ref()
+                        .err()
+                        .map(|error| (zone, format!("walkable surfaces: {error}")))
+                }),
+        );
+        problems
     }
 
     /// The release's skills as bots aim them (`skills` table, SKS-001).
@@ -360,6 +573,23 @@ impl Ground for ReleaseGround {
 
     fn reach(&self) -> Reach {
         self.reach
+    }
+
+    fn step_among(&self, zone: u16, from: [f32; 3], to: [f32; 3], copies: &[Pose<'_>]) -> Option<f32> {
+        self.zone(zone).ok()?.step_among(from, to, copies)
+    }
+
+    fn surfaces(&self, zone: u16) -> Option<Arc<SurfaceBook>> {
+        self.zone_surfaces(zone).ok().flatten()
+    }
+}
+
+/// A table number as `f32`.
+fn float(value: Option<Value<'_>>) -> Option<f32> {
+    match value? {
+        Value::F32(value) => Some(value),
+        Value::F64(value) => Some(value as f32),
+        _ => None,
     }
 }
 
@@ -543,6 +773,62 @@ mod tests {
             CollisionSettings::from_profile(&profile).unwrap(),
             HEIGHT_TOLERANCE,
         )
+    }
+
+    /// ZON-105 (Q-2678): with a walkable NPC's deck in view a bot steps on it at its height, as the server's movement
+    /// check counts it; without it the same step is the terrain's; the copy's wall blocks from its front; while a copy
+    /// leans its faces don't block and its ground isn't counted.
+    #[test]
+    fn zon_105_a_step_among_walkable_copies_is_tested_with_their_faces() {
+        let ground = sloped(0.0, Vec::new());
+        let v = Vec3::new;
+        let deck = [
+            [v(10.0, 3.0, 0.0), v(10.0, 3.0, 8.0), v(20.0, 3.0, 0.0)],
+            [v(20.0, 3.0, 0.0), v(10.0, 3.0, 8.0), v(20.0, 3.0, 8.0)],
+        ];
+        let wall = [[v(30.0, -10.0, -10.0), v(30.0, -10.0, 40.0), v(30.0, 40.0, 4.0)]];
+        let solid = [Pose::Solid(&deck), Pose::Solid(&wall)];
+        assert_eq!(
+            ground.step_among([12.0, 3.0, 4.0], [12.4, 0.0, 4.0], &solid),
+            Some(3.0)
+        );
+        assert_eq!(
+            ground.step_among([12.0, 3.0, 4.0], [12.4, 0.0, 4.0], &[]),
+            Some(0.0),
+            "the terrain"
+        );
+        // Under the deck it is beyond the step-up (1 m): the terrain.
+        assert_eq!(
+            ground.step_among([12.0, 0.0, 4.0], [12.4, 0.0, 4.0], &solid),
+            Some(0.0)
+        );
+        assert_eq!(
+            ground.step_among([29.8, 0.0, 4.0], [30.2, 0.0, 4.0], &solid),
+            None,
+            "the wall's front"
+        );
+        assert_eq!(
+            ground.step_among([30.2, 0.0, 4.0], [29.8, 0.0, 4.0], &solid),
+            Some(0.0),
+            "from behind"
+        );
+        let leaning = [Pose::Leaning {
+            upright: &wall,
+            leaned: &deck,
+            centre: Vec2::new(30.0, 4.0),
+            radius: 50.0,
+        }];
+        assert_eq!(
+            ground.step_among([29.8, 0.0, 4.0], [30.2, 0.0, 4.0], &leaning),
+            Some(0.0)
+        );
+        assert_eq!(
+            ground.step_among([12.0, 3.0, 4.0], [12.4, 0.0, 4.0], &leaning),
+            Some(0.0)
+        );
+        // A height between the poses' ground within the circle is walkable while it leans.
+        assert!(ground.walkable_among([12.0, 0.0, 4.0], [12.4, 2.8, 4.0], &leaning));
+        assert!(!ground.walkable_among([12.0, 0.0, 4.0], [12.4, 2.8, 4.0], &[]));
     }
 
     #[test]

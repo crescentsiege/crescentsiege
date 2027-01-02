@@ -175,6 +175,12 @@ pub trait EffectWorld {
         self.terrain()?.projectile_hit(start, end - start, 1.0)
     }
 
+    /// TER-037 on the way from a frame segment's `start` to a character's hit at `end` (FXR-094, Q-2701): the ground
+    /// lies before that hit when this gives a point. Not the frame's terrain test, which is [`Self::terrain_hit`]'s.
+    fn terrain_before(&self, start: Vec3, end: Vec3) -> Option<Vec3> {
+        self.terrain()?.projectile_hit(start, end - start, 1.0)
+    }
+
     /// Called once a frame for each tested shot of the local player, before its tests, with the point it aimed at when
     /// it started and the `projectile_aim` value that chose it (Q-2698), the frame's segment from `start` to `end` and
     /// the longer one to `lead_end` that monsters and NPCs are tested against (FXR-094 step 3, Q-2673). For a
@@ -277,6 +283,28 @@ impl ProjectileSettings {
             return Probe::Stop;
         };
         let npc_shot = shooter.kind.is_npc();
+        // Q-2701: a character's hit counts only when nothing of steps 4 and 5 lies before it: the way from the
+        // segment's start to the hit (in the lead part of step 3 too) meets no face (not for monster or NPC shots) and
+        // no terrain. The nearer contact wins. A contact found so within the plain segment stops the shot below even
+        // where the frame's own tests miss it (the segment's end back above the terrain).
+        let plain = start.as_dvec3().distance(end.as_dvec3());
+        let way_contact = std::cell::Cell::new(None);
+        let counts = |hit: Vec3| {
+            let contact = if npc_shot {
+                None
+            } else {
+                world.zone_hit(start, hit)
+            }
+            .filter(|point| point.is_finite())
+            .or_else(|| world.terrain_before(start, hit).filter(|point| point.is_finite()));
+            if let Some(contact) = contact
+                && way_contact.get().is_none()
+                && start.as_dvec3().distance(hit.as_dvec3()) <= plain
+            {
+                way_contact.set(Some(contact));
+            }
+            contact.is_none()
+        };
         if npc_shot {
             if local.is_some_and(|local| !within(start, local.position, f64::from(self.far_range)))
                 || !world.inside_terrain(start.xz())
@@ -285,7 +313,7 @@ impl ProjectileSettings {
             }
             if let Some(local) =
                 local.filter(|local| within(start, local.position, f64::from(self.local_range)))
-                && let Some(point) = local.box_hit(start, end)
+                && let Some(point) = local.box_hit(start, end).filter(|&point| counts(point))
             {
                 return Probe::Hit {
                     target: Some(local.id),
@@ -317,7 +345,9 @@ impl ProjectileSettings {
                 if eligible {
                     Some((
                         entity.id,
-                        entity.box_hit(start, if players { end } else { lead_end })?,
+                        entity
+                            .box_hit(start, if players { end } else { lead_end })
+                            .filter(|&point| counts(point))?,
                     ))
                 } else {
                     None
@@ -355,6 +385,7 @@ impl ProjectileSettings {
             .filter(|point| point.is_finite())
             .or_else(|| world.terrain_hit(start, end))
             .filter(|point| point.is_finite())
+            .or(way_contact.get())
             .map_or(Probe::Continue, |point| Probe::Hit { target: None, point })
     }
 }
@@ -414,8 +445,11 @@ mod tests {
             candidate != 3
         }
 
-        fn zone_hit(&self, _start: Vec3, _end: Vec3) -> Option<Vec3> {
-            self.wall
+        /// The wall stops a segment that reaches it (Q-2701: the way to a character's hit is tested against it too).
+        fn zone_hit(&self, start: Vec3, end: Vec3) -> Option<Vec3> {
+            self.wall.filter(|&wall| {
+                (start.distance(wall) + wall.distance(end) - start.distance(end)).abs() < 1e-4
+            })
         }
 
         fn terrain_hit(&self, _start: Vec3, _end: Vec3) -> Option<Vec3> {
@@ -458,7 +492,7 @@ mod tests {
             ],
             local_id: 1,
             object: Some(object),
-            wall: Some(Vec3::new(0.0, 1.0, 1.0)),
+            wall: Some(Vec3::new(0.0, 1.0, 7.0)),
             ground: Some(Vec3::new(0.0, 0.1, 0.0)),
             inside: true,
         };
@@ -495,7 +529,7 @@ mod tests {
             ],
             local_id: 1,
             object: None,
-            wall: Some(Vec3::Z),
+            wall: Some(Vec3::new(0.0, 1.0, 7.0)),
             ground: None,
             inside: true,
         };
@@ -959,13 +993,61 @@ mod obstacle_tests {
     /// without the wall, until it stops (at most 200 frames of [`DT`]). `shooter_y` places the shooter's feet, by
     /// default on the terrain.
     fn fly(motion: Motion, height: fn(f32) -> f32, wall: bool, shooter_y: Option<f32>) -> Flight {
+        fly_shot(Shot {
+            motion,
+            height,
+            wall,
+            shooter_y: shooter_y.unwrap_or(height(SHOOTER_Z)),
+            dt: DT,
+            destination: Destination::Entity(EntityJoint { entity: 2, joint: 1 }),
+            monster: character(2, EntityKind::Monster, Vec3::new(X, height(TARGET_Z), TARGET_Z)),
+        })
+    }
+
+    /// One shot of the local player (1) from its joint 1 with a monster (2) in the scene.
+    struct Shot {
+        motion: Motion,
+        height: fn(f32) -> f32,
+        wall: bool,
+        /// The shooter's feet, at [`X`] and [`SHOOTER_Z`].
+        shooter_y: f32,
+        /// The frame step.
+        dt: f32,
+        destination: Destination,
+        monster: EffectEntity,
+    }
+
+    /// Flies `shot` until it stops (at most 10 s of frames).
+    fn fly_shot(shot: Shot) -> Flight {
+        let Shot {
+            motion,
+            height,
+            wall,
+            shooter_y,
+            dt,
+            destination,
+            monster,
+        } = shot;
+        let shooter = character(1, EntityKind::Player, Vec3::new(X, shooter_y, SHOOTER_Z));
+        in_scene(height, wall, vec![shooter, monster], |scene| {
+            fly_in(scene, motion, dt, destination)
+        })
+    }
+
+    /// Runs `test` in a scene of the terrain of `height`, with or without the wall, holding `characters`.
+    fn in_scene<R>(
+        height: fn(f32) -> f32,
+        wall: bool,
+        characters: Vec<EffectEntity>,
+        test: impl FnOnce(&Scene<'_>) -> R,
+    ) -> R {
         let terrain = terrain(height);
         let collision = collision(wall);
         let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
         let settings = CollisionSettings::from_profile(&profile).unwrap();
         let zone = zone();
         let objects = PlacedObjects::new(&zone, |_| None).unwrap();
-        let scene = Scene {
+        test(&Scene {
             geometry: ZoneGeometry {
                 terrain: &terrain,
                 collision: &collision,
@@ -975,22 +1057,20 @@ mod obstacle_tests {
                 characters: &[],
                 npc_other_nation_only: false,
             },
-            characters: vec![
-                character(
-                    1,
-                    EntityKind::Player,
-                    Vec3::new(X, shooter_y.unwrap_or(height(SHOOTER_Z)), SHOOTER_Z),
-                ),
-                character(2, EntityKind::Monster, Vec3::new(X, height(TARGET_Z), TARGET_Z)),
-            ],
-        };
+            characters,
+        })
+    }
+
+    /// Flies one shot of `motion` from the local player's joint 1 at `destination` in `scene`, with frames of `dt`,
+    /// until it stops (at most 10 s of frames).
+    fn fly_in(scene: &Scene<'_>, motion: Motion, dt: f32, destination: Destination) -> Flight {
         let camera = camera();
         let motion_settings = MotionSettings::default();
         let mut runtime = EffectRuntime::new(1);
         let request = EffectRequest {
             effect_id: 1,
             source: Some(EntityJoint { entity: 1, joint: 1 }),
-            destination: Destination::Entity(EntityJoint { entity: 2, joint: 1 }),
+            destination,
             motion,
             tag: Some(CastTag::new(7).own_report(0)),
         };
@@ -1003,7 +1083,7 @@ mod obstacle_tests {
             .start_tuned_bundle(
                 Arc::new(bundle()),
                 request,
-                &scene,
+                scene,
                 &camera,
                 motion_settings,
                 tuning,
@@ -1012,11 +1092,11 @@ mod obstacle_tests {
         let mut reports = Vec::new();
         let mut path = vec![runtime.request_mut(handle.serial()).unwrap().placement.position];
         let mut life = InstanceLife::Live;
-        for _ in 0..200 {
+        for _ in 0..(10.0 / dt).round() as usize {
             runtime.update_effects(
-                DT,
+                dt,
                 frame(&camera),
-                &scene,
+                scene,
                 motion_settings,
                 ProjectileSettings::default(),
                 |hit| reports.push(hit),
@@ -1029,7 +1109,7 @@ mod obstacle_tests {
             }
         }
         let end = *path.last().unwrap();
-        let above = end.y - terrain.height_at(end.xz()).unwrap();
+        let above = end.y - scene.geometry.terrain.height_at(end.xz()).unwrap();
         Flight {
             reports,
             life,
@@ -1121,6 +1201,185 @@ mod obstacle_tests {
                 "{motion:?} stopped {} m short of the wall: {flight:?}",
                 WALL_Z - before.z
             );
+        }
+    }
+
+    /// Q-2701: level ground to z 40, then a slope rising 0.5 m a metre (to 20 m high).
+    fn rise(z: f32) -> f32 {
+        ((z - 40.0) * 0.5).clamp(0.0, 20.0)
+    }
+
+    /// Q-2701: the height of a level shot's line over [`rise`], from a shooter standing 0.25 m above the level ground.
+    const LINE_Y: f32 = 1.75;
+    /// Where that line enters the slope: [`rise`] reaches [`LINE_Y`] here.
+    const ENTRY: f32 = 43.5;
+
+    /// A monster on [`rise`] whose box (1 m deep, reaching 1 m under its feet into the ground, as a box's uphill part
+    /// is under a slope) starts at `front` along the flight.
+    fn monster_on_the_slope(front: f32) -> EffectEntity {
+        let z = front + 0.5;
+        EffectEntity {
+            bounds: Bounds {
+                min: [-0.5, -1.0, -0.5],
+                max: [0.5, 2.0, 0.5],
+            },
+            ..character(2, EntityKind::Monster, Vec3::new(X, rise(z), z))
+        }
+    }
+
+    /// A level shot of the local player along +z at [`LINE_Y`] over [`rise`], at `rate` frames a second, with the
+    /// monster's box starting at `front`.
+    fn level_shot(rate: f32, front: f32) -> Flight {
+        fly_shot(Shot {
+            motion: Motion::Straight,
+            height: rise,
+            wall: false,
+            shooter_y: LINE_Y - JOINT,
+            dt: 1.0 / rate,
+            destination: Destination::Point(Vec3::new(X, LINE_Y, 120.0)),
+            monster: monster_on_the_slope(front),
+        })
+    }
+
+    const RATES: [f32; 3] = [10.0, 30.0, 144.0];
+
+    /// T-FXR-10 (FXR-094, Q-2701): the shot's line enters the slope at z 43.5 and a monster's box 0.35 m farther on.
+    /// At 10 and 30 frames a second one frame's segment meets both; at 144 the segment that enters the slope reaches
+    /// no box, not even by its `npc_lead` part. At every rate the ground is the nearer contact: the arrow stops on the
+    /// slope, 0.1 m above the terrain at the start of the frame that enters it, and hits nobody.
+    #[test]
+    fn t_fxr_10_q_2701_a_shot_into_a_slope_before_a_monster_lands_on_the_slope_at_every_rate() {
+        for rate in RATES {
+            let flight = level_shot(rate, ENTRY + 0.35);
+            let end = stopped_without_target(&flight);
+            assert!(
+                end.z <= ENTRY && ENTRY - end.z < SPEED / rate,
+                "{rate}: {flight:?}"
+            );
+            assert!((flight.above - 0.1).abs() < 1e-4, "{rate}: {flight:?}");
+        }
+    }
+
+    /// T-FXR-10 (FXR-094, Q-2701): with the monster's box 0.35 m before the slope's entry, the same shots hit the
+    /// monster at its box's front at every rate.
+    #[test]
+    fn t_fxr_10_q_2701_a_monster_before_the_slope_is_hit_at_every_rate() {
+        for rate in RATES {
+            let flight = level_shot(rate, ENTRY - 0.35);
+            assert_eq!(flight.life, InstanceLife::Dying, "{rate}: {flight:?}");
+            assert_eq!(flight.reports.len(), 1, "{rate}: {flight:?}");
+            let report = flight.reports[0];
+            assert_eq!(report.target, Some(2), "{rate}: {flight:?}");
+            assert!(
+                report.point.abs_diff_eq(Vec3::new(X, LINE_Y, ENTRY - 0.35), 1e-3),
+                "{rate}: {flight:?}"
+            );
+        }
+    }
+
+    /// One probe of a `straight` shot of the local player from `start` to `end` in a scene of the terrain of `height`,
+    /// with or without the wall, and `monster`.
+    fn probe_once(
+        height: fn(f32) -> f32,
+        wall: bool,
+        monster: EffectEntity,
+        start: Vec3,
+        end: Vec3,
+    ) -> Probe {
+        let shooter = character(1, EntityKind::Player, Vec3::new(X, height(SHOOTER_Z), SHOOTER_Z));
+        let request = EffectRequest {
+            effect_id: 1,
+            source: Some(EntityJoint { entity: 1, joint: 1 }),
+            destination: Destination::Point(end),
+            motion: Motion::Straight,
+            tag: None,
+        };
+        in_scene(height, wall, vec![shooter, monster], |scene| {
+            ProjectileSettings::default().probe(&request, ShotAim::default(), scene, start, end)
+        })
+    }
+
+    /// FXR-094 step 3 (Q-2701): the way to a hit in the `npc_lead` part is tested too. A frame segment from z 42 to
+    /// 43.4 ends short of the slope's entry (43.5), its lead part (to 43.68) goes into it: a monster's box starting at
+    /// 43.6, in the lead part past the entry, is not hit, and the frame goes on without a stop; the next frame stops
+    /// on the ground. A box starting at 43.45, in the lead part before the entry, is hit.
+    #[test]
+    fn fxr_094_q_2701_ground_in_the_lead_part_before_a_monster_gives_no_hit() {
+        let at = |z| Vec3::new(X, LINE_Y, z);
+        let (start, end, next) = (at(42.0), at(43.4), at(44.8));
+        let behind = monster_on_the_slope(43.6);
+        assert_eq!(probe_once(rise, false, behind, start, end), Probe::Continue);
+        match probe_once(rise, false, behind, end, next) {
+            Probe::Hit { target: None, point } => {
+                assert!(
+                    point.abs_diff_eq(Vec3::new(X, rise(43.4) + 0.1, 43.4), 1e-4),
+                    "{point}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match probe_once(rise, false, monster_on_the_slope(43.45), start, end) {
+            Probe::Hit {
+                target: Some(2),
+                point,
+            } => assert!(point.abs_diff_eq(at(43.45), 1e-4), "{point}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Q-2701: level ground with a crest 3 m high at z 44, its sides reaching the level ground 4 m either side.
+    fn crest(z: f32) -> f32 {
+        (3.0 * (1.0 - (z - 44.0).abs() / 4.0)).max(0.0)
+    }
+
+    /// FXR-094 step 5 (Q-2701): a frame segment from z 41 to 47.5 at [`LINE_Y`] goes through [`crest`] and ends above
+    /// the ground again, so the frame's terrain test (TER-037, by the segment's ends) misses the crest. The way to a
+    /// monster's box starting at 44.5, inside the crest, goes into it: the ground is the nearer contact, and the shot
+    /// stops on it, 0.1 m above the terrain at the segment's start, without a target.
+    #[test]
+    fn fxr_094_q_2701_a_crest_before_a_monster_within_one_segment_stops_the_shot() {
+        let at = |z| Vec3::new(X, LINE_Y, z);
+        let z = 45.0;
+        let monster = EffectEntity {
+            bounds: Bounds {
+                min: [-0.5, -1.0, -0.5],
+                max: [0.5, 2.0, 0.5],
+            },
+            ..character(2, EntityKind::Monster, Vec3::new(X, crest(z), z))
+        };
+        match probe_once(crest, false, monster, at(41.0), at(47.5)) {
+            Probe::Hit { target: None, point } => assert!(
+                point.abs_diff_eq(Vec3::new(X, crest(41.0) + 0.1, 41.0), 1e-4),
+                "{point}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// FXR-094 step 4 (Q-2701): a collision face at z 30 before a monster's box starting at 30.3, both within one frame
+    /// segment from 28.5 to 30.5, stops the shot at the face without a target; a box starting at 29.7, before the face,
+    /// is hit.
+    #[test]
+    fn fxr_094_q_2701_a_face_before_a_monster_in_the_same_segment_stops_the_shot() {
+        let y = 9.0;
+        let at = |z| Vec3::new(X, y, z);
+        let monster = |front: f32| {
+            character(
+                2,
+                EntityKind::Monster,
+                Vec3::new(X, slope(front + 0.5), front + 0.5),
+            )
+        };
+        match probe_once(slope, true, monster(WALL_Z + 0.3), at(28.5), at(30.5)) {
+            Probe::Hit { target: None, point } => assert!(point.abs_diff_eq(at(WALL_Z), 1e-3), "{point}"),
+            other => panic!("{other:?}"),
+        }
+        match probe_once(slope, true, monster(WALL_Z - 0.3), at(28.5), at(30.5)) {
+            Probe::Hit {
+                target: Some(2),
+                point,
+            } => assert!(point.abs_diff_eq(at(WALL_Z - 0.3), 1e-4), "{point}"),
+            other => panic!("{other:?}"),
         }
     }
 }

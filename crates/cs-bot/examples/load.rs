@@ -11,8 +11,9 @@
 //! `--server-pid` and `--server-log` it also samples the server's memory and CPU and summarises the
 //! per-tick event (`cs_server::zone::tick` at `debug`) over the measured span. With `--cycle` the
 //! bots soak the server instead: they keep logging out or dropping their connection and logging in
-//! again, and can chat, trade and walk through gates to other zones. See docs/hosting.md, "Load
-//! check" and "Soak".
+//! again, and can chat, trade and walk through gates to other zones. With `--event` the bots sign up
+//! for an event room, play it and come back (`cs_bot::event`, engine #261), and the tool sums up the
+//! rooms. See docs/hosting.md, "Load check" and "Soak".
 //!
 //! `cargo run --release -p cs-bot --example load -- --help`
 
@@ -26,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use cs_bot::event::{Cue, EventFlow, EventInfo, EventPlan, EventSummary, Goals, RoomRecord, Style};
 use cs_bot::ground::{Ground, ReleaseGround};
 use cs_bot::load::{self, Command, LoadArgs, PasswordSource, ProcessSample, Rng, SessionEnd, Summary, Usage};
 use cs_bot::party::{Party, Roster};
@@ -112,6 +114,10 @@ struct Counters {
     trade_asks: AtomicU64,
     /// Repairs answered `ok` (`--repair`).
     repairs: AtomicU64,
+    /// Corrections within a walkable NPC's circle (ZON-105).
+    surface_corrections: AtomicU64,
+    /// `--event`: bots whose event is over (back, refused or left out).
+    event_over: AtomicUsize,
     errors: Mutex<BTreeMap<String, u64>>,
     /// Logins (and registrations) refused `RateLimited` and tried again after a wait, and the bots
     /// that got in after at least one such retry (engine#176). Not failures.
@@ -154,6 +160,7 @@ impl Counters {
         for (counter, value) in [
             (&self.moves, tally.moves),
             (&self.corrections, tally.corrections),
+            (&self.surface_corrections, tally.surface_corrections),
             (&self.attacks, tally.attacks),
             (&self.strikes, tally.strikes),
             (&self.player_strikes, tally.player_strikes),
@@ -196,6 +203,23 @@ struct Shared {
     /// Who of the bots is in the world and leads a party (`--party`, `--party-join`).
     roster: Option<Arc<Roster>>,
     counters: Counters,
+    /// `--event`: the plan, the release's definition of the event and its style.
+    event: Option<EventSetup>,
+    /// `--event`: each bot's record, pushed when it stops playing.
+    records: Mutex<Vec<RoomRecord>>,
+}
+
+struct EventSetup {
+    plan: EventPlan,
+    info: Option<EventInfo>,
+    style: Style,
+}
+
+/// One bot's event flow and its own strikes so far (the stuck watch's progress).
+struct EventState {
+    flow: EventFlow,
+    strikes: u64,
+    goals: Goals,
 }
 
 fn password(source: &PasswordSource) -> Result<String, String> {
@@ -325,6 +349,48 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
         );
     }
     let roster = args.party.as_ref().map(|_| Roster::new(bots));
+    let event = args.event.clone().map(|plan| {
+        let info = ground
+            .as_ref()
+            .and_then(|ground| ground.events().get(&plan.event).cloned());
+        let style = info
+            .as_ref()
+            .map(|info| info.style)
+            .or(plan.style)
+            .unwrap_or(Style::Teams);
+        match &info {
+            Some(info) => println!(
+                "load: --event {}: {:?} in zone {}, nations {:?}, decided by {:?}; bosses {:?}, score objects {:?}",
+                info.id, info.style, info.zone, info.nations, info.decide, info.boss, info.score
+            ),
+            None => println!(
+                "load: --event {}: not in the release's profile{}; {:?}, objectives only from --event-boss and \
+                 --event-score",
+                plan.event,
+                if ground.is_none() { " (no --release)" } else { "" },
+                style
+            ),
+        }
+        println!(
+            "load: --event {}: {}% of the bots go for an objective first, the others for the nearest enemy; \
+             nation {}; waiting at most {:?} for every bot to come back",
+            plan.event, plan.objective_percent, args.nation, args.duration
+        );
+        EventSetup { plan, info, style }
+    });
+    // Q-2699: the event zone's walkable surfaces must be told apart by template, or the bots would walk on the wrong
+    // one: the tool says so and stops.
+    if let (Some(ground), Some(zone)) = (
+        &ground,
+        event
+            .as_ref()
+            .and_then(|setup| setup.info.as_ref())
+            .map(|info| info.zone),
+    ) {
+        ground
+            .zone_surfaces(zone)
+            .map_err(|error| format!("--event: zone {zone}'s walkable surfaces: {error}"))?;
+    }
     let shared = Arc::new(Shared {
         args,
         tls,
@@ -332,6 +398,8 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
         ground,
         roster,
         counters: Counters::default(),
+        event,
+        records: Mutex::new(Vec::new()),
     });
     let args = &shared.args;
     println!("load: loadavg before {}", uptime_load());
@@ -395,7 +463,20 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
     phase.store(2, Ordering::Relaxed);
     let measured_from = log_len(log);
     let measured_at = Instant::now();
-    sleep(args.duration).await;
+    if shared.event.is_some() {
+        // Until every bot's event is over (or it failed to enter), at the latest after --duration.
+        let deadline = measured_at + args.duration;
+        while Instant::now() < deadline
+            && counters.event_over.load(Ordering::Relaxed)
+                + counters.failed.load(Ordering::Relaxed)
+                + counters.disconnected.load(Ordering::Relaxed)
+                < bots
+        {
+            sleep(Duration::from_millis(500)).await;
+        }
+    } else {
+        sleep(args.duration).await;
+    }
     let measured_to = log_len(log);
     let measured = measured_at.elapsed();
     phase.store(3, Ordering::Relaxed);
@@ -444,7 +525,28 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
         print_ticks("load ticks", &text);
         print_warnings(&text);
     }
-    let passed = failures <= args.max_failures;
+    let mut passed = failures <= args.max_failures;
+    if let Some(setup) = &shared.event {
+        let records = std::mem::take(&mut *shared.records.lock().unwrap_or_else(PoisonError::into_inner));
+        let summary = EventSummary::new(setup.plan.event, bots, &records);
+        for line in summary.lines() {
+            println!("{line}");
+        }
+        let event_passed = summary.passed(args.max_failures, setup.plan.max_left_out);
+        println!(
+            "event {}: {} ({} bots did not make it back, {} allowed; {} left out, at most {}% allowed; stuck {}; \
+             corrections on walkable NPCs {})",
+            setup.plan.event,
+            if event_passed { "passed" } else { "FAILED" },
+            summary.failures(),
+            args.max_failures,
+            summary.left_out_count(),
+            setup.plan.max_left_out,
+            summary.stuck,
+            summary.surface_corrections
+        );
+        passed &= event_passed;
+    }
     println!(
         "load: {} ({failures} bots failed or disconnected, {} allowed)",
         if passed { "passed" } else { "FAILED" },
@@ -481,9 +583,10 @@ fn report(
     );
     println!("measured: {:.1} s", measured.as_secs_f64());
     println!(
-        "traffic: moves {} corrections {} attack starts {} strikes {} (on players {}) kills {} deaths {} respawns {} casts {} cast failures {} summons {}",
+        "traffic: moves {} corrections {} (on walkable NPCs {}) attack starts {} strikes {} (on players {}) kills {} deaths {} respawns {} casts {} cast failures {} summons {}",
         count(&counters.moves),
         count(&counters.corrections),
+        count(&counters.surface_corrections),
         count(&counters.attacks),
         count(&counters.strikes),
         count(&counters.player_strikes),
@@ -642,6 +745,8 @@ enum Ended {
     Stopped,
     /// The session's planned time is up.
     Planned,
+    /// `--event`: the event is over for the bot.
+    EventOver,
 }
 
 async fn bot(index: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> Outcome {
@@ -669,6 +774,12 @@ async fn bot(index: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bool>)
     )
     .await
     {
+        Ok(Ended::EventOver) => {
+            // Back from the event: it logs out, and the run ends once every bot is.
+            leave(&mut bot, counters).await;
+            counters.event_over.fetch_add(1, Ordering::Relaxed);
+            return Outcome::Finished;
+        }
         Ok(_) => Outcome::Finished,
         Err(error) => {
             counters.error(error);
@@ -726,7 +837,7 @@ async fn cycle_bot(index: usize, shared: Arc<Shared>, mut stop: watch::Receiver<
                 )
                 .await;
                 match played {
-                    Ok(Ended::Stopped) => {
+                    Ok(Ended::Stopped | Ended::EventOver) => {
                         leave(&mut bot, counters).await;
                         return outcome;
                     }
@@ -1051,7 +1162,54 @@ async fn play(
     for message in &entry.party_events {
         walker.apply(args, started.elapsed(), message.clone());
     }
-    flush(bot, &mut walker, counters)?;
+    // The other world messages that came while it loaded (a notice, a strike seen).
+    for message in &entry.others {
+        walker.apply(args, started.elapsed(), message.clone());
+    }
+    // `--event`: the bot's way through the event (engine #261).
+    let mut event = shared.event.as_ref().map(|setup| {
+        walker.set_event_run();
+        EventState {
+            flow: EventFlow::new(
+                &setup.plan,
+                setup.style,
+                &character.1,
+                walker.nation,
+                started.elapsed(),
+            ),
+            strikes: 0,
+            goals: Goals::new(index, walker.nation, &setup.plan, setup.info.as_ref()),
+        }
+    });
+    let played = play_loop(
+        shared,
+        bot,
+        &mut walker,
+        event.as_mut(),
+        (started, stop, deadline),
+    )
+    .await;
+    if let Some(event) = event {
+        shared
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event.flow.record);
+    }
+    played
+}
+
+/// The bot's play until the run stops, the session's time is up or, with `--event`, the event is over for it.
+async fn play_loop(
+    shared: &Shared,
+    bot: &mut Bot,
+    walker: &mut Walker,
+    mut event: Option<&mut EventState>,
+    (started, stop, deadline): (Instant, &mut watch::Receiver<bool>, Option<Instant>),
+) -> Result<Ended, String> {
+    let args = &shared.args;
+    let counters = &shared.counters;
+    flush(bot, walker, counters, event.as_deref_mut())?;
     // Start the bots' reports out of step with each other, as real clients are.
     sleep(walker.start_delay()).await;
     let mut timer = interval(walk::REPORT);
@@ -1060,13 +1218,56 @@ async fn play(
         tokio::select! {
             () = stopped(stop) => return Ok(Ended::Stopped),
             () = until(deadline) => return Ok(Ended::Planned),
-            _ = timer.tick() => walker.act(args, started.elapsed()),
+            _ = timer.tick() => {
+                let now = started.elapsed();
+                walker.act(args, now);
+                if let Some(event) = event.as_deref_mut() {
+                    event.flow.act(now);
+                    if event.flow.watch(now, walker.position, event.strikes, walker.dead) {
+                        walker.unstick(args, now);
+                    }
+                }
+            }
             message = bot.recv() => {
                 let message = message.map_err(|error| failure("in world", error))?;
-                if let Some(change) = walker.apply(args, started.elapsed(), message) {
-                    flush(bot, &mut walker, counters)?;
+                let now = started.elapsed();
+                let cue = event.as_deref_mut().and_then(|event| {
+                    let cue = match &message {
+                        ServerMessage::ZoneChange(change) => event
+                            .flow
+                            .zone_change((walker.zone, walker.position), (change.zone, change.position)),
+                        other => event.flow.apply(other, now),
+                    };
+                    match cue {
+                        Some(Cue::EnterRoom | Cue::LeaveRoom) => walker.expect_event_move(),
+                        Some(Cue::Hold) => walker.hold(now),
+                        _ => {}
+                    }
+                    cue
+                });
+                if let Some(change) = walker.apply(args, now, message) {
+                    flush(bot, walker, counters, event.as_deref_mut())?;
                     let entry = step("zone change", bot.zone_ready(change.0)).await?;
-                    walker.arrive(args, started.elapsed(), change, &entry.entities);
+                    let now = started.elapsed();
+                    walker.arrive(args, now, change, &entry.entities);
+                    if let Some(event) = event.as_deref_mut() {
+                        match cue {
+                            Some(Cue::EnterRoom) => {
+                                walker.enter_room(args, now, event.goals.clone(), event_area(shared));
+                            }
+                            Some(Cue::LeaveRoom) => walker.leave_room(args),
+                            _ => {}
+                        }
+                        for spawn in &entry.entities {
+                            event.flow.apply(&ServerMessage::EntitySpawn(spawn.clone()), now);
+                        }
+                        // What the event sent while the zone loaded: the start of play, or the end for the bot.
+                        for message in &entry.war_events {
+                            if event.flow.apply(message, now) == Some(Cue::Hold) {
+                                walker.hold(now);
+                            }
+                        }
+                    }
                     if let Some(stats) = &entry.stats {
                         walker.self_stats(stats);
                     }
@@ -1079,21 +1280,59 @@ async fn play(
                     for message in entry.party_events {
                         walker.apply(args, started.elapsed(), message);
                     }
+                    // The other world messages that came while it loaded; a zone change is not among them, it ends
+                    // the load.
+                    for message in entry.others {
+                        if let Some(event) = event.as_deref_mut()
+                            && event.flow.apply(&message, now) == Some(Cue::Hold)
+                        {
+                            walker.hold(now);
+                        }
+                        walker.apply(args, started.elapsed(), message);
+                    }
                 }
             }
         }
-        flush(bot, &mut walker, counters)?;
+        flush(bot, walker, counters, event.as_deref_mut())?;
+        if event.as_deref().is_some_and(|event| event.flow.stage().over()) {
+            return Ok(Ended::EventOver);
+        }
     }
 }
 
-/// Sends what the walker queued, logs its events and adds its tally to the shared counts.
-fn flush(bot: &Bot, walker: &mut Walker, counters: &Counters) -> Result<(), String> {
+/// The half side of the walk area in an event room (`--event-area`).
+fn event_area(shared: &Shared) -> f32 {
+    shared.event.as_ref().map_or(80.0, |setup| setup.plan.area)
+}
+
+/// Sends what the walker (and the event flow) queued, logs their events and adds the walker's tally to the shared
+/// counts, and to the event's record while in the room.
+fn flush(
+    bot: &Bot,
+    walker: &mut Walker,
+    counters: &Counters,
+    event: Option<&mut EventState>,
+) -> Result<(), String> {
     let mut tally = walker.take_tally();
-    for event in std::mem::take(&mut tally.events) {
-        println!("load: bot {}: {event}", walker.index + 1);
+    for line in std::mem::take(&mut tally.events) {
+        println!("load: bot {}: {line}", walker.index + 1);
+    }
+    let mut queued = Vec::new();
+    if let Some(event) = event {
+        event.strikes += tally.strikes;
+        event.flow.count(
+            tally.kills,
+            tally.deaths,
+            tally.corrections,
+            tally.surface_corrections,
+        );
+        for line in event.flow.take_log() {
+            println!("load: bot {}: {line}", walker.index + 1);
+        }
+        queued = event.flow.take_messages();
     }
     counters.absorb(tally);
-    for message in walker.take_messages() {
+    for message in walker.take_messages().into_iter().chain(queued) {
         match bot.send(message) {
             Ok(()) => {}
             Err(BotError::QueueFull) => counters.error("outbound queue full"),

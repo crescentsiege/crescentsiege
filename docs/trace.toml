@@ -8057,6 +8057,8 @@ file = "24-effects-runtime.md"
 # from the pose the entities were drawn with in the same frame. The replay client trace logs each own shot's segments and
 # its target's box every frame, and a hit measured from the box's centre; `--world-rate` replays a capture at 30 steps a
 # second or more.
+# Q-2701: a character's hit counts only when the way from the segment's start to it (the `npc_lead` part included) meets
+# no collision face (not for monster or NPC shots) and no terrain: the nearer contact wins, at any frame rate.
 implemented = [
     "crates/cs-world/src/effects/hit.rs",
     "crates/cs-client/src/skills/cast/visuals.rs",
@@ -8076,6 +8078,11 @@ tested = [
     "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_a_projectile_under_the_ground_stops_at_once",
     "cs-world::effects::hit::obstacle_tests::fxr_094_q_2666_a_wall_face_stops_the_shot_in_the_frame_that_reaches_it",
     "cs-client::world::client_trace::tests::fxr_094_q_2666_projectile_flights_and_stops_are_traced_against_the_terrain",
+    "cs-world::effects::hit::obstacle_tests::t_fxr_10_q_2701_a_shot_into_a_slope_before_a_monster_lands_on_the_slope_at_every_rate", # Q-2701
+    "cs-world::effects::hit::obstacle_tests::t_fxr_10_q_2701_a_monster_before_the_slope_is_hit_at_every_rate", # Q-2701
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2701_ground_in_the_lead_part_before_a_monster_gives_no_hit", # Q-2701
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2701_a_crest_before_a_monster_within_one_segment_stops_the_shot", # Q-2701
+    "cs-world::effects::hit::obstacle_tests::fxr_094_q_2701_a_face_before_a_monster_in_the_same_segment_stops_the_shot", # Q-2701
 ]
 
 [id."FXR-095"]
@@ -18267,6 +18274,11 @@ implemented = [
 ]
 tested = ["cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_catapult_power_starts_full_and_follows_form_lifecycle"]
 
+[id."WKC-109A"]
+file = "2G-war-king-siege.md"
+# New at spec 348821e; not started.
+status = "todo"
+
 [id."WKC-110"]
 file = "2G-war-king-siege.md"
 # Q-1646: the character model in `area_char` draws at that area's place in the window's drawing order (LAY-002), so
@@ -19473,6 +19485,31 @@ implemented = [
 tested = [
     "cs-client/tests/world_session/item_windows/merchants.rs::t_mch_06_browse_purchase_fresh_quote_and_leave_once",
 ]
+
+[id."MCH-045"]
+file = "2J-merchants-mall.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."MCH-046"]
+file = "2J-merchants-mall.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."MCH-047"]
+file = "2J-merchants-mall.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."MCH-048"]
+file = "2J-merchants-mall.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."MCH-049"]
+file = "2J-merchants-mall.md"
+# New at spec 348821e; not started.
+status = "todo"
 
 [id."MCH-050"]
 file = "2J-merchants-mall.md"
@@ -24097,6 +24134,11 @@ file = "49-clans-social-server.md"
 implemented = ["crates/cs-server/src/clans/rankings.rs::rank_mark", "crates/cs-server/src/clans/settings.rs::load_with_diagnostics"]
 tested = ["cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_css_12_rankings_use_live_and_stored_war_standing", "cs-server::t_css_12_ranking_pages_places_changes_and_marks", "cs-server/tests/unit_server/war_fights.rs::ref_030_a_seeded_rank_mark_tags_without_a_place_until_its_ranking_computes"]
 
+[id."CSS-096"]
+file = "49-clans-social-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
 [id."CSS-100"]
 file = "49-clans-social-server.md"
 implemented = ["crates/cs-server/src/zone/social.rs::social_request", "crates/cs-server/src/zone/social.rs::complete_social_request", "crates/cs-server/src/social.rs::friend_list", "crates/cs-storage/src/sqlite/social.rs"]
@@ -24664,6 +24706,21 @@ file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/castles.rs::castle_at_npc", "crates/cs-server/src/war/castles.rs::monument_standing", "crates/cs-server/src/war/castles.rs::broadcast_siege_standings", "crates/cs-server/src/war/siege.rs::refund", "crates/cs-server/src/war/cloaks.rs::cloak_points", "crates/cs-server/src/war/cloaks.rs::cloak_list"]
 tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_full_registration_gm_open_assault_and_owner_only_cloak", "cs-server::t_war_12_cloak_money_points_palette_repaint_and_free_colour", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_105_106_cloak_money_points_palette_repaint_and_free_colour", "cs-server/tests/unit_server/war_siege.rs::war_104_105_106_full_registration_assault_and_owner_only_cloak", "cs-server::css_063_cloak_points_spent_reach_the_members", "cs-server/tests/unit_server/war_siege.rs::war_106_a_cloak_price_covered_by_unsaved_money_is_paid", "cs-server/tests/unit_server/war_siege.rs::war_106_q2524_the_cloak_list_carries_up_to_1024_designs", "cs-server/tests/unit_server/war_siege.rs::war_106_a_cloak_payment_keeps_an_unsaved_sale", "cs-storage::sqlite::realm_tests::war_094_101_103_106_money_writes_keep_the_pending_state_they_carry", "cs-server::war_106_a_cloak_price_held_exactly_is_paid_and_one_short_is_refused"]
 
+[id."WAR-107"]
+file = "4A-war-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."WAR-108"]
+file = "4A-war-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."WAR-109"]
+file = "4A-war-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
 [id."WAR-110"]
 file = "4A-war-server.md"
 # Q-1721: every war notice sends {war} first, then the announcement's placeholders in the table's order
@@ -25187,6 +25244,21 @@ tested = ["cs-server::t_mcs_04_partial_stacks_and_buy_refusals", "cs-server::t_m
 file = "4D-merchants-mall-server.md"
 implemented = ["crates/cs-server/src/zone/stalls/sales.rs::request_stall_sale", "crates/cs-server/src/zone/stalls/mod.rs::browse_stall"]
 tested = ["cs-server::t_mcs_04_race_slow_storage_and_crash_after_commit", "cs-server::t_mcs_03_browse_checks_limits_and_session_end", "cs-server::mcs_020_021_browse_checks_limits_and_session_end", "cs-server::mcs_022_023_race_and_crash_after_commit"]
+
+[id."MCS-024"]
+file = "4D-merchants-mall-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."MCS-025"]
+file = "4D-merchants-mall-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."MCS-026"]
+file = "4D-merchants-mall-server.md"
+# New at spec 348821e; not started.
+status = "todo"
 
 [id."MCS-030"]
 file = "4D-merchants-mall-server.md"
@@ -29192,3 +29264,168 @@ tested = [
     "cs-profile::engine::front::tests::gst_120a_turn_rate_range_and_turn_roles",
     "cs-client/tests/front_create.rs::gst_120a_the_turn_buttons_turn_the_preview_by_turn_rate_times_the_time_held",
 ]
+
+[file."4I-premium-server.md"]
+side = "server"
+
+[id."PRM-001"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."PRM-002"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."PRM-003"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."PRM-010"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."PRM-011"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."PRM-012"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."PRM-020"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."PRM-021"]
+file = "4I-premium-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[file."4J-rental-server.md"]
+side = "server"
+
+[id."RNT-001"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-002"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-003"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-010"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-011"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-012"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-020"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-021"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-022"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-023"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-024"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-030"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-031"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-032"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RNT-033"]
+file = "4J-rental-server.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[file."2M-rental.md"]
+side = "client"
+
+[id."RTW-001"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RTW-002"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RTW-010"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RTW-011"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RTW-012"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RTW-013"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RTW-020"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+
+[id."RTW-030"]
+file = "2M-rental.md"
+# New at spec 348821e; not started.
+status = "todo"
+

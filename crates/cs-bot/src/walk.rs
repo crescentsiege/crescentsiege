@@ -45,6 +45,14 @@
 //! is one. It stands still while a main cast of its own runs. `--skill-tabs` spends its free
 //! skill points. Each cast's answer is logged as `cast <skill> at <target>: <result>`.
 //!
+//! **Event rooms** (engine #261, [`crate::event`]). In a room the bot strikes its [`Goals`] instead of `--targets`,
+//! wherever they are in view: an objective or the nearest enemy first by its role. It walks on the walkable NPCs in
+//! view (ZON-105, [`crate::surfaces`]): each step is tested with their faces as the server tests it, a leaning one
+//! (ENT-084) is taken as solid only half a second after its lean's time, and in a room a step that drops more than
+//! [`ROOM_DROP`] is not taken, so a bot waits at a gap whose bridge is not down yet instead of walking into it. A
+//! correction within a walkable NPC's circle is counted apart. After a respawn it walks back to where it last fought.
+//! When the result is in it stands still (ROM-032). Outside a room, in an event run, it strikes nothing.
+//!
 //! **Repairs** (engine #240, [`crate::repair`], `--repair`, off by default). After the plan's
 //! strikes of its own the bot walks to the nearest repair NPC in view, opens its repair window
 //! through the NPC's menu and repairs each item its copy shows worn, at the price worked out from
@@ -61,12 +69,14 @@ use cs_proto::{
     TradeAnswer, TradeAsk, TradeDecide, TradePhase, entity_state_bits,
 };
 
+use crate::event::Goals;
 use crate::ground::Ground;
 use crate::load::{self, Area, LoadArgs, Rng};
 use crate::party::Party;
 use crate::reach::Reach;
 use crate::repair::{Need, REPAIR_REACH, RepairBook, Repairer};
 use crate::skills::{self, Caster, Members, Rotation, SkillBook, SkillCount, SkillTabs};
+use crate::surfaces::Copies;
 
 /// The client's report interval while moving (INP-095): the walker acts once per interval.
 pub const REPORT: Duration = Duration::from_millis(100);
@@ -107,12 +117,16 @@ const GOAL_TRIES: usize = 48;
 const TRAIL: usize = 32;
 /// How far back along its own trail a bot walks after [`REST_AFTER`] refusals at one point.
 const BACK: f32 = 2.0;
+/// In an event room a bot takes no step that drops more than this: it waits at a gap for its bridge.
+pub const ROOM_DROP: f32 = 3.0;
 
 /// What a walker did and saw since its tally was last taken.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tally {
     pub moves: u64,
     pub corrections: u64,
+    /// Of those, the corrections within a walkable NPC's circle (ZON-105).
+    pub surface_corrections: u64,
     pub attacks: u64,
     /// The bot's own strikes (`AttackResult` with it as the attacker).
     pub strikes: u64,
@@ -319,6 +333,24 @@ pub struct Walker {
     pub mp: Option<u32>,
     /// The repair step (`--repair`).
     repairer: Option<Repairer>,
+    /// The walkable NPCs in view (ZON-105).
+    copies: Copies,
+    /// In an event room: what the bot goes for, and whether the result is in.
+    room: Option<Room>,
+    /// An event run: outside a room the bot strikes nothing.
+    event_run: bool,
+    /// The coming zone change is an event's move into or out of a room: not a GM move.
+    event_move: bool,
+    /// Where the bot last fought: it walks back there after a respawn in a room.
+    pub last_fight: Option<[f32; 3]>,
+}
+
+/// The walker's event room (engine #261).
+#[derive(Debug, Clone, PartialEq)]
+struct Room {
+    goals: Goals,
+    /// The result is in: it stands still (ROM-032).
+    hold: bool,
 }
 
 impl std::fmt::Debug for Walker {
@@ -395,9 +427,14 @@ impl Walker {
             hp: None,
             mp: None,
             repairer: args.repair.map(Repairer::new),
+            copies: Copies::new(ground.as_ref().and_then(|ground| ground.surfaces(enter.zone))),
+            room: None,
+            event_run: false,
+            event_move: false,
+            last_fight: None,
             ground,
         };
-        walker.see(entities);
+        walker.see_at(entities, now);
         walker.mode = walker.wander();
         walker.next_chat = walker.after(now, args.chat);
         walker.next_trade = walker.after(now, args.trade);
@@ -481,20 +518,99 @@ impl Walker {
 
     /// Takes the entities of a zone's initial snapshot.
     pub fn see(&mut self, entities: &[EntitySpawn]) {
+        self.see_at(entities, Duration::ZERO);
+    }
+
+    fn see_at(&mut self, entities: &[EntitySpawn], now: Duration) {
         for spawn in entities {
-            self.spawned(spawn);
+            self.spawned(spawn, now);
         }
     }
 
-    fn spawned(&mut self, spawn: &EntitySpawn) {
+    fn spawned(&mut self, spawn: &EntitySpawn, now: Duration) {
         if spawn.id != self.me {
-            self.seen.insert(spawn.id, Seen::of(spawn));
+            let seen = Seen::of(spawn);
+            if seen.kind != EntityKind::Player {
+                self.copies.seen(
+                    spawn.id,
+                    spawn.template,
+                    (spawn.position, spawn.heading),
+                    !seen.dead,
+                    spawn.state & entity_state_bits::OPEN != 0,
+                    now,
+                );
+            }
+            self.seen.insert(spawn.id, seen);
+        }
+    }
+
+    /// An event run (engine #261): outside a room the bot strikes nothing.
+    pub fn set_event_run(&mut self) {
+        self.event_run = true;
+    }
+
+    /// The coming zone change is an event's move into or out of a room, not a GM move: [`Self::arrive`] keeps the
+    /// area for [`Self::enter_room`] or [`Self::leave_room`] to set.
+    pub fn expect_event_move(&mut self) {
+        self.event_move = true;
+    }
+
+    /// In an event room from now on (after [`Self::arrive`]): it goes for `goals` wherever they are in view and walks
+    /// in the square of half side `half` around where it arrived.
+    pub fn enter_room(&mut self, args: &LoadArgs, now: Duration, goals: Goals, half: f32) {
+        self.room = Some(Room { goals, hold: false });
+        self.area = Area::around(self.position, half);
+        self.given_up.clear();
+        self.last_fight = None;
+        self.returning = false;
+        self.resume(args, now);
+    }
+
+    /// The room's result is in (ROM-032): it stops striking and stands still.
+    pub fn hold(&mut self, now: Duration) {
+        if let Some(room) = &mut self.room {
+            room.hold = true;
+        }
+        self.stop_attack();
+        self.stop(now);
+        self.mode = Mode::Wander(self.position);
+    }
+
+    /// Back from the room (after [`Self::arrive`]): the area of the zone it is in again, and no goals.
+    pub fn leave_room(&mut self, args: &LoadArgs) {
+        self.room = None;
+        self.last_fight = None;
+        self.area = args.area_in(self.zone, self.position);
+        self.mode = self.wander();
+    }
+
+    /// Whether the bot is in an event room.
+    pub fn in_room(&self) -> bool {
+        self.room.is_some()
+    }
+
+    /// The stuck watch found the bot stuck (engine #261): it forgets the targets it gave up and the refusals of its
+    /// point and picks a goal afresh, else walks elsewhere.
+    pub fn unstick(&mut self, args: &LoadArgs, now: Duration) {
+        self.given_up.clear();
+        self.rest_until = None;
+        self.refusals = Refusals::default();
+        self.stop_attack();
+        self.resume(args, now);
+        if matches!(self.mode, Mode::Wander(_)) {
+            self.mode = self.wander();
         }
     }
 
     /// Whether the bot strikes this entity (`--targets`, `--target-template`).
     pub fn wants(&self, args: &LoadArgs, seen: &Seen) -> bool {
         if seen.dead {
+            return false;
+        }
+        if let Some(room) = &self.room {
+            return !room.hold && room.goals.wants(seen);
+        }
+        if self.event_run {
             return false;
         }
         match seen.kind {
@@ -512,6 +628,19 @@ impl Walker {
     /// The nearest entity whose body reaches into the walk area (its `reach_radius` around its
     /// centre, engine #93) that the bot strikes and has not given up.
     pub fn pick_target(&self, args: &LoadArgs) -> Option<EntityId> {
+        if let Some(room) = &self.room {
+            // In a room: its goals wherever they are in view (engine #261).
+            if room.hold {
+                return None;
+            }
+            return room.goals.choose(
+                self.position,
+                self.seen
+                    .iter()
+                    .filter(|(id, _)| !self.given_up.contains_key(id))
+                    .map(|(&id, seen)| (id, seen)),
+            );
+        }
         let candidates = self
             .seen
             .iter()
@@ -754,8 +883,16 @@ impl Walker {
         self.heading = heading;
         let (mut next, arrived) = load::step_toward(self.position, goal, speed * REPORT.as_secs_f32());
         if let Some(ground) = &self.ground {
-            // The walker's height is the reference, so it stays on a surface it stands on.
-            match ground.step(self.zone, self.position, next) {
+            // The walker's height is the reference, so it stays on a surface it stands on; the walkable NPCs in
+            // view count as the server counts them (ZON-105).
+            let step = if self.copies.is_empty() {
+                ground.step(self.zone, self.position, next)
+            } else {
+                ground.step_among(self.zone, self.position, next, &self.copies.poses(now))
+            };
+            // In a room it waits at a gap rather than drop into it (engine #261).
+            let step = step.filter(|&height| self.room.is_none() || height >= self.position[1] - ROOM_DROP);
+            match step {
                 Some(height) => next[1] = height,
                 None => {
                     self.stop(now);
@@ -847,6 +984,10 @@ impl Walker {
             return;
         }
         self.rest_until = None;
+        if self.room.as_ref().is_some_and(|room| room.hold) {
+            self.stop(now);
+            return;
+        }
         if self.repair_step(args, now) {
             return;
         }
@@ -879,13 +1020,38 @@ impl Walker {
                     .push(format!("is back in its area at ({x:.1}, {z:.1})"));
                 self.resume(args, now);
             }
+            Mode::Wander(_) if self.room.is_some() && self.pick_target(args).is_some() => {
+                // In a room a goal that comes into view is gone for at once (engine #261).
+                self.resume(args, now);
+                if let Mode::Hunt { target, until } = self.mode {
+                    self.hunt(args, now, target, until);
+                }
+            }
             Mode::Wander(goal) => match self.walk_to(now, goal, args.speed) {
                 Step::Moving => {}
                 Step::Blocked => self.refused(now, self.heading),
                 Step::Arrived => self.resume(args, now),
             },
+            Mode::Hunt { target, .. } if self.better_goal(args, target) => {
+                // In a room a goal of a higher rank came into view (engine #261).
+                self.stop_attack();
+                self.resume(args, now);
+                if let Mode::Hunt { target, until } = self.mode {
+                    self.hunt(args, now, target, until);
+                }
+            }
             Mode::Hunt { target, until } => self.hunt(args, now, target, until),
         }
+    }
+
+    /// In a room: whether a goal of a higher rank than `target` is in view.
+    fn better_goal(&self, args: &LoadArgs, target: EntityId) -> bool {
+        let Some(room) = &self.room else {
+            return false;
+        };
+        let rank = |id: EntityId| self.seen.get(&id).map_or(0, |seen| room.goals.rank(seen));
+        self.pick_target(args)
+            .is_some_and(|best| best != target && rank(best) > rank(target))
     }
 
     /// Engine #240 (`--repair`): a due repair takes the bot to the nearest repair NPC in view and
@@ -984,6 +1150,9 @@ impl Walker {
             self.give_up(now, target);
             self.mode = self.wander();
             return;
+        }
+        if self.room.is_some() {
+            self.last_fight = Some(at);
         }
         // WLD-080, INP-064: close to inside the server's reach, and nearer after stalls.
         let approach = self.reach.approach(radius, self.attack_reach(args));
@@ -1138,19 +1307,29 @@ impl Walker {
             repairer.apply(self.me, &message, now, &mut self.out, &mut self.tally);
         }
         match message {
-            ServerMessage::EntitySpawn(spawn) => self.spawned(&spawn),
+            ServerMessage::EntitySpawn(spawn) => self.spawned(&spawn, now),
             ServerMessage::EntityMove(moved) => {
                 if let Some(seen) = self.seen.get_mut(&moved.id) {
                     seen.position = moved.position;
                 }
+                self.copies.moved(moved.id, moved.position, moved.heading, now);
             }
             ServerMessage::EntityState(state) => {
+                let dead = state.state & entity_state_bits::DEAD != 0;
                 if let Some(seen) = self.seen.get_mut(&state.id) {
-                    seen.dead = state.state & entity_state_bits::DEAD != 0;
+                    seen.dead = dead;
                 }
+                self.copies.state(
+                    state.id,
+                    dead,
+                    state.state & entity_state_bits::OPEN != 0,
+                    None,
+                    now,
+                );
             }
             ServerMessage::EntityDespawn(gone) => {
                 self.seen.remove(&gone.id);
+                self.copies.gone(gone.id);
             }
             ServerMessage::Death(death) if death.id == self.me => {
                 self.tally.deaths += 1;
@@ -1174,6 +1353,7 @@ impl Walker {
                 if let Some(seen) = self.seen.get_mut(&death.id) {
                     seen.dead = true;
                 }
+                self.copies.state(death.id, true, false, None, now);
                 if death.killer == Some(self.me) {
                     self.tally.kills += 1;
                 }
@@ -1188,6 +1368,7 @@ impl Walker {
             ServerMessage::ZoneChange(change) => {
                 self.position = change.position;
                 self.seen.clear();
+                self.copies = Copies::new(None);
                 self.given_up.clear();
                 self.walls.clear();
                 self.attacking = None;
@@ -1246,7 +1427,21 @@ impl Walker {
         let died_in = self.died_in.take().unwrap_or(zone);
         let [x, _, z] = position;
         let place = format!("revived in zone {zone} at ({x:.1}, {z:.1})");
-        if !args.revive {
+        if self.room.is_some() {
+            // ROM-022: at the team's arrival in the room: it goes for its goals, else back to where it fought.
+            self.returning = false;
+            self.resume(args, now);
+            match (self.mode, self.last_fight) {
+                (Mode::Wander(_), Some(fight)) => {
+                    let [fx, _, fz] = fight;
+                    self.tally
+                        .events
+                        .push(format!("{place}: walks back to the fight at ({fx:.1}, {fz:.1})"));
+                    self.mode = Mode::Wander(fight);
+                }
+                _ => self.tally.events.push(place),
+            }
+        } else if !args.revive {
             // Without `--revive`, as before: it wanders its area again.
             self.tally.events.push(place);
             self.returning = false;
@@ -1276,6 +1471,20 @@ impl Walker {
     /// back at that point, so it changes nothing.
     fn corrected(&mut self, args: &LoadArgs, now: Duration, correction: &MoveCorrection) {
         self.tally.corrections += 1;
+        // ZON-105: a correction of a step on or beside a walkable NPC (its refused point or where it was kept).
+        let refused_at = self
+            .trail
+            .iter()
+            .find(|&&(seq, _, _)| seq == correction.seq)
+            .map(|&(_, point, _)| point);
+        if self.copies.near(correction.position) || refused_at.is_some_and(|point| self.copies.near(point)) {
+            self.tally.surface_corrections += 1;
+            let [x, _, z] = correction.position;
+            self.tally.events.push(format!(
+                "corrected on a walkable NPC in zone {} at ({x:.1}, {z:.1})",
+                self.zone
+            ));
+        }
         if self
             .corrected_through
             .is_some_and(|through| !newer(correction.seq, through))
@@ -1336,7 +1545,13 @@ impl Walker {
         self.given_up.clear();
         self.walls.clear();
         self.moved_away();
-        self.see(entities);
+        self.copies = Copies::new(self.ground.as_ref().and_then(|ground| ground.surfaces(zone)));
+        self.see_at(entities, now);
+        if std::mem::take(&mut self.event_move) {
+            // The event sets the area (`enter_room`, `leave_room`).
+            self.mode = Mode::Wander(position);
+            return;
+        }
         if travelling {
             self.area = args.area_in(zone, position);
             self.tally.travels += 1;
@@ -2818,5 +3033,308 @@ mod tests {
         );
         died(&mut member, &args, REPORT * 5);
         assert_eq!(member.party().unwrap().formed().unwrap().id, 3);
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+    use cs_proto::{Death, EntitySpawn, EntityState};
+
+    use super::*;
+    use crate::event::{EventPlan, Goals};
+    use crate::load::{Command, parse_args};
+    use crate::surfaces::{Lean, Shape, SurfaceBook};
+
+    const ME: EntityId = 1000;
+
+    fn args() -> LoadArgs {
+        let line = "--addr 127.0.0.1:1 --realm r --pin A --radius 10 --event 4";
+        match parse_args(line.split_whitespace().map(str::to_owned)).unwrap() {
+            Command::Run(args) => *args,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Flat ground at 0 west of x = 30, a chasm 20 m down east of it; zone 1's template 70 is a walkable slab.
+    struct Chasm;
+
+    impl Ground for Chasm {
+        fn height(&self, _: u16, [x, _, _]: [f32; 3]) -> Option<f32> {
+            Some(if x < 30.0 { 0.0 } else { -20.0 })
+        }
+
+        fn surfaces(&self, zone: u16) -> Option<Arc<SurfaceBook>> {
+            let mut book = SurfaceBook::default();
+            book.add(
+                70,
+                Shape::new(
+                    &[
+                        [-2.0, 0.0, 0.0, 2.0, 10.0, 0.0, 2.0, 0.0, 0.0],
+                        [-2.0, 0.0, 0.0, -2.0, 10.0, 0.0, 2.0, 10.0, 0.0],
+                    ],
+                    1.0,
+                    Some(Lean {
+                        degrees: 90.0,
+                        speed: 45.0,
+                    }),
+                ),
+            );
+            (zone == 1).then(|| Arc::new(book))
+        }
+    }
+
+    fn walker(args: &LoadArgs, position: [f32; 3]) -> Walker {
+        let entered = Entered {
+            me: ME,
+            nation: 1,
+            zone: 1,
+            position,
+            tick: 100,
+            tick_rate: 20,
+            dead: false,
+        };
+        let mut walker = Walker::new(0, args, (entered, &[]), 7, Duration::ZERO, Some(Arc::new(Chasm)));
+        walker.set_event_run();
+        walker
+    }
+
+    fn spawn(
+        id: EntityId,
+        kind: EntityKind,
+        template: u32,
+        nation: u8,
+        [x, z]: [f32; 2],
+        state: u32,
+    ) -> ServerMessage {
+        ServerMessage::EntitySpawn(EntitySpawn {
+            id,
+            kind,
+            template,
+            name: format!("e{id}"),
+            position: [x, 0.0, z],
+            heading: 0.0,
+            nation,
+            level: 1,
+            hp_pct: 100,
+            state,
+            appearance: Vec::new(),
+            equipment: Vec::new(),
+            zone_object: None,
+            form: None,
+            player: None,
+            wear: None,
+            social: None,
+            standing: None,
+            companion: None,
+            reach_radius: None,
+            arrival: None,
+            npc_type: None,
+        })
+    }
+
+    fn goals(index: usize) -> Goals {
+        let plan = EventPlan {
+            event: 4,
+            boss: vec![50],
+            ..EventPlan::default()
+        };
+        Goals::new(index, 1, &plan, None)
+    }
+
+    /// Engine #261: in an event run a bot strikes nothing outside a room; in one it goes for its goals wherever they
+    /// are in view, by role (an objective bot for the boss far outside its area, a fighter for the enemy player); at
+    /// the result it stops striking and stands still; back out of the room it strikes nothing again.
+    #[test]
+    fn rom_030_in_a_room_the_bot_goes_for_its_goals_and_holds_at_the_result() {
+        let args = args();
+        let mut walker = walker(&args, [10.0, 0.0, 10.0]);
+        let s = Duration::from_secs;
+        for message in [
+            spawn(1, EntityKind::Monster, 50, 0, [200.0, 10.0], 0),
+            spawn(2, EntityKind::Player, 0, 2, [14.0, 10.0], 0),
+            spawn(3, EntityKind::Monster, 9, 0, [11.0, 10.0], 0),
+        ] {
+            walker.apply(&args, s(0), message);
+        }
+        assert_eq!(walker.pick_target(&args), None, "outside a room: nothing");
+        walker.enter_room(&args, s(1), goals(1), 80.0);
+        assert!(walker.in_room());
+        assert!(
+            matches!(walker.mode, Mode::Hunt { target: 1, .. }),
+            "{:?}",
+            walker.mode
+        );
+        walker.enter_room(&args, s(1), goals(0), 80.0);
+        assert!(
+            matches!(walker.mode, Mode::Hunt { target: 2, .. }),
+            "{:?}",
+            walker.mode
+        );
+        walker.act(&args, s(1));
+        assert_eq!(walker.last_fight, Some([14.0, 0.0, 10.0]));
+        walker.hold(s(2));
+        walker.take_messages();
+        assert_eq!(walker.pick_target(&args), None);
+        for report in 0..10 {
+            walker.act(&args, s(2) + REPORT * report);
+        }
+        assert!(
+            walker.take_messages().iter().all(|message| !matches!(
+                message,
+                ClientMessage::AttackStart(_) | ClientMessage::MoveInput(_)
+            )),
+            "ROM-032: no strike and no step after the result"
+        );
+        walker.leave_room(&args);
+        assert!(!walker.in_room());
+        assert_eq!(walker.pick_target(&args), None);
+
+        // A fighter striking a monster turns to an enemy player that comes into view; wandering, it goes for a goal
+        // as soon as one is in view.
+        let mut walker = self::walker(&args, [10.0, 0.0, 10.0]);
+        walker.apply(&args, s(0), spawn(3, EntityKind::Monster, 9, 0, [11.0, 10.0], 0));
+        walker.enter_room(&args, s(0), goals(0), 80.0);
+        assert!(matches!(walker.mode, Mode::Hunt { target: 3, .. }));
+        walker.apply(&args, s(1), spawn(2, EntityKind::Player, 0, 2, [30.0, 10.0], 0));
+        walker.act(&args, s(1));
+        assert!(
+            matches!(walker.mode, Mode::Hunt { target: 2, .. }),
+            "{:?}",
+            walker.mode
+        );
+        let mut walker = self::walker(&args, [10.0, 0.0, 10.0]);
+        walker.enter_room(&args, s(0), goals(0), 80.0);
+        assert!(matches!(walker.mode, Mode::Wander(_)));
+        walker.apply(&args, s(1), spawn(2, EntityKind::Player, 0, 2, [30.0, 10.0], 0));
+        walker.act(&args, s(1));
+        assert!(
+            matches!(walker.mode, Mode::Hunt { target: 2, .. }),
+            "{:?}",
+            walker.mode
+        );
+    }
+
+    /// ROM-022, engine #261: revived at the team's arrival, a bot with no goal in view walks back to where it last
+    /// fought.
+    #[test]
+    fn rom_022_a_bot_revived_in_the_room_walks_back_to_the_fight() {
+        let args = args();
+        let mut walker = walker(&args, [10.0, 0.0, 10.0]);
+        let s = Duration::from_secs;
+        walker.apply(&args, s(0), spawn(2, EntityKind::Player, 0, 2, [20.0, 10.0], 0));
+        walker.enter_room(&args, s(0), goals(0), 80.0);
+        walker.act(&args, s(0));
+        assert_eq!(walker.last_fight, Some([20.0, 0.0, 10.0]));
+        walker.apply(
+            &args,
+            s(1),
+            ServerMessage::Death(Death {
+                id: ME,
+                killer: Some(2),
+            }),
+        );
+        walker.apply(
+            &args,
+            s(1),
+            ServerMessage::EntityDespawn(cs_proto::EntityDespawn {
+                id: 2,
+                reason: cs_proto::EntityDespawnReason::OutOfRange,
+            }),
+        );
+        walker.apply(
+            &args,
+            s(11),
+            ServerMessage::Respawn(cs_proto::Respawn {
+                zone: 1,
+                position: [2.0, 0.0, 2.0],
+                heading: 0.0,
+                hp: 100,
+                mp: 50,
+            }),
+        );
+        assert_eq!(walker.mode, Mode::Wander([20.0, 0.0, 10.0]));
+        let tally = walker.take_tally();
+        assert!(
+            tally
+                .events
+                .iter()
+                .any(|line| line.contains("walks back to the fight")),
+            "{:?}",
+            tally.events
+        );
+    }
+
+    /// Engine #261, ZON-105: in a room a bot takes no step down into a chasm (it is refused and turns away) but
+    /// outside a room it would; a correction beside a walkable NPC counts apart, one elsewhere does not.
+    #[test]
+    fn zon_105_a_room_bot_waits_at_a_gap_and_counts_corrections_on_walkable_npcs() {
+        let args = args();
+        let s = Duration::from_secs;
+        let mut outside = walker(&args, [29.9, 0.0, 10.0]);
+        outside.mode = Mode::Wander([40.0, 0.0, 10.0]);
+        outside.act(&args, s(0));
+        assert!(
+            outside.position[1] < -10.0,
+            "outside a room it steps down: {:?}",
+            outside.position
+        );
+
+        let mut walker = walker(&args, [29.9, 0.0, 10.0]);
+        walker.enter_room(&args, s(0), goals(0), 80.0);
+        walker.mode = Mode::Wander([40.0, 0.0, 10.0]);
+        walker.act(&args, s(0));
+        assert_eq!(walker.position, [29.9, 0.0, 10.0], "it waits at the gap");
+        assert_ne!(
+            walker.mode,
+            Mode::Wander([40.0, 0.0, 10.0]),
+            "and walks elsewhere"
+        );
+
+        // A slab at (10, 10) upright, then open: its circle reaches about 10.2 m.
+        walker.apply(&args, s(1), spawn(5, EntityKind::Npc, 70, 0, [10.0, 10.0], 0));
+        walker.apply(
+            &args,
+            s(2),
+            ServerMessage::EntityState(EntityState {
+                id: 5,
+                hp_pct: 100,
+                state: entity_state_bits::OPEN,
+            }),
+        );
+        walker.position = [10.0, 0.0, 14.0];
+        walker.mode = Mode::Wander([10.0, 0.0, 18.0]);
+        walker.act(&args, s(5));
+        let seq = walker.seq;
+        walker.apply(
+            &args,
+            s(5),
+            ServerMessage::MoveCorrection(MoveCorrection {
+                seq,
+                position: [10.0, 0.0, 14.0],
+                heading: 0.0,
+            }),
+        );
+        walker.position = [-20.0, 0.0, 10.0];
+        walker.mode = Mode::Wander([-25.0, 0.0, 10.0]);
+        walker.act(&args, s(6));
+        let seq = walker.seq;
+        walker.apply(
+            &args,
+            s(6),
+            ServerMessage::MoveCorrection(MoveCorrection {
+                seq,
+                position: [-20.0, 0.0, 10.0],
+                heading: 0.0,
+            }),
+        );
+        let tally = walker.take_tally();
+        assert_eq!(
+            (tally.corrections, tally.surface_corrections),
+            (2, 1),
+            "{:?}",
+            tally.events
+        );
     }
 }

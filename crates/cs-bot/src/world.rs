@@ -42,7 +42,22 @@ pub struct ZoneEntry {
     /// A warp can reply while the destination zone is loading.
     pub warp_results: Vec<cs_proto::WarpResult>,
     pub entity_statuses: Vec<cs_proto::EntityStatuses>,
+    /// Every other world message received while the zone was loading (a `Notice`, a strike seen, a result), in
+    /// arrival order, for the caller to take after the load.
+    pub others: Vec<ServerMessage>,
     pub entered: ZoneEntered,
+}
+
+/// Whether `message`, received while a zone loads, ends the load: a refusal of the connection, the server's
+/// `Disconnect`, another zone change before this one completed, or a return to character select.
+pub fn ends_load(message: &ServerMessage) -> bool {
+    matches!(
+        message,
+        ServerMessage::HelloReject(_)
+            | ServerMessage::Disconnect(_)
+            | ServerMessage::ZoneChange(_)
+            | ServerMessage::CharacterList(_)
+    )
 }
 
 impl ZoneEntry {
@@ -451,6 +466,9 @@ impl Bot {
         self.send(ClientMessage::LootTake(cs_proto::LootTake { seq, bundle, index }))
     }
 
+    /// Sends `ZoneReady` and collects what the server sends until `ZoneEntered`. An ordinary world message that comes
+    /// meanwhile is kept for after the load ([`ZoneEntry::others`] and the lists by kind); only a message that ends
+    /// the load ([`ends_load`]) is an error.
     pub async fn zone_ready(&mut self, zone: ZoneId) -> Result<ZoneEntry, BotError> {
         self.send(ClientMessage::ZoneReady(ZoneReady { zone }))?;
         let mut time = None;
@@ -473,6 +491,7 @@ impl Bot {
         let mut social_events = Vec::new();
         let mut war_events = Vec::new();
         let mut warp_results = Vec::new();
+        let mut others = Vec::new();
         loop {
             match self.recv().await? {
                 ServerMessage::TimeOfDay(value) => time = Some(value),
@@ -547,10 +566,12 @@ impl Bot {
                         social_events,
                         war_events,
                         warp_results,
+                        others,
                         entered,
                     });
                 }
-                message => return Err(BotError::UnexpectedMessage(message.id())),
+                message if ends_load(&message) => return Err(BotError::UnexpectedMessage(message.id())),
+                message => others.push(message),
             }
         }
     }
@@ -585,6 +606,78 @@ impl Bot {
             Err(BotError::Disconnected(reason)) => Ok(LeaveAnswer::Disconnected(reason)),
             Ok(message) => Err(BotError::UnexpectedMessage(message.id())),
             Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use cs_net::Event;
+    use cs_net::testing::{MemoryPair, memory_pair};
+    use cs_proto::{Notice, RoomEventPhase, RoomEventState, WkcCode};
+
+    use super::*;
+
+    fn notice() -> ServerMessage {
+        ServerMessage::Notice(Notice {
+            kind: "war".to_owned(),
+            text: None,
+            args: Vec::new(),
+            literal: Some("room.start".to_owned()),
+            from: None,
+        })
+    }
+
+    /// A hand-driven world end: answers `ZoneReady` with `before`, then `ZoneEntered`.
+    async fn serve(incoming: cs_net::Incoming, before: Vec<ServerMessage>) {
+        let (handle, mut inbound) = incoming.split();
+        while let Some(Event::Message(message)) = inbound.recv().await {
+            if let ClientMessage::ZoneReady(ready) = message {
+                for message in before.iter().cloned() {
+                    handle.try_send(message).unwrap();
+                }
+                handle
+                    .try_send(ServerMessage::ZoneEntered(ZoneEntered { zone: ready.zone }))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// Engine #261: a `Notice` and a room-event state that come while the zone loads are kept for after the load,
+    /// in order, instead of ending it; another zone change before `ZoneEntered` ends it.
+    #[tokio::test(start_paused = true)]
+    async fn engine_261_ordinary_messages_while_loading_are_kept_for_after_the_load() {
+        let state = ServerMessage::RoomEventState(RoomEventState {
+            event: 4,
+            phase: RoomEventPhase::Playing,
+            code: WkcCode::Ok,
+            joined: 0,
+            scores: Vec::new(),
+            winner: None,
+            seconds: Some(60),
+        });
+        let (client, incoming) = memory_pair(MemoryPair::default()).unwrap();
+        tokio::spawn(serve(incoming, vec![notice(), state.clone(), notice()]));
+        let mut bot = Bot::from_connection(client);
+        let entry = bot.zone_ready(7).await.unwrap();
+        assert_eq!(entry.entered.zone, 7);
+        assert_eq!(entry.others, [notice(), notice()]);
+        assert_eq!(entry.war_events, [state]);
+
+        let change = ServerMessage::ZoneChange(ZoneChange {
+            zone: 8,
+            position: [0.0; 3],
+            heading: 0.0,
+        });
+        assert!(ends_load(&change));
+        let (client, incoming) = memory_pair(MemoryPair::default()).unwrap();
+        tokio::spawn(serve(incoming, vec![notice(), change]));
+        let mut bot = Bot::from_connection(client);
+        match bot.zone_ready(7).await {
+            Err(BotError::UnexpectedMessage(0x0307)) => {}
+            other => panic!("{other:?}"),
         }
     }
 }

@@ -723,6 +723,27 @@ CS_LOAD_PASSWORD='<password>' target/release/examples/load --addr 127.0.0.1:1510
 
 `load ticks <log file>` prints the same tick and warning summary for a whole log. The tool exits 1 when more bots failed to enter or disconnected early than `--max-failures` (default 0), and 2 on bad arguments. `--help` lists every option. Results depend on the host, so measure on the realm host itself. A good first check is 50 bots for 5 minutes. If p99 stays well under the budget, try 100 and 200 bots for 2 minutes each to see where p99 crosses it.
 
+### Event rooms
+
+With `--event <id>` the bots play an event room (specs/4H) from sign-up to the return place. Each bot sends `RoomEventJoin` for the event and again every `--event-retry` (5 s) while the answer is `not_open`, `dead` or `busy`, so open the sign-up with the event's schedule, a GM's `room start <id> <seconds>` or the rule, before or after the bots start. When the sign-up ends the server forms the rooms and moves the bots in; each then plays towards goals until the result, stands still (striking stops at the result), follows the move back and logs out once the server says the event is over for it. Outside a room an event bot strikes nothing. The run ends when every bot is done (back, refused, or left out of a full event), at the latest after `--duration`, which here is a limit, not a measured span.
+
+- **Goals.** `--event-objective <percent>` (default 50) of the bots go for the boss first, then the score object worth most, then the nearest enemy player, then the nearest monster; the others go for the nearest enemy player first, then the objectives. The boss and score templates are the event's `boss` and `npc_score` from the release's profile (with `--release`), plus any given with `--event-boss` and `--event-score`; `--event-style` gives the style when the release does not. A goal of a higher rank that comes into view is gone for at once. A bot revived at its team's arrival walks back to where it last fought.
+- **Walkable NPCs.** With `--release` the bots read the zones' walkable surfaces (the server file's `[[surface]]`, ZON-105) and test each step with the surfaces of the NPCs in view, upright or leaned by their `open` bit, as the server does; a leaning one counts as ground half a second after its lean's time. In a room a bot takes no step that drops more than 3 m, so it waits at a gap whose bridge is still up. The bots tell walkable NPCs apart by template, so when the event's zone has a template whose spawns name two different surfaces the tool says so and stops before any bot starts.
+- **Teams.** One process is one nation. For a `teams` event run one process per nation, each with its own `--nation` (and a `--race` of that nation), `--prefix` and `--spread-offset`; for a `squad` event one process. Each bot's role is fixed by its number, so the share holds in every process.
+- **Stuck.** During play a living bot that neither moves 2 m nor lands a strike for `--event-stuck` (45 s) counts a stuck spell, logged as `load: bot <n>: event <id>: stuck at (x, z)`, and picks a new goal.
+
+The report ends with the event's summary: the bots signed up, moved in and back at their return place; the rooms played (bots that saw a player in common are in one room), the winners, draws and squads lost; the kills, deaths, corrections (those on walkable NPCs apart) and stuck spells in the rooms; one line per room; and the bots refused, left out, still waiting or not back. Bots left out of the rooms (`full`, `too_few`) are counted, not failed. It passes when every bot that moved in is back where it stood, none was stuck, every room has a result, no correction came on a walkable NPC, no more bots failed than `--max-failures`, and no more than `--max-left-out` percent of the bots (default 25) were left out; otherwise the tool exits 1.
+
+```sh
+# A teams event: one process per nation, the sign-up opened by the schedule or a GM.
+CS_LOAD_PASSWORD='<password>' target/release/examples/load --addr 127.0.0.1:15100 --realm <realm id> --pin <pin> \
+  --prefix Dawn --bots 16 --nation 1 --race <race of nation 1> --release <content.path> \
+  --event <id> --event-objective 50 --duration 45m
+CS_LOAD_PASSWORD='<password>' target/release/examples/load --addr 127.0.0.1:15100 --realm <realm id> --pin <pin> \
+  --prefix Dusk --bots 16 --spread-offset 16 --nation 2 --race <race of nation 2> --release <content.path> \
+  --event <id> --event-objective 50 --duration 45m
+```
+
 ### Soak
 
 A soak shows that a realm running for hours stays within bounds: memory, file descriptors, the database's write-ahead log and the log directory level off instead of growing. With `--cycle`, each bot of the load tool keeps leaving and coming back. It plays a session of about `--session` (default 5 minutes), then logs out, or with chance `--drop-chance` (default 0.2) closes its connection without logging out. It waits about `--pause` (default 20 s) and logs in again. Every one of these times varies by up to half either way, so the bots drift out of step. While in the world a bot walks and fights as above, and optionally:
