@@ -114,6 +114,28 @@ impl Assets<'_> {
             let deferred = external_assets || hosted.is_empty();
             check_warp_groups(combat, hosted, deferred, &mut diagnostics);
         }
+        // ROM-042 (Q-2696): a stage's `cleared` templates have a spawn row in the event's zone, whose server file the
+        // package's `zones` table names; a zone not visible here is left to the release.
+        if let Some(zones) = table("zones") {
+            let servers: BTreeMap<u32, &ZoneServer> = zones
+                .rows()
+                .filter_map(|row| {
+                    let cs_formats::table::KeyRef::U32(id) = row.key() else {
+                        return None;
+                    };
+                    let Some(Value::Asset(asset)) = row.get("server") else {
+                        return None;
+                    };
+                    let zone = self.zones.get(&asset.parse::<AssetId>().ok()?)?;
+                    Some((id, zone.as_ref()))
+                })
+                .collect();
+            cs_profile::engine::room_events::validate_cleared_spawns(profile, |zone| {
+                servers
+                    .get(&zone)
+                    .map(|server| server.spawns.iter().map(|spawn| spawn.template).collect())
+            })?;
+        }
         let wars = war_ids(profile);
         let check_wars =
             !external_assets || matches!(profile.origin("war.definitions"), Some(Origin::File(_)));

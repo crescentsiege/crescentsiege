@@ -897,6 +897,42 @@ impl Server {
         Some((key.zone, key.room))
     }
 
+    /// T-ROM-05: pays a decided event room's rewards again: how many were paid now and how many had been paid before.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn pay_room_again_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        room: u16,
+    ) -> Option<(usize, usize)> {
+        let simulation = self.simulation.as_ref()?;
+        crate::event_rooms::results::pay_again_for_test(
+            simulation,
+            world,
+            crate::zone::ZoneKey::new(zone, room),
+        )
+        .await
+    }
+
+    /// Holds (or releases) the payments of event room `room`'s result, so that a test sees the room while it pays.
+    /// False when the room plays no event.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn hold_room_pay_for_test(&self, world: WorldId, zone: ZoneId, room: u16, hold: bool) -> bool {
+        self.simulation
+            .as_ref()
+            .and_then(|simulation| simulation.rooms(world))
+            .and_then(|rooms| {
+                rooms
+                    .signups()
+                    .plays
+                    .get_mut(&crate::zone::ZoneKey::new(zone, room))
+                    .map(|play| play.hold_pay = hold)
+            })
+            .is_some()
+    }
+
     /// Whether event room `room` of `zone` is open (numbered and not closing).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]

@@ -39,6 +39,8 @@ fn stage() -> ValueType {
             ("object", uint(i64::from(u32::MAX))),
             ("open", ValueType::Bool),
             ("spawn", ValueType::int(i64::from(i32::MIN), i64::from(i32::MAX))),
+            // Q-2672: sets the `open` bit of the room's living NPCs whose row's `marks.stage` is this value.
+            ("opens", ValueType::int(i64::from(i32::MIN), i64::from(i32::MAX))),
             (
                 "respawn",
                 record(
@@ -152,5 +154,223 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
         ProfileValue::List(Vec::new()),
         "Event room sign-up schedule: event, weekdays (0 Sunday), start HH:MM, warn minutes (ROM-011).",
     ))?;
+    Ok(())
+}
+
+/// One event row's fields, as the checks below read them.
+fn events(profile: &crate::Profile) -> Vec<&std::collections::BTreeMap<String, ProfileValue>> {
+    profile
+        .list(EVENTS)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|event| match event {
+            ProfileValue::Record(fields) => Some(fields),
+            _ => None,
+        })
+        .collect()
+}
+
+fn int(value: Option<&ProfileValue>) -> Option<i64> {
+    match value {
+        Some(ProfileValue::Int(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+fn ints(value: Option<&ProfileValue>) -> Vec<i64> {
+    match value {
+        Some(ProfileValue::List(values)) => values.iter().filter_map(|value| int(Some(value))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// ROM-042, ROM-004: what `cs-pack build` refuses in `[[room_event]]` beyond its schema (the schema already refuses an
+/// announcement `notices` does not know): brackets that overlap (or run backwards), `teams` without exactly two
+/// nations, `team_min` above `team_max`, `boss` in `decide` with an empty `boss` list, and an event's zone that a
+/// `[[war]]` names.
+pub(crate) fn validate(profile: &crate::Profile, problems: &mut Vec<crate::Problem>) {
+    use super::front::Check;
+    let Some(crate::Origin::File(file)) = profile.origin(EVENTS) else {
+        return;
+    };
+    let war_zones: std::collections::BTreeMap<i64, i64> = profile
+        .list("war.definitions")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|war| match war {
+            ProfileValue::Record(fields) => Some(fields),
+            _ => None,
+        })
+        .flat_map(|war| {
+            let id = int(war.get("id")).unwrap_or_default();
+            ints(war.get("zones")).into_iter().map(move |zone| (zone, id))
+        })
+        .collect();
+    for (i, event) in events(profile).into_iter().enumerate() {
+        let at = Check::root(file).at("room_event").at(i);
+        let brackets: Vec<(i64, i64)> = match event.get("brackets") {
+            Some(ProfileValue::List(rows)) => rows
+                .iter()
+                .filter_map(|row| match ints(Some(row)).as_slice() {
+                    [low, high] => Some((*low, *high)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (j, &(low, high)) in brackets.iter().enumerate() {
+            if low > high {
+                problems.push(
+                    *at.at("brackets")
+                        .at(j)
+                        .error("the minimum level is above the maximum"),
+                );
+            } else if brackets
+                .iter()
+                .take(j)
+                .any(|&(other_low, other_high)| low <= other_high && other_low <= high)
+            {
+                problems.push(*at.at("brackets").at(j).error("brackets overlap"));
+            }
+        }
+        let teams = matches!(event.get("style"), Some(ProfileValue::Str(style)) if style == "teams");
+        if teams && ints(event.get("nations")).len() != 2 {
+            problems.push(
+                *at.at("nations")
+                    .error("a `teams` event needs exactly two nations"),
+            );
+        }
+        let (team_min, team_max) = (
+            int(event.get("team_min")).unwrap_or(1),
+            int(event.get("team_max")).unwrap_or(8),
+        );
+        if team_min > team_max {
+            problems.push(
+                *at.at("team_min")
+                    .error(format!("team_min {team_min} is above team_max {team_max}")),
+            );
+        }
+        let decides_boss = matches!(event.get("decide"), Some(ProfileValue::List(kinds))
+            if kinds.iter().any(|kind| matches!(kind, ProfileValue::Str(kind) if kind == "boss")));
+        if decides_boss && ints(event.get("boss")).is_empty() {
+            problems.push(
+                *at.at("boss")
+                    .error("`boss` in `decide` needs at least one boss template"),
+            );
+        }
+        if let Some(zone) = int(event.get("zone"))
+            && let Some(war) = war_zones.get(&zone)
+        {
+            problems.push(*at.at("zone").error(format!("zone {zone} is named by war {war}")));
+        }
+        // ROM-024, Q-2696: a stage needs one of `after`, `cleared` and `team_kills`.
+        if let Some(ProfileValue::List(stages)) = event.get("stages") {
+            for (j, stage) in stages.iter().enumerate() {
+                if let ProfileValue::Record(stage) = stage
+                    && !["after", "cleared", "team_kills"]
+                        .iter()
+                        .any(|trigger| stage.contains_key(*trigger))
+                {
+                    problems.push(
+                        *at.at("stages")
+                            .at(j)
+                            .error("a stage needs one of `after`, `cleared` and `team_kills`"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// ROM-042: the zones and NPC templates `[[room_event]]` names exist, as `zone` and `template` answer for the tables
+/// the caller can see (a package built on a dependency answers true for a table it can't): the event's `zone`, its
+/// `boss` and `npc_score` templates, and the templates of its stages' `cleared`. Nothing to check when the events are
+/// not the package's own.
+///
+/// # Errors
+/// Returns the first unknown reference, as `room_event.<i>.<field>: ...` under the events' file.
+pub fn validate_references(
+    profile: &crate::Profile,
+    mut zone: impl FnMut(u32) -> bool,
+    mut template: impl FnMut(u32) -> bool,
+) -> Result<(), String> {
+    let Some(crate::Origin::File(file)) = profile.origin(EVENTS) else {
+        return Ok(());
+    };
+    let exists = |id: i64, known: &mut dyn FnMut(u32) -> bool| u32::try_from(id).is_ok_and(known);
+    for (i, event) in events(profile).into_iter().enumerate() {
+        let at = format!("{file}: room_event.{i}");
+        if let Some(id) = int(event.get("zone"))
+            && !exists(id, &mut zone)
+        {
+            return Err(format!("{at}.zone: unknown zone {id}"));
+        }
+        let mut named: Vec<(String, i64)> = ints(event.get("boss"))
+            .into_iter()
+            .enumerate()
+            .map(|(j, id)| (format!("boss.{j}"), id))
+            .collect();
+        if let Some(ProfileValue::List(rows)) = event.get("npc_score") {
+            for (j, row) in rows.iter().enumerate() {
+                if let ProfileValue::Record(row) = row
+                    && let Some(id) = int(row.get("template"))
+                {
+                    named.push((format!("npc_score.{j}.template"), id));
+                }
+            }
+        }
+        if let Some(ProfileValue::List(stages)) = event.get("stages") {
+            for (j, stage) in stages.iter().enumerate() {
+                if let ProfileValue::Record(stage) = stage {
+                    for (k, id) in ints(stage.get("cleared")).into_iter().enumerate() {
+                        named.push((format!("stages.{j}.cleared.{k}"), id));
+                    }
+                }
+            }
+        }
+        if let Some((field, id)) = named.into_iter().find(|(_, id)| !exists(*id, &mut template)) {
+            return Err(format!("{at}.{field}: unknown NPC template {id}"));
+        }
+    }
+    Ok(())
+}
+
+/// ROM-042 (Q-2696): every template of a stage's `cleared` has a spawn row in the event's zone, as `spawns` answers for
+/// a zone whose server file the caller can see (`None`: not visible here, left to the release).
+///
+/// # Errors
+/// Returns the first `cleared` template no spawn row of the event's zone has.
+pub fn validate_cleared_spawns(
+    profile: &crate::Profile,
+    mut spawns: impl FnMut(u32) -> Option<std::collections::BTreeSet<u32>>,
+) -> Result<(), String> {
+    let Some(crate::Origin::File(file)) = profile.origin(EVENTS) else {
+        return Ok(());
+    };
+    for (i, event) in events(profile).into_iter().enumerate() {
+        let Some(zone) = int(event.get("zone")).and_then(|zone| u32::try_from(zone).ok()) else {
+            continue;
+        };
+        let Some(ProfileValue::List(stages)) = event.get("stages") else {
+            continue;
+        };
+        let mut templates = None;
+        for (j, stage) in stages.iter().enumerate() {
+            let ProfileValue::Record(stage) = stage else {
+                continue;
+            };
+            for (k, template) in ints(stage.get("cleared")).into_iter().enumerate() {
+                let known = templates.get_or_insert_with(|| spawns(zone));
+                if known
+                    .as_ref()
+                    .is_some_and(|known| !u32::try_from(template).is_ok_and(|id| known.contains(&id)))
+                {
+                    return Err(format!(
+                        "{file}: room_event.{i}.stages.{j}.cleared.{k}: no spawn row of zone {zone} has NPC template {template}"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }

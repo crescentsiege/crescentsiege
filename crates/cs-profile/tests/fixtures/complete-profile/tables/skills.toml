@@ -5,3 +5,4 @@ classes = [1]
 tree = 3
 page = 1
 flags = ["melee_strike"]
+projectile_aim = "middle"

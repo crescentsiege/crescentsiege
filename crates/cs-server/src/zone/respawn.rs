@@ -479,7 +479,18 @@ impl Zone {
             tracing::debug!(entity = id, "ignored RespawnRequest without a dead resident");
             return;
         };
-        let Some((destination, host, sent_home)) = self.war_respawn_destination(player) else {
+        // ROM-022: in an event room the dead respawn at their team's arrival, not before `respawn_seconds`; an
+        // earlier request is kept and carried out then, without a reply (Q-2677).
+        let destination = match self.room_respawn(player) {
+            super::event_rooms::RoomRespawn::TooEarly => {
+                tracing::debug!(entity = id, "kept a RespawnRequest until the room's respawn time");
+                self.room_respawn_requests.insert(id);
+                return;
+            }
+            super::event_rooms::RoomRespawn::At(destination, host) => Some((destination, host, true)),
+            super::event_rooms::RoomRespawn::NotSeated => self.war_respawn_destination(player),
+        };
+        let Some((destination, host, sent_home)) = destination else {
             tracing::debug!(entity = id, "ignored RespawnRequest without a destination");
             return;
         };

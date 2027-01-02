@@ -226,6 +226,10 @@ pub(super) struct Placement {
     /// Q-2645 (REF-020A): a monster's or npc's recorded path, timed points `[t, x, z]` in the capture's time and the
     /// placement's coordinates ([`super::walk`]). Such a placement is held: it has no AI of its own.
     pub walk: Option<Vec<Vec<f64>>>,
+    /// Q-2681 (REF-020A): instead of a `walk`, the recording's own movement messages `[t, x, z, speed]` in the
+    /// capture's time and the placement's coordinates, each sent as it was ([`super::walk::move_rows`]). Such a
+    /// placement is held as a walking one is.
+    pub moves: Option<Vec<Vec<f64>>>,
 }
 
 impl Placement {
@@ -236,6 +240,21 @@ impl Placement {
             .as_deref()
             .map(|raw| super::walk::points(&self.id, raw))
             .transpose()?)
+    }
+
+    /// Q-2681 (REF-020A): the placement's `moves` rows; `None` without them. Checked by [`Self::validate`].
+    pub fn move_rows(&self) -> Result<Option<Vec<super::walk::MoveRow>>> {
+        Ok(self
+            .moves
+            .as_deref()
+            .map(|raw| super::walk::move_rows(&self.id, raw))
+            .transpose()?)
+    }
+
+    /// Q-2645, Q-2681 (REF-020A): whether the placement follows a recorded path, a `walk` or `moves`, and so has no AI
+    /// of its own.
+    pub fn follows_path(&self) -> bool {
+        self.walk.is_some() || self.moves.is_some()
     }
 
     /// REF-020A (Q-2349): whether the placement starts selected.
@@ -422,6 +441,7 @@ impl Placement {
             ("peaceful", self.peaceful),
             ("selected", self.selected.is_some()),
             ("walk", self.walk.is_some()),
+            ("moves", self.moves.is_some()),
         ]
         .into_iter()
         .find_map(|(key, given)| given.then_some(key))
@@ -504,6 +524,28 @@ impl Placement {
                 return Err(format!("placement {:?}: hold beside walk is an error (Q-2645)", self.id).into());
             }
             self.walk_points()?;
+        }
+        // Q-2681: `moves` is as `walk`, and never beside it.
+        if self.moves.is_some() {
+            if !matches!(self.kind, PlacementKind::Monster | PlacementKind::Npc) {
+                return Err(format!(
+                    "{} placement {:?}: moves is taken only by a monster or npc placement (Q-2681)",
+                    self.kind.name(),
+                    self.id
+                )
+                .into());
+            }
+            if self.walk.is_some() {
+                return Err(
+                    format!("placement {:?}: walk beside moves is an error (Q-2681)", self.id).into(),
+                );
+            }
+            if self.hold {
+                return Err(
+                    format!("placement {:?}: hold beside moves is an error (Q-2681)", self.id).into(),
+                );
+            }
+            self.move_rows()?;
         }
         // TST-050: `peaceful` is a monster's.
         if self.peaceful && self.kind != PlacementKind::Monster {
@@ -2100,6 +2142,71 @@ entity = "guard"
         );
     }
 
+    /// Q-2681 (REF-020A): a monster or npc placement takes `moves` of `[t, x, z, speed]` rows instead of a walk; moves
+    /// beside a walk or `hold`, on a player, or with a row of the wrong arity, a time that falls or a negative speed
+    /// is refused with a message naming the placement and the rule.
+    #[test]
+    fn ref_020a_q2681_moves_is_a_monster_or_npc_key_never_beside_walk() {
+        let mover = |kind: &str, fields: &str| {
+            format!(
+                "[[placements]]\nid = \"902d\"\nkind = \"{kind}\"\ntemplate = 2\nground = [5, 6]\n{fields}"
+            )
+        };
+        for kind in ["monster", "npc"] {
+            let start = parse(&mover(kind, "moves = [[0, 5, 6, 0], [0.4, 6, 6, 2.5]]\n")).unwrap();
+            let [placement] = start.placements.as_slice() else {
+                panic!("one placement");
+            };
+            let rows = placement.move_rows().unwrap().unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.t, row.at, row.speed))
+                    .collect::<Vec<_>>(),
+                [(0.0, [5.0, 6.0], 0.0), (0.4, [6.0, 6.0], 2.5)],
+                "{kind}"
+            );
+            assert!(placement.walk_points().unwrap().is_none());
+            assert!(placement.follows_path());
+        }
+        // Without moves, a placement has none and follows no path.
+        let start = parse(&mover("monster", "")).unwrap();
+        assert!(start.placements[0].move_rows().unwrap().is_none());
+        assert!(!start.placements[0].follows_path());
+        for (fields, message) in [
+            (
+                "walk = [[1, 6, 6]]\nmoves = [[0, 5, 6, 0]]\n",
+                "placement \"902d\": walk beside moves is an error (Q-2681)",
+            ),
+            (
+                "hold = true\nmoves = [[0, 5, 6, 0]]\n",
+                "placement \"902d\": hold beside moves is an error (Q-2681)",
+            ),
+            (
+                "moves = [[0, 5, 6]]\n",
+                "placement \"902d\": moves row 1 has 3 numbers; each row is [t, x, z, speed] (Q-2681)",
+            ),
+            (
+                "moves = [[1, 5, 6, 0], [0.5, 6, 6, 1]]\n",
+                "placement \"902d\": moves row 2's t 0.5 is not above row 1's t 1 (Q-2681)",
+            ),
+            (
+                "moves = [[0, 5, 6, -1.5]]\n",
+                "placement \"902d\": moves row 1's speed -1.5 is below 0 (Q-2681)",
+            ),
+            (
+                "moves = []\n",
+                "placement \"902d\": moves needs at least one [t, x, z, speed] row (Q-2681)",
+            ),
+        ] {
+            assert_eq!(refusal(&mover("npc", fields)), message, "{fields}");
+        }
+        let player = "[[placements]]\nid = \"902d\"\nkind = \"player\"\nahead = 1\nmoves = [[0, 6, 6, 0]]\n";
+        assert_eq!(
+            refusal(player),
+            "player placement \"902d\": moves is taken only by a monster or npc placement (Q-2681)"
+        );
+    }
+
     /// REF-020A (Q-2349): `selected` is taken by a monster, an npc or a player; outside a played start a `target`
     /// placement keeps the default false, so existing captures do not change.
     #[test]
@@ -2815,6 +2922,7 @@ entity = "guard"
                 ("loot", "loot = \"none\""),
                 ("peaceful", "peaceful = true"),
                 ("walk", "walk = [[1, 5, 6]]"),
+                ("moves", "moves = [[0, 5, 6, 0]]"),
             ]
             .map(|(key, line)| {
                 (

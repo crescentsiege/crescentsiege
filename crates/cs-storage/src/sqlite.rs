@@ -1605,6 +1605,10 @@ impl Storage for SqliteStorage {
         self.delete_room_returns(world)
     }
 
+    fn commit_room_reward(&self, commit: &crate::RoomRewardCommit) -> Result<bool, StorageError> {
+        self.write_room_reward(commit)
+    }
+
     fn commit_event(&self, event: &crate::EventCommit) -> Result<(), StorageError> {
         self.write_event(event)
     }

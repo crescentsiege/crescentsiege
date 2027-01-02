@@ -9,7 +9,7 @@ use super::EffectCamera;
 use super::hit::{EffectEntity, EffectWorld};
 use super::instance::Placement;
 use super::math::unit_or_zero;
-use super::request::{Destination, EffectRequest, EntityJoint, RequestTuning, StartError};
+use super::request::{Destination, EffectRequest, EntityJoint, ProjectileAim, RequestTuning, StartError};
 
 /// The motion and any parameters supplied by a gameplay request.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,6 +132,7 @@ impl MotionState {
         world: &dyn EffectWorld,
         camera: &EffectCamera,
         settings: MotionSettings,
+        projectile_aim: ProjectileAim,
     ) -> Result<(Self, StartPlacement), StartError> {
         let source = request.source.and_then(|joint| world.entity(joint.entity));
         let target = request.destination.entity().and_then(|id| world.entity(id));
@@ -143,6 +144,7 @@ impl MotionState {
                 joint,
                 request.motion,
                 false,
+                projectile_aim,
             ),
             Destination::HighestJoint(entity) => return Err(StartError::MissingTarget(entity)),
         };
@@ -217,7 +219,8 @@ impl MotionState {
         let forward = current.forward();
         let target = if let Destination::Entity(joint) = request.destination {
             world.entity(joint.entity).inspect(|&entity| {
-                self.last_destination = destination_point(world, entity, joint, request.motion, true);
+                self.last_destination =
+                    destination_point(world, entity, joint, request.motion, true, tuning.aim);
             })
         } else {
             None
@@ -290,15 +293,20 @@ fn source_point(world: &dyn EffectWorld, entity: EffectEntity, joint: EntityJoin
     }
 }
 
+/// Where an instance at `entity` aims. With `projectile_aim` `middle` (Q-2698) a projectile flies to the middle of a
+/// character's box as the hit test places it (FXR-094); otherwise to `joint`.
 fn destination_point(
     world: &dyn EffectWorld,
     entity: EffectEntity,
     joint: EntityJoint,
     motion: Motion,
     refreshing: bool,
+    projectile_aim: ProjectileAim,
 ) -> Vec3 {
     let point = if entity.is_object() {
         entity.bounds_centre()
+    } else if projectile_aim == ProjectileAim::Middle && motion.is_projectile() {
+        entity.box_centre()
     } else if joint.joint == -1 {
         entity.bottom_centre()
     } else {

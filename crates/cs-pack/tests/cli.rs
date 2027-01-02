@@ -2233,6 +2233,96 @@ fn t_bls_030_build_checks_visible_dependency_wars_and_defers_missing_definitions
     );
 }
 
+/// A valid `[[room_event]]` in zone 11 (war 7 holds zone 10), with a boss and a scored NPC of template 3.
+const ROOM_EVENT: &str = "[[room_event]]\nid = 9\nname = 'event.play'\nzone = 11\nstyle = 'teams'\nnations = [1, 2]\n\
+    brackets = [[1, 10], [11, 20]]\ndecide = ['boss', 'score']\nteam_min = 2\nteam_max = 4\nboss = [3]\n\
+    npc_score = [{ template = 3, score = 1 }]\nnotices = { won = 'room.won' }\n";
+
+#[test] // ROM-042, ROM-004, Q-2696: build refuses event rooms with unknown references, bad teams or stages, or a war's zone.
+fn rom_042_build_refuses_bad_room_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let root = dir.path().join("store");
+    descriptor(&input, "base", "");
+    put(
+        &input,
+        "profile/profile.toml",
+        format!("{WAR_PROFILE}[parts]\nvalues = ['war', 'room_events']\n"),
+    );
+    put(
+        &input,
+        "profile/war.toml",
+        "[[war]]\nid = 7\nname = 'war.example'\nzones = [10]\n",
+    );
+    put(&input, "tables/npc_templates.toml", "[[row]]\nid = 3\n");
+    put(&input, "tables/npc_combat.csv", "id\n3\n");
+    put(
+        &input,
+        "zones/test.cszone",
+        include_bytes!("../../cs-formats/fuzz/corpus/zone_parse/required_only.cszone"),
+    );
+    put(
+        &input,
+        "tables/zones.csv",
+        "id,name,label,zone,environment\n10,zone.first,zone.first_label,zones/test.cszone,zones/test.csenv\n11,zone.second,zone.second_label,zones/test.cszone,zones/test.csenv\n",
+    );
+    let file = "profile/room_events.toml";
+    put(&input, file, ROOM_EVENT);
+    success(&mut build(&input, &root));
+
+    for (from, to, message) in [
+        ("zone = 11", "zone = 12", "room_event.0.zone: unknown zone 12"),
+        (
+            "boss = [3]",
+            "boss = [4]",
+            "room_event.0.boss.0: unknown NPC template 4",
+        ),
+        (
+            "template = 3",
+            "template = 5",
+            "room_event.0.npc_score.0.template: unknown NPC template 5",
+        ),
+        (
+            "won = 'room.won'",
+            "victory = 'room.won'",
+            "unknown field `victory`",
+        ),
+        (
+            "[11, 20]",
+            "[10, 20]",
+            "room_event.0.brackets.1`: brackets overlap",
+        ),
+        (
+            "nations = [1, 2]",
+            "nations = [1]",
+            "room_event.0.nations`: a `teams` event needs exactly two nations",
+        ),
+        (
+            "team_min = 2",
+            "team_min = 5",
+            "room_event.0.team_min`: team_min 5 is above team_max 4",
+        ),
+        (
+            "boss = [3]",
+            "boss = []",
+            "room_event.0.boss`: `boss` in `decide` needs at least one boss template",
+        ),
+        (
+            "zone = 11",
+            "zone = 10",
+            "room_event.0.zone`: zone 10 is named by war 7",
+        ),
+        (
+            "notices =",
+            "stages = [{ spawn = 5 }]\nnotices =",
+            "room_event.0.stages.0`: a stage needs one of `after`, `cleared` and `team_kills`",
+        ),
+    ] {
+        put(&input, file, ROOM_EVENT.replace(from, to));
+        failed(&mut build(&input, &root), &[file, message]);
+    }
+}
+
 #[test] // NQS-020: build validates event bytes, role and zone asset references.
 fn nqs_020_build_validates_event_sets() {
     let dir = tempfile::tempdir().unwrap();

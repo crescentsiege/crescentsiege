@@ -109,16 +109,27 @@ pub(crate) async fn follow(
         .map_err(|error| error.to_string())
 }
 
-/// `room end <zone> <room> [nation]`: everyone back to their return places and the room closed. The winner (`nation`)
-/// waits for the events' result (part 2).
+/// `room end <zone> <room> [nation]`: with a nation, a playing room is decided for it now, with the result's notices,
+/// rewards and move out after `result_seconds` (ROM-030 to ROM-032, Q-2684); without one, or in a room that plays no
+/// event, everyone goes back to their return places at once and the room closes, without result, reward or cost. A
+/// decided room still paying its rewards is refused until they are paid.
 pub(crate) async fn end(ctx: &WorldContext<'_>, key: ZoneKey, nation: Option<u8>) -> Result<String, String> {
-    let moved = super::moves::end(&ctx.data.simulation, ctx.world.config.id, key)
+    let world = ctx.world.config.id;
+    if let Some(nation) = nation
+        && super::results::decide_for(&ctx.data.simulation, world, key, nation)?
+    {
+        return Ok(format!("decided room {key} for nation {nation}"));
+    }
+    // ROM-031: a room whose result is still paying its rewards is not ended under them; once paid it may be.
+    if super::results::is_paying(&ctx.data.simulation, world, key) {
+        return Err(format!(
+            "room {key} is paying its rewards; end it again once they are paid"
+        ));
+    }
+    let moved = super::moves::end(&ctx.data.simulation, world, key)
         .await
         .map_err(|error| error.to_string())?;
-    let winner = nation.map_or_else(String::new, |nation| {
-        format!(" (winner {nation} recorded by events only)")
-    });
-    Ok(format!("ended room {key}: {moved} moved out{winner}"))
+    Ok(format!("ended room {key}: {moved} moved out"))
 }
 
 /// `room start <event> [seconds]`: opens the event's sign-up, of that length when given (ROM-011).

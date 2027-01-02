@@ -11,11 +11,143 @@ use super::{
     rules::{CharacterRuleInput, M6Call},
 };
 
+/// A resident's level, experience, free skill points and hp percent before an experience change.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Before {
+    pub(super) level: u16,
+    pub(super) experience: u64,
+    pub(super) skill_points: u16,
+    pub(super) hp_pct: u8,
+}
+
+impl Before {
+    pub(super) fn of(stats: &crate::world::Stats, player: &Resident) -> Self {
+        Self {
+            level: player.character.state.level,
+            experience: player.character.state.experience,
+            skill_points: stats.free_skill_points(&player.character.state),
+            hp_pct: player.spawn.hp_pct,
+        }
+    }
+}
+
+/// How a detached copy of a character is derived at each level it reaches ([`plan_levels`]): as a resident, with its
+/// entity, form, state bits and statuses, or as a stored character is (no form, no statuses).
+#[derive(Clone, Copy)]
+pub(super) enum Derivation<'a> {
+    Live {
+        id: EntityId,
+        form: Option<u32>,
+        bits: u32,
+        effects: &'a super::skills::statuses::StatusEffects,
+        alive: bool,
+    },
+    Stored,
+}
+
+/// ROM-031: the levels a detached copy of a character reaches with its experience as set, each with its derivation,
+/// refill and `level_rewards` (WLD-094), as [`Zone::apply_experience`] and [`Resident::award_level_rewards`] do them
+/// in memory: the same rule, in the same order, with the same generator, and none when `grants_level_rewards` says
+/// so. What a transaction stores, so that nothing is rolled again after its commit.
+pub(super) async fn plan_levels(
+    stats: &crate::world::Stats,
+    rules: &Rules,
+    rng: &Rng,
+    derivation: Derivation<'_>,
+    planned: &mut cs_storage::Character,
+) -> Vec<LevelGain> {
+    let previous_level = planned.state.level;
+    let skip_rewards = !stats.grants_level_rewards(&planned.state);
+    let (form, bits) = match derivation {
+        Derivation::Live { form, bits, .. } => (form, bits),
+        Derivation::Stored => (None, 0),
+    };
+    let mut gains = Vec::new();
+    for _ in stats.level_steps(previous_level) {
+        if !stats.advance_level(&mut planned.state) {
+            break;
+        }
+        let level = planned.state.level;
+        let view = match derivation {
+            Derivation::Live { id, effects, .. } => {
+                stats.live_view(planned, id, form, bits, rules, effects).ok()
+            }
+            Derivation::Stored => stats.view(planned, 0).await.ok(),
+        };
+        let Some(mut view) = view else {
+            gains.push(LevelGain {
+                level,
+                stat_points: false,
+            });
+            continue;
+        };
+        planned.state.hp = view.stats.hp;
+        planned.state.mp = view.stats.mp;
+        if skip_rewards {
+            gains.push(LevelGain {
+                level,
+                stat_points: false,
+            });
+            continue;
+        }
+        let alive = match derivation {
+            Derivation::Live { alive, .. } => alive,
+            Derivation::Stored => planned.state.hp != 0,
+        };
+        if stats.refill_on_level && alive {
+            planned.state.hp = view.rule_stats.hp_max;
+            planned.state.mp = view.rule_stats.mp_max;
+        }
+        let input = CharacterRuleInput::live(
+            planned,
+            &view.rule_stats.base,
+            form,
+            bits,
+            view.rule_stats.equipment.clone(),
+            view.rule_stats.inventory_profile.as_deref(),
+        )
+        .for_player_rule(&view.rule_stats);
+        let call = M6Call::LevelRewards {
+            character: &input,
+            new_level: level,
+        };
+        let stat_points = match rules.call(call, rng) {
+            Ok(Some(rewards)) => {
+                stats.add_level_rewards(planned, &mut view.rule_stats, &mut view.stats, &rewards);
+                awards_stat_points(&rewards)
+            }
+            Ok(None) => false,
+            Err(error) => {
+                warn!(%error, "level_rewards failed");
+                false
+            }
+        };
+        gains.push(LevelGain { level, stat_points });
+    }
+    stats.cap_experience(&mut planned.state, previous_level);
+    gains
+}
+
 pub(super) struct ExperienceAward {
     amount: u64,
     bonus: u16,
     skip_rewards: bool,
     royal_bonus: bool,
+}
+
+/// WLD-111: `amount` as `experience_gain` gives it for `player`.
+pub(super) fn experience_gain(rules: &Rules, player: &Resident, amount: u64) -> u64 {
+    rules.experience_gain(amount, || {
+        CharacterRuleInput::live(
+            &player.character,
+            &player.rule_stats.base,
+            player.spawn.form,
+            player.spawn.state,
+            player.rule_stats.equipment.clone(),
+            player.rule_stats.inventory_profile.as_deref(),
+        )
+        .for_player_rule(&player.rule_stats)
+    })
 }
 
 impl Zone {
@@ -60,17 +192,7 @@ impl Zone {
         let previous_experience = player.character.state.experience;
         let previous_skill_points = stats.free_skill_points(&player.character.state);
         let previous_hp_pct = player.spawn.hp_pct;
-        let amount = self.rules.experience_gain(amount, || {
-            CharacterRuleInput::live(
-                &player.character,
-                &player.rule_stats.base,
-                player.spawn.form,
-                player.spawn.state,
-                player.rule_stats.equipment.clone(),
-                player.rule_stats.inventory_profile.as_deref(),
-            )
-            .for_player_rule(&player.rule_stats)
-        });
+        let amount = experience_gain(&self.rules, player, amount);
         let amount = if royal_bonus {
             self.simulation
                 .wars
@@ -99,6 +221,38 @@ impl Zone {
             gains.push(LevelGain { level, stat_points });
         }
         stats.cap_experience(&mut player.character.state, previous_level);
+        self.after_experience(
+            id,
+            Before {
+                level: previous_level,
+                experience: previous_experience,
+                skill_points: previous_skill_points,
+                hp_pct: previous_hp_pct,
+            },
+            bonus,
+            gains,
+        );
+    }
+
+    /// What follows an experience change applied to `id`'s character in memory (its levels with their derivation and
+    /// rewards done): the snapshot, the level, the skill points, the vitals and the party, event and quest hooks.
+    pub(super) fn after_experience(
+        &mut self,
+        id: EntityId,
+        before: Before,
+        bonus: u16,
+        gains: Vec<LevelGain>,
+    ) {
+        let Before {
+            level: previous_level,
+            experience: previous_experience,
+            skill_points: previous_skill_points,
+            hp_pct: previous_hp_pct,
+        } = before;
+        let Some(player) = self.residents.get_mut(&id) else {
+            return;
+        };
+        let stats = &self.simulation.stats;
         player.publish_snapshot();
 
         let level_changed = player.character.state.level != previous_level;

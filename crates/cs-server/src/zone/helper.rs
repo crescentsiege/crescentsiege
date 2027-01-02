@@ -189,6 +189,10 @@ impl Zone {
             return Err(TownCode::NotAllowed);
         }
         let player = self.resident_in_zone(session.char_id).ok_or(TownCode::Busy)?;
+        // ROM-023: the town command is refused in a playing room.
+        if self.playing_seat(session.char_id) {
+            return Err(TownCode::NotAllowed);
+        }
         if session.live().next_town_return.is_some_and(|next| now < next) {
             return Err(TownCode::Cooldown);
         }

@@ -50,6 +50,7 @@ column = [
     { name = "projectile_effect", type = "ref", table = "effects", nullable = true },
     { name = "projectile_joint", type = "i16", default = -1 },
     { name = "projectile_motion", type = "enum", values = ["point", "homing", "arc"], default = "point" },
+    { name = "projectile_aim", type = "enum", values = ["default", "middle", "joint"], default = "default" },
     { name = "projectile_speed", type = "f32", min = 0, max = 1000, default = 0 },
     { name = "target_effect", type = "ref", table = "effects", nullable = true },
     { name = "target_joint", type = "i16", default = -1 },

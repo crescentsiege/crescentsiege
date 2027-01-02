@@ -446,9 +446,10 @@ mod tests {
                 "levels",
                 "2ed6e483f752689718037a340a062b214a2aab376759e316a270a08ef27e83f4",
             ),
+            // ENT-084 (Q-2672) adds `open_lean` and `lean_speed` to `looks`.
             (
                 "looks",
-                "d7e93a51701f81ec8af4cce58fcb52d8a8bc00d399c8dcda2e6e24f5d12b1a5e",
+                "f85b1b6394e8ad48689a76884db6d303277d29446b092687d29277c201c64ebc",
             ),
             (
                 "name_filter",
@@ -491,7 +492,7 @@ mod tests {
             // M9 (SKS-001, issue #9) extends `skills` beyond the HUD's id and icon; this is the extended schema's hash.
             (
                 "skills",
-                "937224d94e94a84e13c331067a17c0737431da8483df8e5e6ec4b4f39b6e0d65",
+                "4e87bb799c05ee203707b8f42674e372efbe3b95e4cdef35203e3a2b94b82378",
             ),
             (
                 "sound",

@@ -758,12 +758,20 @@ fn attack_source(view: &str) -> cs_profile::MemorySource {
 fn t_inp_06_facing_changes_stop_and_resume_silently_after_a_smooth_turn() {
     let script = WorldScript::new(OWN)
         .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 0.3, 2, 0))
+        // The target steps to the side within the frame: a fast move there, then the stop (a stop alone keeps the
+        // last pace, ENT-031, Q-2683).
         .on_send(
             ClientMessage::Emote { action: 1 },
-            [(
-                0,
-                entity_move(OTHER, 12, [0.3, 0.0, 0.0], 0.0, MoveMode::Stop, Some(0.0)),
-            )],
+            [
+                (
+                    0,
+                    entity_move(OTHER, 11, [0.3, 0.0, 0.0], 0.0, MoveMode::Run, Some(100.0)),
+                ),
+                (
+                    0,
+                    entity_move(OTHER, 12, [0.3, 0.0, 0.0], 0.0, MoveMode::Stop, Some(0.0)),
+                ),
+            ],
         );
     let (mut front, mut clock, log) = movement_session_from(script, &attack_source("orbit"), npc_templates);
     let mut picks = PickFixture::default();

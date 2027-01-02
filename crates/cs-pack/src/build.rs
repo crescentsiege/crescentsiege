@@ -1266,6 +1266,18 @@ fn check_local_refs(
             .into());
         }
     }
+    // ROM-042: the zones and NPC templates the package's own event rooms name, checked against the package's tables;
+    // a package without the table leaves it to the release.
+    {
+        use cs_formats::table::KeyRef;
+        use cs_profile::engine::{npcs::NPC_TEMPLATES, room_events, zone::ZONES};
+        let known = |table: &str, id: u32| {
+            local_tables
+                .get(table)
+                .is_none_or(|rows| rows.find(KeyRef::U32(id)).is_some())
+        };
+        room_events::validate_references(profile, |id| known(ZONES, id), |id| known(NPC_TEMPLATES, id))?;
+    }
     // Check visible war definitions from the package or its --profile dependency.
     let check_war_refs =
         !external_assets || matches!(profile.origin("war.definitions"), Some(Origin::File(_)));

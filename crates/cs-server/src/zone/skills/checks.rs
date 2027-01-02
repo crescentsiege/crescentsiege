@@ -637,6 +637,10 @@ impl Zone {
         target: EntityId,
         departed: Option<&Value>,
     ) -> bool {
+        if self.room_decided && caster != target {
+            // ROM-032: striking stops at an event room's result.
+            return false;
+        }
         if self
             .simulation
             .wars

@@ -59,6 +59,7 @@ objective = 9
 war = 2
 id_index = 152
 talk_arg = 30
+surface = "bridge"
 
 [[spawn]]
 template = 2
@@ -98,3 +99,7 @@ nation = 0
 [weather]
 presets = [{ id = 1, weight = 1, intensity = [0, 100] }]
 interval = [1, 100]
+
+[[surface]]
+name = "bridge"
+triangles = [[0, 0, 0, 1, 0, 0, 0, 0, 1]]

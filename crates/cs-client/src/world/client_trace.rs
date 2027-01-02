@@ -23,9 +23,10 @@
 //! - `projectile`: each own projectile that met the ground or solid collision and reported no target (FXR-094 steps
 //!   4 and 5, Q-2666), with the point and its height above the terrain; and each that hit a character, with the point
 //!   measured from the centre of the character's box along its heading and across it (Q-2673);
-//! - `aim`: each frame of each flying own projectile, its segment this frame (the plain one and the one `npc_lead`
-//!   times as long that monsters and NPCs meet) and its cast target as the hit test places it this frame: position,
-//!   heading, scale and box (FXR-094 step 3, Q-2673).
+//! - `aim`: each frame of each flying own projectile, the point it aimed at when it started and the skill's
+//!   `projectile_aim` value that chose it (Q-2698), its segment this frame (the plain one and the one `npc_lead` times
+//!   as long that monsters and NPCs meet) and its cast target as the hit test places it this frame: position, heading,
+//!   scale and box (FXR-094 step 3, Q-2673).
 
 use std::{
     cell::{Cell, RefCell},
@@ -33,7 +34,10 @@ use std::{
     fmt,
 };
 
-use cs_world::{effects::hit::EffectEntity, movement::Vec3};
+use cs_world::{
+    effects::hit::{EffectEntity, ShotAim},
+    movement::Vec3,
+};
 
 /// The log target, at debug level.
 pub const CLIENT_TRACE: &str = "cs_client::replay_client_trace";
@@ -258,12 +262,14 @@ pub(crate) fn projectile_stop(cast: u32, projectile: u8, at: Vec3, terrain: Opti
 }
 
 /// Logs an own projectile's frame (FXR-094 step 3, Q-2673): the cast token and projectile index of its `cast` (when it
-/// has one), its segment from `start` to `end` and the longer one to `lead_end` that monsters and NPCs meet, and its
-/// cast `target`: the entity's ID and, when the hit test sees it this frame, its position, heading, scale and box
-/// (model-space corners times the scale, turned by the heading about the position) with the box's centre.
+/// has one), the point it aimed at when it started with the `projectile_aim` value that chose it (`aim`, Q-2698), its
+/// segment from `start` to `end` and the longer one to `lead_end` that monsters and NPCs meet, and its cast `target`:
+/// the entity's ID and, when the hit test sees it this frame, its position, heading, scale and box (model-space corners
+/// times the scale, turned by the heading about the position) with the box's centre.
 pub(crate) fn projectile_aim(
     cast: Option<(u32, u8)>,
     target: Option<(u32, Option<EffectEntity>)>,
+    aim: ShotAim,
     start: Vec3,
     end: Vec3,
     lead_end: Vec3,
@@ -294,7 +300,9 @@ pub(crate) fn projectile_aim(
     line(
         "aim",
         format_args!(
-            "{shot} segment {} -> {} ({:.2} m), npc_lead -> {} ({:.2} m); {target}",
+            "{shot} aimed at {} by projectile_aim {}, segment {} -> {} ({:.2} m), npc_lead -> {} ({:.2} m); {target}",
+            point(aim.point),
+            aim.aim.name(),
             point(start),
             point(end),
             start.distance(end),
@@ -474,12 +482,12 @@ mod tests {
         );
     }
 
-    /// FXR-094 step 3 (Q-2673): an own projectile's frame is logged with its plain and `npc_lead` segments and its cast
-    /// target's box as the hit test places it, and a hit with the point measured from the box's centre along the
-    /// target's heading and across it.
+    /// FXR-094 step 3 (Q-2673): an own projectile's frame is logged with the point it aimed at and the `projectile_aim`
+    /// value that chose it (Q-2698), its plain and `npc_lead` segments and its cast target's box as the hit test places
+    /// it, and a hit with the point measured from the box's centre along the target's heading and across it.
     #[test]
     fn fxr_094_q_2673_own_projectile_aims_and_hits_are_traced_against_the_target_box() {
-        use cs_world::effects::hit::EntityKind;
+        use cs_world::effects::{hit::EntityKind, request::ProjectileAim};
         // Facing +x (heading a quarter turn), drawn at scale 2: the box spans 1 m along the heading, centred 1 m up.
         let monster = EffectEntity {
             id: 7,
@@ -501,9 +509,13 @@ mod tests {
                 Vec3::new(2.5, 1.0, 5.0),
                 Vec3::new(3.0, 1.0, 5.0),
             );
-            projectile_aim(Some((3, 0)), Some((7, Some(monster))), start, end, lead);
-            projectile_aim(None, Some((8, None)), start, end, lead);
-            projectile_aim(Some((3, 1)), None, start, end, lead);
+            let aim = |point, aim| ShotAim { point, aim };
+            let middle = aim(monster.box_centre(), ProjectileAim::Middle);
+            projectile_aim(Some((3, 0)), Some((7, Some(monster))), middle, start, end, lead);
+            let joint = aim(Vec3::new(10.0, 1.8, 5.0), ProjectileAim::Joint);
+            projectile_aim(None, Some((8, None)), joint, start, end, lead);
+            let ground = aim(Vec3::new(6.0, 0.0, 5.0), ProjectileAim::Default);
+            projectile_aim(Some((3, 1)), None, ground, start, end, lead);
             // 0.3 m behind the box's centre along +x and 0.1 m across it.
             projectile_hit(3, 0, monster, Vec3::new(9.7, 1.0, 4.9));
         });
@@ -511,13 +523,16 @@ mod tests {
             lines,
             [
                 "3000 ms frame: number 11 dt 100.0 ms",
-                "3000 ms aim: cast token 3 projectile 0 segment (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), \
-                 npc_lead -> (3.00, 1.00, 5.00) (3.00 m); target 7 at (10.00, 0.00, 5.00) heading 1.5708 scale (2.00, \
-                 2.00, 2.00) box (-1.00, 0.00, -0.50) to (1.00, 2.00, 0.50) centre (10.00, 1.00, 5.00)",
-                "3000 ms aim: uncast projectile segment (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), npc_lead -> \
-                 (3.00, 1.00, 5.00) (3.00 m); target 8 not among the characters tested",
-                "3000 ms aim: cast token 3 projectile 1 segment (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), \
-                 npc_lead -> (3.00, 1.00, 5.00) (3.00 m); no target entity",
+                "3000 ms aim: cast token 3 projectile 0 aimed at (10.00, 1.00, 5.00) by projectile_aim middle, segment \
+                 (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), npc_lead -> (3.00, 1.00, 5.00) (3.00 m); target 7 \
+                 at (10.00, 0.00, 5.00) heading 1.5708 scale (2.00, 2.00, 2.00) box (-1.00, 0.00, -0.50) to (1.00, \
+                 2.00, 0.50) centre (10.00, 1.00, 5.00)",
+                "3000 ms aim: uncast projectile aimed at (10.00, 1.80, 5.00) by projectile_aim joint, segment (0.00, \
+                 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), npc_lead -> (3.00, 1.00, 5.00) (3.00 m); target 8 not \
+                 among the characters tested",
+                "3000 ms aim: cast token 3 projectile 1 aimed at (6.00, 0.00, 5.00) by projectile_aim default, segment \
+                 (0.00, 1.00, 5.00) -> (2.50, 1.00, 5.00) (2.50 m), npc_lead -> (3.00, 1.00, 5.00) (3.00 m); no target \
+                 entity",
                 "3000 ms projectile: cast token 3 projectile 0 hit entity 7 at (9.70, 1.00, 4.90), 0.30 m behind its box \
                  centre, 0.10 m across and 0.00 m above it; the box reaches 0.50 m behind the centre",
             ]

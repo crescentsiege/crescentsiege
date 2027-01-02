@@ -17,7 +17,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/compl
 const TABLES: [(&str, &str); 6] = [
     (
         SKILLS,
-        "id,name,classes,tree,page,flags\n2,skill.ember,1,3,1,melee_strike\n",
+        "id,name,classes,tree,page,flags,projectile_aim\n2,skill.ember,1,3,1,melee_strike,middle\n",
     ),
     (SKILL_EFFECTS, ""),
     (STATUSES, "id,key,states\n4,staggered,stunned\n"),
@@ -259,8 +259,9 @@ fn effective_skill_table_accepts_profile_columns() {
 }
 
 /// FXR-105: the skills table's engine columns for skill effects default to no effect, joint -1,
-/// `point` motion, speed 0 and no ground target or shake; `projectile_motion` takes its three
-/// names, `projectile_speed` 0 to 1,000 and `cast_joints` at most two joints.
+/// `point` motion, `default` aim, speed 0 and no ground target or shake; `projectile_motion` and
+/// `projectile_aim` (Q-2698) take their three names, `projectile_speed` 0 to 1,000 and `cast_joints`
+/// at most two joints.
 #[test]
 fn fxr_105_skill_effect_columns_default_and_bound() {
     let tables = EffectiveTables::engine_only(&engine_tables().unwrap());
@@ -293,6 +294,13 @@ fn fxr_105_skill_effect_columns_default_and_bound() {
             name: "point"
         })
     );
+    assert_eq!(
+        row.get("projectile_aim"),
+        Some(Value::Enum {
+            index: 0,
+            name: "default"
+        })
+    );
     assert_eq!(row.get("projectile_speed"), Some(Value::F32(0.0)));
     for column in ["target_ground", "shakes"] {
         assert_eq!(row.get(column), Some(Value::Bool(false)), "{column}");
@@ -304,8 +312,8 @@ fn fxr_105_skill_effect_columns_default_and_bound() {
         SKILLS,
         "tables/skills.toml",
         &row(
-            "cast_joints = [-1, 4]\nprojectile_motion = 'arc'\nprojectile_speed = 1000\n\
-              target_ground = true\nshakes = true",
+            "cast_joints = [-1, 4]\nprojectile_motion = 'arc'\nprojectile_aim = 'joint'\n\
+              projectile_speed = 1000\ntarget_ground = true\nshakes = true",
         ),
         &NoResolver,
     )
@@ -323,6 +331,13 @@ fn fxr_105_skill_effect_columns_default_and_bound() {
             name: "arc"
         })
     );
+    assert_eq!(
+        set.get("projectile_aim"),
+        Some(Value::Enum {
+            index: 2,
+            name: "joint"
+        })
+    );
     assert_eq!(set.get("projectile_speed"), Some(Value::F32(1000.0)));
     assert_eq!(set.get("target_ground"), Some(Value::Bool(true)));
     assert_eq!(set.get("shakes"), Some(Value::Bool(true)));
@@ -330,6 +345,8 @@ fn fxr_105_skill_effect_columns_default_and_bound() {
     for (extra, column) in [
         ("cast_joints = [-1, 4, 5]", "cast_joints"),
         ("projectile_motion = 'spiral'", "projectile_motion"),
+        ("projectile_aim = 'centre'", "projectile_aim"),
+        ("projectile_aim = 1", "projectile_aim"),
         ("projectile_speed = 1000.5", "projectile_speed"),
         ("projectile_speed = -1", "projectile_speed"),
     ] {

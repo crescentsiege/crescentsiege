@@ -8,7 +8,7 @@ use std::sync::{
 use cs_formats::effect::Effect;
 use glam::Vec3;
 
-use super::hit::{EffectWorld, Probe, ProjectileSettings};
+use super::hit::{EffectWorld, Probe, ProjectileSettings, ShotAim};
 use super::instance::{CreateError, EffectRuntime, Instance, InstanceLife, Placement};
 use super::math::forward_axis;
 use super::motion::{Motion, MotionContext, MotionSettings, MotionState, StartPlacement, ballistic_speed};
@@ -212,6 +212,44 @@ pub struct RequestTuning {
     /// SKC-053 (Q-2650): a straight shot under `skills.straight_shots` keeps the direction it started with past its
     /// landing time, at the same speed, until it meets something or is stopped; it does not end at the landing.
     pub fly_on: bool,
+    /// FXR-105 (Q-2698): the skill's `projectile_aim` for a projectile at an entity.
+    pub aim: ProjectileAim,
+}
+
+/// FXR-105, FXR-106 (Q-2698): what a projectile (`straight`, `homing` or `arc`) at an entity flies to, the skills
+/// column `projectile_aim`. A `straight` or `arc` instance takes its aim point once, when it starts; a `homing` one
+/// again each frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectileAim {
+    /// FXR-106's choice: the destination's joint, which the caller picked (`effects.homing_joint` for `homing` when
+    /// that key is set, else the skill's `target_joint`).
+    #[default]
+    Default,
+    /// The middle of the target's box (CHR-004) placed by its position, heading and scale, as the hit test places it
+    /// (FXR-094); an object's bounds centre.
+    Middle,
+    /// The skill's `target_joint`, also for `homing`; the destination's joint, which the caller picked.
+    Joint,
+}
+
+impl ProjectileAim {
+    /// The column's value name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Middle => "middle",
+            Self::Joint => "joint",
+        }
+    }
+
+    /// The column's value, or `Default` for none or a name it does not know.
+    pub fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some("middle") => Self::Middle,
+            Some("joint") => Self::Joint,
+            _ => Self::Default,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -222,11 +260,21 @@ pub struct RequestState {
     tuning: RequestTuning,
     distance: f32,
     age: f32,
+    /// The destination point taken when the instance started (Q-2698): where a `straight` instance aims.
+    aim_point: Vec3,
 }
 
 impl RequestState {
     pub fn request(&self) -> &EffectRequest {
         &self.request
+    }
+
+    /// The point the instance aimed at when it started, and the `projectile_aim` value that chose it (Q-2698).
+    pub fn aim(&self) -> ShotAim {
+        ShotAim {
+            point: self.aim_point,
+            aim: self.tuning.aim,
+        }
     }
 
     fn prepare(
@@ -252,8 +300,10 @@ impl RequestState {
         {
             return Err(StartError::InvalidPlacement);
         }
-        let (motion, mut placement) = MotionState::start(&request, forward, world, camera, settings)?;
-        let delta = motion.destination() - placement.position;
+        let (motion, mut placement) =
+            MotionState::start(&request, forward, world, camera, settings, tuning.aim)?;
+        let aim_point = motion.destination();
+        let delta = aim_point - placement.position;
         let distance = delta.length();
         if let Motion::Arc { speed } = request.motion {
             request.motion = Motion::Arc {
@@ -270,6 +320,7 @@ impl RequestState {
                 tuning,
                 distance,
                 age: 0.0,
+                aim_point,
             },
             placement,
         ))
@@ -574,7 +625,16 @@ fn step_request(
         return None;
     }
     let probe = if state.request.motion.is_projectile() && state.tuning.collide != Some(false) {
-        projectile.probe(&state.request, context.world, placement.position, step.end)
+        projectile.probe(
+            &state.request,
+            ShotAim {
+                point: state.aim_point,
+                aim: state.tuning.aim,
+            },
+            context.world,
+            placement.position,
+            step.end,
+        )
     } else {
         Probe::Continue
     };

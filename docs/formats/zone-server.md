@@ -51,6 +51,7 @@ Distances, radii and time spans are finite and nonnegative. Positions and angles
 | `[[object]]` | Up to 1,024. Unique u32 `event_id`, `position`, u8 `nation` and `service` (`bind`, `warp`, `event`, `service`, or `none`). Optional `range`. Supply `bind`, `event`, or `item_service` for their corresponding services |
 | `[[area_event]]` | Up to 256. u16 `code`, u32 `event`, `on = "enter"` or `"leave"` |
 | `[[switch]]` | Up to 256. Unique u32 `object` disjoint from `[[object]]` IDs, `kind = "lever"` or `"flag"`, u8 `nation`. Optional u32 `gate` and `block`. Optional bool `open` defaults to false |
+| `[[surface]]` | Up to 64. Unique `name` of 1–64 bytes and `triangles`: 1–4,096 lists of nine finite numbers (three corners of x, y, z) in the model's own space, as the collision part of a `walk_on` look (ZON-105) |
 | `[weather]` | Optional. `presets` holds up to 32 entries of u8 preset `id` (1–255), `weight`, and `intensity = [min, max]` percent (0–100). At least one weight is positive. `interval = [min_s, max_s]` gives ordered bounds in seconds |
 
 Switches that name the same gate must agree on `open`. `cs-pack build` checks this in format 1 (WAR-003, WAR-053).
@@ -77,6 +78,7 @@ can use the first corner. A `confine` rectangle must contain the fixed position 
 | `objective`, `war` | Optional u32 objective link and u16 war ID |
 | `id_index` | Optional u32: the running index of the spawn's first copy; its copies take the next `count` indexes |
 | `talk_arg` | Optional u32: replaces the template's `talk_arg` (`npc_combat`) when these copies are talked to (NQS-002). 0 means their talk runs nothing; absent keeps the template's |
+| `surface` | Optional name of a `[[surface]]` of the same file: players walk on it while a copy is present, placed by the copy's position, heading and scale (ZON-105). An unknown name fails validation |
 
 ## Package checks
 

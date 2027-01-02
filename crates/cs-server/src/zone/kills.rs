@@ -79,7 +79,11 @@ pub(super) enum KillCause {
 /// Listeners run in death order within the tick that processed the death,
 /// before the next tick's deaths. They receive a read-only event and may queue
 /// zone actions. They must never re-enter death processing.
-const KILL_LISTENERS: &[fn(&mut Zone, &KillEvent)] = &[Zone::quest_kill_event, Zone::war_kill_event];
+const KILL_LISTENERS: &[fn(&mut Zone, &KillEvent)] = &[
+    Zone::quest_kill_event,
+    Zone::war_kill_event,
+    Zone::room_kill_event,
+];
 
 impl Zone {
     pub(super) fn record_last_striker(&mut self, target: EntityId, striker: Option<CharId>, lost: u32) {

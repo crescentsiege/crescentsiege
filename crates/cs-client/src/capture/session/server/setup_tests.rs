@@ -8776,6 +8776,91 @@ fn ref_020a_q2645_a_walking_placement_can_be_struck_and_dies_which_ends_its_walk
     local.shutdown().unwrap();
 }
 
+/// Q-2681: the recorded id and `moves` of a placement beside the character at [5, 5]: a stop where it stands at 0 s,
+/// a walking message at 0.5 s, a running one at 1.2 s and a stop short of the last point at 1.6 s.
+const MOVER: &str = "id = '902d'\nkind = 'monster'\ntemplate = 2\nground = [6, 5]\n\
+                     moves = [[0, 6, 5, 0], [0.5, 7, 5, 1.5], [1.2, 9, 5, 7], [1.6, 9.5, 8, 0]]\n";
+
+/// Q-2681 (REF-020A): a placement's `moves` are sent as the recording's own messages: one step per row at its own
+/// time, the character's client getting each as a move to the row's point with the row's speed, walking below the run
+/// threshold and running from it, a `stop` for speed 0, and facing the way from the row before; no move of ours comes
+/// between rows or after the last. Its death ends the moves: a later row sends nothing.
+#[test]
+fn ref_020a_q2681_moves_are_sent_as_the_recorded_messages_and_end_at_death() {
+    let temp = tempfile::tempdir().unwrap();
+    let (start, placement) = walker_start(MOVER);
+    let local = hook_replay(temp.path(), &start).unwrap();
+    let mut own = Own::enter(&local);
+    let origin = [5.0, 0.0, 5.0];
+    let mut placed = local.spawn(&placement, origin, 0.0).unwrap();
+    let id = placed.id;
+    let steps = local.walk(&placement, origin, &placed).unwrap();
+    let run_threshold =
+        cs_profile::engine::entities::EntitySettings::from_profile(&local.content().profile).run_threshold;
+    assert!(1.5 < run_threshold && run_threshold <= 7.0, "{run_threshold}");
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| (step.t, step.speed, step.stop))
+            .collect::<Vec<_>>(),
+        [
+            (0.0, 0.0, true),
+            (0.5, 1.5, false),
+            (1.2, 7.0, false),
+            (1.6, 0.0, true)
+        ]
+    );
+    own.during(&local, Duration::from_millis(300));
+    let (sent, moves) = walk_steps(&local, &mut own, &mut placed, &steps, Duration::from_secs(2));
+    assert!(sent.iter().all(|&sent| sent));
+    assert_eq!(moves.len(), steps.len(), "{moves:?}");
+    let facing = |[x, z]: [f32; 2]| x.atan2(z);
+    for (movement, (step, (speed, mode, heading))) in moves.iter().zip(steps.iter().zip([
+        (0.0, cs_proto::MoveMode::Stop, None),
+        (1.5, cs_proto::MoveMode::Walk, Some(facing([1.0, 0.0]))),
+        (7.0, cs_proto::MoveMode::Run, Some(facing([2.0, 0.0]))),
+        (0.0, cs_proto::MoveMode::Stop, Some(facing([0.5, 3.0]))),
+    ])) {
+        assert_eq!(movement.position, step.to, "{movement:?}");
+        assert_eq!(movement.speed, Some(speed), "{movement:?}");
+        assert_eq!(movement.mode, mode, "{movement:?}");
+        if let Some(heading) = heading {
+            assert!((movement.heading - heading).abs() < 1e-5, "{movement:?}");
+        }
+    }
+    assert_eq!(
+        moves
+            .iter()
+            .map(|movement| [movement.position[0], movement.position[2]])
+            .collect::<Vec<_>>(),
+        [[6.0, 5.0], [7.0, 5.0], [9.0, 5.0], [9.5, 8.0]]
+    );
+    assert_eq!((placed.id, placed.position), (id, steps.last().unwrap().to));
+    let mut npcs = BTreeMap::from([("902d".to_owned(), placed)]);
+    own.fire_with(
+        &local,
+        &mut npcs,
+        Event::Die {
+            killer: None,
+            entity: Some("902d".into()),
+            hp: None,
+        },
+    )
+    .unwrap();
+    own.death(&local, id);
+    let mut placed = npcs.remove("902d").unwrap();
+    let later = [WalkStep {
+        t: 0.1,
+        to: steps[1].to,
+        speed: 1.5,
+        stop: false,
+    }];
+    let (sent, moves) = walk_steps(&local, &mut own, &mut placed, &later, Duration::from_millis(500));
+    assert_eq!(sent, [false]);
+    assert!(moves.is_empty(), "{moves:?}");
+    local.shutdown().unwrap();
+}
+
 /// Q-2645 (REF-020A): a walking placement is passive: an `npc` placement with a walk, of a template that attacks
 /// whoever comes near, strikes nothing beside the character (a placed npc without `hold` runs its AI, so only the walk
 /// holds it); a walking monster strikes only when a `remote_attack` gives its recorded blow.

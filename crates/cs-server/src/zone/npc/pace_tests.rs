@@ -285,3 +285,66 @@ fn q_1560_both_reach_tests_use_the_paced_point_moving_away_and_closer() {
         assert_eq!(check(to, reach, limit).is_ok(), !paced_ok, "{from:?} end");
     }
 }
+
+/// ENT-031 (Q-2683): a `stop` never takes its own `speed` field. Under `reported` an NPC running at 5 m/s that is
+/// sent a stop 0.4 m ahead of its drawn point with `speed` 0 is drawn on at 5 m/s and reaches the point after 0.08 s,
+/// not at once. Under `distance` a stop with `speed` 0 keeps the last moving v, and one before any moving sample takes
+/// the way in 1 s (Q-2681): the server draws where the client store draws, tick by tick.
+#[test]
+fn q_2683_a_stop_keeps_the_last_pace_whatever_its_speed() {
+    let mut linear = Server::new([0.0; 3], Pace::Linear);
+    linear.send(&step([0.0, 0.0, 10.0], MoveMode::Run, Some(5.0)), 10);
+    let shown = linear.shown(11)[2];
+    assert!((shown - 0.25).abs() < 1e-5, "{shown}");
+    linear.send(&step([0.0, 0.0, shown + 0.4], MoveMode::Stop, Some(0.0)), 11);
+    // 0.05 s on it is 0.15 m short; 0.1 s on (past 0.08 s) it is there.
+    assert!(
+        (linear.shown(12)[2] - (shown + 0.25)).abs() < 1e-5,
+        "{:?}",
+        linear.shown(12)
+    );
+    assert_eq!(linear.shown(13), [0.0, 0.0, shown + 0.4]);
+    // With no moving sample before it, a stop is drawn at the walk speed.
+    let mut first = Server::new([0.0; 3], Pace::Linear);
+    first.send(&step([0.0, 0.0, 1.0], MoveMode::Stop, Some(0.0)), 0);
+    assert!((first.shown(5)[2] - 0.5).abs() < 1e-5, "{:?}", first.shown(5));
+
+    let samples = [
+        (1, [0.0, 0.0, 1.5], MoveMode::Stop, Some(0.0)),
+        (30, [2.0, 0.0, 1.5], MoveMode::Stop, Some(0.0)),
+        (60, [5.0, 0.0, 1.5], MoveMode::Run, Some(4.0)),
+        (70, [5.5, 0.0, 2.0], MoveMode::Stop, Some(0.0)),
+    ];
+    let settings = paced_settings();
+    let mut server = Server::new([0.0; 3], Pace::from_settings(&settings));
+    let mut store = client(settings, [0.0; 3]);
+    let dt = 1.0 / f32::from(HZ);
+    for tick in 1..=150_u64 {
+        store.advance(tick as f64 * f64::from(dt), dt, |_| None);
+        if let Some(&(_, to, kind, speed)) = samples.iter().find(|sample| sample.0 == tick) {
+            server.send(&step(to, kind, speed), tick);
+            store
+                .move_remote(
+                    7,
+                    MoveSample {
+                        tick: tick as u32,
+                        position: Vec3::from(to),
+                        heading: 0.0,
+                        mode: mode(kind),
+                        speed,
+                    },
+                )
+                .unwrap();
+        }
+        let drawn = store.get(7).unwrap().motion.displayed.position;
+        let shown = server.shown(tick);
+        assert!(
+            (drawn.x - shown[0]).abs() < 1e-3 && (drawn.z - shown[2]).abs() < 1e-3,
+            "tick {tick}: client {drawn:?}, server {shown:?}"
+        );
+        // The first stop is still on its way after 0.5 s.
+        if tick == 11 {
+            assert!(shown[2] > 0.0 && shown[2] < 1.5, "{shown:?}");
+        }
+    }
+}

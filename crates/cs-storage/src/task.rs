@@ -752,6 +752,17 @@ impl StorageHandle {
         )
     }
 
+    /// ROM-031: one player's room reward with its run's guard row; true when paid now, false when already paid.
+    pub fn commit_room_reward(
+        &self,
+        commit: crate::RoomRewardCommit,
+    ) -> Result<StorageReply<bool>, EnqueueError> {
+        self.enqueue(
+            StorageOp::CommitRoomReward(Box::new(commit)),
+            StorageReplySender::Bool,
+        )
+    }
+
     /// ROM-005: deletes every room return of `world` at a server start; how many there were.
     pub fn end_room_returns(&self, world: WorldId) -> Result<StorageReply<i64>, EnqueueError> {
         self.enqueue(StorageOp::EndRoomReturns(world), StorageReplySender::I64)
@@ -1548,6 +1559,7 @@ fn execute_op<S: Storage>(storage: &S, op: &StorageOp) -> Result<StorageOutput, 
         StorageOp::CommitCastle(commit) => storage.commit_castle(commit).map(|()| StorageOutput::Unit),
         StorageOp::StoredWars(world) => storage.stored_wars(*world).map(StorageOutput::StoredWars),
         StorageOp::CommitWar(commit) => storage.commit_war(commit).map(|()| StorageOutput::Unit),
+        StorageOp::CommitRoomReward(commit) => storage.commit_room_reward(commit).map(StorageOutput::Bool),
         StorageOp::StoreBattleReturns(world, returns) => storage
             .store_battle_returns(*world, returns)
             .map(|()| StorageOutput::Unit),
@@ -1715,6 +1727,7 @@ enum StorageOp {
     CommitCastle(Box<crate::castles::CastleCommit>),
     StoredWars(WorldId),
     CommitWar(Box<crate::WarCommit>),
+    CommitRoomReward(Box<crate::RoomRewardCommit>),
     StoreBattleReturns(WorldId, Vec<crate::BattleReturn>),
     RemoveBattleReturn(WorldId, CharId, u64),
     LoadBattleReturns(WorldId),
@@ -1815,6 +1828,7 @@ impl StorageOp {
                     OrderKey::Character(money.character)
                 }),
             Self::CommitWar(commit) => OrderKey::Wars(commit.world),
+            Self::CommitRoomReward(commit) => OrderKey::Character(commit.payout.character),
             Self::CommitEvent(event) => OrderKey::Character(event.character),
             Self::CommitItemTransfer { .. } => OrderKey::ItemTransfer,
             Self::WorldVariables(_) => OrderKey::Global,
@@ -1895,6 +1909,7 @@ impl StorageOp {
             Self::CommitCastle(_) => "commit_castle",
             Self::StoredWars(_) => "stored_wars",
             Self::CommitWar(_) => "commit_war",
+            Self::CommitRoomReward(_) => "commit_room_reward",
             Self::StoreBattleReturns(..) => "store_battle_returns",
             Self::RemoveBattleReturn(..) => "remove_battle_return",
             Self::LoadBattleReturns(_) => "load_battle_returns",
@@ -1922,6 +1937,7 @@ impl StorageOp {
             | Self::UpdateQuestRecords { .. }
             | Self::CommitCastle(_)
             | Self::CommitWar(_)
+            | Self::CommitRoomReward(_)
             | Self::StoreBattleReturns(..)
             | Self::RemoveBattleReturn(..)
             | Self::StoreRoomReturn(..)
@@ -2139,6 +2155,12 @@ impl fmt::Debug for StorageOp {
                 .debug_struct("CommitWar")
                 .field("world", &commit.world)
                 .field("war", &commit.instance.war)
+                .finish(),
+            Self::CommitRoomReward(commit) => f
+                .debug_struct("CommitRoomReward")
+                .field("world", &commit.world)
+                .field("run", &commit.run)
+                .field("character", &commit.payout.character)
                 .finish(),
             Self::KvDelete { key } => f.debug_struct("KvDelete").field("key", key).finish(),
         }

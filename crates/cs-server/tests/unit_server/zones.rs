@@ -167,3 +167,140 @@ async fn zon_102_a_move_through_a_wall_is_corrected_and_a_game_master_is_exempt(
     drop((walker_bot, gm_bot));
     world.end().await;
 }
+
+/// The looks of the synthetic package with look 9, a bridge that leans 90° when open, at once (3,600°/s).
+const BRIDGE_LOOKS: &str = "[[row]]\nid = 1\nlabel = 'Synthetic player'\ncharacter = 'looks/1.cschr'\nbody = 1\n\
+    face_pattern = 'looks/parts/face{nn}.part.glb'\nhair_pattern = 'looks/parts/hair{nn}.part.glb'\njoint_right = 7\n\
+    death_effect = 1\n\n[[row]]\nid = 2\nlabel = 'Synthetic NPC'\ncharacter = 'looks/2.cschr'\n\n\
+    [[row]]\nid = 3\nlabel = 'Synthetic whole character'\ncharacter = 'looks/3.cschr'\n\n\
+    [[row]]\nid = 9\nlabel = 'Bridge'\ncharacter = 'looks/2.cschr'\nwalk_on = true\nopen_lean = 90.0\nlean_speed = 3600.0\n";
+
+/// An upward face over the rectangle x 0–10 (plus `x`), z 0–10, at 3 m: a ledge.
+fn ledge(x: f32) -> [Face; 2] {
+    let corner = |dx: f32, dz: f32| [x + dx, 3.0, dz];
+    [
+        Face {
+            vertices: [corner(0.0, 0.0), corner(0.0, 10.0), corner(10.0, 0.0)],
+            wall: false,
+            arrival: false,
+        },
+        Face {
+            vertices: [corner(10.0, 0.0), corner(0.0, 10.0), corner(10.0, 10.0)],
+            wall: false,
+            arrival: false,
+        },
+    ]
+}
+
+/// T-ZON-105 (ZON-105, ENT-084, Q-2672, Q-2678): two ledges 3 m up with a 2 m gap between them (x 10 to 12); a bridge
+/// NPC on the first ledge whose surface, an upright slab, is a deck across the gap once leaned open. A player crosses
+/// the gap on it without a correction; before the copy is there (dead, before its respawn), while it is not open
+/// (upright) and after it is gone, the same walk is corrected.
+#[tokio::test]
+async fn t_zon_105_a_player_crosses_a_gap_on_an_open_walkable_npc() {
+    let _timed = Timed::start("t_zon_105");
+    let [a1, a2] = ledge(0.0);
+    let [b1, b2] = ledge(12.0);
+    let content = Content::new()
+        .faces(vec![a1, a2, b1, b2])
+        .part("move", "fall_time = 0.0\n")
+        .file("tables/looks.toml", BRIDGE_LOOKS)
+        .templates("[[row]]\nid = 7\nkind = 'npc'\nnation = 0\nlook = 9\nrun_speed = 0.0\n")
+        .combat("[[row]]\nid = 7\naggression = 'peaceful'\n")
+        .zone(
+            "[[spawn]]\ntemplate = 7\nposition = [9.0, 3.0, 5.0]\nheading = 1.5707964\nrespawn = 0.5\n\
+             surface = 'bridge'\n\n\
+             [[surface]]\nname = 'bridge'\n\
+             triangles = [[-3, 0, 0, 3, 12, 0, 3, 0, 0], [-3, 0, 0, -3, 12, 0, 3, 12, 0]]\n",
+        );
+    let world = World::start(content).await;
+    let walker = world
+        .player(Seed {
+            position: [9.7, 3.0, 5.0],
+            ..Seed::new("Walker")
+        })
+        .await;
+    let (mut bot, entity, _) = world.join("Walker", walker).await;
+    world.tick_zone(WORLD, 1, 20).await.unwrap();
+    let CombatTestReply::NpcSpawn {
+        id: bridge, position, ..
+    } = world.zone(CombatTestCommand::SpawnedNpc(7)).await
+    else {
+        panic!("no bridge");
+    };
+    assert!(
+        close(position[1], 3.0),
+        "the bridge stands on the ledge: {position:?}"
+    );
+
+    // Walks from `from` to `to` in 0.2 m steps at 3 m up; the first correction, if any.
+    let mut seq = 0u16;
+    let mut cross = async |world: &World, bot: &mut Bot, from: f32, to: f32| {
+        let steps = ((to - from).abs() / 0.2).round() as u16;
+        let direction = (to - from).signum();
+        for step_index in 1..=steps {
+            seq += 1;
+            let x = from + direction * 0.2 * f32::from(step_index);
+            let seen = walk(world, bot, entity, step([x, 3.0, 5.0], seq)).await;
+            if let Some(corrected) = seen.iter().find_map(|message| match message {
+                ServerMessage::MoveCorrection(correction) => Some(correction.position),
+                _ => None,
+            }) {
+                return Some(corrected);
+            }
+        }
+        None
+    };
+
+    // Before the copy is there: the bridge is dead and not yet back.
+    assert!(matches!(
+        world.zone(CombatTestCommand::Kill(bridge)).await,
+        CombatTestReply::Applied
+    ));
+    let corrected = cross(&world, &mut bot, 9.7, 12.5).await.expect("no bridge yet");
+    assert!(close(corrected[0], 9.9), "{corrected:?}");
+
+    // Back, upright (not open): still corrected.
+    let mut back = false;
+    for _ in 0..40 {
+        world.tick_zone(WORLD, 1, 1).await.unwrap();
+        if timeout(
+            WATCHDOG,
+            world
+                .server()
+                .test_combat(WORLD, 1, CombatTestCommand::SpawnedNpc(7)),
+        )
+        .await
+        .unwrap()
+        .is_some()
+        {
+            back = true;
+            break;
+        }
+    }
+    assert!(back, "the bridge respawns");
+    let corrected = cross(&world, &mut bot, 9.9, 12.5)
+        .await
+        .expect("an upright bridge");
+    assert!(close(corrected[0], 9.9), "{corrected:?}");
+
+    // Open and leaned: the gap is crossed without a correction.
+    assert!(matches!(
+        world.zone(CombatTestCommand::OpenNpc(bridge, true)).await,
+        CombatTestReply::Applied
+    ));
+    world.tick_zone(WORLD, 1, 3).await.unwrap();
+    assert_eq!(cross(&world, &mut bot, 9.9, 12.5).await, None);
+
+    // Gone: the walk back is corrected over the gap.
+    assert!(matches!(
+        world.zone(CombatTestCommand::DespawnNpc(bridge)).await,
+        CombatTestReply::Applied
+    ));
+    let corrected = cross(&world, &mut bot, 12.5, 9.7)
+        .await
+        .expect("the bridge is gone");
+    assert!(close(corrected[0], 12.1), "{corrected:?}");
+    drop(bot);
+    world.end().await;
+}

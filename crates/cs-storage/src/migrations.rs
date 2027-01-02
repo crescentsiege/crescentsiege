@@ -6,7 +6,7 @@ use tracing::info;
 use crate::StorageError;
 
 /// Latest schema version supported by this crate.
-pub const LATEST_SCHEMA_VERSION: u32 = 24;
+pub const LATEST_SCHEMA_VERSION: u32 = 25;
 
 /// One numbered, forward-only schema migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +218,11 @@ CREATE TABLE kv (
         version: 24,
         name: "room_returns",
         sql: include_str!("migrations/024_room_returns.sql"),
+    },
+    Migration {
+        version: 25,
+        name: "room_rewards",
+        sql: include_str!("migrations/025_room_rewards.sql"),
     },
 ];
 
@@ -580,5 +585,52 @@ mod tests {
             .expect("disband");
         conn.execute(insert, [])
             .expect("the name is free once the clan is disbanded");
+    }
+
+    /// ROM-031 (Q-2684): migration 025 keys `room_rewards` by world, run and character, so a second row for the same
+    /// reward is refused, and indexes it by character; deleting the character deletes its rows.
+    #[test]
+    fn rom_031_migration_025_keys_room_rewards_by_world_run_and_character() {
+        let mut conn = Connection::open_in_memory().expect("open test database");
+        run_migrations(&mut conn, 1_000).expect("migrate");
+        assert_eq!(
+            columns(&conn, "room_rewards"),
+            ["world", "run", "character", "event", "paid_at"]
+        );
+        let key: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('room_rewards') WHERE pk > 0 ORDER BY pk")
+            .expect("primary key")
+            .query_map([], |row| row.get(0))
+            .expect("key columns")
+            .collect::<Result<_, _>>()
+            .expect("key names");
+        assert_eq!(key, ["world", "run", "character"]);
+        assert!(
+            indexed(&conn, "room_rewards")
+                .iter()
+                .any(|columns| columns == &["character"]),
+            "no index on room_rewards(character)"
+        );
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO characters (id, world, name, name_folded, nation, race, class, created_at, last_saved_at)
+               VALUES (5, 1, 'R', 'r', 1, 1, 1, 0, 0);",
+        )
+        .expect("a character");
+        let pay = |run: i64| {
+            conn.execute(
+                "INSERT INTO room_rewards (world, run, character, event, paid_at) VALUES (1, ?1, 5, 9, 0)",
+                [run],
+            )
+        };
+        pay(7).expect("the first reward of run 7");
+        assert!(pay(7).is_err(), "run 7 paid character 5 twice");
+        pay(8).expect("another run");
+        conn.execute("DELETE FROM characters WHERE id = 5", [])
+            .expect("delete the character");
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM room_rewards", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(left, 0);
     }
 }

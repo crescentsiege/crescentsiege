@@ -22,6 +22,17 @@ impl ZoneServer {
             ordered_rect(&format!("area[{i}].rect"), area.rect)?;
         }
         limit("switch", self.switches.len(), MAX_SWITCHES)?;
+        limit("surface", self.surfaces.len(), MAX_SURFACES)?;
+        let mut surfaces = BTreeSet::new();
+        for (i, surface) in self.surfaces.iter().enumerate() {
+            let path = format!("surface[{i}]");
+            surface.check(&path)?;
+            require(
+                surfaces.insert(surface.name.as_str()),
+                &format!("{path}.name"),
+                "duplicate name",
+            )?;
+        }
 
         // ZON-101: (`id`, `nation`) is unique, so one id may name a bind for each nation. Objects refer to an id.
         let mut bind_keys = BTreeSet::new();
@@ -41,7 +52,16 @@ impl ZoneServer {
             warp.check(&path)?;
         }
         for (i, spawn) in self.spawns.iter().enumerate() {
-            spawn.check(&format!("spawn[{i}]"))?;
+            let path = format!("spawn[{i}]");
+            spawn.check(&path)?;
+            // ZON-105: a spawn names a surface of this file.
+            if let Some(name) = &spawn.surface {
+                require(
+                    surfaces.contains(name.as_str()),
+                    &format!("{path}.surface"),
+                    "expected the name of a [[surface]]",
+                )?;
+            }
         }
 
         let mut objects = BTreeSet::new();
@@ -181,6 +201,27 @@ impl Spawn {
             )?;
         }
         limit(&format!("{field}.marks"), self.marks.len(), 8)
+    }
+}
+
+impl Surface {
+    fn check(&self, path: &str) -> Result<(), Error> {
+        require(
+            !self.name.is_empty() && self.name.len() <= MAX_SURFACE_NAME,
+            &format!("{path}.name"),
+            "expected 1 to 64 bytes",
+        )?;
+        let triangles = format!("{path}.triangles");
+        require(
+            !self.triangles.is_empty(),
+            &triangles,
+            "expected at least one triangle",
+        )?;
+        limit(&triangles, self.triangles.len(), MAX_SURFACE_TRIANGLES)?;
+        for (i, triangle) in self.triangles.iter().enumerate() {
+            finite(&format!("{triangles}[{i}]"), *triangle)?;
+        }
+        Ok(())
     }
 }
 

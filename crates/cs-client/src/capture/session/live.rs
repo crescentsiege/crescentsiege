@@ -1158,7 +1158,8 @@ impl<'a> Live<'a> {
                     let npc = server
                         .spawn(placement, position, heading)
                         .map_err(|error| format!("placement {:?}: {error}", placement.id))?;
-                    // Q-2645: a walking placement's steps, on the clock of the steps and server events.
+                    // Q-2645: a walking placement's steps, on the clock of the steps and server events; Q-2681: and
+                    // a placement's `moves`, each row a step at its own time.
                     let steps = server.walk(placement, position, &npc)?;
                     self.walks
                         .extend(steps.into_iter().map(|step| (placement.id.clone(), step)));

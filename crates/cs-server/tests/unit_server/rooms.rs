@@ -1052,3 +1052,963 @@ async fn rom_015_an_invitation_within_a_room_team_is_accepted_at_once() {
     let _ = zone_barrier(&mut b, b_entity).await;
     world.end().await;
 }
+
+/// Event 9 (`teams`, nations 1 and 2, teams of 1, 10 minutes of play, respawn after 10 s) in zone 1.
+fn play_content() -> Content {
+    content().part(
+        "room_events",
+        "max = 4\n\n[[room_event]]\nid = 9\nname = 'event.play'\nzone = 1\nstyle = 'teams'\nnations = [1, 2]\n\
+         brackets = [[1, 10]]\ndecide = ['score']\nteam_min = 1\nteam_max = 1\nminutes = 10\nrespawn_seconds = 10\n",
+    )
+}
+
+/// The next `RoomEventState` `bot` is sent.
+async fn room_state(bot: &mut Bot) -> cs_bot::proto::RoomEventState {
+    message(bot, |message| match message {
+        S::RoomEventState(state) => Some(state),
+        _ => None,
+    })
+    .await
+}
+
+/// Amber (nation 1) and Ruby (nation 2) signed up for event 9 and formed into a room; each has been sent its
+/// `ZoneChange`, and the room's number is given. The zones are not loaded yet.
+async fn formed_pair(world: &World) -> (Bot, Bot, EntityId, Bot, u16) {
+    let (keeper, a, amber, r, _, room) = formed_pair_with_ruby(world, [0, 0]).await;
+    (keeper, a, amber, r, room)
+}
+
+/// [`formed_pair`], with Ruby's entity too, Amber and Ruby stored with `experience` first.
+async fn formed_pair_with_ruby(
+    world: &World,
+    experience: [u64; 2],
+) -> (Bot, Bot, EntityId, Bot, EntityId, u16) {
+    let gm_id = world.player(Seed::new("Keeper").gm(GmLevel::Administrator)).await;
+    let (mut keeper, _, _) = world.join("Keeper", gm_id).await;
+    let amber = world.player(Seed::new("Amber").at(8.0, 9.0)).await;
+    let ruby = world
+        .player(Seed {
+            nation: 2,
+            ..Seed::new("Ruby").at(8.0, 9.0)
+        })
+        .await;
+    for (id, experience) in [(amber, experience[0]), (ruby, experience[1])] {
+        let mut state = world.saved(id).await;
+        state.experience = experience;
+        world
+            .storage()
+            .save_character_state(id, state)
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let (mut a, a_entity, _) = world.join("Amber", amber).await;
+    let (mut r, r_entity, _) = world.join("Ruby", ruby).await;
+    assert!(gm(&mut keeper, "room start 9").await.ok);
+    for bot in [&mut a, &mut r] {
+        assert_eq!(joined(bot, 9, true).await.code, cs_bot::proto::WkcCode::Ok);
+    }
+    assert!(gm(&mut keeper, "room form 9").await.ok);
+    let server = world.server();
+    for _ in 0..4 {
+        assert!(server.pump_rooms_for_test().await);
+        world.tick(1).await.unwrap();
+    }
+    for bot in [&mut a, &mut r] {
+        message(bot, |message| matches!(message, S::ZoneChange(_)).then_some(())).await;
+    }
+    (keeper, a, a_entity, r, r_entity, 1)
+}
+
+/// ROM-020, ROM-021: play starts once every room player has sent `ZoneReady`, and its players hear `RoomEventState
+/// { playing }` with the play time left; with a player still loading, it starts 30 s of the world's clock after the
+/// move.
+#[tokio::test]
+async fn rom_020_play_starts_when_all_are_in_or_30_s_after_the_move() {
+    let _timed = Timed::start("rom_020_clock");
+    use cs_bot::proto::RoomEventPhase as P;
+    // Everyone in: play starts at the next turn.
+    let world = World::start(play_content()).await;
+    let (_keeper, mut a, _, mut r, _) = formed_pair(&world).await;
+    a.zone_ready(1).await.unwrap();
+    r.zone_ready(1).await.unwrap();
+    assert!(world.server().pump_rooms_for_test().await);
+    for bot in [&mut a, &mut r] {
+        let state = room_state(bot).await;
+        assert_eq!(state.phase, P::Playing);
+        assert_eq!(state.seconds, Some(600));
+        assert_eq!(state.scores.len(), 2);
+    }
+    world.end().await;
+
+    // Ruby still loading: nothing until 30 s after the move.
+    let world = World::start(play_content()).await;
+    let (_keeper, mut a, a_entity, _r, _) = formed_pair(&world).await;
+    a.zone_ready(1).await.unwrap();
+    let server = world.server();
+    assert!(server.pump_rooms_for_test().await);
+    world.advance_storage_clock(Duration::from_secs(29));
+    assert!(server.pump_rooms_for_test().await);
+    let seen = zone_barrier(&mut a, a_entity).await;
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::RoomEventState(_))),
+        "{seen:?}"
+    );
+    world.advance_storage_clock(Duration::from_secs(1));
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(room_state(&mut a).await.phase, P::Playing);
+    world.end().await;
+}
+
+/// ROM-022: a player killed in a playing room respawns on request only once `respawn_seconds` (10) have passed on the
+/// world's clock, and then at its team's arrival in the same room; an earlier request is kept and carried out then,
+/// without a reply (Q-2677).
+#[tokio::test]
+async fn rom_022_a_room_respawn_waits_respawn_seconds_and_stays_in_the_room() {
+    let _timed = Timed::start("rom_022_respawn");
+    let world = World::start(play_content()).await;
+    let (_keeper, mut a, amber, mut r, room) = formed_pair(&world).await;
+    a.zone_ready(1).await.unwrap();
+    r.zone_ready(1).await.unwrap();
+    let server = world.server();
+    assert!(server.pump_rooms_for_test().await);
+    let kill = server
+        .test_combat_in_room(WORLD, 1, room, CombatTestCommand::Kill(amber))
+        .await;
+    assert!(matches!(kill, Some(CombatTestReply::Applied)), "{kill:?}");
+    let hp = || async {
+        match server
+            .test_combat_in_room(WORLD, 1, room, CombatTestCommand::PlayerVitals(amber))
+            .await
+        {
+            Some(CombatTestReply::PlayerVitals { hp, .. }) => hp,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Q-2677: a request at 5 s is kept, with no reply, and carried out at 10 s without a second one.
+    world.advance_storage_clock(Duration::from_secs(5));
+    a.respawn_request().unwrap();
+    world.tick(1).await.unwrap();
+    assert_eq!(server.resident_room_for_test(WORLD, "Amber"), Some((1, room)));
+    assert_eq!(hp().await, 0, "too early");
+    world.advance_storage_clock(Duration::from_secs(4));
+    world.tick(1).await.unwrap();
+    assert_eq!(hp().await, 0, "still too early at 9 s");
+    world.advance_storage_clock(Duration::from_secs(1));
+    world.tick(1).await.unwrap();
+    let respawn = message(&mut a, |message| match message {
+        S::Respawn(respawn) => Some(respawn),
+        _ => None,
+    })
+    .await;
+    assert_eq!(respawn.zone, 1);
+    assert_eq!(respawn.position, [6.0, 0.0, 6.0], "the nation's bind point");
+    assert_eq!(server.resident_room_for_test(WORLD, "Amber"), Some((1, room)));
+    assert!(hp().await > 0);
+    world.end().await;
+}
+
+/// T-ROM-06 (ROM-015, ROM-023): in a playing room the town command is refused (`not_allowed`) and a walked-in warp out
+/// of the room does not move the player; `RoomEventJoin { join: false }` gives up: the player is sent back to its
+/// return place, in room 0, and does not go back into the room when it logs in again. (Room parties, and that they
+/// cannot be left, are `rom_013_forming_moves_the_teams_in`; invitations within a team, `rom_015`.)
+#[tokio::test]
+async fn t_rom_06_leaving_is_refused_and_giving_up_returns_the_player() {
+    let _timed = Timed::start("t_rom_06");
+    let world = World::start(play_content()).await;
+    let (_keeper, mut a, amber_entity, mut r, room) = formed_pair(&world).await;
+    a.zone_ready(1).await.unwrap();
+    r.zone_ready(1).await.unwrap();
+    let server = world.server();
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(
+        room_state(&mut a).await.phase,
+        cs_bot::proto::RoomEventPhase::Playing
+    );
+
+    a.town_return(cs_bot::proto::TownReturn { seq: 3 }).unwrap();
+    let town = message(&mut a, |message| match message {
+        S::TownResult(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert_eq!((town.seq, town.code), (3, cs_bot::proto::TownCode::NotAllowed));
+
+    // A walk into the warp area to zone 2 (at 20, 20) leaves Amber in the room.
+    for (seq, x) in [(1u16, 14.0f32), (2, 19.6)] {
+        world.advance_storage_clock(Duration::from_secs(0));
+        a.move_input(cs_bot::proto::MoveInput {
+            seq,
+            tick: u32::MAX,
+            position: [x, 0.0, if seq == 1 { 14.0 } else { 20.0 }],
+            heading: 0.0,
+            mode: cs_bot::proto::MoveMode::Run,
+            speed: None,
+        })
+        .unwrap();
+        world.tick(60).await.unwrap();
+    }
+    let seen = zone_barrier(&mut a, amber_entity).await;
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::ZoneChange(_))),
+        "{seen:?}"
+    );
+    assert_eq!(server.resident_room_for_test(WORLD, "Amber"), Some((1, room)));
+
+    // Giving up: back to the return place, in room 0.
+    let gave_up = joined(&mut a, 9, false).await;
+    assert_eq!(
+        (gave_up.phase, gave_up.code),
+        (cs_bot::proto::RoomEventPhase::None, cs_bot::proto::WkcCode::Ok)
+    );
+    let (change, _) = moved(&mut a).await;
+    assert_eq!((change.zone, change.position), (1, [8.0, 0.0, 9.0]));
+    assert_eq!(server.resident_room_for_test(WORLD, "Amber"), Some((1, 0)));
+    // No way back in.
+    let amber = world
+        .storage()
+        .get_character_by_name(WORLD, "Amber")
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    drop(a);
+    world.released("Amber").await;
+    let (_a, _, _) = world.rejoin("Amber", amber).await;
+    assert_eq!(server.resident_room_for_test(WORLD, "Amber"), Some((1, 0)));
+    world.end().await;
+}
+
+/// Event 9 for results (ROM-025, ROM-030 to ROM-032): a one-minute play decided by `decide`, `kill_score` 2, the
+/// monster (template 1) worth 3, a 5 s result, the room notices, and `room_event_reward`: a winner gets 100 money plus
+/// its score and 50 plain experience, anyone else 10 money plus its kills (and 60 plain experience when offline). An
+/// empty team loses after 5 s. Each level reached gives 3 stat points and 1 skill point.
+const RESULT_RULES: &str = r#"
+return {
+    respawn_redirect = function(character)
+        if character.zone == 1 then return 2 end
+        return character.zone
+    end,
+    room_event_reward = function(event, character, outcome, bracket, tally)
+        assert(event.id == 9 and bracket == 0)
+        if outcome == "won" then
+            return { points = 0, money = 100 + tally.score, items = {}, experience = 50, experience_percent = 0, plain = true }
+        end
+        local experience = 0
+        if not character.online then experience = 60 end
+        return { points = 0, money = 10 + tally.kills, items = {}, experience = experience, experience_percent = 0,
+                 plain = true }
+    end,
+    level_rewards = function() return { stat_points = 3, skill_points = 1 } end,
+}
+"#;
+
+fn result_content(decide: &str, extra: &str) -> Content {
+    content().rules(RESULT_RULES).part(
+        "room_events",
+        &format!(
+            "max = 4\nempty_seconds = 5\n\n[[room_event]]\nid = 9\nname = 'event.play'\nzone = 1\nstyle = 'teams'\n\
+             nations = [1, 2]\nbrackets = [[1, 10]]\ndecide = [{decide}]\nteam_min = 1\nteam_max = 1\nminutes = 1\n\
+             respawn_seconds = 10\nresult_seconds = 5\nkill_score = 2\nnpc_score = [{{ template = 1, score = 3 }}]\n\
+             notices = {{ start = 'room.start', won = 'room.won', lost = 'room.lost', draw = 'room.draw' }}\n{extra}"
+        ),
+    )
+}
+
+/// The next `RoomEventState { decided }` `bot` is sent, past any `playing` ones.
+async fn decided_state(bot: &mut Bot) -> cs_bot::proto::RoomEventState {
+    message(bot, |message| match message {
+        S::RoomEventState(state) if state.phase == cs_bot::proto::RoomEventPhase::Decided => Some(state),
+        _ => None,
+    })
+    .await
+}
+
+/// The text of the next `Notice` `bot` is sent.
+async fn notice_text(bot: &mut Bot) -> String {
+    message(bot, |message| match message {
+        S::Notice(notice) => notice.text,
+        _ => None,
+    })
+    .await
+}
+
+async fn char_id(world: &World, name: &str) -> CharId {
+    world
+        .storage()
+        .get_character_by_name(WORLD, name)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+/// Both players of a formed pair in and play started; the monster of their room (template 1).
+async fn playing_pair(world: &World) -> (Bot, Bot, EntityId, Bot, EntityId, u16, EntityId) {
+    playing_pair_with(world, [0, 0]).await
+}
+
+/// [`playing_pair`], Amber and Ruby stored with `experience` first.
+async fn playing_pair_with(
+    world: &World,
+    experience: [u64; 2],
+) -> (Bot, Bot, EntityId, Bot, EntityId, u16, EntityId) {
+    let (keeper, mut a, amber, mut r, ruby, room) = formed_pair_with_ruby(world, experience).await;
+    let entry = a.zone_ready(1).await.unwrap();
+    r.zone_ready(1).await.unwrap();
+    assert!(world.server().pump_rooms_for_test().await);
+    for bot in [&mut a, &mut r] {
+        assert_eq!(
+            room_state(bot).await.phase,
+            cs_bot::proto::RoomEventPhase::Playing
+        );
+        assert_eq!(notice_text(bot).await, "room.start", "ROM-040");
+    }
+    (keeper, a, amber, r, ruby, room, npc_of(&entry, 1))
+}
+
+async fn kill_by(world: &World, room: u16, victim: EntityId, striker: EntityId) {
+    let reply = world
+        .server()
+        .test_combat_in_room(WORLD, 1, room, CombatTestCommand::KillBy { victim, striker })
+        .await;
+    assert!(matches!(reply, Some(CombatTestReply::Applied)), "{reply:?}");
+}
+
+fn score_of(state: &cs_bot::proto::RoomEventState) -> Vec<(u8, i32)> {
+    state
+        .scores
+        .iter()
+        .map(|score| (score.nation, score.score))
+        .collect()
+}
+
+/// Pumps the rooms, a turn of the world's clock at a time, until `bot` hears its `ZoneChange` out of the room; it then
+/// arrives there and hears that the event is over for it (ROM-032, Q-2685).
+async fn moved_out(world: &World, bot: &mut Bot) -> cs_bot::proto::ZoneChange {
+    let change = move_out_change(world, bot).await;
+    bot.zone_ready(change.zone).await.unwrap();
+    let over = room_state(bot).await;
+    assert_eq!(
+        (over.phase, over.code),
+        (cs_bot::proto::RoomEventPhase::None, cs_bot::proto::WkcCode::Ok),
+        "Q-2685"
+    );
+    change
+}
+
+async fn move_out_change(world: &World, bot: &mut Bot) -> cs_bot::proto::ZoneChange {
+    let server = world.server();
+    for _ in 0..50 {
+        world.advance_storage_clock(Duration::from_millis(250));
+        assert!(server.pump_rooms_for_test().await);
+        world.tick(1).await.unwrap();
+        if let Ok(change) = tokio::time::timeout(Duration::from_millis(100), async {
+            message(bot, |message| match message {
+                S::ZoneChange(change) => Some(change),
+                _ => None,
+            })
+            .await
+        })
+        .await
+        {
+            return change;
+        }
+    }
+    panic!("never moved out of the room");
+}
+
+/// T-ROM-04 (ROM-025, ROM-030, ROM-021, ROM-040, ROM-031, ROM-032): Ruby's kill of the monster scores 3 for nation 2,
+/// Amber's kill of Ruby `kill_score` 2 for nation 1; each change reaches the room. At the end of the time the strictly
+/// higher score wins: the room hears `RoomEventState { decided }` with the winner and 5 s to go, and `won` or `lost`;
+/// the rule's rewards are stored. After `result_seconds` both are back at their return places, Ruby (killed) alive.
+#[tokio::test]
+async fn t_rom_04_the_higher_score_wins_at_the_end_of_the_time() {
+    let _timed = Timed::start("t_rom_04_score");
+    use cs_bot::proto::RoomEventPhase as P;
+    let world = World::start(result_content("'score'", "")).await;
+    let (_keeper, mut a, amber, mut r, ruby, room, monster) = playing_pair(&world).await;
+    let server = world.server();
+    kill_by(&world, room, monster, ruby).await;
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(score_of(&room_state(&mut a).await), [(1, 0), (2, 3)]);
+    world.advance_storage_clock(Duration::from_secs(1));
+    kill_by(&world, room, ruby, amber).await;
+    assert!(server.pump_rooms_for_test().await);
+    let state = room_state(&mut r).await;
+    assert_eq!(
+        (state.phase, score_of(&state)),
+        (P::Playing, vec![(1, 0), (2, 3)])
+    );
+    let state = room_state(&mut r).await;
+    assert_eq!(score_of(&state), [(1, 2), (2, 3)]);
+
+    world.advance_storage_clock(Duration::from_secs(59));
+    assert!(server.pump_rooms_for_test().await);
+    for (bot, notice) in [(&mut a, "room.lost"), (&mut r, "room.won")] {
+        let state = decided_state(bot).await;
+        assert_eq!((state.winner, state.seconds), (Some(2), Some(5)));
+        assert_eq!(score_of(&state), [(1, 2), (2, 3)]);
+        assert_eq!(notice_text(bot).await, notice);
+    }
+    let change = moved_out(&world, &mut a).await;
+    assert_eq!((change.zone, change.position), (1, [8.0, 0.0, 9.0]));
+    moved_out(&world, &mut r).await;
+    let (amber_id, ruby_id) = (char_id(&world, "Amber").await, char_id(&world, "Ruby").await);
+    let (amber_saved, ruby_saved) = (world.saved(amber_id).await, world.saved(ruby_id).await);
+    assert_eq!(
+        (amber_saved.money, amber_saved.experience),
+        (11, 0),
+        "lost: 10 and 1 kill"
+    );
+    assert_eq!(
+        (ruby_saved.money, ruby_saved.experience),
+        (103, 50),
+        "won: 100, score 3, 50 plain"
+    );
+    assert_eq!(server.resident_room_for_test(WORLD, "Ruby"), Some((1, 0)));
+    match world.zone(CombatTestCommand::PlayerVitals(ruby)).await {
+        CombatTestReply::PlayerVitals { hp, .. } => assert!(hp > 0, "ROM-032: the dead come back alive"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!server.room_open_for_test(WORLD, 1, room));
+    world.end().await;
+}
+
+/// T-ROM-04 (ROM-030), ROM-032: 2 against 2 (each kills the other once, Ruby after her respawn) is a draw at the end of
+/// the time: `draw` to both, each paid as not having won. Before the result the monster's blow lands; after it,
+/// striking has stopped.
+#[tokio::test]
+async fn t_rom_04_a_tie_is_a_draw_and_striking_stops_at_the_result() {
+    let _timed = Timed::start("t_rom_04_draw");
+    let world = World::start(result_content("'score', 'more_kills'", "")).await;
+    let (_keeper, mut a, amber, mut r, ruby, room, monster) = playing_pair(&world).await;
+    let server = world.server();
+    kill_by(&world, room, ruby, amber).await;
+    world.advance_storage_clock(Duration::from_secs(10));
+    r.respawn_request().unwrap();
+    world.tick(1).await.unwrap();
+    message(&mut r, |message| matches!(message, S::Respawn(_)).then_some(())).await;
+    kill_by(&world, room, amber, ruby).await;
+    let hp = || async {
+        match server
+            .test_combat_in_room(WORLD, 1, room, CombatTestCommand::PlayerVitals(ruby))
+            .await
+        {
+            Some(CombatTestReply::PlayerVitals { hp, .. }) => hp,
+            other => panic!("{other:?}"),
+        }
+    };
+    let strike = || async {
+        server
+            .test_combat_in_room(
+                WORLD,
+                1,
+                room,
+                CombatTestCommand::FixedStrike {
+                    attacker: monster,
+                    target: ruby,
+                    hp: 5,
+                },
+            )
+            .await;
+    };
+    let before = hp().await;
+    strike().await;
+    assert_eq!(hp().await, before - 5, "the blow lands during play");
+
+    world.advance_storage_clock(Duration::from_secs(50));
+    assert!(server.pump_rooms_for_test().await);
+    for bot in [&mut a, &mut r] {
+        let state = decided_state(bot).await;
+        assert_eq!((state.winner, score_of(&state)), (None, vec![(1, 2), (2, 2)]));
+        assert_eq!(notice_text(bot).await, "room.draw");
+    }
+    world.tick(1).await.unwrap();
+    let before = hp().await;
+    strike().await;
+    assert_eq!(hp().await, before, "ROM-032: striking stops at the result");
+    moved_out(&world, &mut a).await;
+    for name in ["Amber", "Ruby"] {
+        assert_eq!(
+            world.saved(char_id(&world, name).await).await.money,
+            11,
+            "{name}: a draw, 1 kill"
+        );
+    }
+    world.end().await;
+}
+
+/// ROM-030, ROM-031: Ruby disconnects; with no player of nation 2 in the room for `empty_seconds` (5), nation 1 wins.
+/// Ruby keeps her seat while away and is paid from storage as not having won.
+#[tokio::test]
+async fn rom_030_a_team_gone_for_empty_seconds_loses_and_the_absent_are_paid() {
+    let _timed = Timed::start("rom_030_empty");
+    let world = World::start(result_content("'score'", "")).await;
+    let (_keeper, mut a, _, r, _, _, _) = playing_pair(&world).await;
+    let server = world.server();
+    drop(r);
+    world.released("Ruby").await;
+    assert!(server.pump_rooms_for_test().await);
+    world.advance_storage_clock(Duration::from_secs(4));
+    assert!(server.pump_rooms_for_test().await);
+    world.advance_storage_clock(Duration::from_secs(1));
+    assert!(server.pump_rooms_for_test().await);
+    let state = decided_state(&mut a).await;
+    assert_eq!(state.winner, Some(1));
+    assert_eq!(notice_text(&mut a).await, "room.won");
+    moved_out(&world, &mut a).await;
+    let amber = world.saved(char_id(&world, "Amber").await).await;
+    assert_eq!((amber.money, amber.experience), (100, 50));
+    assert_eq!(world.saved(char_id(&world, "Ruby").await).await.money, 10);
+    world.end().await;
+}
+
+/// ROM-030 `boss`: the last strike on the last living NPC of `boss` wins at once for the striker's team.
+#[tokio::test]
+async fn rom_030_the_boss_striker_wins_at_once() {
+    let _timed = Timed::start("rom_030_boss");
+    let world = World::start(result_content("'boss', 'score'", "boss = [1]\n")).await;
+    let (_keeper, mut a, amber, _r, _, room, monster) = playing_pair(&world).await;
+    kill_by(&world, room, monster, amber).await;
+    assert!(world.server().pump_rooms_for_test().await);
+    let state = room_state(&mut a).await;
+    assert_eq!(
+        (state.phase, state.winner),
+        (cs_bot::proto::RoomEventPhase::Decided, Some(1))
+    );
+    assert_eq!(score_of(&state), [(1, 3), (2, 0)]);
+    world.end().await;
+}
+
+/// T-ROM-05 (ROM-031), ROM-041 `room end <zone> <room> <nation>`: a GM decides the room for nation 1; Amber's reward
+/// is committed and the zone stops before her character in memory or any message changes, as a server stopped between
+/// the commit and the message would. Paying the room again finds both guard rows and writes nothing; after a restart
+/// the reward is stored once: the stale save of the stop does not undo it.
+#[tokio::test]
+async fn t_rom_05_a_reward_is_paid_once_across_a_stop_after_its_commit() {
+    let _timed = Timed::start("t_rom_05");
+    let world = World::start_restartable(result_content("'score'", ""), |_| ()).await;
+    let (mut keeper, mut a, _, r, _, room, _) = playing_pair(&world).await;
+    let server = world.server();
+    let reply = server
+        .test_combat_in_room(WORLD, 1, room, CombatTestCommand::DropRoomRewardReplies(true))
+        .await;
+    assert!(matches!(reply, Some(CombatTestReply::Applied)), "{reply:?}");
+    let ended = gm(&mut keeper, &format!("room end 1 {room} 1")).await;
+    assert!(ended.ok, "{ended:?}");
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(room_state(&mut a).await.winner, Some(1));
+    let amber = char_id(&world, "Amber").await;
+    let mut paid = world.saved(amber).await;
+    for _ in 0..100 {
+        if paid.money == 100 {
+            break;
+        }
+        world.tick(1).await.unwrap();
+        paid = world.saved(amber).await;
+    }
+    assert_eq!((paid.money, paid.experience), (100, 50), "committed");
+    assert_eq!(world.saved(char_id(&world, "Ruby").await).await.money, 10);
+    assert_eq!(
+        server.pay_room_again_for_test(WORLD, 1, room).await,
+        Some((0, 2)),
+        "paid before"
+    );
+    let again = world.saved(amber).await;
+    assert_eq!(
+        (again.money, again.experience),
+        (100, 50),
+        "nothing written twice"
+    );
+    assert_eq!(world.saved(char_id(&world, "Ruby").await).await.money, 10);
+    drop((a, r, keeper));
+    let world = world.restart().await;
+    let after = world.saved(amber).await;
+    assert_eq!((after.money, after.experience), (100, 50), "paid once");
+    let (_a, _, entry) = world.rejoin("Amber", amber).await;
+    assert_eq!(entry.entered.zone, 1);
+    assert_eq!(world.saved(amber).await.money, 100);
+    world.end().await;
+}
+
+/// ROM-031 `cost_percent` (Q-2684), ROM-041 `room end <zone> <room> <nation>`: a GM's `room end` for a nation that plays
+/// no team there is refused; for nation 1 it is a normal result. The cost is taken first, as a percent of the level's
+/// requirement (1,000): Amber (won, 10 %) goes from 500 to 400 and then gains her 50; Ruby (lost, 30 %) would fall below
+/// the level's start and stops there, at 0, keeping her level.
+#[tokio::test]
+async fn rom_031_the_cost_is_taken_first_and_never_below_the_level() {
+    let _timed = Timed::start("rom_031_cost");
+    let content = result_content("'score'", "cost_percent = { won = 10, lost = 30 }\n").file(
+        "tables/levels.toml",
+        "[[row]]\nlevel=1\nexperience=1000\n[[row]]\nlevel=2\nexperience=3000",
+    );
+    let world = World::start(content).await;
+    let (mut keeper, mut a, _, mut r, _, room, _) = playing_pair_with(&world, [500, 200]).await;
+    let refused = gm(&mut keeper, &format!("room end 1 {room} 3")).await;
+    assert!(!refused.ok, "{refused:?}");
+    let ended = gm(&mut keeper, &format!("room end 1 {room} 1")).await;
+    assert!(ended.ok, "{ended:?}");
+    assert!(world.server().pump_rooms_for_test().await);
+    for (bot, notice) in [(&mut a, "room.won"), (&mut r, "room.lost")] {
+        assert_eq!(decided_state(bot).await.winner, Some(1));
+        assert_eq!(notice_text(bot).await, notice);
+    }
+    moved_out(&world, &mut a).await;
+    moved_out(&world, &mut r).await;
+    let amber = world.saved(char_id(&world, "Amber").await).await;
+    assert_eq!((amber.level, amber.experience, amber.money), (1, 450, 100));
+    let ruby = world.saved(char_id(&world, "Ruby").await).await;
+    assert_eq!((ruby.level, ruby.experience, ruby.money), (1, 0, 10));
+    world.end().await;
+}
+
+/// ROM-040 (Q-2675): `sign_up` reaches everyone of a nation of the event whose level is in a bracket, not a player of
+/// another level; a bracket cancelled at forming hears `cancelled`. The room's own notices are T-ROM-04's.
+#[tokio::test]
+async fn rom_040_sign_up_and_cancelled_reach_their_audience() {
+    let _timed = Timed::start("rom_040_notices");
+    let world = World::start(content().part(
+        "room_events",
+        "[[room_event]]\nid = 9\nname = 'event.play'\nzone = 1\nstyle = 'teams'\nnations = [1, 2]\n\
+         brackets = [[1, 10]]\ndecide = ['score']\n\
+         notices = { sign_up = 'room.sign_up', cancelled = 'room.cancelled' }\n",
+    ))
+    .await;
+    let gm_id = world.player(Seed::new("Keeper").gm(GmLevel::Administrator)).await;
+    let (mut keeper, _, _) = world.join("Keeper", gm_id).await;
+    let amber = world.player(Seed::new("Amber")).await;
+    let (mut a, _, _) = world.join("Amber", amber).await;
+    let onyx = world
+        .player(Seed {
+            level: 11,
+            ..Seed::new("Onyx")
+        })
+        .await;
+    let (mut o, _, _) = world.join("Onyx", onyx).await;
+    assert!(gm(&mut keeper, "room start 9").await.ok);
+    assert_eq!(notice_text(&mut a).await, "room.sign_up");
+    assert_eq!(joined(&mut a, 9, true).await.code, cs_bot::proto::WkcCode::Ok);
+    assert!(gm(&mut keeper, "room form 9").await.ok);
+    assert_eq!(notice_text(&mut a).await, "room.cancelled");
+    let seen = session_barrier(&mut o).await;
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::Notice(_))),
+        "level 11 is in no bracket: {seen:?}"
+    );
+    world.end().await;
+}
+
+/// [`result_content`] with levels (level 1 needs 1,000, level 2 3,000) and the free point pools (stats 30 and 31).
+fn level_content() -> Content {
+    result_content("'score'", "")
+        .file(
+            "tables/levels.toml",
+            "[[row]]\nlevel=1\nexperience=1000\n[[row]]\nlevel=2\nexperience=3000",
+        )
+        .file(
+            "tables/stats.toml",
+            "[[row]]\nid = 30\nkey = 'free_stat_points'\n[[row]]\nid = 31\nkey = 'free_skill_points'\n",
+        )
+}
+
+/// A stored character's level and its free stat and skill points (stats 30 and 31).
+fn level_and_points(state: &cs_storage::CharacterState) -> (u16, i32, i32) {
+    let stat = |id| {
+        state
+            .stats
+            .iter()
+            .find(|stat| stat.id == id)
+            .map_or(0, |stat| stat.value)
+    };
+    (state.level, stat(30), stat(31))
+}
+
+/// ROM-031, WLD-094: a reward that crosses a level stores the level's rewards in its own transaction, for a player in
+/// the room and for one disconnected (paid from storage). The zone stops right after the commits, before anything in
+/// memory changes; after a restart both are at level 2 with that level's stat and skill points.
+#[tokio::test]
+async fn rom_031_level_rewards_are_stored_with_the_reward() {
+    let _timed = Timed::start("rom_031_levels");
+    let world = World::start_restartable(level_content(), |_| ()).await;
+    let (_keeper, mut a, _, r, _, room, _) = playing_pair_with(&world, [980, 980]).await;
+    let server = world.server();
+    let reply = server
+        .test_combat_in_room(WORLD, 1, room, CombatTestCommand::DropRoomRewardReplies(true))
+        .await;
+    assert!(matches!(reply, Some(CombatTestReply::Applied)), "{reply:?}");
+    drop(r);
+    world.released("Ruby").await;
+    for _ in 0..3 {
+        assert!(server.pump_rooms_for_test().await);
+        world.advance_storage_clock(Duration::from_secs(3));
+    }
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(decided_state(&mut a).await.winner, Some(1));
+    let (amber, ruby) = (char_id(&world, "Amber").await, char_id(&world, "Ruby").await);
+    for _ in 0..100 {
+        if world.saved(amber).await.money == 100 && world.saved(ruby).await.money == 10 {
+            break;
+        }
+        world.tick(1).await.unwrap();
+    }
+    let (amber_saved, ruby_saved) = (world.saved(amber).await, world.saved(ruby).await);
+    assert_eq!(
+        (amber_saved.money, amber_saved.experience),
+        (100, 1_030),
+        "won: 980 and 50"
+    );
+    assert_eq!(
+        (ruby_saved.money, ruby_saved.experience),
+        (10, 1_040),
+        "lost offline: 980 and 60"
+    );
+    assert_eq!(level_and_points(&amber_saved), (2, 3, 1));
+    assert_eq!(level_and_points(&ruby_saved), (2, 3, 1));
+    drop(a);
+    let world = world.restart().await;
+    assert_eq!(
+        level_and_points(&world.saved(amber).await),
+        (2, 3, 1),
+        "online, after the restart"
+    );
+    assert_eq!(
+        level_and_points(&world.saved(ruby).await),
+        (2, 3, 1),
+        "offline, after the restart"
+    );
+    world.end().await;
+}
+
+/// ROM-031, ROM-041 (Q-2693): `room end` without a nation is refused while the decided room is still working out its
+/// rewards; once they are queued it ends the room, and a player whose commit is still on its way moves once it is back. Amber's level from the reward is what memory keeps: her save on leaving holds the
+/// stored level rewards once, not rolled again.
+#[tokio::test]
+async fn rom_041_a_room_paying_its_rewards_is_not_ended_under_them() {
+    let _timed = Timed::start("rom_041_paying");
+    let world = World::start(level_content()).await;
+    let (mut keeper, mut a, _, mut r, _, room, _) = playing_pair_with(&world, [980, 0]).await;
+    let server = world.server();
+    assert!(server.hold_room_pay_for_test(WORLD, 1, room, true));
+    assert!(gm(&mut keeper, &format!("room end 1 {room} 1")).await.ok);
+    assert!(server.pump_rooms_for_test().await);
+    for bot in [&mut a, &mut r] {
+        assert_eq!(decided_state(bot).await.winner, Some(1));
+    }
+    let refused = gm(&mut keeper, &format!("room end 1 {room}")).await;
+    assert!(!refused.ok && refused.text.contains("paying"), "{refused:?}");
+    assert!(server.hold_room_pay_for_test(WORLD, 1, room, false));
+    let (amber, ruby) = (char_id(&world, "Amber").await, char_id(&world, "Ruby").await);
+    for _ in 0..100 {
+        if world.saved(amber).await.money == 100 && world.saved(ruby).await.money == 10 {
+            break;
+        }
+        world.tick(1).await.unwrap();
+    }
+    assert!(server.pump_rooms_for_test().await);
+    let ended = gm(&mut keeper, &format!("room end 1 {room}")).await;
+    assert!(ended.ok, "{ended:?}");
+    moved_out(&world, &mut a).await;
+    moved_out(&world, &mut r).await;
+    drop(a);
+    world.released("Amber").await;
+    let saved = world.saved(amber).await;
+    assert_eq!((saved.money, saved.experience), (100, 1_030));
+    assert_eq!(level_and_points(&saved), (2, 3, 1), "the stored rewards, once");
+    world.end().await;
+}
+
+/// [`ZONE`] with two rows of room 1 marked for stages: a monster (template 3) with `marks.stage` 5 and a bridge
+/// (template 4) with `marks.stage` 7.
+fn stage_zone() -> String {
+    format!(
+        "{ZONE}\n[[spawn]]\ntemplate = 3\nposition = [14.0, 0.0, 10.0]\nheading = 0.0\nroom = 1\nmarks = {{ stage = 5 }}\n\n\
+         [[spawn]]\ntemplate = 4\nposition = [10.0, 0.0, 12.0]\nheading = 0.0\nroom = 1\nmarks = {{ stage = 7 }}\n"
+    )
+}
+
+/// Event 9 in [`stage_zone`] with two stages: 20 s into play the rows of mark 5 appear; once nation 1's players have
+/// killed one NPC, the NPCs of mark 7 open and nation 1 respawns at (16, 16).
+fn stage_content() -> Content {
+    Content::new()
+        .rules(RESULT_RULES)
+        .templates("[[row]]\nid = 1\nnation = 2\n\n[[row]]\nid = 2\nnation = 2\n\n[[row]]\nid = 3\nnation = 2\n\n[[row]]\nid = 4\nnation = 2\n")
+        .combat(
+            "[[row]]\nid = 1\naggression = 'peaceful'\n\n[[row]]\nid = 2\naggression = 'peaceful'\n\n\
+             [[row]]\nid = 3\naggression = 'peaceful'\n\n[[row]]\nid = 4\naggression = 'peaceful'\n",
+        )
+        .zone(&stage_zone())
+        .part(
+            "room_events",
+            "max = 4\nempty_seconds = 60\n\n[[room_event]]\nid = 9\nname = 'event.play'\nzone = 1\nstyle = 'teams'\n\
+             nations = [1, 2]\nbrackets = [[1, 10]]\ndecide = ['score']\nteam_min = 1\nteam_max = 1\nminutes = 1\n\
+             respawn_seconds = 10\nresult_seconds = 5\n\
+             stages = [{ after = 20, spawn = 5 }, { team_kills = { nation = 1, count = 1 }, opens = 7, \
+             respawn = { nation = 1, position = [16.0, 0.0, 16.0] } }]\n",
+        )
+}
+
+/// T-ROM-08's stage half (ROM-024, ROM-022, Q-2672): the row a stage's `spawn` names waits, the others are there from
+/// the start. Amber's kill of the monster fulfils `team_kills`: the bridge (mark 7) opens and nation 1's respawn point
+/// moves, so Amber, killed, comes back at (16, 16). At 20 s of play the monster of mark 5 appears.
+#[tokio::test]
+async fn rom_024_stages_fire_by_kills_and_time() {
+    let _timed = Timed::start("rom_024_stages");
+    use cs_bot::proto::entity_state_bits::OPEN;
+    let world = World::start(stage_content()).await;
+    let (_keeper, mut a, amber, mut r, ruby, room) = formed_pair_with_ruby(&world, [0, 0]).await;
+    let entry = a.zone_ready(1).await.unwrap();
+    r.zone_ready(1).await.unwrap();
+    assert_eq!(templates(&entry), [1, 4], "the row of mark 5 waits for its stage");
+    let (monster, bridge) = (npc_of(&entry, 1), npc_of(&entry, 4));
+    let server = world.server();
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(
+        room_state(&mut a).await.phase,
+        cs_bot::proto::RoomEventPhase::Playing
+    );
+
+    kill_by(&world, room, monster, amber).await;
+    world.tick(1).await.unwrap();
+    let opened = message(&mut a, |message| match message {
+        S::EntityState(state) if state.id == bridge => Some(state.state),
+        _ => None,
+    })
+    .await;
+    assert_ne!(opened & OPEN, 0, "the bridge opens");
+
+    kill_by(&world, room, amber, ruby).await;
+    world.advance_storage_clock(Duration::from_secs(10));
+    a.respawn_request().unwrap();
+    world.tick(1).await.unwrap();
+    let respawn = message(&mut a, |message| match message {
+        S::Respawn(respawn) => Some(respawn),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        (respawn.zone, respawn.position),
+        (1, [16.0, 0.0, 16.0]),
+        "ROM-022: the stage's respawn point"
+    );
+
+    world.advance_storage_clock(Duration::from_secs(10));
+    world.tick(1).await.unwrap();
+    let appeared = message(&mut r, |message| match message {
+        S::EntitySpawn(spawn) if spawn.template == 3 => Some(spawn.id),
+        _ => None,
+    })
+    .await;
+    assert_ne!(appeared, monster);
+    world.end().await;
+}
+
+/// ROM-024 `cleared`, ROM-030 `cleared`: a squad's stage fires once no monster of template 1 lives, and brings the row
+/// of mark 5. The room is not cleared while that stage is still to fire, though nothing else lives then; once the new
+/// monster dies too, nothing lives and no stage is left: the squad wins.
+#[tokio::test]
+async fn rom_024_a_cleared_stage_holds_the_squads_win_until_it_has_fired() {
+    let _timed = Timed::start("rom_024_cleared");
+    let content = stage_content().part(
+        "room_events",
+        "max = 4\n\n[[room_event]]\nid = 9\nname = 'event.squad'\nzone = 1\nstyle = 'squad'\nnations = [1]\n\
+         brackets = [[1, 10]]\ndecide = ['cleared']\nteam_min = 1\nteam_max = 1\nminutes = 1\n\
+         stages = [{ cleared = [1], spawn = 5 }]\n",
+    );
+    let world = World::start(content).await;
+    let gm_id = world.player(Seed::new("Keeper").gm(GmLevel::Administrator)).await;
+    let (mut keeper, _, _) = world.join("Keeper", gm_id).await;
+    let amber = world.player(Seed::new("Amber").at(8.0, 9.0)).await;
+    let (mut a, a_entity, _) = world.join("Amber", amber).await;
+    assert!(gm(&mut keeper, "room start 9").await.ok);
+    assert_eq!(joined(&mut a, 9, true).await.code, cs_bot::proto::WkcCode::Ok);
+    assert!(gm(&mut keeper, "room form 9").await.ok);
+    let server = world.server();
+    for _ in 0..4 {
+        assert!(server.pump_rooms_for_test().await);
+        world.tick(1).await.unwrap();
+    }
+    let (_, entry) = moved(&mut a).await;
+    assert_eq!(templates(&entry), [1, 4]);
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(
+        room_state(&mut a).await.phase,
+        cs_bot::proto::RoomEventPhase::Playing
+    );
+    let room = 1;
+    kill_by(&world, room, npc_of(&entry, 4), a_entity).await;
+    kill_by(&world, room, npc_of(&entry, 1), a_entity).await;
+    assert!(server.pump_rooms_for_test().await);
+    let seen = session_barrier(&mut a).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, S::RoomEventState(state)
+            if state.phase == cs_bot::proto::RoomEventPhase::Decided)),
+        "a stage is still to fire: {seen:?}"
+    );
+    world.tick(1).await.unwrap();
+    let appeared = message(&mut a, |message| match message {
+        S::EntitySpawn(spawn) if spawn.template == 3 => Some(spawn.id),
+        _ => None,
+    })
+    .await;
+    assert!(server.pump_rooms_for_test().await);
+    kill_by(&world, room, appeared, a_entity).await;
+    assert!(server.pump_rooms_for_test().await);
+    let state = decided_state(&mut a).await;
+    assert_eq!(state.winner, Some(255), "cleared, with no stage left");
+    world.end().await;
+}
+
+/// ROM-024 `cleared` (Q-2696): a stage whose templates have not yet been in the room is not cleared: the wave of mark
+/// 5 (template 3), held for the timed stage, is not counted before it comes. Once it has come and died, the bridge
+/// (mark 7) opens.
+#[tokio::test]
+async fn rom_024_a_wave_held_for_a_stage_is_not_cleared_before_it_comes() {
+    let _timed = Timed::start("rom_024_held_wave");
+    use cs_bot::proto::entity_state_bits::OPEN;
+    let content = stage_content().part(
+        "room_events",
+        "max = 4\nempty_seconds = 60\n\n[[room_event]]\nid = 9\nname = 'event.play'\nzone = 1\nstyle = 'teams'\n\
+         nations = [1, 2]\nbrackets = [[1, 10]]\ndecide = ['score']\nteam_min = 1\nteam_max = 1\nminutes = 1\n\
+         stages = [{ after = 20, spawn = 5 }, { cleared = [3], opens = 7 }]\n",
+    );
+    let world = World::start(content).await;
+    let (_keeper, mut a, amber, mut r, _, room) = formed_pair_with_ruby(&world, [0, 0]).await;
+    let entry = a.zone_ready(1).await.unwrap();
+    r.zone_ready(1).await.unwrap();
+    let bridge = npc_of(&entry, 4);
+    let server = world.server();
+    assert!(server.pump_rooms_for_test().await);
+    assert_eq!(
+        room_state(&mut a).await.phase,
+        cs_bot::proto::RoomEventPhase::Playing
+    );
+    world.tick(2).await.unwrap();
+    let seen = session_barrier(&mut a).await;
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::EntityState(state)
+            if state.id == bridge && state.state & OPEN != 0)),
+        "the wave has not been in the room: {seen:?}"
+    );
+
+    world.advance_storage_clock(Duration::from_secs(20));
+    world.tick(1).await.unwrap();
+    let wave = message(&mut a, |message| match message {
+        S::EntitySpawn(spawn) if spawn.template == 3 => Some(spawn.id),
+        _ => None,
+    })
+    .await;
+    kill_by(&world, room, wave, amber).await;
+    world.tick(1).await.unwrap();
+    let opened = message(&mut a, |message| match message {
+        S::EntityState(state) if state.id == bridge => Some(state.state),
+        _ => None,
+    })
+    .await;
+    assert_ne!(opened & OPEN, 0, "cleared once the wave has come and died");
+    world.end().await;
+}

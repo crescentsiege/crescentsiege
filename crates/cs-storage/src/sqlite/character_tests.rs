@@ -870,3 +870,74 @@ fn rom_005_room_returns_keep_the_saved_location() {
         Err(StorageError::InvalidInput(_))
     ));
 }
+
+/// ROM-031: a room reward is written with its run's row in one transaction: the payout (money, and the experience of
+/// its pending state) is applied once; the same run and character again writes nothing and says so; another run pays.
+#[test]
+fn rom_031_a_room_reward_is_paid_once_per_run() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let owner = account(&db, "Rewarded");
+    let created = db.create_character(&character(owner, 1, 0, "Rewarded")).unwrap();
+    let payout = |state: &CharacterState, money: u64, experience: u64| {
+        let mut pending = state.clone();
+        pending.experience = experience;
+        crate::WarPayout {
+            character: created.id,
+            previous_revision: state.item_revision,
+            previous_points: state.standing.points,
+            clan_change: None,
+            standing: state.standing,
+            title_changed: false,
+            money,
+            inventory: None,
+            requires_absent: Vec::new(),
+            pending: Some(Box::new(pending)),
+        }
+    };
+    let commit = |run, payout| crate::RoomRewardCommit {
+        world: 1,
+        run,
+        event: 4,
+        payout,
+    };
+    let before = db.load_character(created.id).unwrap().unwrap().state;
+    assert!(
+        db.commit_room_reward(&commit(7, payout(&before, 500, 1_000)))
+            .unwrap()
+    );
+    let paid = db.load_character(created.id).unwrap().unwrap().state;
+    assert_eq!((paid.money, paid.experience), (500, 1_000));
+    assert_eq!(paid.item_revision, before.item_revision + 1);
+
+    // A retry of run 7, even planned from the state it paid, writes nothing.
+    assert!(
+        !db.commit_room_reward(&commit(7, payout(&paid, 900, 2_000)))
+            .unwrap()
+    );
+    let again = db.load_character(created.id).unwrap().unwrap().state;
+    assert_eq!(
+        (again.money, again.experience, again.item_revision),
+        (500, 1_000, paid.item_revision)
+    );
+
+    // Run 8 pays; a payout planned from a stale revision is refused and leaves no row.
+    assert!(
+        db.commit_room_reward(&commit(8, payout(&paid, 600, 1_500)))
+            .unwrap()
+    );
+    assert!(
+        db.commit_room_reward(&commit(9, payout(&paid, 700, 1_600)))
+            .is_err()
+    );
+    let rows: i64 = db
+        .lock_conn()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM room_rewards WHERE world = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 2);
+    let last = db.load_character(created.id).unwrap().unwrap().state;
+    assert_eq!((last.money, last.experience), (600, 1_500));
+}

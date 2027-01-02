@@ -387,6 +387,12 @@ impl Zone {
             return false;
         }
         let mut destination = destination(warp, player.spawn.heading, &mut self.seed);
+        // ROM-023: a warp out of a playing room is refused.
+        if self.leaving_refused(player.character.id, &destination) {
+            result.code = WarpCode::NotAllowed;
+            player.output.send(Role::World, ServerMessage::WarpResult(result));
+            return false;
+        }
         // ROM-004 (Q-2651): a warp does not enter room 0 of an event zone.
         if self.room_zero_closed(&destination) {
             result.code = WarpCode::Closed;

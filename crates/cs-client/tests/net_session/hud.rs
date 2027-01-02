@@ -36,7 +36,7 @@ use cs_ui::{
 };
 use cs_world::{
     entities::{Kind, Life, strike::AttackKind as PresentedAttack},
-    movement::Vec3,
+    movement::{Mode, Vec3},
 };
 use tokio::time::timeout;
 
@@ -314,11 +314,13 @@ async fn walk_and_target<'a>(walker: &mut LiveSession<'a>, watcher: &mut LiveSes
     .await;
     walker.letter(KeyW, Released);
     walker.letter(KeyT, Released);
+    // The watcher draws the walker's last bit after its stop at the walking pace (ENT-031, Q-2683); it stands before
+    // the fight, so its swing there is the standing one.
     step_until(&mut [walker, watcher], "stop before targeting", |[_, watcher]| {
         watcher.received.iter().any(|message| {
             matches!(message,
             ServerMessage::EntityMove { id, mode: MoveMode::Stop, .. } if *id == walker_id)
-        })
+        }) && watcher.entity(walker_id).motion.displayed.movement == Mode::Stopped
     })
     .await;
     assert_eq!(

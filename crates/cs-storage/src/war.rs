@@ -170,6 +170,17 @@ pub struct WarPayout {
     pub pending: Option<Box<crate::CharacterState>>,
 }
 
+/// One player's reward at an event room's result (ROM-031): written with a row for its run and character in one
+/// transaction, so that it is paid once. The payout is applied as a war reward's (WAR-062).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomRewardCommit {
+    pub world: WorldId,
+    /// The event's run: unique across restarts.
+    pub run: u64,
+    pub event: u16,
+    pub payout: WarPayout,
+}
+
 /// Saves an instance, optionally recording and pruning its result in the same transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WarCommit {

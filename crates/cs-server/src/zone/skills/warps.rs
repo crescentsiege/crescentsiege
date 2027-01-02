@@ -49,8 +49,9 @@ impl Zone {
                 })?
             }
         };
-        // ROM-004 (Q-2651): a return skill does not enter room 0 of an event zone.
-        if self.room_zero_closed(&destination) {
+        // ROM-023: a return skill out of a playing room is refused; ROM-004 (Q-2651): it does not enter room 0 of
+        // an event zone.
+        if self.leaving_refused(player.character.id, &destination) || self.room_zero_closed(&destination) {
             return None;
         }
         let map = self.maps.get(&destination.zone)?;

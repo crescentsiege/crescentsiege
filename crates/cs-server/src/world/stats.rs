@@ -394,6 +394,37 @@ impl Stats {
         self.levels.get(&level).copied().unwrap_or(0)
     }
 
+    /// ROM-031: the experience at which `level` starts (0 in per-level mode) and the level's requirement: its
+    /// `levels` row less that start.
+    pub(crate) fn level_requirement(&self, level: u16) -> (u64, u64) {
+        let (start, end) = level_span(&self.levels, self.per_level, level);
+        (start, end.saturating_sub(start))
+    }
+
+    /// Stats with `levels` only, for tests elsewhere.
+    #[cfg(test)]
+    pub(crate) fn for_levels_test(levels: &[(u16, u64)], per_level: bool) -> Self {
+        let mut stats = tests::test_stats();
+        stats.levels = levels.iter().copied().collect();
+        stats.max_level = levels.iter().map(|(level, _)| level + 1).max().unwrap_or(1);
+        stats.per_level = per_level;
+        stats
+    }
+
+    /// ROM-031: a stored character as player rules see it, derived without a form or statuses (as [`Self::view`]).
+    pub(crate) fn stored_rule_view(&self, character: &Character) -> CharacterRuleView {
+        let base = self.base_values(&character.state.stats);
+        CharacterRuleInput::live(
+            character,
+            &base,
+            None,
+            0,
+            self.equipment(character),
+            self.items.as_deref(),
+        )
+        .for_derivation()
+    }
+
     pub(crate) fn experience_progress(&self, level: u16, experience: u64) -> u16 {
         let (start, end) = level_span(&self.levels, self.per_level, level);
         let earned = u128::from(experience.saturating_sub(start)) * 10_000;
@@ -1179,7 +1210,7 @@ mod tests {
         );
     }
 
-    fn test_stats() -> Stats {
+    pub(super) fn test_stats() -> Stats {
         let source = MemorySource::new()
             .with(
                 "profile/profile.toml",

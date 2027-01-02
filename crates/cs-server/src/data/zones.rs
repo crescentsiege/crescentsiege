@@ -76,6 +76,8 @@ pub(crate) fn read_server_zone(
         areas: Vec::new(),
         switches: Vec::new(),
         weather: None,
+        // ZON-105: a spawn's `surface` names one of the file's surfaces.
+        surfaces: server.surfaces.clone(),
     };
     for (i, spawn) in spawns.iter().enumerate() {
         one.spawns.push(spawn.clone());

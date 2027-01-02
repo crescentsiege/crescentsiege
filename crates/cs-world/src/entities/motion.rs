@@ -125,10 +125,15 @@ impl RemoteMotion {
             Mode::Back => speeds.back,
             Mode::Stopped => self.last_moving.map_or(speeds.walk, |(_, _, base)| base),
         };
+        // Q-2683: a `stop` never takes its own `speed` field (a stopping player's says 0), in either pacing: it keeps
+        // the last moving v, so the entity walks the rest of the way instead of snapping.
         let speed = match (sample.mode, distance_pace, sample.speed) {
-            (Mode::Stopped, Some(_), _) | (Mode::Stopped, None, None) => {
-                self.last_moving.map_or(base, |(_, speed, _)| speed)
-            }
+            // Q-2681: a distance-paced `stop` before any moving sample takes the way from P to the new G in 1 s.
+            (Mode::Stopped, Some(_), _) => self.last_moving.map_or_else(
+                || xz(self.goal - self.displayed.position).length(),
+                |(_, speed, _)| speed,
+            ),
+            (Mode::Stopped, None, _) => self.last_moving.map_or(base, |(_, speed, _)| speed),
             (_, Some(pace), _) => pace * xz(self.goal - self.displayed.position).length(),
             (_, None, reported) => reported.map_or(base, f32::abs),
         };
@@ -378,6 +383,125 @@ mod tests {
         );
         motion.receive(
             sample(2, goal, 0.0, Mode::Stopped, Some(0.0)),
+            SPEEDS,
+            true,
+            Some(0.5),
+        );
+        close(motion.speed, 1.5);
+    }
+
+    /// ENT-031 (Q-2681): with distance pacing, a `stop` sample before any moving one sets v to the horizontal
+    /// distance from P to its G ÷ 1 s, whatever its `speed` and the pace factor, each such stop for its own way; a
+    /// stop after a moving sample keeps the moving sample's v. Seeking at that v (ENT-032), the entity is still on
+    /// the way after a short step and reaches G, which a snap or the template's walk speed would not show.
+    #[test]
+    fn t_ent_031_q2681_distance_paced_first_stop_takes_the_way_in_one_second() {
+        let settings = EntitySettings::default();
+        let limits = SpeedLimits::new(0.25, 1.5).unwrap();
+        let mut motion = RemoteMotion::new(Vec3::ZERO, 0.0);
+        let goal = Vec3::new(3.0, 7.0, 4.0);
+        for speed in [Some(0.0), None, Some(7.0)] {
+            motion.receive(
+                sample(1, goal, 0.0, Mode::Stopped, speed),
+                SPEEDS,
+                true,
+                Some(0.5),
+            );
+            close(motion.speed, 5.0);
+        }
+        // A later stop, still before any moving sample, takes its own way in 1 s too.
+        motion.receive(
+            sample(2, Vec3::new(6.0, 0.0, 8.0), 0.0, Mode::Stopped, Some(0.0)),
+            SPEEDS,
+            true,
+            Some(0.5),
+        );
+        close(motion.speed, 10.0);
+        // Seeking from P at 5 m/s: not snapped, and short of G after 0.1 s.
+        let mut motion = RemoteMotion::new(Vec3::ZERO, 0.0);
+        motion.receive(
+            sample(1, goal, 0.0, Mode::Stopped, Some(0.0)),
+            SPEEDS,
+            true,
+            Some(0.5),
+        );
+        motion.advance(0.1, true, &settings, limits, settings.run_threshold, &|_| None);
+        let travelled = xz(motion.displayed.position).length();
+        assert!(travelled > 0.0 && travelled < 5.0, "{travelled}");
+        for _ in 0..40 {
+            motion.advance(0.05, true, &settings, limits, settings.run_threshold, &|_| None);
+        }
+        assert_eq!(xz(motion.displayed.position), xz(goal));
+        // After a moving sample, a stop keeps that sample's v, not the way's length.
+        let mut motion = RemoteMotion::new(Vec3::ZERO, 0.0);
+        motion.receive(
+            sample(1, Vec3::Z * 3.0, 0.0, Mode::Walk, Some(2.0)),
+            SPEEDS,
+            true,
+            Some(0.5),
+        );
+        motion.receive(
+            sample(2, goal, 0.0, Mode::Stopped, Some(0.0)),
+            SPEEDS,
+            true,
+            Some(0.5),
+        );
+        close(motion.speed, 1.5);
+        // Reported pacing keeps ENT-031's stop rule: the walk speed with no moving sample before it, whatever the
+        // stop's own `speed` (Q-2683).
+        for speed in [None, Some(0.0), Some(7.0)] {
+            let mut motion = RemoteMotion::new(Vec3::ZERO, 0.0);
+            motion.receive(sample(1, goal, 0.0, Mode::Stopped, speed), SPEEDS, true, None);
+            close(motion.speed, SPEEDS.walk);
+        }
+    }
+
+    /// T-ENT-03 (ENT-031, ENT-032, Q-2683): a player runs at 5 m/s and sends a stop 0.4 m ahead of its shown place
+    /// with `speed` 0: it runs on and reaches the point after 0.08 s, with no snap. A stop's own `speed` never counts,
+    /// in either pacing.
+    #[test]
+    fn t_ent_03_q2683_a_stop_with_speed_0_is_reached_at_the_last_pace_without_a_snap() {
+        let settings = EntitySettings::default();
+        let limits = SpeedLimits::new(0.25, 1.5).unwrap();
+        let dt = 0.01;
+        let mut motion = RemoteMotion::new(Vec3::ZERO, 0.0);
+        motion.receive(
+            sample(1, Vec3::Z * 2.0, 0.0, Mode::Run, Some(5.0)),
+            SPEEDS,
+            true,
+            None,
+        );
+        motion.advance(dt, true, &settings, limits, settings.run_threshold, &|_| None);
+        let shown = motion.displayed.position.z;
+        close(shown, 0.05);
+        motion.receive(
+            sample(2, Vec3::Z * (shown + 0.4), 0.0, Mode::Stopped, Some(0.0)),
+            SPEEDS,
+            true,
+            None,
+        );
+        close(motion.speed, 5.0);
+        // 0.07 s on it is still 0.05 m short: no snap.
+        for _ in 0..7 {
+            motion.advance(dt, true, &settings, limits, settings.run_threshold, &|_| None);
+        }
+        close(motion.displayed.position.z, shown + 0.35);
+        assert!(!motion.snapped);
+        assert_eq!(motion.displayed.movement, Mode::Run);
+        // At 0.08 s it is there.
+        motion.advance(dt, true, &settings, limits, settings.run_threshold, &|_| None);
+        close(motion.displayed.position.z, shown + 0.4);
+        assert!(!motion.snapped);
+        // The same under distance pacing: the stop keeps the moving sample's v.
+        let mut motion = RemoteMotion::new(Vec3::ZERO, 0.0);
+        motion.receive(
+            sample(1, Vec3::Z * 3.0, 0.0, Mode::Run, Some(5.0)),
+            SPEEDS,
+            true,
+            Some(0.5),
+        );
+        motion.receive(
+            sample(2, Vec3::Z * 3.4, 0.0, Mode::Stopped, Some(0.0)),
             SPEEDS,
             true,
             Some(0.5),

@@ -47,6 +47,12 @@ fn t_svd_03_reads_every_spawn_field_and_trigger() {
     assert_eq!(spawn.war, Some(2));
     assert_eq!(spawn.id_index, Some(152));
     assert_eq!(spawn.talk_arg, Some(30));
+    assert_eq!(spawn.surface.as_deref(), Some("bridge"));
+    assert_eq!(server.surfaces[0].name, "bridge");
+    assert_eq!(
+        server.surfaces[0].triangles,
+        [[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]]
+    );
     assert_eq!(spawn.zone_object, Some(7));
     assert_eq!(
         spawn.area,
@@ -63,6 +69,7 @@ fn t_svd_03_reads_every_spawn_field_and_trigger() {
     assert!(defaulted.path.is_empty());
     assert_eq!(defaulted.id_index, None);
     assert_eq!(defaulted.talk_arg, None);
+    assert_eq!(defaulted.surface, None);
     validate(ALL_FIELDS.as_bytes()).unwrap();
 }
 
@@ -96,6 +103,77 @@ fn svd_010_rom_042_spawn_room_defaults_to_zero_and_stops_at_250() {
     assert_eq!(server.spawns[0].room, MAX_ROOM);
     rejects(&spawn("room = 251"), "spawn[0].room");
     assert!(ZoneServer::from_slice(spawn("room = -1").as_bytes()).is_err());
+}
+
+/// ZON-105: `[[surface]]` has a unique name of 1 to 64 bytes and 1 to 4,096 triangles of nine finite numbers, at most
+/// 64 of them; a spawn's `surface` names one of them, and an unknown name is refused.
+#[test]
+fn zon_105_surfaces_are_named_bounded_and_named_by_spawns() {
+    let triangle = "[0, 0, 0, 1, 0, 0, 0, 0, 1]";
+    let surface =
+        |name: &str, triangles: &str| format!("[[surface]]\nname = '{name}'\ntriangles = [{triangles}]\n");
+    let spawn = |name: &str| format!("[[spawn]]\ntemplate = 4\nposition = [1, 0, 1]\nsurface = '{name}'\n");
+    let good = format!("{MINIMAL}{}{}", spawn("deck"), surface("deck", triangle));
+    let server = ZoneServer::from_slice(good.as_bytes()).unwrap();
+    assert_eq!(server.spawns[0].surface.as_deref(), Some("deck"));
+    assert_eq!(server.surfaces.len(), 1);
+    assert!(
+        ZoneServer::from_slice(MINIMAL.as_bytes())
+            .unwrap()
+            .surfaces
+            .is_empty()
+    );
+
+    rejects(&format!("{MINIMAL}{}", spawn("deck")), "spawn[0].surface");
+    rejects(
+        &format!(
+            "{MINIMAL}{}{}",
+            surface("deck", triangle),
+            surface("deck", triangle)
+        ),
+        "surface[1].name",
+    );
+    rejects(&format!("{MINIMAL}{}", surface("", triangle)), "surface[0].name");
+    rejects(
+        &format!("{MINIMAL}{}", surface(&"n".repeat(65), triangle)),
+        "surface[0].name",
+    );
+    assert!(
+        ZoneServer::from_slice(format!("{MINIMAL}{}", surface(&"n".repeat(64), triangle)).as_bytes()).is_ok()
+    );
+    rejects(
+        &format!("{MINIMAL}{}", surface("deck", "")),
+        "surface[0].triangles",
+    );
+    let many = vec![triangle; MAX_SURFACE_TRIANGLES + 1].join(",");
+    rejects(
+        &format!("{MINIMAL}{}", surface("deck", &many)),
+        "surface[0].triangles",
+    );
+    let most = vec![triangle; MAX_SURFACE_TRIANGLES].join(",");
+    assert!(ZoneServer::from_slice(format!("{MINIMAL}{}", surface("deck", &most)).as_bytes()).is_ok());
+    rejects(
+        &format!("{MINIMAL}{}", surface("deck", "[0, 0, 0, 1, 0, 0, 0, 0, nan]")),
+        "surface[0].triangles[0]",
+    );
+    assert!(
+        ZoneServer::from_slice(
+            format!("{MINIMAL}{}", surface("deck", "[0, 0, 0, 1, 0, 0, 0, 0]")).as_bytes()
+        )
+        .is_err(),
+        "eight numbers"
+    );
+    let all: String = (0..=MAX_SURFACES)
+        .map(|i| surface(&format!("s{i}"), triangle))
+        .collect();
+    rejects(&format!("{MINIMAL}{all}"), "surface");
+    assert!(
+        ZoneServer::from_slice(
+            format!("{MINIMAL}[[surface]]\nname = 'a'\ntriangles = [{triangle}]\nlean = 1\n").as_bytes()
+        )
+        .is_err(),
+        "unknown field"
+    );
 }
 
 /// NQS-002 (Q-2192): a spawn's own `talk_arg` is an optional u32; 0 is a value (its talk runs nothing), absent keeps

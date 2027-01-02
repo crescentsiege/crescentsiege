@@ -653,7 +653,13 @@ impl Zone {
         if self.room != 0 {
             // ROM-002: a room's copies take ids as later-created copies do, `id_index` ignored; war spawns stay the
             // ordinary zone's (Q-2651).
-            return self.spawn_file_npcs(data.spawns_in(zone, self.room), false);
+            // ROM-024: rows a stage's `spawn` names wait for their stage.
+            let held = self.held_stage_marks();
+            return self.spawn_file_npcs(
+                data.spawns_in(zone, self.room)
+                    .filter(|resolved| !Self::held_by_stage(resolved.spawn, &held)),
+                false,
+            );
         }
         self.spawn_file_npcs(data.spawns(zone), true)?;
         self.restore_war_spawns()
@@ -898,7 +904,9 @@ impl Zone {
         self.project_war_spawn(&mut npc);
         let id = npc.id;
         let position = npc.position;
+        let spawn_index = npc.spawn_index;
         self.npcs.entities.insert(id, npc);
+        self.note_surface_npc(id, spawn_index);
         self.may_be_stealthed(id);
         self.initialize_switch_copy(id);
         self.add_interest(id, position);

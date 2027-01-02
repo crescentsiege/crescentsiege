@@ -294,6 +294,7 @@ async fn finish_death(
     ctx.lose_npc_target(victim);
     ctx.mark_pending_fortune_dead(victim);
     let message = ServerMessage::Death(Death { id: victim, killer });
+    ctx.note_room_death(victim);
     if let Some(player) = ctx.residents.get_mut(&victim) {
         player.output.send(Role::World, message.clone());
         player.end_item_extras_on_death();

@@ -2,7 +2,7 @@
 
 use cs_world::effects::{
     motion::Motion,
-    request::{Destination, EntityJoint},
+    request::{Destination, EntityJoint, ProjectileAim},
 };
 use cs_world::movement::Vec3;
 
@@ -63,6 +63,10 @@ pub struct FireVisual {
     /// their start direction, towards where the target stood at the fire, past the landing time, and each reports its
     /// own hit with its index.
     pub straight: bool,
+    /// FXR-105, FXR-106 (Q-2698): the skill's `projectile_aim` for a shot at a target entity; `Default` for a shot at a
+    /// ground point. With `Middle` the projectiles fly at the middle of the target's box, a `straight` one as the box
+    /// stands at the fire, and the fan turns about that line.
+    pub aim: ProjectileAim,
 }
 
 impl FireVisual {
@@ -100,6 +104,7 @@ impl FireVisual {
                         .filter(|speed| *speed > 0.0),
                     collide: Some(self.own),
                     fly_on: self.straight,
+                    aim: self.aim,
                 },
             ))
         })
@@ -164,11 +169,17 @@ impl FrontRuntime {
             _ => Motion::Straight,
         };
         let straight = motion == Motion::Straight && self.straight_shot(caster, skill, target, point);
-        let target_joint = (motion == Motion::Homing)
-            .then(|| self.content.profile.int("effects.homing_joint"))
-            .flatten()
-            .and_then(|value| i16::try_from(value).ok())
-            .unwrap_or_else(|| joint("target_joint"));
+        // Q-2698: `projectile_aim` applies to a shot at a target entity, not at a ground point.
+        let aim = match (point, target) {
+            (None, Some(_)) => ProjectileAim::from_name(skill.name("projectile_aim")),
+            _ => ProjectileAim::Default,
+        };
+        let target_joint = aimed_joint(
+            aim,
+            motion,
+            self.content.profile.int("effects.homing_joint"),
+            joint("target_joint"),
+        );
         let target = point
             .map(Destination::Point)
             .or_else(|| {
@@ -188,6 +199,7 @@ impl FrontRuntime {
             caster,
             target,
             straight,
+            aim,
             sound,
             landing,
             own,
@@ -249,7 +261,7 @@ use cs_world::{
     effects::{
         EffectCamera,
         ground::TerrainGround,
-        hit::{EffectEntity, EffectWorld, EntityKind},
+        hit::{EffectEntity, EffectWorld, EntityKind, ShotAim},
         part::EffectFrame,
         request::{
             CastTag, EffectHandle, EffectRequest, EffectSound, HighestJoint, Readiness, RequestTuning,
@@ -374,13 +386,15 @@ impl EffectWorld for CastWorld<'_> {
 
     /// FXR-094 step 3 (Q-2673): the replay client trace takes each frame of an own shot here, with its cast target as
     /// the hit test places it in this frame, the frame the entities were drawn from.
-    fn own_shot_probed(&self, request: &EffectRequest, start: Vec3, end: Vec3, lead_end: Vec3) {
+    /// It also takes the point the shot aimed at when it started and the `projectile_aim` value that chose it (Q-2698).
+    fn own_shot_probed(&self, request: &EffectRequest, aim: ShotAim, start: Vec3, end: Vec3, lead_end: Vec3) {
         if !crate::world::client_trace::on() {
             return;
         }
         crate::world::client_trace::projectile_aim(
             request.tag.as_ref().map(|tag| (tag.cast(), tag.index())),
             request.destination.entity().map(|id| (id, self.entity(id))),
+            aim,
             start,
             end,
             lead_end,
@@ -864,6 +878,19 @@ fn fixed(effect_id: u32, entity: EntityId, joint: i16) -> EffectRequest {
     }
 }
 
+/// FXR-106 (Q-1251, Q-2698): the target joint a projectile flies to. `projectile_aim` `joint` takes the skill's
+/// `target_joint` for every motion; otherwise a `homing` projectile takes `effects.homing_joint` when that key is set
+/// (`homing_joint`) and every other the `target_joint`. With `middle` the box's middle replaces the joint when the
+/// instance is placed (FXR-105); the joint stays the destination's.
+fn aimed_joint(aim: ProjectileAim, motion: Motion, homing_joint: Option<i64>, target_joint: i16) -> i16 {
+    if aim == ProjectileAim::Joint || motion != Motion::Homing {
+        return target_joint;
+    }
+    homing_joint
+        .and_then(|value| i16::try_from(value).ok())
+        .unwrap_or(target_joint)
+}
+
 fn fan_angle(index: u8, count: u8, spread: f32) -> f32 {
     (f32::from(index) - f32::from(count.saturating_sub(1)) * 0.5) * spread
 }
@@ -1186,6 +1213,280 @@ mod tests {
         fn joint_position(&self, id: EntityId, joint: i16) -> Option<Vec3> {
             (id == 1 && joint == 3).then_some(self.joint)
         }
+    }
+
+    /// A caster (1) at the origin shooting from joint 5, 1.5 m up, at a monster (2) standing at `at` and facing
+    /// `heading`, whose box's middle lies 0.285 m behind its position (CHR-004) and 0.9 m up; its joint 7 is over its
+    /// position, 1.2 m up, and its joint 0 0.4 m up.
+    struct Range {
+        heading: f32,
+        at: Vec3,
+    }
+
+    impl EffectWorld for Range {
+        fn entity(&self, id: EntityId) -> Option<EffectEntity> {
+            let (kind, position, heading) = match id {
+                1 => (EntityKind::Player, Vec3::ZERO, 0.0),
+                2 => (EntityKind::Monster, self.at, self.heading),
+                _ => return None,
+            };
+            Some(EffectEntity {
+                id,
+                kind,
+                position,
+                heading,
+                scale: Vec3::ONE,
+                bounds: Bounds {
+                    min: [-0.5, 0.0, -0.9],
+                    max: [0.5, 1.8, 0.33],
+                },
+                radius: 0.5,
+                height: 1.8,
+            })
+        }
+
+        fn joint_position(&self, id: EntityId, joint: i16) -> Option<Vec3> {
+            match (id, joint) {
+                (1, 5) => Some(Vec3::new(0.0, 1.5, 0.0)),
+                (2, 7) => Some(self.at + Vec3::Y * 1.2),
+                (2, 0) => Some(self.at + Vec3::Y * 0.4),
+                _ => None,
+            }
+        }
+    }
+
+    const MUZZLE: Vec3 = Vec3::new(0.0, 1.5, 0.0);
+
+    /// A fire of `count` projectiles (spread 0.3 rad) of `motion` from the caster's joint 5 at the monster's
+    /// `joint`, with `aim`.
+    fn range_fire(motion: Motion, aim: ProjectileAim, joint: i16, count: u8) -> FireVisual {
+        FireVisual {
+            token: 9,
+            caster: 1,
+            target: Destination::Entity(EntityJoint { entity: 2, joint }),
+            release: None,
+            release_joint: -1,
+            projectile: Some(1),
+            projectile_joint: 5,
+            motion,
+            count,
+            spread: 0.3,
+            landing: None,
+            flight_speed: 0.0,
+            sound: None,
+            own: false,
+            straight: motion == Motion::Straight,
+            aim,
+        }
+    }
+
+    fn range_frame(
+        runtime: &mut EffectRuntime<RequestState>,
+        world: &Range,
+        camera: &cs_world::effects::EffectCamera,
+    ) {
+        runtime.update_effects(
+            0.05,
+            EffectFrame {
+                camera,
+                ground: &FlatGround {
+                    height: -100.0,
+                    lift: 0.0,
+                },
+                detail: EffectDetail::Full,
+            },
+            world,
+            MotionSettings::default(),
+            ProjectileSettings::default(),
+            |_| {},
+        );
+    }
+
+    /// Starts each projectile of `fire` in `world` and gives their start directions, in index order.
+    fn range_start(
+        fire: &FireVisual,
+        world: &Range,
+        camera: &cs_world::effects::EffectCamera,
+    ) -> Result<(EffectRuntime<RequestState>, Vec<Vec3>), Box<dyn std::error::Error>> {
+        let bundle = Arc::new(Effect {
+            life: 5.0,
+            speed: 20.0,
+            shake_delay: 0.0,
+            forward: 1,
+            flags: 0,
+            parts: vec![],
+        });
+        let mut runtime = EffectRuntime::<RequestState>::new(fire.count.into());
+        for (_, request, tuning) in fire.projectiles() {
+            runtime.start_tuned_bundle(
+                bundle.clone(),
+                request,
+                world,
+                camera,
+                MotionSettings::default(),
+                tuning,
+            )?;
+        }
+        let directions = runtime
+            .requests()
+            .iter()
+            .map(|effect| effect.placement.direction())
+            .collect();
+        Ok((runtime, directions))
+    }
+
+    /// The distance from `point` to the line through `from` along the unit `direction`.
+    fn off_line(from: Vec3, direction: Vec3, point: Vec3) -> f32 {
+        (point - from).cross(direction).length()
+    }
+
+    /// T-FXR-11 (FXR-105, FXR-106, Q-2698): with `projectile_aim` `middle` a `straight` projectile's line runs through
+    /// the middle of the target's box at the fire, for a box whose middle lies behind its position, at two headings;
+    /// the target then walking on and turning does not turn it.
+    #[test]
+    fn t_fxr_11_q_2698_middle_straight_line_runs_through_the_box_middle_at_the_fire()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let camera = Camera::default().effect_camera();
+        let at = Vec3::new(0.0, 0.0, 10.0);
+        // The box's middle, 0.285 m behind the position along the heading, by hand: facing +z, then facing +x.
+        for (heading, middle) in [
+            (0.0, Vec3::new(0.0, 0.9, 9.715)),
+            (FRAC_PI_2, Vec3::new(-0.285, 0.9, 10.0)),
+        ] {
+            let world = Range { heading, at };
+            let box_middle = world.entity(2).map(EffectEntity::box_centre);
+            assert!(
+                box_middle.is_some_and(|point| point.abs_diff_eq(middle, 1e-5)),
+                "{box_middle:?}"
+            );
+            let fire = range_fire(Motion::Straight, ProjectileAim::Middle, 7, 1);
+            let (mut runtime, directions) = range_start(&fire, &world, &camera)?;
+            let [direction] = directions.as_slice() else {
+                panic!("one projectile, got {directions:?}");
+            };
+            assert!(
+                off_line(MUZZLE, *direction, middle) < 1e-4,
+                "heading {heading}: {direction}"
+            );
+            assert!(
+                direction.abs_diff_eq((middle - MUZZLE).normalize(), 1e-5),
+                "{direction}"
+            );
+            // Taken once: the monster walks 2 m aside and turns; the arrow keeps its line.
+            range_frame(
+                &mut runtime,
+                &Range {
+                    heading: heading + 1.0,
+                    at: at + Vec3::X * 2.0,
+                },
+                &camera,
+            );
+            let after = runtime
+                .requests()
+                .first()
+                .map(|effect| effect.placement.direction());
+            assert!(
+                after.is_some_and(|after| after.abs_diff_eq(*direction, 1e-5)),
+                "{after:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// FXR-106 (Q-2698): with `projectile_aim` `default` a `straight` projectile still flies at the skill's
+    /// `target_joint`, over the monster's position, not at its box's middle.
+    #[test]
+    fn t_fxr_11_q_2698_default_straight_keeps_the_target_joint() -> Result<(), Box<dyn std::error::Error>> {
+        let camera = Camera::default().effect_camera();
+        let world = Range {
+            heading: 0.0,
+            at: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let fire = range_fire(Motion::Straight, ProjectileAim::Default, 7, 1);
+        let (_, directions) = range_start(&fire, &world, &camera)?;
+        let joint = Vec3::new(0.0, 1.2, 10.0);
+        let [direction] = directions.as_slice() else {
+            panic!("one projectile, got {directions:?}");
+        };
+        assert!(
+            direction.abs_diff_eq((joint - MUZZLE).normalize(), 1e-5),
+            "{direction}"
+        );
+        assert!(off_line(MUZZLE, *direction, Vec3::new(0.0, 0.9, 9.715)) > 0.01);
+        Ok(())
+    }
+
+    /// T-FXR-11 (FXR-106, Q-1251, Q-2698): with `projectile_aim` `joint` a `homing` projectile aims at the skill's
+    /// `target_joint` although `effects.homing_joint` is 0; `default` keeps `effects.homing_joint`, and a projectile of
+    /// any other motion takes the `target_joint`.
+    #[test]
+    fn t_fxr_11_q_2698_joint_homing_aims_at_the_target_joint() -> Result<(), Box<dyn std::error::Error>> {
+        let arc = Motion::Arc { speed: 0.0 };
+        for (aim, motion, homing, expected) in [
+            (ProjectileAim::Joint, Motion::Homing, Some(0), 7),
+            (ProjectileAim::Joint, Motion::Homing, None, 7),
+            (ProjectileAim::Default, Motion::Homing, Some(0), 0),
+            (ProjectileAim::Default, Motion::Homing, None, 7),
+            (ProjectileAim::Default, Motion::Straight, Some(0), 7),
+            (ProjectileAim::Middle, Motion::Straight, Some(0), 7),
+            (ProjectileAim::Joint, arc, Some(0), 7),
+        ] {
+            assert_eq!(
+                aimed_joint(aim, motion, homing, 7),
+                expected,
+                "{aim:?} {motion:?} {homing:?}"
+            );
+        }
+        // The homing arrow then flies at joint 7 (1.2 m up), not joint 0 (0.4 m up), and follows it each frame.
+        let camera = Camera::default().effect_camera();
+        let mut world = Range {
+            heading: 0.0,
+            at: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let joint = aimed_joint(ProjectileAim::Joint, Motion::Homing, Some(0), 7);
+        let fire = range_fire(Motion::Homing, ProjectileAim::Joint, joint, 1);
+        let (mut runtime, directions) = range_start(&fire, &world, &camera)?;
+        let expected = (Vec3::new(0.0, 1.2, 10.0) - MUZZLE).normalize();
+        assert!(
+            directions.first().is_some_and(|d| d.abs_diff_eq(expected, 1e-5)),
+            "{directions:?}"
+        );
+        world.at = Vec3::new(3.0, 0.0, 10.0);
+        range_frame(&mut runtime, &world, &camera);
+        let effect = runtime.requests().first().ok_or("the arrow flies on")?;
+        // The frame re-aims from where the arrow stood, the muzzle, before it moves.
+        let towards = (world.at + Vec3::Y * 1.2 - MUZZLE).normalize();
+        assert!(
+            effect.placement.direction().abs_diff_eq(towards, 1e-5),
+            "{:?}",
+            effect.placement
+        );
+        Ok(())
+    }
+
+    /// FXR-106, SKC-052 (Q-2650, Q-2698): with `projectile_aim` `middle` the fan of three turns about the line to the
+    /// middle of the box: projectile i by (i − 1) × the spread about the vertical axis.
+    #[test]
+    fn t_fxr_11_q_2698_the_fan_turns_about_the_middle_line() -> Result<(), Box<dyn std::error::Error>> {
+        let camera = Camera::default().effect_camera();
+        let world = Range {
+            heading: FRAC_PI_2,
+            at: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let line = (Vec3::new(-0.285, 0.9, 10.0) - MUZZLE).normalize();
+        let fire = range_fire(Motion::Straight, ProjectileAim::Middle, 7, 3);
+        let (_, directions) = range_start(&fire, &world, &camera)?;
+        assert_eq!(directions.len(), 3);
+        for (direction, turn) in directions.iter().zip([-0.3_f32, 0.0, 0.3]) {
+            // The line turned by `turn` about +y.
+            let (sin, cos) = turn.sin_cos();
+            let expected = Vec3::new(line.x * cos + line.z * sin, line.y, line.z * cos - line.x * sin);
+            assert!(
+                direction.abs_diff_eq(expected, 1e-5),
+                "{turn}: {direction} != {expected}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

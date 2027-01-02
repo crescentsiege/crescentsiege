@@ -11,6 +11,7 @@ use cs_world::collision::{
 use cs_world::terrain::Terrain;
 use glam::{Vec2, Vec3};
 
+use super::surfaces::{Pose, Surfaces, Triangle};
 use crate::content::{ContentBundle, ContentError, ContentProblem, HostedZone, record_problem, zone_asset};
 
 pub(crate) struct ZoneMap {
@@ -20,6 +21,8 @@ pub(crate) struct ZoneMap {
     collision_settings: CollisionSettings,
     // Kept for the zone simulation's gates, object events and areas (ZON-100).
     pub(crate) _zone: zone::Zone,
+    /// ZON-105: the surfaces of the server file's spawns that name one.
+    pub(crate) surfaces: super::surfaces::Surfaces,
 }
 
 impl ZoneMap {
@@ -39,17 +42,57 @@ impl ZoneMap {
         height_tolerance: f32,
         fall_window_open: bool,
     ) -> Option<bool> {
+        self.walkable_with(from, to, height_tolerance, fall_window_open, &[])
+    }
+
+    /// [`Self::walkable`] with the present walkable copies (ZON-105): a solid copy's faces are ground and block as
+    /// the zone's own do; while a copy leans, a height between its two poses' ground is accepted within its circle,
+    /// and its faces do not block (Q-2678).
+    pub(super) fn walkable_with(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        height_tolerance: f32,
+        fall_window_open: bool,
+        copies: &[Pose<'_>],
+    ) -> Option<bool> {
         if !self.contains(to) {
             return None;
         }
         let [x, y, z] = to;
-        let ground = self
-            .collision
-            .ground_height(Vec2::new(x, z), y, &self.collision_settings, |xz| {
-                self.terrain.height_at(xz)
-            })?;
-        let grounded = (y - ground.height).abs() <= height_tolerance;
-        if !(grounded || fall_window_open && y > ground.height && y <= from[1]) {
+        let xz = Vec2::new(x, z);
+        let solid = || {
+            copies
+                .iter()
+                .filter_map(|pose| match pose {
+                    Pose::Solid(faces) => Some(*faces),
+                    Pose::Leaning { .. } => None,
+                })
+                .flatten()
+        };
+        let step_up = self.collision_settings.step_up;
+        let ground = self.ground_among(xz, y, step_up, solid())?;
+        let mut grounded = (y - ground).abs() <= height_tolerance;
+        if !grounded {
+            grounded = copies.iter().any(|pose| match *pose {
+                Pose::Leaning {
+                    upright,
+                    leaned,
+                    centre,
+                    radius,
+                } if xz.distance(centre) <= radius => {
+                    // Each pose's ground with no step-up limit: the deck may be above a player still below it.
+                    let heights =
+                        [upright, leaned].map(|pose| self.ground_among(xz, y, None, solid().chain(pose)));
+                    let [Some(a), Some(b)] = heights else {
+                        return false;
+                    };
+                    (a.min(b) - height_tolerance..=a.max(b) + height_tolerance).contains(&y)
+                }
+                _ => false,
+            });
+        }
+        if !(grounded || fall_window_open && y > ground && y <= from[1]) {
             return None;
         }
         let lift = Vec3::Y * self.collision_settings.probe_height;
@@ -76,8 +119,48 @@ impl ZoneMap {
                     .flatten()
                     .filter_map(|&id| self.collision.faces.get(id as usize))
                     .any(|face| segment_hit(a, b, face.vertices, FaceTest::Front, 0.0).is_some())
-            }))
+            })
+            && !solid().any(|&face| segment_hit(a, b, face, FaceTest::Front, 0.0).is_some()))
         .then_some(grounded)
+    }
+
+    /// ZON-044's ground height at `xz` for reference height `reference`, with `extra` faces counted as the zone's
+    /// own: the nearest upward-facing surface to the reference (no higher than `step_up` above it), when it is above
+    /// the terrain, else the terrain.
+    fn ground_among<'a>(
+        &self,
+        xz: Vec2,
+        reference: f32,
+        step_up: Option<f32>,
+        extra: impl Iterator<Item = &'a Triangle>,
+    ) -> Option<f32> {
+        let terrain = self.terrain.height_at(xz);
+        let mut nearest = self.collision.surfaces(xz, reference, step_up).nearest;
+        let limit = step_up.map_or(f32::INFINITY, |up| reference + up);
+        for face in extra {
+            let (low, high) = face
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), point| {
+                    (low.min(point.y), high.max(point.y))
+                });
+            let top = Vec3::new(xz.x, high + 1.0, xz.y);
+            let bottom = Vec3::new(xz.x, low - 1.0, xz.y);
+            let Some(hit) = segment_hit(top, bottom, *face, FaceTest::Front, 0.0) else {
+                continue;
+            };
+            let height = hit.point.y;
+            let closer = nearest.is_none_or(|best| {
+                let (d, best_d) = ((height - reference).abs(), (best - reference).abs());
+                d < best_d || (d == best_d && height > best)
+            });
+            if height <= limit && closer {
+                nearest = Some(height);
+            }
+        }
+        match nearest.filter(|&height| terrain.is_none_or(|ground| height > ground)) {
+            Some(height) => Some(height),
+            None => terrain,
+        }
     }
 
     pub(crate) fn contains(&self, [x, _, z]: [f32; 3]) -> bool {
@@ -191,6 +274,7 @@ fn load_map(
         collision: collision(&zone),
         collision_settings,
         _zone: zone,
+        surfaces: Surfaces::load(content, &server.data),
     };
     if map
         .arrival(map.server.data.start.position, map.server.data.start.heading)
@@ -329,6 +413,7 @@ pub(crate) mod tests {
             collision: collision(&zone),
             collision_settings: settings,
             _zone: zone,
+            surfaces: Surfaces::default(),
         }
     }
 
@@ -414,6 +499,60 @@ pub(crate) mod tests {
         assert!(close(ground[1], terrain(10.0)), "{ground:?}");
         // Outside the terrain there is no ground.
         assert_eq!(map.ground_point([500.0, 0.0, 4.0]), None);
+    }
+
+    /// ZON-105 (Q-2678): a solid copy's faces are ground to stand on and block as the zone's own do; while a copy leans,
+    /// a height between its two poses' ground is accepted within its circle and its faces do not block.
+    #[test]
+    fn zon_105_walkable_copies_are_ground_and_block_and_a_leaning_copy_relaxes_the_height() {
+        use super::super::surfaces::Pose;
+        let map = map(0.0, Vec::new(), defaults());
+        let tolerance = 0.5;
+        // A deck at 3 m from x = 10 to 20 (z 0 to 8), facing up, and a wall in the plane x = 30 facing −x.
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let deck = [
+            [v(10.0, 3.0, 0.0), v(10.0, 3.0, 8.0), v(20.0, 3.0, 0.0)],
+            [v(20.0, 3.0, 0.0), v(10.0, 3.0, 8.0), v(20.0, 3.0, 8.0)],
+        ];
+        let wall = [[v(30.0, -10.0, -10.0), v(30.0, -10.0, 40.0), v(30.0, 40.0, 4.0)]];
+        let solid = [Pose::Solid(&deck), Pose::Solid(&wall)];
+        let walk = |from: [f32; 3], to: [f32; 3], copies: &[Pose<'_>]| {
+            map.walkable_with(from, to, tolerance, false, copies)
+        };
+        // On the deck: grounded; without it, 3 m above the terrain is refused.
+        assert_eq!(walk([12.0, 3.0, 4.0], [14.0, 3.0, 4.0], &solid), Some(true));
+        assert_eq!(walk([12.0, 3.0, 4.0], [14.0, 3.0, 4.0], &[]), None);
+        // Beside the deck the terrain is the ground.
+        assert_eq!(walk([12.0, 0.0, 12.0], [14.0, 0.0, 12.0], &solid), Some(true));
+        // The copy's wall blocks from its front, not from behind.
+        assert_eq!(walk([28.0, 0.0, 4.0], [32.0, 0.0, 4.0], &solid), None);
+        assert_eq!(walk([32.0, 0.0, 4.0], [28.0, 0.0, 4.0], &solid), Some(true));
+        assert_eq!(walk([28.0, 0.0, 4.0], [32.0, 0.0, 4.0], &[]), Some(true));
+
+        // Leaning between no deck (upright: nothing under x 10–20) and the deck: within the circle any height from the
+        // terrain to the deck is accepted, beyond it is not, and outside the circle the terrain rules.
+        let upright = [[v(10.0, 0.0, 30.0), v(10.0, 10.0, 30.0), v(12.0, 0.0, 30.0)]];
+        let leaning = [Pose::Leaning {
+            upright: &upright,
+            leaned: &deck,
+            centre: Vec2::new(10.0, 4.0),
+            radius: 11.0,
+        }];
+        assert_eq!(walk([12.0, 0.0, 4.0], [14.0, 1.5, 4.0], &leaning), Some(true));
+        assert_eq!(walk([12.0, 3.0, 4.0], [14.0, 3.0, 4.0], &leaning), Some(true));
+        assert_eq!(walk([12.0, 3.0, 4.0], [14.0, 4.0, 4.0], &leaning), None);
+        assert_eq!(walk([40.0, 0.0, 4.0], [42.0, 1.5, 4.0], &leaning), None);
+        // Its faces do not block meanwhile.
+        let wall_leaning = [Pose::Leaning {
+            upright: &wall,
+            leaned: &wall,
+            centre: Vec2::new(30.0, 4.0),
+            radius: 50.0,
+        }];
+        assert_eq!(
+            walk([28.0, 0.0, 4.0], [32.0, 0.0, 4.0], &wall_leaning),
+            Some(true)
+        );
     }
 
     /// ZON-102: a move is walkable when it ends inside the terrain, at the ground height within

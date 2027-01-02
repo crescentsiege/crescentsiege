@@ -12,6 +12,10 @@ pub const FORMAT_VERSION: u32 = 1;
 const MAX_SWITCHES: usize = 256;
 /// SVD-010, ROM-042: the highest event room a spawn may name.
 pub const MAX_ROOM: u16 = 250;
+/// ZON-105: the most `[[surface]]` entries, triangles in one, and bytes in a name.
+pub const MAX_SURFACES: usize = 64;
+pub const MAX_SURFACE_TRIANGLES: usize = 4_096;
+pub const MAX_SURFACE_NAME: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -48,6 +52,20 @@ pub struct ZoneServer {
     #[serde(default, rename = "switch", deserialize_with = "read::switches")]
     pub switches: Vec<Switch>,
     pub weather: Option<Weather>,
+    /// ZON-105: surfaces that players walk on while a copy of a spawn naming one is present.
+    #[serde(default, rename = "surface")]
+    pub surfaces: Vec<Surface>,
+}
+
+/// ZON-105 `[[surface]]`: triangles in the model's own space (as a `walk_on` look's collision part), placed by each
+/// copy's position, heading and scale.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Surface {
+    pub name: String,
+    /// Each triangle as nine numbers: three corners of x, y, z.
+    #[serde(deserialize_with = "read::arrays")]
+    pub triangles: Vec<[f32; 9]>,
 }
 
 impl ZoneServer {
@@ -162,6 +180,8 @@ pub struct Spawn {
     /// NQS-002 (Q-2192): replaces the template's `talk_arg` (npc_combat) for these copies' talk; 0: their talk runs
     /// nothing. Absent keeps the template's.
     pub talk_arg: Option<u32>,
+    /// ZON-105: the `[[surface]]` players walk on while a copy is present.
+    pub surface: Option<String>,
 }
 
 const fn default_count() -> u16 {

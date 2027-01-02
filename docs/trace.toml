@@ -2346,6 +2346,23 @@ tested = [
     "cs-server/tests/unit_world/npc.rs::zon_050_nqs_002_a_start_saved_under_a_raised_floor_reaches_a_floor_npc_after_a_move_onto_it",
 ]
 
+[id."ZON-105"]
+file = "17-zones.md"
+# Q-2655, Q-2672, Q-2678: the surface's copies lean with the NPC's `open` bit; the looks table gives the lean.
+implemented = [
+    "crates/cs-formats/src/zone_server/mod.rs::Surface",
+    "crates/cs-formats/src/zone_server/check.rs",
+    "crates/cs-server/src/zone/surfaces.rs",
+    "crates/cs-server/src/zone/content.rs::walkable_with",
+]
+tested = [
+    "cs-formats::zone_server::tests::zon_105_surfaces_are_named_bounded_and_named_by_spawns",
+    "cs-server::zone::surfaces::tests::ent_084_zon_105_a_lean_tips_the_model_forward_about_its_feet",
+    "cs-server::zone::surfaces::tests::zon_105_the_pose_follows_the_open_bit_and_the_lean_time",
+    "cs-server::zone::content::tests::zon_105_walkable_copies_are_ground_and_block_and_a_leaning_copy_relaxes_the_height",
+    "cs-server/tests/unit_server/zones.rs::t_zon_105_a_player_crosses_a_gap_on_an_open_walkable_npc",
+]
+
 [id."ZON-103"]
 file = "17-zones.md"
 # Server behaviour in a client spec file: the evidence is cs-server's (warps fire in zone/live.rs and zone/warp.rs).
@@ -8211,27 +8228,42 @@ source = "auto"
 
 [id."FXR-105"]
 file = "24-effects-runtime.md"
+# Q-2698: the column `projectile_aim` (`default`, `middle`, `joint`; default `default`). `middle` places a projectile's
+# aim at the middle of the target's box as the hit test places it (an object's bounds centre), taken once at the start
+# for `straight`, every frame for `homing`; a ground cast keeps `default`.
 implemented = [
     "crates/cs-profile/src/engine/skill_server/skills.toml",
     "crates/cs-client/src/skills/cast.rs",
     "crates/cs-client/src/skills/cast/visuals.rs",
+    "crates/cs-world/src/effects/request.rs::ProjectileAim", # Q-2698
+    "crates/cs-world/src/effects/motion.rs::destination_point", # Q-2698
 ]
 tested = [
     "cs-profile/tests/skill_server.rs::fxr_105_skill_effect_columns_default_and_bound",
     "cs-client/tests/world_session/casting.rs::t_fxr_11_homing_and_landing_use_the_profile_joints",
+    "cs-client::skills::cast::visuals::tests::t_fxr_11_q_2698_middle_straight_line_runs_through_the_box_middle_at_the_fire", # Q-2698
+    "cs-client::skills::cast::visuals::tests::t_fxr_11_q_2698_default_straight_keeps_the_target_joint", # Q-2698
 ]
 
 [id."FXR-106"]
 file = "24-effects-runtime.md"
+# Q-2698: `projectile_aim` `middle` or `joint` decides what a projectile at an entity flies to instead: `joint` takes
+# the skill's `target_joint` also for `homing`, over `effects.homing_joint`; the fan of SKC-052 turns about the line to
+# the chosen point. The replay client trace's `aim` line gives the point and the value that chose it.
 implemented = [
     "crates/cs-client/src/skills/cast/visuals.rs",
+    "crates/cs-client/src/skills/cast/visuals.rs::aimed_joint", # Q-2698
+    "crates/cs-client/src/world/client_trace.rs::projectile_aim", # Q-2698
 ]
 tested = [
     "cs-client/tests/world_session/casting.rs::t_fxr_11_homing_and_landing_use_the_profile_joints",
     "cs-client::skills::cast::visuals::t_fxr_11_landing_uses_the_target_joint_if_the_caster_is_absent",
     "cs-world::effects::mesh_part::tests::t_fxr_11_fixed_landing_mesh_follows_only_its_own_source_heading",
+    "cs-client::skills::cast::visuals::tests::t_fxr_11_q_2698_joint_homing_aims_at_the_target_joint", # Q-2698
+    "cs-client::skills::cast::visuals::tests::t_fxr_11_q_2698_the_fan_turns_about_the_middle_line", # Q-2698
+    "cs-client::skills::cast::visuals::tests::t_fxr_11_q_2698_middle_straight_line_runs_through_the_box_middle_at_the_fire", # Q-2698
+    "cs-client::world::client_trace::tests::fxr_094_q_2673_own_projectile_aims_and_hits_are_traced_against_the_target_box", # Q-2698
 ]
-source = "auto"
 
 [id."FXR-107"]
 # Crowded-zone placement is implemented. Verifying it against a content package is outside the engine's tests.
@@ -12907,6 +12939,9 @@ implemented = ["crates/cs-world/src/entities/motion.rs::receive", "crates/cs-cli
 tested = [
     "cs-world::entities::motion::tests::t_ent_03_seek_catch_up_stop_hold_and_animation_rate",
     "cs-world::entities::motion::tests::t_ent_031_distance_paced_stop_keeps_the_previous_speed",
+    "cs-world::entities::motion::tests::t_ent_031_q2681_distance_paced_first_stop_takes_the_way_in_one_second", # Q-2681
+    "cs-world::entities::motion::tests::t_ent_03_q2683_a_stop_with_speed_0_is_reached_at_the_last_pace_without_a_snap", # Q-2683
+    "cs-server::q_2683_a_stop_keeps_the_last_pace_whatever_its_speed", # Q-2683: the server's drawn point keeps the pace too
     "cs-world::entities::tests::t_ent_03_distance_pace_keeps_npc_steps_continuous_and_selects_the_clip",
     "cs-client/tests/world_session.rs::t_ent_03_reported_npc_step_uses_message_speed_instead_of_template_speed",
     "cs-client/tests/world_session/input_playtest.rs::t_inp_06_facing_changes_stop_and_resume_silently_after_a_smooth_turn",
@@ -12916,7 +12951,11 @@ tested = [
 [id."ENT-032"]
 file = "2A-entities.md"
 implemented = ["crates/cs-world/src/entities/motion.rs::advance"]
-tested = ["cs-world::entities::motion::tests::t_ent_03_seek_catch_up_stop_hold_and_animation_rate", "cs-client/tests/world_session.rs::t_ent_03_scripted_steps_jitter_turns_and_snap"]
+tested = [
+    "cs-world::entities::motion::tests::t_ent_03_seek_catch_up_stop_hold_and_animation_rate",
+    "cs-client/tests/world_session.rs::t_ent_03_scripted_steps_jitter_turns_and_snap",
+    "cs-world::entities::motion::tests::t_ent_03_q2683_a_stop_with_speed_0_is_reached_at_the_last_pace_without_a_snap", # Q-2683: no snap at a stop
+]
 
 [id."ENT-033"]
 file = "2A-entities.md"
@@ -13222,6 +13261,11 @@ tested = [
 file = "2A-entities.md"
 implemented = ["crates/cs-world/src/entities/mod.rs::update_state", "crates/cs-world/src/entities/strike.rs::attack_with_swing", "crates/cs-world/src/entities/mod.rs::set_level"]
 tested = ["cs-client/tests/world_session.rs::t_ent_01_scripted_spawns_state_interest_limit_and_zone_lifetime"]
+
+[id."ENT-084"]
+file = "2A-entities.md"
+# Q-2672: leaning open on the client; the server's use of the lean is ZON-105.
+status = "todo"
 
 [id."ENT-090"]
 file = "2A-entities.md"
@@ -21711,6 +21755,7 @@ tested = [
     "cs-server::q_1560_distance_pace_draws_where_the_client_store_draws_tick_by_tick",
     "cs-server::q_1560_mid_step_point_trails_the_linear_point_under_distance_only",
     "cs-server::q_1560_both_reach_tests_use_the_paced_point_moving_away_and_closer",
+    "cs-server::q_2683_a_stop_keeps_the_last_pace_whatever_its_speed", # Q-2683
     "cs-server::q_1560_evidence_logs_once_a_second_per_character_with_the_suppressed_count",
     "cs-server::q_1560_corrections_carry_their_reason_and_allowance",
     "cs-server/tests/zone/combat.rs::t_wld_12_seeded_swings_reach_interval_immunity_and_refusals",
@@ -24721,6 +24766,41 @@ tested = ["cs-proto/tests/war_messages.rs::t_msg_30_war_messages_round_trip_at_t
 [file."4B-helper-server.md"]
 side = "server"
 
+[id."WAR-150"]
+file = "4A-war-server.md"
+# Q-2680: contests over the way into a zone, definitions.
+status = "todo"
+
+[id."WAR-151"]
+file = "4A-war-server.md"
+# Q-2680: contests over the way into a zone, states.
+status = "todo"
+
+[id."WAR-152"]
+file = "4A-war-server.md"
+# Q-2680: contests over the way into a zone, the monument.
+status = "todo"
+
+[id."WAR-153"]
+file = "4A-war-server.md"
+# Q-2680: contests over the way into a zone, entering the prize zone.
+status = "todo"
+
+[id."WAR-154"]
+file = "4A-war-server.md"
+# Q-2680: contests over the way into a zone, timers.
+status = "todo"
+
+[id."WAR-155"]
+file = "4A-war-server.md"
+# Q-2680: contests over the way into a zone, notices.
+status = "todo"
+
+[id."WAR-156"]
+file = "4A-war-server.md"
+# Q-2680: contests over the way into a zone, GM commands.
+status = "todo"
+
 [id."HLS-001"]
 file = "4B-helper-server.md"
 implemented = ["crates/cs-server/src/zone/helper.rs::town_return", "crates/cs-server/src/zone/helper.rs::town_plan"]
@@ -25685,8 +25765,8 @@ tested = [
 
 [id."ROM-004"]
 file = "4H-event-rooms-server.md"
-# The only_rooms zones come from part 2's events; a test hook sets them here. cs-pack's refusal of an event zone that
-# a [[war]] names needs room_event data (part 2).
+# The only_rooms zones come from the events; a test hook sets them here. An event's zone that a [[war]] names is
+# refused at the profile's load, so by cs-pack build.
 implemented = [
     "crates/cs-server/src/zone/event_rooms.rs::room_zero_closed",
     "crates/cs-server/src/zone/live.rs::place_checked",
@@ -25694,8 +25774,12 @@ implemented = [
     "crates/cs-server/src/zone/helper.rs::town_plan",
     "crates/cs-server/src/zone/respawn.rs::respawn",
     "crates/cs-server/src/zone/objects.rs::save_bind",
+    "crates/cs-profile/src/engine/room_events.rs::validate",
 ]
-tested = ["cs-server/tests/unit_server/rooms.rs::rom_004_room_0_of_an_event_zone_refuses_ordinary_entry_and_rooms_refuse_binding"]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::rom_004_room_0_of_an_event_zone_refuses_ordinary_entry_and_rooms_refuse_binding",
+    "cs-pack/tests/cli.rs::rom_042_build_refuses_bad_room_events",
+]
 
 [id."ROM-004A"]
 file = "4H-event-rooms-server.md"
@@ -25785,59 +25869,196 @@ tested = [
 ]
 [id."ROM-020"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
-
+# The clock and its start; the result at the end of the time is ROM-030's.
+implemented = ["crates/cs-server/src/event_rooms/play.rs::tick", "crates/cs-server/src/event_rooms/play.rs::Play"]
+tested = ["cs-server/tests/unit_server/rooms.rs::rom_020_play_starts_when_all_are_in_or_30_s_after_the_move"]
 [id."ROM-021"]
 file = "4H-event-rooms-server.md"
-# Sign-up part done: the count to those signed up at most once a second; the room players' states are part 2c.
-status = "todo"
-implemented = ["crates/cs-server/src/event_rooms/signup.rs::tick"]
-tested = ["cs-server/tests/unit_server/rooms.rs::rom_021_the_signed_up_hear_the_count_at_most_once_a_second"]
+# Score changes at most twice a second and the result (`decided`, with the seconds to the move out) from the war tick;
+# entering the room again after the result gives `decided`.
+implemented = [
+    "crates/cs-server/src/event_rooms/signup.rs::tick",
+    "crates/cs-server/src/event_rooms/play.rs::playing",
+    "crates/cs-server/src/event_rooms/play.rs::state_on_return",
+    "crates/cs-server/src/event_rooms/results.rs::tick",
+    "crates/cs-server/src/event_rooms/results.rs::decided",
+]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::rom_021_the_signed_up_hear_the_count_at_most_once_a_second",
+    "cs-server/tests/unit_server/rooms.rs::rom_020_play_starts_when_all_are_in_or_30_s_after_the_move",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_the_higher_score_wins_at_the_end_of_the_time",
+]
 [id."ROM-022"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
-
+# The team's arrival, or its latest stage's `respawn` point (within its spread) once that stage has fired.
+implemented = ["crates/cs-server/src/zone/event_rooms.rs::room_respawn", "crates/cs-server/src/zone/event_rooms.rs::note_room_death", "crates/cs-server/src/zone/respawn.rs::respawn", "crates/cs-server/src/zone/room_stages.rs::stage_respawn"]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::rom_022_a_room_respawn_waits_respawn_seconds_and_stays_in_the_room",
+    "cs-server/tests/unit_server/rooms.rs::rom_024_stages_fire_by_kills_and_time",
+]
 [id."ROM-023"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
-
+# "No reward" is recorded (Play::gave_up) for part 3's rewards to read.
+implemented = ["crates/cs-server/src/zone/event_rooms.rs::leaving_refused", "crates/cs-server/src/zone/event_rooms.rs::playing_seat", "crates/cs-server/src/event_rooms/play.rs::give_up"]
+tested = ["cs-server/tests/unit_server/rooms.rs::t_rom_06_leaving_is_refused_and_giving_up_returns_the_player"]
 [id."ROM-024"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
+# Q-2659, Q-2672, Q-2696: run by the room's zone each tick while the room plays; the first of after (seconds of play),
+# cleared (no living NPC of the templates, and one of them has been in this room) and team_kills (NPC last strikes by a team's seated players during play) makes a
+# stage due. It opens or closes `object` (the gate and its linked NPCs; `open` defaults to true), makes the rows whose
+# marks.stage is `spawn` appear (rows a stage of the zone's events names wait in rooms), sets the open bit of the
+# living NPCs whose row's marks.stage is `opens` (the walkable surfaces follow it, ZON-105), and replaces a team's
+# respawn point. Each stage fires once per room.
+implemented = [
+    "crates/cs-profile/src/engine/room_events.rs::stage",
+    "crates/cs-server/src/event_rooms/events.rs::Stage",
+    "crates/cs-server/src/zone/room_stages.rs",
+    "crates/cs-server/src/zone/npc/mod.rs::spawn_initial_npcs",
+    "crates/cs-server/src/zone/event_rooms.rs::room_kill_event",
+]
+tested = [
+    "cs-server::event_rooms::events::tests::rom_010_events_load_with_their_defaults",
+    "cs-server/tests/unit_server/rooms.rs::rom_024_stages_fire_by_kills_and_time",
+    "cs-server/tests/unit_server/rooms.rs::rom_024_a_cleared_stage_holds_the_squads_win_until_it_has_fired",
+    "cs-server/tests/unit_server/rooms.rs::rom_024_a_wave_held_for_a_stage_is_not_cleared_before_it_comes",
+]
 
 [id."ROM-025"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
+# Q-2684: a kill of a seated player of the other team by a seated player (its familiar's, summon's or effect's last
+# strike counts for the owner) adds kill_score; npc_score goes to the last striker's team. Kill listener of the room's zone.
+implemented = [
+    "crates/cs-server/src/event_rooms/results.rs::kill",
+    "crates/cs-server/src/event_rooms/results.rs::Score",
+    "crates/cs-server/src/zone/event_rooms.rs::room_kill_event",
+    "crates/cs-server/src/zone/kills.rs::KILL_LISTENERS",
+]
+tested = [
+    "cs-server::event_rooms::results::tests::rom_025_only_the_other_teams_players_and_scored_npcs_count",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_the_higher_score_wins_at_the_end_of_the_time",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_a_tie_is_a_draw_and_striking_stops_at_the_result",
+]
 
 [id."ROM-030"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
+# Q-2684: boss and cleared at once by the kill; score and more_kills (kills of the other team's players only) at the
+# end of the time; a team with nobody present (a disconnected player is not) for empty_seconds loses to a team that is
+# present; a room with nobody present, and an empty squad's, closes without a result (ROM-003). cleared waits while a
+# stage is still to fire (ROM-024).
+implemented = [
+    "crates/cs-server/src/event_rooms/results.rs::kill",
+    "crates/cs-server/src/zone/room_stages.rs::stages_left",
+    "crates/cs-server/src/event_rooms/results.rs::at_time",
+    "crates/cs-server/src/event_rooms/results.rs::tick",
+    "crates/cs-server/src/event_rooms/results.rs::outcome",
+]
+tested = [
+    "cs-server::event_rooms::results::tests::rom_030_the_strictly_highest_wins_and_a_tie_names_none",
+    "cs-server::event_rooms::results::tests::rom_030_the_last_boss_decides_and_then_nothing_counts",
+    "cs-server::event_rooms::results::tests::rom_030_a_squad_clears_its_room",
+    "cs-server::event_rooms::results::tests::rom_030_at_the_end_of_the_time_the_kinds_are_asked_in_order",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_the_higher_score_wins_at_the_end_of_the_time",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_a_tie_is_a_draw_and_striking_stops_at_the_result",
+    "cs-server/tests/unit_server/rooms.rs::rom_030_a_team_gone_for_empty_seconds_loses_and_the_absent_are_paid",
+    "cs-server/tests/unit_server/rooms.rs::rom_030_the_boss_striker_wins_at_once",
+    "cs-server/tests/unit_server/rooms.rs::rom_024_a_cleared_stage_holds_the_squads_win_until_it_has_fired",
+]
 
 [id."ROM-031"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
+# Q-2684: paid to each seated player in the room and each disconnected one whose seat is kept (from storage, as WAR-062's
+# offline payout). One IMMEDIATE transaction per player: the room_rewards guard row (migration 025) and the WarPayout
+# (money, points, items, and the experience after cost_percent and the gain with its levels and their level_rewards,
+# planned on a copy of the character); a guard row already there writes nothing. Q-2693: the commits are queued at the
+# result, one task per player, routed to the zone the player is in (held there until its commit is back) or paid from
+# storage; no zone waits. The character in memory becomes what was stored, and the messages go, only after the commit.
+# A decided room is not ended before its payments are queued (ROM-041); the move out retries while a commit is out.
+implemented = [
+    "crates/cs-storage/src/migrations/025_room_rewards.sql",
+    "crates/cs-storage/src/sqlite/war.rs::write_room_reward",
+    "crates/cs-storage/src/war.rs::RoomRewardCommit",
+    "crates/cs-profile/src/rules/c6.rs",
+    "crates/cs-server/src/war/room_rewards.rs::room_event_reward",
+    "crates/cs-server/src/war/room_rewards.rs::commit_room_payout",
+    "crates/cs-server/src/event_rooms/results.rs::recipients",
+    "crates/cs-server/src/event_rooms/results.rs::pay",
+    "crates/cs-server/src/zone/room_rewards.rs::queue_room_reward",
+    "crates/cs-server/src/zone/room_rewards.rs::experience_change",
+    "crates/cs-server/src/zone/room_rewards.rs::commit_room_grant",
+    "crates/cs-server/src/zone/room_rewards.rs::complete_room_rewards",
+    "crates/cs-server/src/event_rooms/results.rs::pay_one",
+    "crates/cs-server/src/zone/progression.rs::plan_levels",
+]
+tested = [
+    "cs-storage::sqlite::character_tests::rom_031_a_room_reward_is_paid_once_per_run",
+    "cs-storage::migrations::tests::rom_031_migration_025_keys_room_rewards_by_world_run_and_character",
+    "cs-server::war::room_rewards::tests::rom_031_a_room_reward_reads_the_rule_output",
+    "cs-server::zone::room_rewards::tests::rom_031_the_cost_keeps_the_level_and_the_gain_adds_a_share_of_the_requirement",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_05_a_reward_is_paid_once_across_a_stop_after_its_commit",
+    "cs-server/tests/unit_server/rooms.rs::rom_031_the_cost_is_taken_first_and_never_below_the_level",
+    "cs-server/tests/unit_server/rooms.rs::rom_031_level_rewards_are_stored_with_the_reward",
+    "cs-server/tests/unit_server/rooms.rs::rom_030_a_team_gone_for_empty_seconds_loses_and_the_absent_are_paid",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_the_higher_score_wins_at_the_end_of_the_time",
+]
 
 [id."ROM-032"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
+# Q-2684: strikes and harmful skills by players and NPCs are refused once decided; the dead come alive with full hp as
+# they are moved out after result_seconds; the result is logged (tracing), no storage row. Q-2685: whoever leaves a room
+# for good hears none, ok once arrived.
+implemented = [
+    "crates/cs-server/src/event_rooms/results.rs::announce",
+    "crates/cs-server/src/event_rooms/results.rs::finish",
+    "crates/cs-server/src/zone/event_rooms.rs::tick_room_result",
+    "crates/cs-server/src/zone/event_rooms.rs::settle_room_seat",
+    "crates/cs-server/src/zone/npc/combat.rs::strike_eligibility",
+    "crates/cs-server/src/zone/skills/checks.rs::harmful_target_allowed",
+    "crates/cs-server/src/zone/room_rewards.rs::revive_room_dead",
+]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_a_tie_is_a_draw_and_striking_stops_at_the_result",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_the_higher_score_wins_at_the_end_of_the_time",
+    "cs-server/tests/unit_server/rooms.rs::rom_031_the_cost_is_taken_first_and_never_below_the_level",
+]
 
 [id."ROM-040"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
+# upcoming, sign_up and cancelled with the sign-ups (Q-2675); start, won, lost and draw to the room.
+implemented = [
+    "crates/cs-server/src/event_rooms/signup.rs::notice",
+    "crates/cs-server/src/event_rooms/signup.rs::in_event",
+    "crates/cs-server/src/event_rooms/results.rs::notice_room",
+    "crates/cs-server/src/event_rooms/results.rs::announce",
+]
+tested = [
+    "cs-server/tests/unit_server/rooms.rs::rom_040_sign_up_and_cancelled_reach_their_audience",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_the_higher_score_wins_at_the_end_of_the_time",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_04_a_tie_is_a_draw_and_striking_stops_at_the_result",
+]
 
 [id."ROM-042"]
 file = "4H-event-rooms-server.md"
-# Part 2 (events).
-status = "todo"
+# RoomEventJoin is answered with one RoomEventState (message class war). cs-pack build refuses: an unknown zone or NPC
+# template (boss, npc_score, a stage's cleared) against the package's own tables; an announcement notices does not
+# know (the schema); overlapping brackets; teams without exactly two nations; team_min above team_max; boss in decide
+# with an empty list, a stage with none of after, cleared and team_kills (profile load); a stage's cleared template no
+# spawn row of the event's zone has (the zone server files, Q-2696); a spawn room above 250 (SVD-010).
+implemented = [
+    "crates/cs-server/src/event_rooms/mod.rs::join",
+    "crates/cs-profile/src/engine/room_events.rs::validate",
+    "crates/cs-profile/src/engine/room_events.rs::validate_references",
+    "crates/cs-profile/src/engine/room_events.rs::validate_cleared_spawns",
+    "crates/cs-pack/src/validate/server_data.rs",
+    "crates/cs-profile/src/engine/room_events.rs::room_event",
+    "crates/cs-pack/src/build.rs",
+    "crates/cs-formats/src/zone_server/check.rs",
+]
+tested = [
+    "cs-pack/tests/cli.rs::rom_042_build_refuses_bad_room_events",
+    "cs-pack/tests/cli/server_data.rs::rom_042_q2696_a_cleared_template_needs_a_spawn_row_in_the_zone",
+    "cs-server/tests/unit_server/rooms.rs::rom_012_a_join_without_a_sign_up_is_not_open_and_a_leave_nothing",
+    "cs-formats::zone_server::tests::svd_010_rom_042_spawn_room_defaults_to_zero_and_stops_at_250",
+]
 
 [id."ROM-014"]
 file = "4H-event-rooms-server.md"
@@ -25850,11 +26071,17 @@ tested = [
 ]
 [id."ROM-041"]
 file = "4H-event-rooms-server.md"
-implemented = ["crates/cs-server/src/gm/line.rs::room", "crates/cs-server/src/event_rooms/gm.rs"]
+# Q-2684: `room end` with a nation decides the room for it at once, with the normal result and rewards (refused for a
+# nation that plays no team there or a room decided already); without one the room ends with neither, refused while a
+# decided room is still paying its rewards.
+implemented = ["crates/cs-server/src/gm/line.rs::room", "crates/cs-server/src/event_rooms/gm.rs", "crates/cs-server/src/event_rooms/results.rs::decide_for", "crates/cs-server/src/event_rooms/results.rs::is_paying"]
 tested = [
     "cs-server::gm::line::tests::rom_041_room_list_enter_and_end_parse_at_their_levels",
     "cs-server/tests/unit_server/rooms.rs::rom_041_gm_room_commands_goto_summon_and_rom_043_status",
     "cs-server/tests/unit_server/rooms.rs::rom_013_forming_moves_the_teams_in",
+    "cs-server/tests/unit_server/rooms.rs::rom_031_the_cost_is_taken_first_and_never_below_the_level",
+    "cs-server/tests/unit_server/rooms.rs::t_rom_05_a_reward_is_paid_once_across_a_stop_after_its_commit",
+    "cs-server/tests/unit_server/rooms.rs::rom_041_a_room_paying_its_rewards_is_not_ended_under_them",
 ]
 [id."ROM-043"]
 file = "4H-event-rooms-server.md"
@@ -27504,6 +27731,9 @@ implemented = [
     "crates/cs-server/src/server/replay.rs::npc_step_for_test", # Q-2645: a walk step with its mode
     "crates/cs-server/src/server/replay_state.rs::clear_zone_spawns_for_test", # Q-2645
     "crates/cs-server/src/zone/npc/replay.rs::clear_replay_spawns", # Q-2645: no death, corpse or respawn
+    "crates/cs-client/src/capture/session/walk.rs::move_rows", # Q-2681: moves rows [t, x, z, speed], t from 0 and rising
+    "crates/cs-client/src/capture/session/walk.rs::move_steps", # Q-2681: one step per row at its own time, point and speed
+    "crates/cs-client/src/capture/session/setup.rs::Placement::move_rows", # Q-2681: moves on a monster or npc, never beside walk or hold
 ]
 tested = [
     "cs-server/tests/unit_world/npc.rs::q_2054_replay_npc_hp_fraction_and_loot",
@@ -27784,6 +28014,10 @@ tested = [
     "cs-client::capture::session::server::setup_tests::ref_020a_q2645_a_walking_placement_can_be_struck_and_dies_which_ends_its_walk", # Q-2645
     "cs-client::capture::session::server::setup_tests::ref_020a_q2645_a_walking_placement_strikes_only_by_remote_attack", # Q-2645
     "cs-client::capture::session::server::setup_tests::ref_020a_q2645_clear_spawns_keeps_a_zone_monster_out_of_its_circle", # Q-2645
+    "cs-client::capture::session::walk::tests::ref_020a_q2681_move_rows_need_four_numbers_rising_times_and_a_speed", # Q-2681
+    "cs-client::capture::session::walk::tests::ref_020a_q2681_moves_are_sent_at_their_own_times_points_and_speeds", # Q-2681
+    "cs-client::capture::session::setup::tests::ref_020a_q2681_moves_is_a_monster_or_npc_key_never_beside_walk", # Q-2681
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2681_moves_are_sent_as_the_recorded_messages_and_end_at_death", # Q-2681
 ]
 
 [id."REF-021"]

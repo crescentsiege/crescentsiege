@@ -328,7 +328,9 @@ impl Zone {
                     blocked = "closed_gate";
                     return None;
                 }
-                self.map.walkable(before, to, settings.height, fall_window_open)
+                let copies = self.surface_copies.poses(self.tick);
+                self.map
+                    .walkable_with(before, to, settings.height, fall_window_open, &copies)
             },
         );
         match outcome {
@@ -496,8 +498,13 @@ impl Zone {
         if !destination.heading.is_finite() || !destination.position.into_iter().all(f32::is_finite) {
             return Err(ZoneError::Placement);
         }
-        // ROM-004: room 0 of an event zone refuses ordinary entry; a GM's moves are exempt.
-        if !exempt && self.room_zero_closed(&destination) {
+        // ROM-004: room 0 of an event zone refuses ordinary entry; ROM-023: a playing room cannot be left by a
+        // warp area or a script's move; a GM's moves are exempt.
+        let leaving = self
+            .residents
+            .get(&entity)
+            .is_some_and(|player| self.leaving_refused(player.character.id, &destination));
+        if !exempt && (leaving || self.room_zero_closed(&destination)) {
             return Err(ZoneError::Placement);
         }
         let position = target
@@ -873,6 +880,8 @@ impl Zone {
         // Answer companion replies still waiting for their vitals before the resident leaves (MSG-093).
         self.release_held_replies(entity);
         let mut removed = self.residents.remove(&entity).ok_or(ZoneError::Missing)?;
+        self.room_deaths.remove(&entity);
+        self.room_respawn_requests.remove(&entity);
         self.characters.remove(&removed.character.id);
         self.simulation
             .wars

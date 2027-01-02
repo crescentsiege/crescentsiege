@@ -1,8 +1,8 @@
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
-    BattleReturn, CharId, RoomReturn, StorageError, StoredWars, WarCommit, WarInstance, WarPayout, WarPhase,
-    WarProgress, WorldId, ZoneId,
+    BattleReturn, CharId, RoomReturn, RoomRewardCommit, StorageError, StoredWars, WarCommit, WarInstance,
+    WarPayout, WarPhase, WarProgress, WorldId, ZoneId,
 };
 
 use super::{
@@ -304,6 +304,35 @@ impl SqliteStorage {
         .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
         Ok(previous.is_some())
+    }
+
+    /// ROM-031: the guard row of the run and character, then the payout, in one transaction; false, with nothing
+    /// written, when the row is there already.
+    pub(super) fn write_room_reward(&self, commit: &RoomRewardCommit) -> Result<bool, StorageError> {
+        let now = self.clock.now_unix_secs();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO room_rewards (world, run, character, event, paid_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    commit.world,
+                    i64_from_u64(commit.run, "room reward run")?,
+                    i64_from_u64(commit.payout.character.0, "room reward character")?,
+                    commit.event,
+                    now
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        apply_payout(&tx, commit.world, &commit.payout, now)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(true)
     }
 
     pub(super) fn write_war(&self, commit: &WarCommit) -> Result<(), StorageError> {

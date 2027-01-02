@@ -772,7 +772,8 @@ impl Embedded {
     /// then gives it that routing feature (Q-1819, `set_npc_feature_for_test`); a `dead`
     /// placement is a corpse to be: the NPC is held and stays alive until [`Self::kill_corpse`] (Q-1764). Q-1761: a
     /// `monster` placement is always held, so it does not attack on its own; only the events (`remote_attack`,
-    /// `die`) drive its fight. Q-2645: a placement with a `walk` is held too, and [`Self::walk_step`] moves it.
+    /// `die`) drive its fight. Q-2645: a placement with a `walk` is held too, and [`Self::walk_step`] moves it; so is
+    /// one with `moves` (Q-2681).
     pub fn spawn(&self, placement: &Placement, origin: [f32; 3], heading: f32) -> Result<Placed> {
         if is_zone_spawn(placement) {
             self.runtime.block_on(self.bind_zone_spawn(placement))
@@ -783,9 +784,17 @@ impl Embedded {
 
     /// Q-2645 (REF-020A): the steps the replay's server sends for `placement`'s `walk` ([`super::walk::steps`]) from
     /// where `placed` stands, one each `npc.step_time` seconds of the server's profile, each at ZON-044's ground height
-    /// with `origin`'s y (the start's) as the reference height, as the placement itself stands (Q-2236). Empty without
-    /// a walk.
+    /// with `origin`'s y (the start's) as the reference height, as the placement itself stands (Q-2236). Q-2681: for
+    /// `moves`, one step per row at its own time, point and speed ([`super::walk::move_steps`]), on the same ground.
+    /// Empty without a walk or moves.
     pub fn walk(&self, placement: &Placement, origin: [f32; 3], placed: &Placed) -> Result<Vec<WalkStep>> {
+        if let Some(rows) = placement.move_rows()? {
+            let ground = self
+                .zone_ground
+                .as_ref()
+                .ok_or("the replay zone has no ground for moves (Q-2681)")?;
+            return super::walk::move_steps(&placement.id, &rows, |at| ground.height(at, origin[1]));
+        }
         let Some(points) = placement.walk_points()? else {
             return Ok(Vec::new());
         };
@@ -808,6 +817,7 @@ impl Embedded {
     /// (`npc_step_for_test`): a move at the step's speed that faces the way it goes, in the walk mode below the
     /// client's `entities.run_threshold` and the run mode from it, so the walk or run clip follows from the speed, and
     /// the stop mode on the step after which it stands. False when the NPC is no longer alive: its death ends the walk.
+    /// Q-2681: a `moves` row is sent the same way, the stop mode for its speed 0.
     pub fn walk_step(&self, placed: &mut Placed, step: &WalkStep) -> Result<bool> {
         let zone = self.replay.ok_or("missing replay zone")?.1;
         let run_threshold =
@@ -883,9 +893,9 @@ impl Embedded {
         // A corpse is held, so its corpse stays. Q-1761: a placed monster is held, so it never attacks on its own (a
         // held NPC runs no AI: no search, pursuit or reaction to a strike); the events drive any fight. TST-050: so is
         // a `peaceful` one, which takes hits and never strikes back. Q-2645: and a walking monster or npc, which has
-        // no AI of its own: only its walk moves it.
+        // no AI of its own: only its walk moves it. Q-2681: so is one with `moves`.
         let hold = placement.hold
-            || placement.walk.is_some()
+            || placement.follows_path()
             || placement.peaceful
             || placement.dead
             || placement.kind == PlacementKind::Monster;
@@ -1024,8 +1034,8 @@ impl Embedded {
             }
             None => own,
         };
-        // A corpse stays held (`kill_corpse`), and so does a walking NPC (Q-2645).
-        if !placement.hold && !placement.dead && placement.walk.is_none() {
+        // A corpse stays held (`kill_corpse`), and so does a walking NPC (Q-2645) or one with moves (Q-2681).
+        if !placement.hold && !placement.dead && !placement.follows_path() {
             self.server.release_npc_for_test(world, zone, id).await?;
         }
         Ok(Placed {

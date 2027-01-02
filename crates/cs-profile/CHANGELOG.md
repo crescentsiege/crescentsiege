@@ -4,11 +4,29 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- `room_events.room_event.stages` gains `opens` (i32, optional; ROM-024, Q-2672): when the stage fires, the room's
+  living NPCs whose spawn row's `marks.stage` is that value get their `open` bit (a bridge is lowered, ZON-105).
+
+- The `skills` table gains the column `projectile_aim` (enum `default`, `middle`, `joint`; default `default`) (FXR-105,
+  FXR-106, Q-2698): what a projectile at an entity flies to. `middle` is the middle of the target's box as the hit test
+  places it, `joint` the skill's `target_joint`, also for `homing` (over `effects.homing_joint`), and `default` keeps
+  FXR-106's choice. This changes the table's compiled schema.
+
 - `npc_menus.choices.action` gains `room_event` (ROM-012: `arg` = the event; the choice joins its sign-up), which
   changes the table's compiled schema; the rule `actions` list gains `room_event_join` (field `room_event`).
 
+- New rule `room_event_reward(event, character, outcome, bracket, tally)` (ROM-031): asked at an event room's result
+  once per player still in it; `event` is `{ id }`, `character` as `war_reward`'s, `outcome` `won`, `lost` or `draw`,
+  `bracket` the index (0–7) of the player's bracket, `tally` `{ kills, deaths, score, seconds }`; returns `war_reward`'s
+  `{ points, money, items }` plus `experience` (0 to 2^53 − 1), `experience_percent` (0–100, of the level's
+  requirement) and `plain` (true: the experience skips `experience_gain`); default nothing.
+
 - New rule `open_room_event(event, realm_time)` (ROM-011): asked once a minute for each event without an open
   sign-up, `{ open }` (default false) opens it; `event` is `{ id }`, `realm_time` as `open_war`'s.
+
+- The `looks` table gains `open_lean` (f32, −180 – 180 degrees, default 0) and `lean_speed` (f32, 1 – 3,600
+  degrees per second, default 45): an open character's lean and its speed (ENT-084, Q-2672); the server reads them
+  for walkable surfaces (ZON-105, Q-2678).
 
 - New keys `room_events.room_event` (ROM-010, Q-2653: the `[[room_event]]` array of tables, at most 32 rows: `id`,
   `name`, `zone`, `style` (`teams`, `squad`), `nations` (1–2), `brackets` (1–8 pairs), `decide` (1–4 of `boss`,

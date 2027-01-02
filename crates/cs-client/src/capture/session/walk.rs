@@ -4,6 +4,10 @@
 //! first leg runs from the placement's own position at the capture's t = 0 to the first point, so a first point at
 //! that position stands there until its `t`. The replay's server sends each leg as the NPC's own steps are sent: one
 //! move every `npc.step_time` seconds to where the leg is at the step's end, at the leg's speed.
+//!
+//! Q-2681 (REF-020A): instead of a `walk`, a placement may have `moves`, the recording's own movement messages
+//! `[t, x, z, speed]`. Each is sent as it was, at its own `t` to its own point with its own speed, with no steps of
+//! ours between them; a speed of 0 is a `stop` sample. They become the same [`WalkStep`]s, not resampled.
 
 use cs_engine::assets::Result;
 
@@ -67,6 +71,94 @@ pub(super) fn points(id: &str, raw: &[Vec<f64>]) -> std::result::Result<Vec<Walk
         });
     }
     Ok(points)
+}
+
+/// Q-2681: one row of a placement's `moves`: the recorded message sent at capture time `t`, to `at` = [x, z] at
+/// `speed` m/s (0: a `stop` sample).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MoveRow {
+    pub t: f64,
+    pub at: [f32; 2],
+    pub speed: f32,
+}
+
+/// Q-2681: the rows of placement `id`'s `moves` as the setup gives them: at least one and at most [`MAX_POINTS`], each
+/// `[t, x, z, speed]` of finite numbers, `t` from 0 and above the row before's, `speed` from 0 to the 100 m/s a move
+/// takes.
+pub(super) fn move_rows(id: &str, raw: &[Vec<f64>]) -> std::result::Result<Vec<MoveRow>, String> {
+    let moves = |problem: String| format!("placement {id:?}: moves {problem} (Q-2681)");
+    if raw.is_empty() {
+        return Err(moves("needs at least one [t, x, z, speed] row".into()));
+    }
+    if raw.len() > MAX_POINTS {
+        return Err(moves(format!("has {} rows, more than {MAX_POINTS}", raw.len())));
+    }
+    let mut rows = Vec::with_capacity(raw.len());
+    let mut before = None;
+    for (index, row) in raw.iter().enumerate() {
+        let number = index + 1;
+        let &[t, x, z, speed] = row.as_slice() else {
+            return Err(moves(format!(
+                "row {number} has {} numbers; each row is [t, x, z, speed]",
+                row.len()
+            )));
+        };
+        if ![t, x, z, speed].iter().all(|value| value.is_finite()) {
+            return Err(moves(format!("row {number} is not four finite numbers")));
+        }
+        match before {
+            None if t < 0.0 => return Err(moves(format!("row 1's t {t} is below 0"))),
+            Some(before) if t <= before => {
+                return Err(moves(format!(
+                    "row {number}'s t {t} is not above row {index}'s t {before}"
+                )));
+            }
+            _ => {}
+        }
+        if speed < 0.0 {
+            return Err(moves(format!("row {number}'s speed {speed} is below 0")));
+        }
+        if speed > MAX_SPEED {
+            return Err(moves(format!(
+                "row {number}'s speed {speed} is above the {MAX_SPEED} m/s a move takes"
+            )));
+        }
+        before = Some(t);
+        rows.push(MoveRow {
+            t,
+            at: [x as f32, z as f32],
+            speed: speed as f32,
+        });
+    }
+    Ok(rows)
+}
+
+/// Q-2681 (REF-020A): the steps the replay's server sends for a placement's `moves`: one per row, at the row's `t`, to
+/// its point at the ground height `height` gives (None off the terrain) and at its speed, a `stop` for speed 0. A row
+/// off the terrain is an error naming placement `id`.
+pub(super) fn move_steps(
+    id: &str,
+    rows: &[MoveRow],
+    height: impl Fn([f32; 2]) -> Option<f32>,
+) -> Result<Vec<WalkStep>> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let [x, z] = row.at;
+            let y = height(row.at).ok_or_else(|| {
+                format!(
+                    "placement {id:?}: moves row {}'s point [{x}, {z}] is outside the replay zone terrain (Q-2681)",
+                    index + 1
+                )
+            })?;
+            Ok(WalkStep {
+                t: row.t,
+                to: [x, y, z],
+                speed: row.speed,
+                stop: row.speed == 0.0,
+            })
+        })
+        .collect()
 }
 
 /// The legs of a walk from `from` (the placement's position at t = 0): each its start and end point and times.
@@ -301,6 +393,131 @@ mod tests {
             steps_error(&fast, |_| Some(0.0)),
             "placement \"mob\": walk point 1 is 160.0 m/s from the point before, above the 100 m/s a move takes \
              (Q-2645)"
+        );
+    }
+
+    fn rows(raw: &[&[f64]]) -> std::result::Result<Vec<MoveRow>, String> {
+        move_rows("mob", &raw.iter().map(|row| row.to_vec()).collect::<Vec<_>>())
+    }
+
+    /// Q-2681 (REF-020A): `moves` is one to 512 rows `[t, x, z, speed]` of finite numbers whose `t` starts from 0
+    /// and rises and whose speed is from 0 to the 100 m/s a move takes; each other form is refused with a message
+    /// naming the placement, the row and the rule.
+    #[test]
+    fn ref_020a_q2681_move_rows_need_four_numbers_rising_times_and_a_speed() {
+        assert_eq!(
+            rows(&[
+                &[0.0, 5.0, 6.0, 0.0],
+                &[0.4, 7.0, 6.0, 3.5],
+                &[0.5, 7.5, 6.0, 100.0]
+            ])
+            .unwrap(),
+            [
+                MoveRow {
+                    t: 0.0,
+                    at: [5.0, 6.0],
+                    speed: 0.0
+                },
+                MoveRow {
+                    t: 0.4,
+                    at: [7.0, 6.0],
+                    speed: 3.5
+                },
+                MoveRow {
+                    t: 0.5,
+                    at: [7.5, 6.0],
+                    speed: 100.0
+                },
+            ]
+        );
+        let many: Vec<Vec<f64>> = (0..=MAX_POINTS).map(|t| vec![t as f64, 0.0, 0.0, 1.0]).collect();
+        assert!(move_rows("mob", &many[..MAX_POINTS]).is_ok());
+        for (raw, message) in [
+            (&[][..], "moves needs at least one [t, x, z, speed] row"),
+            (
+                &[&[1.0, 5.0, 6.0][..]][..],
+                "moves row 1 has 3 numbers; each row is [t, x, z, speed]",
+            ),
+            (
+                &[&[1.0, 5.0, 6.0, 1.0][..], &[2.0, 5.0, 6.0, 1.0, 0.0][..]][..],
+                "moves row 2 has 5 numbers; each row is [t, x, z, speed]",
+            ),
+            (
+                &[&[-0.5, 5.0, 6.0, 1.0][..]][..],
+                "moves row 1's t -0.5 is below 0",
+            ),
+            (
+                &[&[2.0, 5.0, 6.0, 1.0][..], &[2.0, 6.0, 6.0, 1.0][..]][..],
+                "moves row 2's t 2 is not above row 1's t 2",
+            ),
+            (
+                &[
+                    &[2.0, 5.0, 6.0, 1.0][..],
+                    &[3.0, 6.0, 6.0, 1.0][..],
+                    &[1.5, 6.0, 7.0, 1.0][..],
+                ][..],
+                "moves row 3's t 1.5 is not above row 2's t 3",
+            ),
+            (
+                &[&[1.0, 5.0, 6.0, -2.0][..]][..],
+                "moves row 1's speed -2 is below 0",
+            ),
+            (
+                &[&[1.0, 5.0, 6.0, 0.0][..], &[2.0, 5.0, 6.0, 100.5][..]][..],
+                "moves row 2's speed 100.5 is above the 100 m/s a move takes",
+            ),
+            (
+                &[&[1.0, 5.0, f64::INFINITY, 1.0][..]][..],
+                "moves row 1 is not four finite numbers",
+            ),
+        ] {
+            assert_eq!(
+                rows(raw).unwrap_err(),
+                format!("placement \"mob\": {message} (Q-2681)")
+            );
+        }
+        assert_eq!(
+            move_rows("mob", &many).unwrap_err(),
+            "placement \"mob\": moves has 513 rows, more than 512 (Q-2681)"
+        );
+    }
+
+    /// Q-2681 (REF-020A): each row of `moves` is sent as it was: one step at its own `t`, to its own point on the
+    /// ground the height function gives, at its own speed, with no steps between rows and none added after the last;
+    /// a speed of 0 is a stop and any other speed is not, even at the point before's place. A row off the terrain is
+    /// refused.
+    #[test]
+    fn ref_020a_q2681_moves_are_sent_at_their_own_times_points_and_speeds() {
+        let rows = rows(&[
+            &[0.0, 5.0, 6.0, 0.0],
+            &[0.35, 6.0, 6.0, 2.5],
+            &[3.0, 9.0, 6.0, 6.0],
+            &[3.1, 9.5, 6.0, 0.0],
+            &[7.25, 9.5, 6.0, 1.0],
+        ])
+        .unwrap();
+        let steps = move_steps("mob", &rows, |[x, _]| Some(x / 2.0)).unwrap();
+        let step = |t: f64, [x, z]: [f32; 2], speed: f32, stop: bool| WalkStep {
+            t,
+            to: [x, x / 2.0, z],
+            speed,
+            stop,
+        };
+        assert_eq!(
+            steps,
+            [
+                step(0.0, [5.0, 6.0], 0.0, true),
+                step(0.35, [6.0, 6.0], 2.5, false),
+                step(3.0, [9.0, 6.0], 6.0, false),
+                step(3.1, [9.5, 6.0], 0.0, true),
+                step(7.25, [9.5, 6.0], 1.0, false),
+            ]
+        );
+        assert_eq!(
+            move_steps("mob", &rows, |[x, _]| (x < 9.0).then_some(0.0))
+                .unwrap_err()
+                .to_string(),
+            "placement \"mob\": moves row 3's point [9, 6] is outside the replay zone terrain (Q-2681)"
         );
     }
 

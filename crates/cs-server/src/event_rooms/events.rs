@@ -41,12 +41,77 @@ pub(crate) struct Definition {
     pub(crate) boss: Vec<u32>,
     pub(crate) kill_score: u16,
     pub(crate) npc_score: Vec<(u32, u16)>,
+    /// ROM-031: experience taken at the result, as percent of the level's requirement, when won and otherwise.
+    pub(crate) cost_percent: (u8, u8),
+    /// ROM-024: the room's stages, in order.
+    pub(crate) stages: Vec<Stage>,
     pub(crate) notices: BTreeMap<String, String>,
     /// Q-2653.
     pub(crate) party_only: bool,
     pub(crate) min_points: i64,
     pub(crate) sign_up_ends_when_full: bool,
     pub(crate) always_open: bool,
+}
+
+/// ROM-024 (Q-2672): one stage of a room. The first of `after`, `cleared` and `team_kills` that holds makes it due; it
+/// then opens or closes `object`, makes the spawn rows whose `marks.stage` is `spawn` appear, sets the `open` bit of the
+/// living NPCs whose row's `marks.stage` is `opens`, and replaces a team's respawn point.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Stage {
+    pub(crate) after: Option<Duration>,
+    pub(crate) cleared: Vec<u32>,
+    /// `team_kills`: the nation whose players' NPC kills count, and how many.
+    pub(crate) team_kills: Option<(u8, u32)>,
+    pub(crate) object: Option<u32>,
+    /// Whether `object` is opened (the default) or closed.
+    pub(crate) open: bool,
+    pub(crate) spawn: Option<i32>,
+    pub(crate) opens: Option<i32>,
+    pub(crate) respawn: Option<StageRespawn>,
+}
+
+/// ROM-024 `respawn`: a team's respawn point from the stage on (ROM-022).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct StageRespawn {
+    pub(crate) nation: u8,
+    pub(crate) position: [f32; 3],
+    pub(crate) spread: f32,
+}
+
+fn stage(fields: &BTreeMap<String, ProfileValue>) -> Stage {
+    let float = |value: &ProfileValue| match value {
+        ProfileValue::Float(value) => Some(*value as f32),
+        ProfileValue::Int(value) => Some(*value as f32),
+        _ => None,
+    };
+    Stage {
+        after: int(fields, "after")
+            .and_then(|value| u64::try_from(value).ok())
+            .map(Duration::from_secs),
+        cleared: list(fields, "cleared").iter().filter_map(number).collect(),
+        team_kills: match fields.get("team_kills") {
+            Some(ProfileValue::Record(kills)) => Some((small(kills, "nation", 0), small(kills, "count", 0))),
+            _ => None,
+        },
+        object: int(fields, "object").and_then(|value| u32::try_from(value).ok()),
+        open: flag(fields, "open", true),
+        spawn: int(fields, "spawn").and_then(|value| i32::try_from(value).ok()),
+        opens: int(fields, "opens").and_then(|value| i32::try_from(value).ok()),
+        respawn: match fields.get("respawn") {
+            Some(ProfileValue::Record(respawn)) => {
+                let position: Vec<f32> = list(respawn, "position").iter().filter_map(float).collect();
+                match position.as_slice() {
+                    [x, y, z] => Some(StageRespawn {
+                        nation: small(respawn, "nation", 0),
+                        position: [*x, *y, *z],
+                        spread: respawn.get("spread").and_then(float).unwrap_or(0.0),
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+    }
 }
 
 impl Definition {
@@ -155,6 +220,17 @@ fn definition(fields: &BTreeMap<String, ProfileValue>) -> Option<Definition> {
                 _ => None,
             })
             .collect(),
+        cost_percent: match fields.get("cost_percent") {
+            Some(ProfileValue::Record(cost)) => (small(cost, "won", 0), small(cost, "lost", 0)),
+            _ => (0, 0),
+        },
+        stages: list(fields, "stages")
+            .iter()
+            .filter_map(|row| match row {
+                ProfileValue::Record(row) => Some(stage(row)),
+                _ => None,
+            })
+            .collect(),
         notices: match fields.get("notices") {
             Some(ProfileValue::Record(notices)) => notices
                 .iter()
@@ -252,10 +328,10 @@ pub(crate) fn event_zones(definitions: &BTreeMap<u16, Definition>) -> BTreeSet<Z
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn profile(events: &str) -> Profile {
+    pub(in crate::event_rooms) fn profile(events: &str) -> Profile {
         let source = cs_profile::MemorySource::new()
             .with(
                 cs_profile::MANIFEST_ID,
@@ -302,7 +378,9 @@ mod tests {
              brackets = [[35, 59], [60, 83]]\ndecide = ['score']\n\n\
              [[room_event]]\nid = 5\nname = 'event.squad'\nzone = 31\nstyle = 'squad'\nnations = [1]\n\
              brackets = [[1, 83]]\ndecide = ['cleared']\nonly_rooms = false\nteam_min = 4\nparty_only = true\n\
-             min_points = 100\nrooms = 7\n",
+             min_points = 100\nrooms = 7\ncost_percent = { won = 2, lost = 5 }\n\
+             stages = [{ after = 30, object = 12, open = false, spawn = 5 }, { cleared = [7, 8], opens = 3 }, \
+             { team_kills = { nation = 1, count = 4 }, respawn = { nation = 1, position = [1.0, 2.0, 3.0], spread = 2.5 } }]\n",
         ));
         let border = &events[&4];
         assert_eq!((border.zone, border.style), (30, Style::Teams));
@@ -319,6 +397,7 @@ mod tests {
         );
         assert!(border.party && border.rejoin && border.only_rooms && !border.party_only);
         assert_eq!((border.kill_score, border.min_points), (1, 0));
+        assert_eq!(border.cost_percent, (0, 0));
         assert_eq!(border.bracket(59), Some(0));
         assert_eq!(border.bracket(60), Some(1));
         assert_eq!(border.bracket(34), None);
@@ -326,6 +405,37 @@ mod tests {
         assert_eq!((squad.style, squad.team_min, squad.rooms), (Style::Squad, 4, 7));
         assert!(squad.party_only && !squad.only_rooms);
         assert_eq!(squad.min_points, 100);
+        assert_eq!(squad.cost_percent, (2, 5));
+        // ROM-024: stages in order, `open` true unless given.
+        assert!(border.stages.is_empty());
+        assert_eq!(
+            squad.stages,
+            [
+                Stage {
+                    after: Some(Duration::from_secs(30)),
+                    object: Some(12),
+                    open: false,
+                    spawn: Some(5),
+                    ..Stage::default()
+                },
+                Stage {
+                    cleared: vec![7, 8],
+                    opens: Some(3),
+                    open: true,
+                    ..Stage::default()
+                },
+                Stage {
+                    team_kills: Some((1, 4)),
+                    open: true,
+                    respawn: Some(StageRespawn {
+                        nation: 1,
+                        position: [1.0, 2.0, 3.0],
+                        spread: 2.5,
+                    }),
+                    ..Stage::default()
+                },
+            ]
+        );
         assert_eq!(only_rooms_zones(&events), BTreeSet::from([30]));
         assert_eq!(event_zones(&events), BTreeSet::from([30, 31]));
         assert!(load(&profile("")).is_empty());

@@ -21,6 +21,7 @@ mod questions;
 mod replay_hooks;
 mod reports;
 mod rewards;
+pub(crate) mod room_rewards;
 mod ruler_commands;
 pub(crate) mod rulers;
 mod rules;

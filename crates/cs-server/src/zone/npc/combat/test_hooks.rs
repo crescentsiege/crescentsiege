@@ -36,6 +36,8 @@ pub enum CombatTestCommand {
     /// While true the zone leaves its queued moves into event rooms waiting, as though their return-place writes were
     /// slow (Q-2669); false lets them complete.
     HoldRoomEntries(bool),
+    /// T-ROM-05: room rewards stop after their commit, before the character in memory changes.
+    DropRoomRewardReplies(bool),
     /// Counts placeholder owners as open stalls until the zone holds this many (at most its cap,
     /// MCS-111); answers `Count` with the zone's open stalls.
     FillStalls(usize),
@@ -105,7 +107,20 @@ pub enum CombatTestCommand {
     Protect(EntityId, bool),
     SetNpcNation(EntityId, u8),
     DespawnNpc(EntityId),
+    /// Sets or clears an NPC's `open` bit (MSG-010), as a stage's `opens` does (ROM-024, ZON-105).
+    OpenNpc(EntityId, bool),
     Kill(EntityId),
+    /// A basic strike that lands as a hit of exactly `hp` when the strike is allowed at all (ROM-032).
+    FixedStrike {
+        attacker: EntityId,
+        target: EntityId,
+        hp: u32,
+    },
+    /// A kill whose last strike is the player `striker`'s (ROM-025).
+    KillBy {
+        victim: EntityId,
+        striker: EntityId,
+    },
     MoveNpc(EntityId, [f32; 3]),
     /// Holds the NPC's AI and starts a `run` step to `to` through the zone's own step path
     /// (`EntityMove`, the drawn point of WLD-080), with this sent speed.
@@ -346,6 +361,9 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
         CombatTestCommand::HoldRoomEntries(hold) => {
             ctx.hold_room_entries = hold;
         }
+        CombatTestCommand::DropRoomRewardReplies(drop) => {
+            ctx.drop_room_reward_replies = drop;
+        }
         CombatTestCommand::HoldClanWrites(hold) => {
             ctx.hold_clan_writes = hold;
         }
@@ -452,6 +470,14 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
             ctx.npcs.entities.get_mut(&id)?.nation = nation;
         }
         CombatTestCommand::Kill(id) => death::kill(id, None, KillCause::Other, ctx).await,
+        CombatTestCommand::FixedStrike { attacker, target, hp } => {
+            super::resolve_fixed_strike(attacker, target, hp, ctx).await;
+        }
+        CombatTestCommand::KillBy { victim, striker } => {
+            let character = ctx.residents.get(&striker)?.character.id;
+            ctx.record_last_striker(victim, Some(character), 1);
+            death::kill(victim, Some(striker), KillCause::Strike, ctx).await;
+        }
         CombatTestCommand::MoveNpc(id, position) => {
             let npc = ctx.npcs.entities.get_mut(&id).filter(|npc| npc.alive())?;
             let before = std::mem::replace(&mut npc.position, position);
@@ -510,6 +536,12 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
         CombatTestCommand::SwingPause(id) => {
             let player = ctx.residents.get(&id)?;
             return Some(CombatTestReply::SwingPause(player.targeting.paused));
+        }
+        CombatTestCommand::OpenNpc(id, open) => {
+            let npc = ctx.npcs.entities.get_mut(&id)?;
+            npc.open = open;
+            let position = npc.position;
+            ctx.publish_state_at(id, position);
         }
         CombatTestCommand::DespawnNpc(id) => {
             if !ctx.queue_wave_despawn(id) {

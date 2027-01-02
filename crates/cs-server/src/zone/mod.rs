@@ -24,6 +24,8 @@ pub(crate) mod entity;
 mod event_rooms;
 use event_rooms::PendingRoomEntry;
 pub(crate) use event_rooms::{RoomEntry, room_arrival};
+mod room_rewards;
+pub(crate) use room_rewards::{RoomGrant, stored_room_reward};
 mod events;
 pub(crate) mod familiars;
 mod gm;
@@ -32,6 +34,7 @@ pub(crate) mod helper;
 mod input;
 mod interest;
 mod key;
+mod room_stages;
 pub(crate) use key::ZoneKey;
 pub(crate) mod inventory;
 pub(crate) mod item_extras;
@@ -59,6 +62,7 @@ pub mod skills;
 pub(crate) mod social;
 pub(crate) mod stalls;
 mod stealth;
+mod surfaces;
 #[path = "../war/zone_hooks.rs"]
 mod war_hooks;
 mod warp;
@@ -918,6 +922,15 @@ enum Command {
     EnterRoom(CharId, RoomEntry, oneshot::Sender<Result<(), ZoneError>>),
     /// ROM-003: how many players are in the zone now.
     Residents(oneshot::Sender<usize>),
+    /// ROM-031: pays one player's reward at the room's result.
+    RoomReward(Box<RoomGrant>, oneshot::Sender<Result<bool, crate::war::Error>>),
+    /// ROM-031: plans a stored character's reward for a payment from storage.
+    PlanStoredRoomReward(
+        Box<(RoomGrant, cs_storage::Character)>,
+        oneshot::Sender<cs_storage::Character>,
+    ),
+    /// ROM-032: the room's dead come alive with full hp before the move out.
+    ReviveRoomDead(oneshot::Sender<()>),
 }
 
 /// ARCH-082 (Q-2329): whether a client message is a request whose check or effect depends on
@@ -1383,6 +1396,31 @@ impl ZoneHandle {
     /// ROM-003: tells an event room's task to end.
     pub(crate) async fn stop(&self) -> bool {
         self.commands.send(Command::Stop).await.is_ok()
+    }
+
+    /// ROM-031 (Q-2693): queues `grant`'s commit for a player resident in this zone: true when paid now, false when its
+    /// run paid it before; busy when the player is not here or is held by another write. The zone does not wait for
+    /// the commit; this call does.
+    pub(crate) async fn room_reward(&self, grant: RoomGrant) -> Result<bool, crate::war::Error> {
+        self.request(|reply| Command::RoomReward(Box::new(grant), reply))
+            .await
+            .map_err(|_| crate::war::Error::RewardBusy)?
+    }
+
+    /// ROM-031: this zone plans a stored character's reward (its rules give the gain and the level rewards).
+    pub(crate) async fn plan_stored_room_reward(
+        &self,
+        grant: RoomGrant,
+        character: cs_storage::Character,
+    ) -> Result<cs_storage::Character, crate::war::Error> {
+        self.request(|reply| Command::PlanStoredRoomReward(Box::new((grant, character)), reply))
+            .await
+            .map_err(|_| crate::war::Error::RewardBusy)
+    }
+
+    /// ROM-032: revives the room's dead with full hp.
+    pub(crate) async fn revive_room_dead(&self) {
+        let _ = self.request(Command::ReviveRoomDead).await;
     }
 
     /// ROM-003: the players in the zone now; 0 when it does not answer.
@@ -2093,6 +2131,12 @@ impl Zone {
             event_placements: Vec::new(),
             queued_warps: Vec::new(),
             room_entries: Vec::new(),
+            room_deaths: BTreeMap::new(),
+            room_respawn_requests: BTreeSet::new(),
+            surface_copies: surfaces::SurfaceCopies::default(),
+            room_decided: false,
+            room_stages: room_stages::RoomStages::default(),
+            room_reward_writes: Vec::new(),
             familiar_wear: Vec::new(),
             service_checks: Vec::new(),
             service_rng: cs_script::Rng::seeded(seed),
@@ -2108,6 +2152,8 @@ impl Zone {
             hold_event_writes: false,
             #[cfg(feature = "test-hooks")]
             hold_room_entries: false,
+            #[cfg(feature = "test-hooks")]
+            drop_room_reward_replies: false,
             #[cfg(feature = "test-hooks")]
             hold_clan_writes: false,
             #[cfg(feature = "test-hooks")]
@@ -2168,10 +2214,22 @@ struct Zone {
     clan_revision: u64,
     pending_events: BTreeMap<EntityId, events::Pending>,
     event_queue: BTreeMap<EntityId, std::collections::VecDeque<events::Invocation>>,
+    /// ROM-022: when each player died in this event room, on the world's clock.
+    room_deaths: BTreeMap<EntityId, Instant>,
+    /// ROM-022 (Q-2677): respawn requests made before the room's `respawn_seconds`, carried out when they are over.
+    room_respawn_requests: BTreeSet<EntityId>,
+    /// ROM-032: this event room has its result: striking stops.
+    room_decided: bool,
+    /// ROM-024: the room's progress through its event's stages.
+    room_stages: room_stages::RoomStages,
+    /// ROM-031 (Q-2693): residents' room rewards whose commits are on their way.
+    room_reward_writes: Vec<room_rewards::PendingRoomReward>,
     /// Moves into event rooms waiting for their return-place write (ROM-005, Q-2669).
     room_entries: Vec<(PendingRoomEntry, oneshot::Sender<Result<(), ZoneError>>)>,
     /// Fired warps waiting for the zone's next transfer step, with their price (NQS-104, Q-2417).
     queued_warps: Vec<(warp::Commit, u64)>,
+    /// ZON-105: the walkable copies of spawns that name a surface.
+    surface_copies: surfaces::SurfaceCopies,
     event_placements: Vec<(EntityId, Placement, Option<Arc<crate::war::Place>>)>,
     familiar_wear: Vec<(EntityId, inventory::WearEvent, u32)>,
     service_checks: Vec<inventory::service::SecretCheck>,
@@ -2190,6 +2248,10 @@ struct Zone {
     /// Queued moves into event rooms stay waiting while set (`CombatTestCommand::HoldRoomEntries`).
     #[cfg(feature = "test-hooks")]
     hold_room_entries: bool,
+    /// T-ROM-05: a room reward stops after its commit, as if the server stopped before the messages
+    /// (`CombatTestCommand::DropRoomRewardReplies`).
+    #[cfg(feature = "test-hooks")]
+    drop_room_reward_replies: bool,
     /// Clan writes stay pending while set (`CombatTestCommand::HoldClanWrites`).
     #[cfg(feature = "test-hooks")]
     hold_clan_writes: bool,
@@ -2344,7 +2406,7 @@ impl Zone {
                     command_work = command_work.saturating_add(began.elapsed());
                     continue;
                 }
-                _ = transfers.tick(), if !self.queued_warps.is_empty() || !self.room_entries.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending => {
+                _ = transfers.tick(), if !self.queued_warps.is_empty() || !self.room_entries.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending || !self.room_reward_writes.is_empty() => {
                     self.complete_item_transfers().await;
                     self.complete_room_entries().await;
                     self.complete_mall_reads();
@@ -2354,6 +2416,7 @@ impl Zone {
                     self.complete_names();
                     self.complete_quest_inventory_updates();
                     self.complete_events();
+                    self.complete_room_rewards();
                     self.retry_held_awards();
                     self.finish_war_awards().await;
                     self.finish_event_placements().await;
@@ -2965,6 +3028,18 @@ impl Zone {
                 Command::EnterRoom(character, entry, reply) => {
                     self.queue_room_entry(character, entry, reply);
                 }
+                Command::RoomReward(grant, reply) => {
+                    // Q-2693: queued; the commit answers `reply` on its own task.
+                    self.queue_room_reward(*grant, reply).await;
+                }
+                Command::PlanStoredRoomReward(request, reply) => {
+                    let (grant, character) = *request;
+                    let _ = reply.send(self.plan_stored_room_reward(&grant, character).await);
+                }
+                Command::ReviveRoomDead(reply) => {
+                    self.revive_room_dead();
+                    let _ = reply.send(());
+                }
             }
             self.finish_request().await;
             command_work = command_work.saturating_add(began.elapsed());
@@ -3084,6 +3159,7 @@ impl Zone {
         self.expire_protection();
         self.tick_statuses().await;
         self.tick_ground().await;
+        self.tick_surfaces();
         lap.lap(&mut phases.before_moves);
         self.step().await;
         lap.lap(&mut phases.moves);
@@ -3096,6 +3172,9 @@ impl Zone {
         lap.lap(&mut phases.npcs);
         self.finish_war_awards().await;
         self.finish_event_placements().await;
+        self.tick_room_respawns().await;
+        self.tick_room_result();
+        self.tick_room_stages();
         self.tick_stealth_interest();
         self.tick_inventory().await;
         self.flush_stall_changes();

@@ -6,7 +6,7 @@ schedule = [{ event = 1, weekdays = [6], start = "20:00", warn = [10] }]
 [[room_event]]
 id = 1
 name = "fixture.help_body"
-zone = 1
+zone = 2
 style = "teams"
 nations = [1, 2]
 brackets = [[1, 80]]

@@ -199,6 +199,11 @@ fn looks_columns() -> Vec<ColumnDef> {
     ] {
         columns.push(ColumnDef::scalar(name, ScalarType::Bool).with_default(default));
     }
+    // ENT-084 (Q-2672): an open character's lean in degrees and its speed in degrees per second.
+    columns.extend([
+        float("open_lean", -180.0, 180.0).with_default(0.0),
+        float("lean_speed", 1.0, 3600.0).with_default(45.0),
+    ]);
     columns
 }
 
@@ -333,6 +338,21 @@ mod tests {
             assert_eq!(column.ty.item(), &ScalarType::Bool, "{name}");
             assert_eq!(column.default, Some(InputValue::Bool(default)), "{name}");
             assert!(!column.nullable, "{name}");
+        }
+        for (name, default, range) in [
+            ("open_lean", 0.0, (-180.0, 180.0)),
+            ("lean_speed", 45.0, (1.0, 3600.0)),
+        ] {
+            let column = schema.column(name).unwrap();
+            assert_eq!(column.default, Some(InputValue::Float(default)), "{name}");
+            assert!(
+                matches!(
+                    column.ty.item(),
+                    ScalarType::Float { ty: FloatType::F32, min: Some(min), max: Some(max) }
+                        if (*min, *max) == range
+                ),
+                "{name}"
+            );
         }
         let opacity = schema.column("opacity").unwrap();
         assert_eq!(opacity.default, Some(InputValue::Float(1.0)));

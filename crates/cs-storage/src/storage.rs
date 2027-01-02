@@ -311,6 +311,12 @@ pub trait Storage: Send + Sync {
         Ok(0)
     }
 
+    /// ROM-031: records the reward of `commit`'s run and character and applies its payout, in one transaction:
+    /// true when paid now, false (nothing written) when that run already paid that character.
+    fn commit_room_reward(&self, _commit: &crate::RoomRewardCommit) -> Result<bool, StorageError> {
+        Err(StorageError::non_retryable("room reward storage unavailable"))
+    }
+
     fn commit_event(&self, event: &crate::EventCommit) -> Result<(), StorageError> {
         let _ = event;
         Err(StorageError::non_retryable("event storage operation unavailable"))
@@ -754,6 +760,11 @@ impl<S: Storage> Storage for DelayedStorage<S> {
     fn end_room_returns(&self, world: WorldId) -> Result<u64, StorageError> {
         self.delay.sleep_if_needed();
         self.inner.end_room_returns(world)
+    }
+
+    fn commit_room_reward(&self, commit: &crate::RoomRewardCommit) -> Result<bool, StorageError> {
+        self.delay.sleep_if_needed();
+        self.inner.commit_room_reward(commit)
     }
 
     fn commit_event(&self, event: &crate::EventCommit) -> Result<(), StorageError> {

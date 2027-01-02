@@ -7,7 +7,7 @@ use glam::{DMat3, Vec2, Vec3, Vec3Swizzles};
 use crate::{movement::MovementWorld, terrain::Terrain};
 
 use super::motion::Motion;
-use super::request::{EffectRequest, HighestJoint};
+use super::request::{EffectRequest, HighestJoint, ProjectileAim};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntityKind {
@@ -175,10 +175,27 @@ pub trait EffectWorld {
         self.terrain()?.projectile_hit(start, end - start, 1.0)
     }
 
-    /// Called once a frame for each tested shot of the local player, before its tests, with the frame's segment from
-    /// `start` to `end` and the longer one to `lead_end` that monsters and NPCs are tested against (FXR-094 step 3,
-    /// Q-2673). For a diagnostic trace; does nothing by default.
-    fn own_shot_probed(&self, _request: &EffectRequest, _start: Vec3, _end: Vec3, _lead_end: Vec3) {}
+    /// Called once a frame for each tested shot of the local player, before its tests, with the point it aimed at when
+    /// it started and the `projectile_aim` value that chose it (Q-2698), the frame's segment from `start` to `end` and
+    /// the longer one to `lead_end` that monsters and NPCs are tested against (FXR-094 step 3, Q-2673). For a
+    /// diagnostic trace; does nothing by default.
+    fn own_shot_probed(
+        &self,
+        _request: &EffectRequest,
+        _aim: ShotAim,
+        _start: Vec3,
+        _end: Vec3,
+        _lead_end: Vec3,
+    ) {
+    }
+}
+
+/// Where a projectile aimed when it started, and the skill's `projectile_aim` value that chose that point (FXR-105,
+/// FXR-106, Q-2698).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ShotAim {
+    pub point: Vec3,
+    pub aim: ProjectileAim,
 }
 
 /// FXR-094 step 4 (Q-2646, Q-2666): the first point at which a projectile's frame segment from `start` to `end` meets
@@ -239,6 +256,7 @@ impl ProjectileSettings {
     pub(super) fn probe(
         self,
         request: &EffectRequest,
+        aim: ShotAim,
         world: &dyn EffectWorld,
         start: Vec3,
         end: Vec3,
@@ -280,7 +298,7 @@ impl ProjectileSettings {
         // FXR-094 step 3 (Q-2673): monsters and NPCs meet a segment `npc_lead` times as long from the same start.
         let lead_end = start + (end - start) * self.npc_lead;
         if !npc_shot {
-            world.own_shot_probed(request, start, end, lead_end);
+            world.own_shot_probed(request, aim, start, end, lead_end);
         }
 
         let candidates = world.characters().iter().copied().filter(|entity| {
@@ -446,7 +464,13 @@ mod tests {
         };
         let request = shot(1, Motion::Straight);
         let probe = |world: &Scene| {
-            ProjectileSettings::default().probe(&request, world, Vec3::Y, Vec3::new(0.0, 1.0, 8.0))
+            ProjectileSettings::default().probe(
+                &request,
+                ShotAim::default(),
+                world,
+                Vec3::Y,
+                Vec3::new(0.0, 1.0, 8.0),
+            )
         };
         let hit = |target, point| Probe::Hit { target, point };
         assert_eq!(probe(&world), hit(Some(4), Vec3::new(0.0, 1.0, 3.5)));
@@ -478,7 +502,13 @@ mod tests {
         let request = shot(2, Motion::Homing);
         let settings = ProjectileSettings::default();
         let probe = |world: &Scene, request: &EffectRequest, settings: ProjectileSettings| {
-            settings.probe(request, world, Vec3::Y, Vec3::new(0.0, 1.0, 8.0))
+            settings.probe(
+                request,
+                ShotAim::default(),
+                world,
+                Vec3::Y,
+                Vec3::new(0.0, 1.0, 8.0),
+            )
         };
         assert!(matches!(
             probe(&world, &request, settings),
@@ -618,7 +648,14 @@ mod tests {
             None
         }
 
-        fn own_shot_probed(&self, _request: &EffectRequest, start: Vec3, end: Vec3, lead_end: Vec3) {
+        fn own_shot_probed(
+            &self,
+            _request: &EffectRequest,
+            _aim: ShotAim,
+            start: Vec3,
+            end: Vec3,
+            lead_end: Vec3,
+        ) {
             self.probed.borrow_mut().push((start, end, lead_end));
         }
     }
@@ -652,7 +689,7 @@ mod tests {
         assert_eq!(settings.npc_lead, 1.2);
         for kind in [EntityKind::Monster, EntityKind::Npc] {
             let scene = world(kind);
-            match settings.probe(&request, &scene, start, end) {
+            match settings.probe(&request, ShotAim::default(), &scene, start, end) {
                 Probe::Hit {
                     target: Some(2),
                     point,
@@ -668,10 +705,16 @@ mod tests {
                 npc_lead: 1.0,
                 ..settings
             };
-            assert_eq!(plain.probe(&request, &world(kind), start, end), Probe::Continue);
+            assert_eq!(
+                plain.probe(&request, ShotAim::default(), &world(kind), start, end),
+                Probe::Continue
+            );
         }
         let players = world(EntityKind::Player);
-        assert_eq!(settings.probe(&request, &players, start, end), Probe::Continue);
+        assert_eq!(
+            settings.probe(&request, ShotAim::default(), &players, start, end),
+            Probe::Continue
+        );
         assert_eq!(players.terrain.borrow().as_slice(), [(start, end)]);
     }
 

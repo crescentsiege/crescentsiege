@@ -841,6 +841,10 @@ fn strike_eligibility(ctx: &Zone, attacker: EntityId, target: EntityId) -> Strik
     if attacker == target {
         return Err("self_target");
     }
+    if ctx.room_decided {
+        // ROM-032: striking stops at an event room's result.
+        return Err("room_decided");
+    }
     if !source.alive() {
         return Err("attacker_dead");
     }

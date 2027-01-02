@@ -48,6 +48,8 @@ pub(crate) struct PendingRoom {
     pub(crate) key: ZoneKey,
     pub(crate) event: u16,
     pub(crate) run: u64,
+    /// The bracket it was formed from (ROM-031).
+    pub(crate) bracket: usize,
     pub(crate) members: Vec<Entry>,
 }
 
@@ -56,6 +58,8 @@ pub(crate) struct PendingRoom {
 pub(crate) struct Signups {
     pub(crate) open: BTreeMap<u16, SignUp>,
     pub(crate) pending: Vec<PendingRoom>,
+    /// The rooms whose players were moved in, and their play (ROM-020).
+    pub(crate) plays: BTreeMap<ZoneKey, super::play::Play>,
     last_run: u64,
     /// Schedule starts already opened or passed, and `upcoming` warnings already sent.
     scheduled: BTreeSet<(u16, i64)>,
@@ -177,6 +181,10 @@ pub(crate) fn join(
     let Some(rooms) = simulation.rooms(world) else {
         return none(WkcCode::NotOpen);
     };
+    // ROM-023: a leave from a player in a room of the event gives up.
+    if !join && let Some(reply) = super::play::give_up(simulation, world, player, event) {
+        return reply;
+    }
     if !join {
         let mut signups = rooms.signups();
         let Some(signup) = signups.open.get_mut(&event) else {
@@ -381,6 +389,7 @@ pub(crate) fn form(
                         key,
                         event,
                         run: signup.run,
+                        bracket,
                         members,
                     });
                 }
@@ -432,6 +441,11 @@ fn fill_ready_rooms(simulation: &Arc<Simulation>, world: WorldId) {
         let Some(definition) = rooms.definition(room.event).cloned() else {
             continue;
         };
+        // ROM-020: the room's clock runs from the move.
+        rooms.signups().plays.insert(
+            room.key,
+            super::play::Play::new(room.event, room.run, room.bracket, simulation.wars.instant()),
+        );
         // ROM-015: with `party`, each team becomes parties of at most the party limit, in room order.
         if definition.party
             && let Some(parties) = simulation.parties(world)
@@ -619,4 +633,5 @@ pub(crate) async fn tick(simulation: &Arc<Simulation>, world: WorldId) {
         }
     }
     fill_ready_rooms(simulation, world);
+    super::play::tick(simulation, world, simulation.wars.instant());
 }

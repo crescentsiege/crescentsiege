@@ -347,6 +347,7 @@ impl Profile {
                 crate::engine::companion_profile::validate(&profile, &mut problems);
                 crate::engine::familiar_profile::validate(&profile, source, &mut problems);
                 crate::engine::c6::profile::validate(&profile, &mut problems);
+                crate::engine::room_events::validate(&profile, &mut problems);
                 crate::engine::c6_client::profile::validate(&profile, source.is_complete(), &mut problems);
                 crate::engine::merchant_profile::validate(&profile, source, &mut problems);
                 server::validate_starts(&profile, &mut problems);

@@ -9,6 +9,16 @@ use tracing::{debug, warn};
 use super::{Placement, Zone, ZoneError, ZoneKey, ZoneMap};
 use crate::event_rooms::{ReturnPlace, Seat};
 
+/// ROM-022: a respawn request in an event room.
+pub(super) enum RoomRespawn {
+    /// Not seated in this room for an event: the zone's own respawn rules.
+    NotSeated,
+    /// Before `respawn_seconds`: ignored.
+    TooEarly,
+    /// At the team's arrival in this room.
+    At(Placement, super::ZoneHandle),
+}
+
 /// A queued move into a room: its return-place write and where it goes once that is acknowledged (Q-2669).
 pub(super) struct PendingRoomEntry {
     character: CharId,
@@ -226,8 +236,8 @@ impl Zone {
     }
 
     /// ROM-005: settles a seat as its character is admitted here. In its own room the character has arrived; anywhere
-    /// else it has left its room (the move out, a GM's summon, or a room that is gone): the stored return goes, and
-    /// where it stands now is its location.
+    /// else it has left its room (the move out, a GM's summon, or a room that is gone): the stored return goes, where
+    /// it stands now is its location, and it hears that its event is over for it (ROM-032, Q-2685).
     pub(super) fn settle_room_seat(&mut self, character: CharId) {
         let Some(rooms) = self.simulation.rooms(self.world) else {
             return;
@@ -237,6 +247,16 @@ impl Zone {
         };
         if seat.key == self.key() {
             rooms.arrived(character);
+            // ROM-021: entering its playing room again, the player hears the room's state.
+            if let Some(message) =
+                crate::event_rooms::play::state_on_return(&self.simulation, self.world, seat.key)
+                && let Some(player) = self
+                    .entity(character)
+                    .ok()
+                    .and_then(|entity| self.residents.get(&entity))
+            {
+                player.output.send(Role::World, message);
+            }
             return;
         }
         rooms.take_seat(character);
@@ -251,6 +271,18 @@ impl Zone {
             .map(|player| (self.map.server.id, player.spawn.position, player.spawn.heading));
         debug!(%character, room = %seat.key, "left its event room");
         self.clear_room_return(character, place);
+        // ROM-032 (Q-2685): whoever leaves a room for good hears `none`, `ok` once it has arrived.
+        if seat.event != 0
+            && let Some(player) = self
+                .entity(character)
+                .ok()
+                .and_then(|entity| self.residents.get(&entity))
+        {
+            player.output.send(
+                Role::World,
+                crate::event_rooms::no_phase(seat.event, cs_proto::WkcCode::Ok),
+            );
+        }
     }
 
     /// Deletes a character's stored room return without holding the tick (ARCH-081); ordered with its saves.
@@ -269,6 +301,161 @@ impl Zone {
             }
             Err(error) => warn!(%character, %error, "could not clear a room return place"),
         }
+    }
+
+    /// ROM-022: notes when a player died in an event room, for its respawn time.
+    pub(super) fn note_room_death(&mut self, entity: cs_proto::EntityId) {
+        if self.room != 0 && self.residents.contains_key(&entity) {
+            let now = self.simulation.wars.instant();
+            self.room_deaths.insert(entity, now);
+        }
+    }
+
+    /// ROM-022: where a dead player seated in this room for an event respawns: its team's arrival, once
+    /// `respawn_seconds` have passed since its death on the world's clock; every other respawn choice would leave the
+    /// room and is not taken. The team's latest stage's `respawn` point replaces the arrival (ROM-024).
+    pub(super) fn room_respawn(&self, player: &super::Resident) -> RoomRespawn {
+        let Some(seat) = self
+            .simulation
+            .rooms(self.world)
+            .and_then(|rooms| rooms.seat(player.character.id))
+            .filter(|seat| seat.key == self.key() && seat.event != 0)
+        else {
+            return RoomRespawn::NotSeated;
+        };
+        let wait = self
+            .simulation
+            .rooms(self.world)
+            .and_then(|rooms| rooms.definition(seat.event).map(|definition| definition.respawn))
+            .unwrap_or_default();
+        let died = self.room_deaths.get(&player.spawn.id).copied();
+        let now = self.simulation.wars.instant();
+        if died.is_some_and(|died| now.saturating_duration_since(died) < wait) {
+            return RoomRespawn::TooEarly;
+        }
+        let Some((arrival, heading)) = room_arrival(&self.map, seat.nation) else {
+            return RoomRespawn::NotSeated;
+        };
+        // ROM-024: the team's latest stage's `respawn` point replaces its arrival.
+        let position = self.stage_respawn(seat.nation).unwrap_or(arrival);
+        let Some(host) = self.simulation.zone_at(self.world, self.key()) else {
+            return RoomRespawn::NotSeated;
+        };
+        RoomRespawn::At(Placement::new(self.map.server.id, position, heading), host)
+    }
+
+    /// ROM-022 (Q-2677): carries out the kept respawn requests whose `respawn_seconds` are over; a request whose
+    /// player left, came back to life or no longer sits in this room is dropped.
+    pub(super) async fn tick_room_respawns(&mut self) {
+        if self.room_respawn_requests.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        let mut requests = std::mem::take(&mut self.room_respawn_requests);
+        requests.retain(|&entity| {
+            let Some(player) = self.residents.get(&entity).filter(|player| !player.alive()) else {
+                return false;
+            };
+            match self.room_respawn(player) {
+                RoomRespawn::TooEarly => true,
+                RoomRespawn::At(..) => {
+                    due.push(entity);
+                    false
+                }
+                RoomRespawn::NotSeated => false,
+            }
+        });
+        self.room_respawn_requests = requests;
+        for entity in due {
+            self.respawn(entity).await;
+        }
+    }
+
+    /// ROM-025, ROM-030: a kill in this event room counts toward its score; a `boss` or `cleared` win decides the room
+    /// at once, and striking stops (ROM-032).
+    pub(super) fn room_kill_event(&mut self, event: &super::kills::KillEvent) {
+        use super::kills::Victim;
+        use crate::event_rooms::results;
+        if self.room == 0 || self.room_decided {
+            return;
+        }
+        // ROM-024 (Q-2696): the victim's template has been in the room.
+        if let Victim::Npc { template, .. } = event.victim {
+            self.saw_stage_template(template);
+        }
+        // ROM-024 `team_kills`: the striker's team killed an NPC of the room.
+        if matches!(event.victim, Victim::Npc { .. })
+            && let Some(striker) = event.last_striker
+        {
+            self.count_stage_kill(striker);
+        }
+        let simulation = self.simulation.clone();
+        let Some(rooms) = simulation.rooms(self.world) else {
+            return;
+        };
+        let key = self.key();
+        let victim = match event.victim {
+            Victim::Player { character, .. } => results::Victim::Player(character),
+            Victim::Npc { entity, template, .. } => {
+                let boss = rooms
+                    .signups()
+                    .plays
+                    .get(&key)
+                    .and_then(|play| rooms.definition(play.event))
+                    .map(|definition| definition.boss.clone())
+                    .unwrap_or_default();
+                let living =
+                    self.npcs.entities.values().filter(|npc| {
+                        npc.id != entity && npc.alive() && self.companion_owner(npc.id).is_none()
+                    });
+                let (mut boss_left, mut alive_left) = (false, false);
+                for npc in living {
+                    alive_left = true;
+                    if boss.contains(&npc.template) {
+                        boss_left = true;
+                        break;
+                    }
+                }
+                // ROM-030 `cleared`: a room with a stage still to fire is not cleared.
+                results::Victim::Npc {
+                    template,
+                    boss_left,
+                    alive_left: alive_left || self.stages_left(),
+                }
+            }
+        };
+        let now = self.simulation.wars.instant();
+        if results::kill(rooms, key, event.last_striker, victim, now) {
+            self.room_decided = true;
+            debug!(room = %key, "event room decided by a kill");
+        }
+    }
+
+    /// ROM-032: picks up a result the war tick decided (time, an empty team, a GM): striking stops.
+    pub(super) fn tick_room_result(&mut self) {
+        if self.room != 0
+            && !self.room_decided
+            && crate::event_rooms::results::is_decided(&self.simulation, self.world, self.key())
+        {
+            self.room_decided = true;
+        }
+    }
+
+    /// ROM-023: whether a move of a seated player to `destination` leaves its room while the room plays: warps,
+    /// return skills and the town command refuse it (`not_allowed`); a GM's moves and the room's own never ask.
+    pub(super) fn leaving_refused(&self, character: CharId, destination: &Placement) -> bool {
+        self.target_key(destination) != self.key() && self.playing_seat(character)
+    }
+
+    /// ROM-023: whether `character` sits in this room for an event that plays now.
+    pub(super) fn playing_seat(&self, character: CharId) -> bool {
+        self.room != 0
+            && self
+                .simulation
+                .rooms(self.world)
+                .and_then(|rooms| rooms.seat(character))
+                .is_some_and(|seat| seat.key == self.key() && seat.event != 0)
+            && crate::event_rooms::play::in_play(&self.simulation, self.world, self.key())
     }
 
     /// ROM-004: whether a placement would enter room 0 of a zone that an event with `only_rooms` names, from

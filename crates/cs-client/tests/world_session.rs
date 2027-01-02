@@ -2874,20 +2874,22 @@ fn t_inp_06_attack_changes_wait_for_the_debounce_and_use_latest_range() {
                 },
             )],
         );
+    // Each emote puts the target at its new place within the frame: a fast move there, then the stop (a stop alone
+    // keeps the last pace, ENT-031, Q-2683).
     for (action, z) in [(1, 0.8), (2, 0.3), (3, 0.8), (4, 0.3)] {
+        let tick = 2 * u32::from(action);
         script = script.on_send(
             ClientMessage::Emote { action },
-            [(
-                0,
-                entity_move(
-                    OTHER,
-                    u32::from(action),
-                    [0.0, 0.0, z],
-                    0.0,
-                    MoveMode::Stop,
-                    Some(0.0),
+            [
+                (
+                    0,
+                    entity_move(OTHER, tick - 1, [0.0, 0.0, z], 0.0, MoveMode::Run, Some(100.0)),
                 ),
-            )],
+                (
+                    0,
+                    entity_move(OTHER, tick, [0.0, 0.0, z], 0.0, MoveMode::Stop, Some(0.0)),
+                ),
+            ],
         );
     }
     let source = fixture::source(false, false).unwrap().with(

@@ -150,6 +150,44 @@ impl Fixture {
     }
 }
 
+/// ROM-042 (Q-2696): a stage's `cleared` template needs a spawn row in the event's zone: zone 11's server file spawns
+/// template 1 only, so `cleared = [1]` builds and `cleared = [2]` (a known template) is refused.
+#[test]
+fn rom_042_q2696_a_cleared_template_needs_a_spawn_row_in_the_zone() {
+    let fixture = Fixture::new();
+    let input = fixture.input();
+    put(
+        &input,
+        "tables/zones.csv",
+        "id,name,label,zone,environment,server\n10,zone.name,zone.label,zones/dock.cszone,zones/dock.csenv,zones/dock.cszsrv\n\
+         11,zone.name,zone.label,zones/dock.cszone,zones/dock.csenv,zones/second.cszsrv\n",
+    );
+    put(
+        &input,
+        "zones/second.cszsrv",
+        "format = 1\nstart = { position = [2, 0, 2], heading = 0 }\nevents = 'events/dock.csevt'\n\
+         [[spawn]]\ntemplate = 1\nposition = [2, 0, 2]\n",
+    );
+    put(
+        &input,
+        "profile/profile.toml",
+        format!("{WAR_PROFILE}[parts]\nvalues = ['war', 'room_events']\n"),
+    );
+    let event = |cleared: u32| {
+        format!(
+            "[[room_event]]\nid = 9\nname = 'event.play'\nzone = 11\nstyle = 'teams'\nnations = [1, 2]\n\
+             brackets = [[1, 10]]\ndecide = ['score']\nstages = [{{ cleared = [{cleared}] }}]\n"
+        )
+    };
+    put(&input, "profile/room_events.toml", event(1));
+    success(&mut fixture.build());
+    put(&input, "profile/room_events.toml", event(2));
+    failed(
+        &mut fixture.build(),
+        &["room_event.0.stages.0.cleared.0: no spawn row of zone 11 has NPC template 2"],
+    );
+}
+
 #[test]
 fn pack_checks_complete_synthetic_package_builds() {
     let fixture = Fixture::new();

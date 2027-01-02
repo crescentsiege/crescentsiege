@@ -68,7 +68,7 @@ pub use skills::{Cooldown, CooldownKey, SkillPoints, SkillTimers, StatusInstance
 pub mod rulers;
 mod war;
 pub use war::{
-    BattleReturn, RoomReturn, StoredWars, WarBoardEntry, WarBoardResult, WarCommander, WarCommit, WarCount,
-    WarInstance, WarPayout, WarPhase, WarProgress, WarResult, WarReward, WarRewardItem, WarStanding,
-    WarTally,
+    BattleReturn, RoomReturn, RoomRewardCommit, StoredWars, WarBoardEntry, WarBoardResult, WarCommander,
+    WarCommit, WarCount, WarInstance, WarPayout, WarPhase, WarProgress, WarResult, WarReward, WarRewardItem,
+    WarStanding, WarTally,
 };

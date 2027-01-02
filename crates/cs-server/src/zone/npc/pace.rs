@@ -6,7 +6,7 @@
 //! recurrence (ENT-031, ENT-032, `cs_world::entities` `RemoteMotion::receive` and `advance`) with
 //! the same `entities.*` keys read the same way (`EntitySettings::from_profile`): each moving
 //! sample sets v = `pace_factor` ÷ `pace_interval` × the horizontal distance from the drawn point
-//! to the new goal (a `stop` sample keeps the last moving v, else the template's walk speed); each
+//! to the new goal (a `stop` sample keeps the last moving v, else the distance ÷ 1 s, Q-2681); each
 //! frame snaps when v = 0 or the distance exceeds max(`snap_min`, v × `snap_time`), else moves
 //! min(d, speed × dt) toward the goal, the speed being v × `catch_up` while d > v × `lag_time`.
 //! The server runs that per-frame update once per tick (dt = 1 ÷ tick rate), evaluated in
@@ -103,14 +103,13 @@ impl Drawn {
         let length = horizontal(xz(start), xz(movement.position));
         match pace {
             Pace::Linear => {
-                let speed = movement
-                    .speed
-                    .map(f32::abs)
-                    .unwrap_or_else(|| match movement.mode {
-                        MoveMode::Walk | MoveMode::Back => walk,
-                        MoveMode::Run => run,
-                        MoveMode::Stop => self.last_moving_speed.unwrap_or(walk),
-                    });
+                // ENT-031 (Q-2683): a `stop` keeps the last moving speed, else the walk speed, whatever its own
+                // `speed` field says, so it is drawn to its point instead of jumping there.
+                let speed = match movement.mode {
+                    MoveMode::Stop => self.last_moving_speed.unwrap_or(walk),
+                    MoveMode::Walk | MoveMode::Back => movement.speed.map_or(walk, f32::abs),
+                    MoveMode::Run => movement.speed.map_or(run, f32::abs),
+                };
                 if movement.mode != MoveMode::Stop {
                     self.last_moving_speed = Some(speed);
                 }
@@ -123,9 +122,10 @@ impl Drawn {
                 });
             }
             Pace::Distance(pace) => {
-                // ENT-031: a moving sample's v comes from the distance, whatever its `speed`.
+                // ENT-031: a moving sample's v comes from the distance, whatever its `speed`; a `stop` keeps the
+                // last moving v, and one before any moving sample takes the way in 1 s (Q-2681).
                 let speed = if movement.mode == MoveMode::Stop {
-                    self.last_moving_speed.unwrap_or(walk)
+                    self.last_moving_speed.unwrap_or(length as f32)
                 } else {
                     let speed = pace.rate * length as f32;
                     self.last_moving_speed = Some(speed);

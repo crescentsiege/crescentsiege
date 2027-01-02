@@ -9,6 +9,8 @@ pub(crate) mod events;
 pub(crate) mod forming;
 pub(crate) mod gm;
 pub(crate) mod moves;
+pub(crate) mod play;
+pub(crate) mod results;
 pub(crate) mod seats;
 pub(crate) mod signup;
 
@@ -167,6 +169,11 @@ impl<H: Clone> Registry<H> {
         registry.definitions = definitions;
         registry.schedule = schedule;
         registry
+    }
+
+    /// `room_events.*` (ROM-003).
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings
     }
 
     /// The sign-up schedule (ROM-011).

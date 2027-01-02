@@ -541,6 +541,44 @@ pub(super) fn signatures() -> Vec<RuleSignature> {
             ],
             [("open", T::Bool, FALSE)],
         ),
+        // ROM-031: asked at an event room's result, once per player still in the room.
+        rule(
+            "room_event_reward",
+            vec![
+                field("event", record([field("id", u16_type())])),
+                world::reward_character(),
+                field("outcome", names(&["won", "lost", "draw"])),
+                field("bracket", integer(0, 7_u8)),
+                field(
+                    "tally",
+                    record([
+                        field("kills", u32_type()),
+                        field("deaths", u32_type()),
+                        field("score", u32_type()),
+                        field("seconds", u32_type()),
+                    ]),
+                ),
+            ],
+            [
+                ("points", i32_type(), ZERO),
+                ("money", signed_exact(), ZERO),
+                (
+                    "items",
+                    list(
+                        record([
+                            field("item", u32_type()),
+                            field("count", integer(1, u32::MAX)),
+                            field("unless_held", T::Bool),
+                        ]),
+                        8,
+                    ),
+                    D::EmptyList,
+                ),
+                ("experience", unsigned_exact(), ZERO),
+                ("experience_percent", integer(0, 100_u8), ZERO),
+                ("plain", T::Bool, FALSE),
+            ],
+        ),
         rule(
             "zone_flags",
             vec![character(), field("zone", u16_type())],
@@ -683,7 +721,7 @@ mod tests {
             assert_eq!(crate::rules::engine_rule(&signature.name), Some(&signature));
             assert_eq!(signature.outputs.len(), signature.default.len());
         }
-        assert_eq!(names.len(), 38);
+        assert_eq!(names.len(), 39);
         assert!(
             crate::rules::engine_rule("quest_reward_amount")
                 .unwrap()
@@ -691,6 +729,11 @@ mod tests {
         );
         assert!(crate::rules::engine_rule("party_level_ok").unwrap().client_side);
         assert!(!crate::rules::engine_rule("war_reward").unwrap().client_side);
+        // ROM-031: the room reward is the server's, with ROM-031's outputs and their defaults.
+        let room = crate::rules::engine_rule("room_event_reward").unwrap();
+        assert!(!room.client_side);
+        assert_eq!(room.default.get("experience_percent"), Some(&ZERO));
+        assert_eq!(room.default.get("plain"), Some(&FALSE));
         let award = crate::rules::engine_rule("party_level_award").unwrap();
         assert!(!award.client_side);
         assert_eq!(award.default.get("awards"), Some(&D::EmptyList));
