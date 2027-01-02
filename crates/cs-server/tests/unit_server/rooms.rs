@@ -2013,6 +2013,182 @@ async fn rom_024_a_wave_held_for_a_stage_is_not_cleared_before_it_comes() {
     world.end().await;
 }
 
+/// ROM-010 `hostility`: the event's row replaces the zone's own in its rooms. Zone 1's row (1) is `never`, event 9's
+/// (2) `other_nation`: in the room Amber (nation 1) strikes Ruby (nation 2) and its `ZoneRules` names row 2; in room 0
+/// two players of those nations cannot strike each other and hear row 1.
+#[tokio::test]
+async fn rom_010_an_events_hostility_row_replaces_the_zones_in_its_rooms() {
+    let _timed = Timed::start("rom_010_hostility");
+    let zones = String::from_utf8(
+        cs_testdata::build_files()
+            .unwrap()
+            .remove("tables/zones.toml")
+            .unwrap(),
+    )
+    .unwrap()
+    .replacen("id = 1\n", "id = 1\nhostility = 1\n", 1);
+    // Both teams arrive at (6, 6), within reach of each other.
+    let content = result_content("'score'", "hostility = 2\n")
+        .zone(&format!(
+            "{ZONE}\n[[bind]]\nid = 4\nnation = 2\nposition = [6.0, 0.0, 6.0]\nheading = 0.0\nradius = 0.0\n"
+        ))
+        .file("tables/zones.toml", &zones)
+        .file(
+            "tables/hostility.toml",
+            "[[row]]\nid = 1\nplayers = 'never'\n\n[[row]]\nid = 2\nplayers = 'other_nation'\nopponent = true\n",
+        );
+    let world = World::start(content).await;
+
+    // Room 0: the zone's own row.
+    let cedar = world.player(Seed::new("Cedar").at(4.0, 4.0)).await;
+    let dusk = world
+        .player(Seed {
+            nation: 2,
+            ..Seed::new("Dusk").at(4.0, 4.0)
+        })
+        .await;
+    let (mut c, c_id, c_entry) = world.join("Cedar", cedar).await;
+    let (mut d, d_id, _) = world.join("Dusk", dusk).await;
+    assert_eq!(c_entry.rules.as_ref().and_then(|rules| rules.hostility), Some(1));
+    c.attack_start(d_id).unwrap();
+    world.tick(5).await.unwrap();
+    for seen in [zone_barrier(&mut c, c_id).await, zone_barrier(&mut d, d_id).await] {
+        assert!(
+            !seen
+                .iter()
+                .any(|message| matches!(message, S::AttackResult(_) | S::Death(_))),
+            "room 0 keeps row 1: {seen:?}"
+        );
+    }
+
+    // The room: the event's row.
+    let (_keeper, mut a, _amber, mut r, ruby, _room) = formed_pair_with_ruby(&world, [0, 0]).await;
+    let entry = a.zone_ready(1).await.unwrap();
+    assert_eq!(entry.rules.as_ref().and_then(|rules| rules.hostility), Some(2));
+    r.zone_ready(1).await.unwrap();
+    assert!(world.server().pump_rooms_for_test().await);
+    for bot in [&mut a, &mut r] {
+        assert_eq!(
+            room_state(bot).await.phase,
+            cs_bot::proto::RoomEventPhase::Playing
+        );
+    }
+    a.attack_start(ruby).unwrap();
+    world.tick(5).await.unwrap();
+    message(&mut r, |message| {
+        matches!(message, S::AttackResult(hit) if hit.target == ruby).then_some(())
+    })
+    .await;
+    world.end().await;
+}
+
+/// Event 20 (`squad`, `always_open`, teams of 2 to 3, `sign_up_seconds` 10) and 21 (`squad`, `sign_up_ends_when_full`,
+/// teams of 1 to 2), in zone 1 (rooms 1 and 2).
+fn open_squad_content() -> Content {
+    content().part(
+        "room_events",
+        "max = 4\n\n[[room_event]]\nid = 20\nname = 'event.always'\nzone = 1\nstyle = 'squad'\nnations = [1]\n\
+         brackets = [[1, 10]]\ndecide = ['cleared']\nteam_min = 2\nteam_max = 3\nsign_up_seconds = 10\n\
+         always_open = true\n\n[[room_event]]\nid = 21\nname = 'event.full'\nzone = 1\nstyle = 'squad'\n\
+         nations = [1]\nbrackets = [[1, 10]]\ndecide = ['cleared']\nteam_min = 1\nteam_max = 2\n\
+         sign_up_ends_when_full = true\n",
+    )
+}
+
+/// Pumps the rooms and ticks until each of `bots` has been sent its `ZoneChange` into a room.
+async fn moved_in(world: &World, bots: &mut [&mut Bot]) {
+    for _ in 0..4 {
+        assert!(world.server().pump_rooms_for_test().await);
+        world.tick(1).await.unwrap();
+    }
+    for bot in bots.iter_mut() {
+        message(bot, |message| matches!(message, S::ZoneChange(_)).then_some(())).await;
+        bot.zone_ready(1).await.unwrap();
+    }
+}
+
+/// Q-2653 `always_open` (ROM-011, ROM-013): the squad event's sign-up is open with no schedule, rule or GM; a group
+/// that reaches `team_max` moves in at once; the sign-up is open again for the next group, which with `team_min` but
+/// below `team_max` moves in `sign_up_seconds` after its first player joined, not before.
+#[tokio::test]
+async fn rom_011_q_2653_an_always_open_squad_event_takes_groups_all_the_time() {
+    let _timed = Timed::start("rom_011_always_open");
+    use cs_bot::proto::WkcCode as W;
+    let world = World::start(open_squad_content()).await;
+    let mut bots = Vec::new();
+    for name in ["Amber", "Birch", "Cedar", "Dusk", "Ember"] {
+        let id = world.player(Seed::new(name)).await;
+        bots.push(world.join(name, id).await.0);
+    }
+    assert!(world.server().pump_rooms_for_test().await);
+    let [a, b, c, d, e] = &mut bots[..] else {
+        unreachable!()
+    };
+    assert_eq!(joined(a, 20, true).await.code, W::Ok, "open without a schedule");
+    assert_eq!(joined(b, 20, true).await.code, W::Ok);
+    assert_eq!(joined(c, 20, true).await.code, W::Ok);
+    moved_in(&world, &mut [a, b, c]).await;
+    assert_eq!(
+        world.server().resident_room_for_test(WORLD, "Amber"),
+        Some((1, 1))
+    );
+
+    let state = joined(d, 20, true).await;
+    assert_eq!((state.code, state.seconds), (W::Ok, Some(10)), "open again");
+    world.advance_storage_clock(Duration::from_secs(4));
+    assert_eq!(joined(e, 20, true).await.code, W::Ok);
+    world.advance_storage_clock(Duration::from_secs(5));
+    for _ in 0..3 {
+        assert!(world.server().pump_rooms_for_test().await);
+        world.tick(1).await.unwrap();
+    }
+    assert_eq!(
+        world.server().resident_room_for_test(WORLD, "Dusk"),
+        Some((1, 0)),
+        "9 s after the first join: still waiting"
+    );
+    world.advance_storage_clock(Duration::from_secs(1));
+    moved_in(&world, &mut [d, e]).await;
+    assert_eq!(
+        world.server().resident_room_for_test(WORLD, "Ember"),
+        Some((1, 2))
+    );
+    world.end().await;
+}
+
+/// Q-2653 `sign_up_ends_when_full` (`squad`): a group that reaches `team_max` moves in at once and the sign-up goes on
+/// for others while rooms are free; once none is left it ends.
+#[tokio::test]
+async fn rom_013_q_2653_a_full_squad_moves_in_at_once_while_rooms_are_free() {
+    let _timed = Timed::start("rom_013_ends_when_full");
+    use cs_bot::proto::WkcCode as W;
+    let world = World::start(open_squad_content()).await;
+    let gm_id = world.player(Seed::new("Keeper").gm(GmLevel::Administrator)).await;
+    let (mut keeper, _, _) = world.join("Keeper", gm_id).await;
+    let mut bots = Vec::new();
+    for name in ["Amber", "Birch", "Cedar", "Dusk", "Ember"] {
+        let id = world.player(Seed::new(name)).await;
+        bots.push(world.join(name, id).await.0);
+    }
+    assert!(gm(&mut keeper, "room start 21").await.ok);
+    let [a, b, c, d, e] = &mut bots[..] else {
+        unreachable!()
+    };
+    assert_eq!(joined(a, 21, true).await.code, W::Ok);
+    assert_eq!(joined(b, 21, true).await.code, W::Ok);
+    moved_in(&world, &mut [a, b]).await;
+    assert_eq!(joined(c, 21, true).await.code, W::Ok, "a room is still free");
+    assert_eq!(joined(d, 21, true).await.code, W::Ok);
+    moved_in(&world, &mut [c, d]).await;
+    assert_eq!(world.server().resident_room_for_test(WORLD, "Dusk"), Some((1, 2)));
+    assert_eq!(
+        joined(e, 21, true).await.code,
+        W::NotOpen,
+        "no room left: the sign-up ended"
+    );
+    world.end().await;
+}
+
 /// One load bot of the event run (engine #261): its connection, walker and event flow, on the test's clock.
 struct EventBot {
     bot: Bot,

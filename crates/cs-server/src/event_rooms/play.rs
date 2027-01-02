@@ -179,6 +179,17 @@ pub(crate) fn state_on_return(
     ))
 }
 
+/// ROM-010: the `hostility` row of the event the room hosts, which replaces its zone's own row there; `None` for a
+/// room without one (room 0, a GM's room, an event naming none).
+pub(crate) fn hostility(simulation: &Simulation, world: WorldId, key: ZoneKey) -> Option<u8> {
+    if key.room == 0 {
+        return None;
+    }
+    let rooms = simulation.rooms(world)?;
+    let event = rooms.signups().plays.get(&key)?.event;
+    rooms.definition(event)?.hostility
+}
+
 /// ROM-023: whether the room plays now (its players may not leave by warp, return skill or town).
 pub(crate) fn in_play(simulation: &Simulation, world: WorldId, key: ZoneKey) -> bool {
     simulation.rooms(world).is_some_and(|rooms| {

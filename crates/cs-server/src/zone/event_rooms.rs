@@ -431,6 +431,13 @@ impl Zone {
         }
     }
 
+    /// ROM-010: the `hostility` row of the event this room hosts (it replaces the zone's own); none in room 0.
+    pub(super) fn room_hostility(&self) -> Option<u8> {
+        (self.room != 0)
+            .then(|| crate::event_rooms::play::hostility(&self.simulation, self.world, self.key()))
+            .flatten()
+    }
+
     /// ROM-032: picks up a result the war tick decided (time, an empty team, a GM): striking stops.
     pub(super) fn tick_room_result(&mut self) {
         if self.room != 0

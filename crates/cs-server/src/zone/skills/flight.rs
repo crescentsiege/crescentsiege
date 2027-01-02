@@ -419,7 +419,10 @@ impl Zone {
         };
         let count = skill.projectile_count.clamp(1, 16);
         let fired = usize::from(count).min(self.flights.free(caster)).max(1);
-        let reach = skill_range(&source, &skill, None);
+        // Q-2715: the reach the fire was checked with (SKS-036): the reach when the cast began under
+        // `skills.weapon_at_fire = false`, else the weapon worn at the fire, as the fire's check took it.
+        let began_reach = flight.cast.began_reach.filter(|_| !settings.weapon_at_fire);
+        let reach = skill_range(&source, &skill, began_reach);
         let deadline = flight
             .ready
             .saturating_add(ticks(settings.straight_wait, self.hz));

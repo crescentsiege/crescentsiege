@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "cs-bot"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-formats",
  "cs-net",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "cs-formats"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "basisu",
  "blake3",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "cs-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "cs-platform",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "cs-pack-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "blake3",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "cs-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "directories",
  "libc",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "cs-profile"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-formats",
  "cs-pack-core",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "cs-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "cs-script"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-formats",
  "cs-platform",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "cs-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "cs-bot",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "cs-server-data"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-formats",
  "cs-pack-core",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "cs-storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "cs-platform",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "cs-testdata"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "cs-formats",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "cs-world"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-formats",
  "cs-profile",

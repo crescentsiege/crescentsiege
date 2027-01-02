@@ -920,9 +920,9 @@ pub(in crate::zone) fn hostile_player(ctx: &Zone, attacker: &Resident, target: &
     let same_party = ctx
         .loot_party(attacker.character.id)
         .is_some_and(|party| party.contains(target.character.id));
-    ctx.simulation.wars.hostile_players(
+    ctx.simulation.wars.hostile_players_in_room(
         ctx.world,
-        ctx.map.server.id,
+        (ctx.map.server.id, ctx.room_hostility()),
         ctx.map.areas(),
         fighter(attacker),
         fighter(target),

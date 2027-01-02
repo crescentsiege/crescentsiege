@@ -26,11 +26,30 @@ pub(crate) struct SignUp {
     pub(crate) ends: Instant,
     /// One list per bracket, in sign-up order.
     pub(crate) lists: Vec<Vec<Entry>>,
+    /// When each listed player joined, on the war clock (Q-2653 `always_open`).
+    joined: BTreeMap<CharId, Instant>,
     dirty: bool,
     sent: Option<Instant>,
 }
 
 impl SignUp {
+    /// When `bracket`'s players move in: the sign-up's end, or with `always_open` `sign_up_seconds` after the first
+    /// player now on the list joined (from `now` for an empty list).
+    fn ends_for(&self, definition: &Definition, bracket: usize, now: Instant) -> Instant {
+        if !(definition.style == Style::Squad && definition.always_open) {
+            return self.ends;
+        }
+        self.lists
+            .get(bracket)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| self.joined.get(&entry.character))
+            .min()
+            .copied()
+            .unwrap_or(now)
+            + definition.sign_up
+    }
+
     fn contains(&self, character: CharId) -> bool {
         self.lists
             .iter()
@@ -137,6 +156,25 @@ pub(crate) fn open(
     event: u16,
     length: Option<Duration>,
 ) -> Result<u64, WkcCode> {
+    open_with(simulation, world, event, length, true)
+}
+
+/// A run's ID, unique across restarts: the war clock's second, then counting on (ROM-031).
+fn next_run(signups: &mut Signups, simulation: &Simulation) -> u64 {
+    let clock = u64::try_from(simulation.wars.utc_now()).unwrap_or(0) << 16;
+    let run = clock.max(signups.last_run + 1);
+    signups.last_run = run;
+    run
+}
+
+/// [`open`]; `announce` sends the `sign_up` notice (an `always_open` sign-up, opened again after each room, has none).
+fn open_with(
+    simulation: &Simulation,
+    world: WorldId,
+    event: u16,
+    length: Option<Duration>,
+    announce: bool,
+) -> Result<u64, WkcCode> {
     let rooms = simulation.rooms(world).ok_or(WkcCode::NotFound)?;
     let definition = rooms.definition(event).ok_or(WkcCode::NotFound)?;
     let now = simulation.wars.instant();
@@ -145,16 +183,14 @@ pub(crate) fn open(
         if signups.open.contains_key(&event) {
             return Err(WkcCode::InProgress);
         }
-        // A run's ID stays unique across restarts: the war clock's second, then counting on (ROM-031).
-        let clock = u64::try_from(simulation.wars.utc_now()).unwrap_or(0) << 16;
-        let run = clock.max(signups.last_run + 1);
-        signups.last_run = run;
+        let run = next_run(&mut signups, simulation);
         signups.open.insert(
             event,
             SignUp {
                 run,
                 ends: now + length.unwrap_or(definition.sign_up),
                 lists: vec![Vec::new(); definition.brackets.len()],
+                joined: BTreeMap::new(),
                 dirty: true,
                 sent: None,
             },
@@ -162,9 +198,11 @@ pub(crate) fn open(
         run
     };
     tracing::info!(world, event, run, "event sign-up opened");
-    notice(simulation, world, definition, "sign_up", &[], |player| {
-        in_event(definition, player)
-    });
+    if announce {
+        notice(simulation, world, definition, "sign_up", &[], |player| {
+            in_event(definition, player)
+        });
+    }
     Ok(run)
 }
 
@@ -260,6 +298,7 @@ pub(crate) fn join(
                 nation: member.nation,
                 party: party_id,
             });
+            signup.joined.insert(member.char_id, now);
         }
     }
     signup.dirty = true;
@@ -269,7 +308,7 @@ pub(crate) fn join(
         RoomEventPhase::SignUp,
         WkcCode::Ok,
         signup.count(bracket),
-        Some(seconds_left(signup.ends, now)),
+        Some(seconds_left(signup.ends_for(definition, bracket, now), now)),
     )
 }
 
@@ -381,26 +420,14 @@ pub(crate) fn form(
                     && definition.bracket(player.state.borrow().level) == Some(bracket)
             });
         }
-        for members in formed.rooms {
-            match super::moves::request(simulation, world, definition.zone, None) {
-                Ok(key) => {
-                    formed_rooms += 1;
-                    rooms.signups().pending.push(PendingRoom {
-                        key,
-                        event,
-                        run: signup.run,
-                        bracket,
-                        members,
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(world, event, %error, "an event room could not be opened");
-                    for entry in members {
-                        tell(simulation, world, entry.character, event, WkcCode::Failed);
-                    }
-                }
-            }
-        }
+        formed_rooms += open_rooms(
+            simulation,
+            world,
+            (event, definition),
+            signup.run,
+            bracket,
+            formed.rooms,
+        );
     }
     tracing::info!(
         world,
@@ -410,6 +437,122 @@ pub(crate) fn form(
         "event sign-up formed"
     );
     Ok(formed_rooms)
+}
+
+/// ROM-013: opens a room of `event` for each group, whose players wait for it to be ready (ROM-014): the rooms opened.
+fn open_rooms(
+    simulation: &Simulation,
+    world: WorldId,
+    (event, definition): (u16, &Definition),
+    run: u64,
+    bracket: usize,
+    groups: Vec<Vec<Entry>>,
+) -> usize {
+    let Some(rooms) = simulation.rooms(world) else {
+        return 0;
+    };
+    let mut opened = 0;
+    for members in groups {
+        match super::moves::request(simulation, world, definition.zone, None) {
+            Ok(key) => {
+                opened += 1;
+                rooms.signups().pending.push(PendingRoom {
+                    key,
+                    event,
+                    run,
+                    bracket,
+                    members,
+                });
+            }
+            Err(error) => {
+                tracing::warn!(world, event, %error, "an event room could not be opened");
+                for entry in members {
+                    tell(simulation, world, entry.character, event, WkcCode::Failed);
+                }
+            }
+        }
+    }
+    opened
+}
+
+/// Q-2653 `sign_up_ends_when_full` and `always_open` (`squad`): the groups of each open sign-up that move in now,
+/// without waiting for its end: one that reaches `team_max` or, with `sign_up_ends_when_full` and `party_only`, a
+/// party, at once; with `always_open`, one with at least `team_min` once `sign_up_seconds` have passed since its first
+/// player joined. Each batch is a run of its own (ROM-031 pays once per run). The rest stay on the list. Answers the
+/// `sign_up_ends_when_full` sign-ups (not `always_open`) that have no free room left after a move: they end now.
+fn move_ready_groups(simulation: &Simulation, world: WorldId) -> Vec<u16> {
+    let Some(rooms) = simulation.rooms(world) else {
+        return Vec::new();
+    };
+    let now = simulation.wars.instant();
+    let mut ending = Vec::new();
+    let events: Vec<u16> = rooms.signups().open.keys().copied().collect();
+    for event in events {
+        let Some(definition) = rooms.definition(event) else {
+            continue;
+        };
+        if definition.style != Style::Squad || !(definition.always_open || definition.sign_up_ends_when_full)
+        {
+            continue;
+        }
+        let numbers = super::moves::numbers(simulation, definition.zone, Some(definition.rooms));
+        let free = || {
+            rooms
+                .free_rooms()
+                .min(numbers.saturating_sub(rooms.open_in(definition.zone)))
+        };
+        let mut moved = false;
+        for bracket in 0..definition.brackets.len() {
+            let free_rooms = free();
+            let (ready, run) = {
+                let mut signups = rooms.signups();
+                let Some(signup) = signups.open.get(&event) else {
+                    break;
+                };
+                let list = signup.lists.get(bracket).cloned().unwrap_or_default();
+                let formed =
+                    forming::squads(&list, free_rooms, definition.team_min, definition.team_max, false);
+                let ready: Vec<Vec<Entry>> = formed
+                    .rooms
+                    .into_iter()
+                    .filter(|group| {
+                        let first = group
+                            .iter()
+                            .filter_map(|entry| signup.joined.get(&entry.character))
+                            .min();
+                        group.len() >= usize::from(definition.team_max)
+                            || (definition.sign_up_ends_when_full
+                                && definition.party_only
+                                && group.first().is_some_and(|entry| entry.party.is_some()))
+                            || (definition.always_open
+                                && first.is_some_and(|first| {
+                                    now.saturating_duration_since(*first) >= definition.sign_up
+                                }))
+                    })
+                    .collect();
+                if ready.is_empty() {
+                    continue;
+                }
+                let run = next_run(&mut signups, simulation);
+                let Some(signup) = signups.open.get_mut(&event) else {
+                    break;
+                };
+                for entry in ready.iter().flatten() {
+                    for list in &mut signup.lists {
+                        list.retain(|listed| listed.character != entry.character);
+                    }
+                    signup.joined.remove(&entry.character);
+                }
+                signup.dirty = true;
+                (ready, run)
+            };
+            moved |= open_rooms(simulation, world, (event, definition), run, bracket, ready) > 0;
+        }
+        if moved && !definition.always_open && free() == 0 {
+            ending.push(event);
+        }
+    }
+    ending
 }
 
 /// A `RoomEventState { none, code }` to one character, if it is online (ROM-013, ROM-014, ROM-006).
@@ -577,6 +720,25 @@ pub(crate) async fn tick(simulation: &Arc<Simulation>, world: WorldId) {
             tracing::debug!(world, event, ?code, "scheduled event sign-up not opened");
         }
     }
+    // Q-2653 `always_open` (`squad`): the sign-up is open all the time, again as soon as a form has ended it.
+    let closed: Vec<u16> = {
+        let signups = rooms.signups();
+        rooms
+            .definitions()
+            .iter()
+            .filter(|(event, definition)| {
+                definition.style == Style::Squad
+                    && definition.always_open
+                    && !signups.open.contains_key(event)
+            })
+            .map(|(&event, _)| event)
+            .collect()
+    };
+    for event in closed {
+        if let Err(code) = open_with(simulation, world, event, None, false) {
+            tracing::debug!(world, event, ?code, "always-open event sign-up not opened");
+        }
+    }
 
     // ROM-012: leaving the world, or a level out of the bracket, takes a player off the list; ROM-021: the counts.
     let mut due = Vec::new();
@@ -599,7 +761,15 @@ pub(crate) async fn tick(simulation: &Arc<Simulation>, world: WorldId) {
                 });
                 signup.dirty |= list.len() != before;
             }
-            if now >= signup.ends {
+            let listed: BTreeSet<CharId> = signup
+                .lists
+                .iter()
+                .flatten()
+                .map(|entry| entry.character)
+                .collect();
+            signup.joined.retain(|character, _| listed.contains(character));
+            let always_open = definition.style == Style::Squad && definition.always_open;
+            if now >= signup.ends && !always_open {
                 due.push(event);
             } else if signup.dirty
                 && signup
@@ -608,9 +778,9 @@ pub(crate) async fn tick(simulation: &Arc<Simulation>, world: WorldId) {
             {
                 signup.dirty = false;
                 signup.sent = Some(now);
-                let seconds = seconds_left(signup.ends, now);
                 for (bracket, list) in signup.lists.iter().enumerate() {
                     let joined = signup.count(bracket);
+                    let seconds = seconds_left(signup.ends_for(definition, bracket, now), now);
                     counts.extend(list.iter().map(|entry| (entry.character, event, joined, seconds)));
                 }
             }
@@ -627,6 +797,7 @@ pub(crate) async fn tick(simulation: &Arc<Simulation>, world: WorldId) {
             ));
         }
     }
+    due.extend(move_ready_groups(simulation, world));
     for event in due {
         if let Err(code) = form(simulation, world, event, false) {
             tracing::debug!(world, event, ?code, "event sign-up not formed");

@@ -17,7 +17,10 @@ pub(crate) enum Style {
 }
 
 /// One `[[room_event]]` row (ROM-010).
-#[derive(Debug, Clone, PartialEq)]
+// PartialEq only in tests: a derived comparison reads every field, which would hide a field that is parsed
+// and never used from the dead-code lint (the lint is the check that every ROM-010 field is applied).
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Definition {
     pub(crate) id: u16,
     pub(crate) name: String,
@@ -49,14 +52,18 @@ pub(crate) struct Definition {
     /// Q-2653.
     pub(crate) party_only: bool,
     pub(crate) min_points: i64,
+    /// `squad`: a full group (or a `party_only` party) moves in at once; the sign-up goes on while rooms are free.
     pub(crate) sign_up_ends_when_full: bool,
+    /// `squad`: the sign-up is open all the time; a group below `team_max` moves in `sign_up_seconds` after its first
+    /// player joined.
     pub(crate) always_open: bool,
 }
 
 /// ROM-024 (Q-2672): one stage of a room. The first of `after`, `cleared` and `team_kills` that holds makes it due; it
 /// then opens or closes `object`, makes the spawn rows whose `marks.stage` is `spawn` appear, sets the `open` bit of the
 /// living NPCs whose row's `marks.stage` is `opens`, and replaces a team's respawn point.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Stage {
     pub(crate) after: Option<Duration>,
     pub(crate) cleared: Vec<u32>,
@@ -71,7 +78,8 @@ pub(crate) struct Stage {
 }
 
 /// ROM-024 `respawn`: a team's respawn point from the stage on (ROM-022).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct StageRespawn {
     pub(crate) nation: u8,
     pub(crate) position: [f32; 3],
@@ -116,10 +124,6 @@ fn stage(fields: &BTreeMap<String, ProfileValue>) -> Stage {
 
 impl Definition {
     /// The bracket (index) a player of `level` is in, if any (ROM-012 `level`).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "joining (ROM-012) reads it in the next step")
-    )]
     pub(crate) fn bracket(&self, level: u16) -> Option<usize> {
         self.brackets
             .iter()
@@ -261,7 +265,8 @@ pub(crate) fn load(profile: &Profile) -> BTreeMap<u16, Definition> {
 
 /// One `room_events.schedule` entry (ROM-011: WAR-113's form without `end`): the event's sign-up opens at `start`
 /// (minutes after realm midnight) on each of `weekdays` (0 Sunday), with `upcoming` notices `warn` minutes before.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) struct ScheduleRow {
     pub(crate) event: u16,
     pub(crate) weekdays: Vec<u8>,

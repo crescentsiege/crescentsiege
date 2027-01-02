@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "cs-formats"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "basisu",
  "blake3",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "cs-pack-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "blake3",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "cs-profile"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-formats",
  "cs-pack-core",

@@ -733,10 +733,22 @@ end
 /// reach. The NPC (2.5 m body radius) stands 8 m away: in range with 9005 worn (8 + 2.5 m), out
 /// of range with 9004 (1 + 2.5 m + the 1 m tolerance). `long` wields 9005, else 9004.
 async fn worn_reach_arena(settings: &str, long: bool) -> Arena {
-    let row = "name = \"test.auto\"\ncast_time = 0.5\nweapon_any = true\nrange_mode = \"reach\"\n";
+    worn_reach_arena_with(settings, long, "", &[]).await
+}
+
+/// [`worn_reach_arena`] with `extra_row` added to skill 34's row and `extra_files` to the package.
+async fn worn_reach_arena_with(
+    settings: &str,
+    long: bool,
+    extra_row: &str,
+    extra_files: &[(&str, &str)],
+) -> Arena {
+    let row = format!(
+        "name = \"test.auto\"\ncast_time = 0.5\nweapon_any = true\nrange_mode = \"reach\"\n{extra_row}"
+    );
     let skills = format!(
         "{}\n{}",
-        include_str!("../../zone/skills_cast.toml").replace("name = \"test.auto\"\n", row),
+        include_str!("../../zone/skills_cast.toml").replace("name = \"test.auto\"\n", &row),
         include_str!("../../zone/skills_effects.toml"),
     );
     let effects = format!(
@@ -750,11 +762,12 @@ async fn worn_reach_arena(settings: &str, long: bool) -> Arena {
         ground_item,
         "name = 'test.short_weapon'\ncategory = 'weapon'\nkind = 78\nslots = [0]\n",
     );
-    let files = [
+    let mut files = vec![
         ("tables/skills.toml", skills.as_str()),
         ("tables/skill_effects.toml", effects.as_str()),
         ("tables/items.toml", items.as_str()),
     ];
+    files.extend_from_slice(extra_files);
     let extras = ArenaExtras {
         rules: WORN_REACH_RULES,
         settings,
@@ -865,6 +878,76 @@ async fn sks_036_q_2453_a_reach_range_at_fire_is_the_reach_when_the_cast_began_w
             Err(code) => assert_eq!((at_fire, code), (true, SkillCode::TooFar)),
         }
         a.server.shutdown().await.unwrap();
+    }
+}
+
+/// T-SKS-17 (SKS-038, Q-2715): a straight shot's projectile keeps the reach its fire was checked with. Skill 34
+/// made a straight shot (motion `point`, 4 m/s, drawing projectile effect 1) is cast with the 8 m weapon at the NPC
+/// 8 m away under `weapon_at_fire = false`; during its 0.5 s cast the weapon is changed for the 1 m one, or taken off.
+/// The shot fires, and lands on the NPC: by the client's report as the flight reaches it, and without one by the
+/// server's decision `skills.straight_wait` after the landing.
+#[tokio::test]
+async fn t_sks_17_q_2715_a_straight_shot_keeps_the_reach_of_its_fire_when_the_weapon_changes() {
+    let _timed = Timed::start("t_sks_17_q_2715_reach");
+    for changed in [true, false] {
+        for reported in [true, false] {
+            let settings = "weapon_at_fire = false\nstraight_shots = true\nground_hit_radius = 0.5";
+            let straight = "flight_speed = 4\nprojectile_motion = \"point\"\nprojectile_effect = 1\n";
+            let files = [("tables/effects.toml", "[[row]]\nid = 1\n")];
+            let mut a = worn_reach_arena_with(settings, true, straight, &files).await;
+            let npc = a.npc;
+            a.caster.skill_cast(request(34, Some(npc), None)).unwrap();
+            start(&mut a.caster, 34).await;
+            if changed {
+                wear_short(&mut a).await;
+            } else {
+                a.caster
+                    .move_item(cs_bot::proto::ItemMove {
+                        seq: 81,
+                        from: Pos { area: 0, index: 0 },
+                        to: Pos { area: 1, index: 4 },
+                        serial: 14,
+                        count: 0,
+                    })
+                    .unwrap();
+                item_ok(&mut a.caster, 81).await;
+            }
+            a.tick(9).await;
+            zone_barrier(&mut a.caster, npc, automatic_cast).await;
+            a.tick(1).await;
+            let shot = world_message(&mut a.caster, |message| match message {
+                ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(fire),
+                ServerMessage::SkillFailed(failed) if failed.skill == 34 => panic!("unexpected {failed:?}"),
+                _ => None,
+            })
+            .await;
+            // 8 m at 4 m/s: the flight reaches the NPC's body after about 1.4 s.
+            a.tick(30).await;
+            if reported {
+                a.caster
+                    .projectile_hit(cs_bot::proto::ProjectileHit {
+                        cast: shot.cast,
+                        target: Some(npc),
+                        point: [14.0, 0.0, 4.0],
+                        projectile: 0,
+                    })
+                    .unwrap();
+            }
+            a.tick(40).await;
+            let landed = world_message(&mut a.caster, |message| match message {
+                ServerMessage::SkillEffect(effect) if effect.cast == shot.cast => Some(effect),
+                _ => None,
+            })
+            .await;
+            assert!(
+                !landed.blocked
+                    && landed.entries.len() == 1
+                    && landed.entries[0].target == npc
+                    && landed.entries[0].hp < 0,
+                "changed {changed}, reported {reported}: {landed:?}"
+            );
+            a.server.shutdown().await.unwrap();
+        }
     }
 }
 

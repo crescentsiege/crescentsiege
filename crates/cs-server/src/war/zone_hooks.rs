@@ -105,6 +105,12 @@ impl Zone {
     ) -> ServerMessage {
         let zone = self.map.server.id;
         let mut message = super::rules_provider::message(provider, zone, player);
+        // ROM-010: in an event room the event's row replaces the zone's own, as strikes and casts use it.
+        if let ServerMessage::ZoneRules(rules) = &mut message
+            && let Some(row) = self.room_hostility()
+        {
+            rules.hostility = self.simulation.wars.room_hostility(self.world, zone, row);
+        }
         if let ServerMessage::ZoneRules(rules) = &mut message
             && self.rules.is_scripted("zone_flags")
         {

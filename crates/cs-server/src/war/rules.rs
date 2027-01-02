@@ -156,7 +156,9 @@ impl Wars {
         }
     }
 
-    fn effective_hostility(&self, world: WorldId, zone: ZoneId) -> Option<u8> {
+    /// The hostility row in force: an arena's, a duel's or an open war's, else `own_row` (an event room's, ROM-010)
+    /// or the zone's own.
+    fn effective_hostility(&self, world: WorldId, zone: ZoneId, own_row: Option<u8>) -> Option<u8> {
         if let Some(hostility) = self.arena_hostility(world, zone) {
             return Some(hostility);
         }
@@ -182,13 +184,14 @@ impl Wars {
                     war.hostility
                 }
             })
+            .or(own_row)
             .or_else(|| self.data.zones.get(&zone).and_then(|rules| rules.hostility))
     }
 
     pub(super) fn zone_rules(&self, world: WorldId, zone: ZoneId) -> ZoneRulesValues {
         let row = self.data.zones.get(&zone).copied().unwrap_or_default();
         ZoneRulesValues {
-            hostility: self.effective_hostility(world, zone),
+            hostility: self.effective_hostility(world, zone, None),
             trade_other_nations: row.trade,
             talk_other_nations: row.talk,
             tax_percent: self.tax(world, zone).map_or(0, |(_, rate)| rate),
@@ -196,6 +199,13 @@ impl Wars {
         }
     }
 
+    /// ROM-010: the hostility row an event room's ZoneRules names: the event's row replaces the zone's own.
+    pub(crate) fn room_hostility(&self, world: WorldId, zone: ZoneId, event_row: u8) -> Option<u8> {
+        self.effective_hostility(world, zone, Some(event_row))
+    }
+
+    /// [`Self::hostile_players_in_room`] outside event rooms (the zone asks that one for every room).
+    #[cfg(test)]
     pub(crate) fn hostile_players(
         &self,
         world: WorldId,
@@ -203,11 +213,25 @@ impl Wars {
         areas: ZoneAreas<'_>,
         attacker: Fighter,
         victim: Fighter,
+        relation: (bool, ClanRelation),
+    ) -> bool {
+        self.hostile_players_in_room(world, (zone, None), areas, attacker, victim, relation)
+    }
+
+    /// [`Self::hostile_players`] in an event room whose event names `room_row` (ROM-010): it replaces the zone's own
+    /// row.
+    pub(crate) fn hostile_players_in_room(
+        &self,
+        world: WorldId,
+        (zone, room_row): (ZoneId, Option<u8>),
+        areas: ZoneAreas<'_>,
+        attacker: Fighter,
+        victim: Fighter,
         (same_party, clan): (bool, ClanRelation),
     ) -> bool {
         self.hostile(
             world,
-            zone,
+            (zone, room_row),
             areas,
             attacker,
             victim,
@@ -241,7 +265,7 @@ impl Wars {
     ) -> bool {
         self.hostile(
             world,
-            zone,
+            (zone, None),
             areas,
             attacker,
             victim,
@@ -252,7 +276,7 @@ impl Wars {
     fn hostile(
         &self,
         world: WorldId,
-        zone: ZoneId,
+        (zone, room_row): (ZoneId, Option<u8>),
         areas: ZoneAreas<'_>,
         attacker: Fighter,
         victim: Fighter,
@@ -307,7 +331,7 @@ impl Wars {
             return !matches!(clan, ClanRelation::Same | ClanRelation::Allied);
         }
         let row = self
-            .effective_hostility(world, zone)
+            .effective_hostility(world, zone, room_row)
             .and_then(|id| self.data.hostility.as_ref()?.get(u32::from(id)));
         policy(row, attacker.nation, victim.nation, target)
     }

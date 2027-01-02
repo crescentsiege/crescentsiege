@@ -159,7 +159,7 @@ pub(in crate::zone) struct Cast {
     target_seen: Option<[f32; 3]>,
     /// SKS-036 (Q-2453): a player caster's `attack_reach` when the cast began (`None` for an
     /// NPC), which a `reach` range uses at fire under `skills.weapon_at_fire = false`.
-    began_reach: Option<f64>,
+    pub(super) began_reach: Option<f64>,
 }
 
 #[derive(Default)]
